@@ -12,6 +12,7 @@
 
 pub mod armies;
 pub mod build_template;
+pub mod callbacks;
 pub mod clipboard;
 pub mod controls;
 pub mod cursor;
@@ -139,8 +140,8 @@ pub struct UiOrder {
     pub clear: bool,
     /// A setting rather than an order.
     pub toggle: Option<crate::engine::sim::input::Toggle>,
-    /// Script orders: the order table's string fields, by key.
-    pub script: Vec<(String, String)>,
+    /// Script orders: the order table.
+    pub script: Option<crate::engine::sim::lua_data::LuaData>,
     /// A `SimCallback` (and the selection it carries in `units`).
     pub callback: Option<crate::engine::sim::input::SimCallback>,
 }
@@ -648,8 +649,8 @@ impl UserVm {
         // profile's options with their defaults, which the game reads
         // unguarded (worldview's selection thresholds); we start without it.
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let options: LuaTable = import.call("/lua/options/optionslogic.lua")?;
-        options.get::<LuaFunction>("GetCurrent")?.call::<()>(())?;
+        let options: LuaTable = import.call(callbacks::Optionslogic::PATH)?;
+        callbacks::Optionslogic::get_current(&options)?;
         self.apply_startup_options()
     }
 
@@ -704,10 +705,22 @@ impl UserVm {
     /// the economy bar). The session's sync handling first, unless
     /// `SessionInit.lua` ran it.
     pub fn start_hud(&self) -> LuaResult<()> {
+        self.start_hud_with(false)
+    }
+
+    /// [`start_hud`](Self::start_hud) for a game whose sim has set
+    /// `Sync.CampaignMode` by now (FAF's `ScenarioUtilities.lua` for
+    /// missions; co-op and survival maps in their `OnPopulate`). FAF builds
+    /// the interface by the flag, so it has to be known first: in
+    /// `gamemain.CreateUI` it decides whether the objectives panel is made,
+    /// and in `CreateGameInterface` whether the panels start hidden for the
+    /// opening animation, which a campaign never runs. Set by the first
+    /// `OnSync` afterwards, it left such a game's panels hidden for good.
+    pub fn start_hud_with(&self, campaign_mode: bool) -> LuaResult<()> {
         if self.lua.app_data_ref::<SessionInitRan>().is_none() {
             self.lua.globals().get::<LuaFunction>("doscript")?.call::<()>("/lua/UserSync.lua")?;
         }
-        self.lua.load(include_str!("hud.lua")).set_name("=[engine hud]").exec()
+        self.lua.load(include_str!("hud.lua")).set_name("=[engine hud]").call::<()>(campaign_mode)
     }
 
     /// Starts the main menu, as moho's front end does: `uimain.SetupUI()`
@@ -741,10 +754,17 @@ impl UserVm {
         }
         if let Some(e) = economy.iter().find(|e| e.army == shown) {
             let t = self.lua.create_table()?;
+            // To four decimals: the sim's fixed-point numbers are a hair off
+            // the decimals moho's floats hold (a commander's 0.1 mass a tick
+            // is 0.100006), and FAF compares them with exact thresholds: its
+            // economy panel warns of overflow when income x 10 x 100 is over
+            // 100, which the real game's lone commander at full storage
+            // doesn't reach (`probe_ui_blend`: no yellow bar at 650 / 650, +1).
+            let clean = |v: f32| (f64::from(v) * 1e4).round() / 1e4;
             for (key, i) in [("stored", 0), ("maxStorage", 1), ("income", 2), ("lastUseRequested", 3), ("lastUseActual", 4)] {
                 let v = self.lua.create_table()?;
-                v.raw_set("MASS", e.mass[i])?;
-                v.raw_set("ENERGY", e.energy[i])?;
+                v.raw_set("MASS", clean(e.mass[i]))?;
+                v.raw_set("ENERGY", clean(e.energy[i]))?;
                 t.raw_set(key, v)?;
             }
             // Reclaim: FAF's panel shows the running total and its rate,
@@ -752,24 +772,22 @@ impl UserVm {
             // ("generated" income): moho's income, like the sim's, includes
             // what was reclaimed, a tick late.
             let reclaimed = self.lua.create_table()?;
-            reclaimed.raw_set("MASS", e.mass[5])?;
-            reclaimed.raw_set("ENERGY", e.energy[5])?;
+            reclaimed.raw_set("MASS", clean(e.mass[5]))?;
+            reclaimed.raw_set("ENERGY", clean(e.energy[5]))?;
             t.raw_set("reclaimed", reclaimed)?;
             g.raw_set("__engine_economy", t)?;
         }
         let import: LuaFunction = g.get("import")?;
-        let gamemain: LuaTable = import.call("/lua/ui/game/gamemain.lua")?;
-        if let Some(on_beat) = gamemain.get::<Option<LuaFunction>>("OnBeat")? {
-            on_beat.call::<()>(())?;
-        }
+        let gamemain: LuaTable = import.call(callbacks::Gamemain::PATH)?;
+        callbacks::Gamemain::on_beat(&gamemain)?;
         let damaged = self.lua.app_data_mut::<DamagedUnits>().map(|mut d| std::mem::take(&mut d.0)).unwrap_or_default();
         if !damaged.is_empty()
-            && let Some(on_damaged) = gamemain.get::<Option<LuaFunction>>("OnFocusArmyUnitDamaged")? {
+            && let Some(on_damaged) = gamemain.get::<Option<LuaFunction>>(callbacks::Gamemain::ON_FOCUS_ARMY_UNIT_DAMAGED)? {
             let get_unit: LuaFunction = g.get("GetUnitById")?;
             for id in damaged {
                 let unit: LuaValue = get_unit.call(id.to_string())?;
-                if !unit.is_nil() {
-                    on_damaged.call::<()>(unit)?;
+                if let LuaValue::Table(unit) = unit {
+                    callbacks::Gamemain::call_on_focus_army_unit_damaged(&on_damaged, crate::lua_api::Obj::new(unit))?;
                 }
             }
         }
@@ -987,6 +1005,16 @@ impl UserVm {
                         t.raw_set("restricted", d.restricted.clone())?;
                     }
                 }
+                // Caps a script changed: the orders panel offers these, not
+                // the blueprint's.
+                if changed(&|p| p.caps == d.caps) {
+                    let old = t.raw_get::<Option<u32>>("commandCaps")?.zip(t.raw_get::<Option<u32>>("toggleCaps")?);
+                    if old != d.caps {
+                        command_data_changed = true;
+                        t.raw_set("commandCaps", d.caps.map(|c| c.0))?;
+                        t.raw_set("toggleCaps", d.caps.map(|c| c.1))?;
+                    }
+                }
                 written.0.insert(u.id, d.clone());
             }
         }
@@ -1181,6 +1209,23 @@ impl UserVm {
         self.selection_changed(ids, false)
     }
 
+    /// Selected units were lost (killed, gone): the selection becomes `ids`
+    /// (sorted, a subset of it) for `GetSelectedUnits` and the selection's
+    /// orders, without running `OnSelectionChanged` yet (the engine paces
+    /// it; the next [`Self::set_selection`] reports them removed).
+    pub fn trim_selection(&self, ids: &[u32]) -> LuaResult<()> {
+        let g = self.lua.globals();
+        let Some(current) = g.raw_get::<Option<LuaTable>>("__engine_selection")? else { return Ok(()) };
+        let kept = self.lua.create_table_with_capacity(ids.len(), 0)?;
+        for u in current.sequence_values::<LuaTable>() {
+            let u = u?;
+            if u.raw_get::<Option<u32>>("_id")?.is_some_and(|id| ids.binary_search(&id).is_ok()) {
+                kept.raw_push(u)?;
+            }
+        }
+        g.raw_set("__engine_selection", if kept.raw_len() == 0 { LuaValue::Nil } else { LuaValue::Table(kept) })
+    }
+
     /// The selection's command data changed (see [`Self::update_units`]):
     /// `OnSelectionChanged(sel, sel, {}, {})`, which FAF reads as the same
     /// selection refreshed.
@@ -1215,10 +1260,9 @@ impl UserVm {
         self.lua.set_named_registry_value("user.selection", ids.to_vec())?;
         self.lua.globals().raw_set("__engine_selection", if ids.is_empty() { LuaValue::Nil } else { LuaValue::Table(new_t.clone()) })?;
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let gamemain: LuaTable = import.call("/lua/ui/game/gamemain.lua")?;
-        if let Some(f) = gamemain.get::<Option<LuaFunction>>("OnSelectionChanged")? {
-            f.call::<()>((old_t, new_t, added, removed))?;
-        }
+        let gamemain: LuaTable = import.call(callbacks::Gamemain::PATH)?;
+        use crate::lua_api::shapes::List as L;
+        callbacks::Gamemain::on_selection_changed(&gamemain, L::new(old_t), L::new(new_t), L::new(added), L::new(removed))?;
         Ok(())
     }
 
@@ -1237,12 +1281,9 @@ impl UserVm {
     /// "RULEUCC_Attack")`, `("build", "ueb0101")`, ... or `None`.
     pub fn command_mode(&self) -> LuaResult<Option<(String, String)>> {
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let cm: LuaTable = import.call("/lua/ui/game/commandmode.lua")?;
-        let (mode, data): (LuaValue, LuaValue) = match cm.get::<Option<LuaFunction>>("GetCommandMode")? {
-            Some(f) => {
-                let t: LuaTable = f.call(())?;
-                (t.raw_get(1)?, t.raw_get(2)?)
-            }
+        let cm: LuaTable = import.call(callbacks::Commandmode::PATH)?;
+        let (mode, data): (LuaValue, LuaValue) = match callbacks::Commandmode::get_command_mode(&cm)? {
+            Some(t) => (t.raw_get(1)?, t.raw_get(2)?),
             None => return Ok(None),
         };
         let LuaValue::String(mode) = mode else { return Ok(None) };
@@ -1433,9 +1474,9 @@ impl UserVm {
         // clock starts at +0 and only hears changes).
         if old.map_or(step != 0, |o| o != step) {
             let import: LuaFunction = g.get("import")?;
-            let uimain: LuaTable = import.call("/lua/ui/uimain.lua")?;
-            if let Some(f) = uimain.get::<Option<LuaFunction>>("NoteGameSpeedChanged")?
-                && let Err(e) = f.call::<()>((by, step)) {
+            let uimain: LuaTable = import.call(callbacks::Uimain::PATH)?;
+            if let Some(f) = uimain.get::<Option<LuaFunction>>(callbacks::Uimain::NOTE_GAME_SPEED_CHANGED)?
+                && let Err(e) = callbacks::Uimain::call_note_game_speed_changed(&f, by, step) {
                 tracing::warn!(target: "lua", "NoteGameSpeedChanged failed: {e}");
             }
         }
@@ -1464,9 +1505,9 @@ impl UserVm {
             s.game_over = true;
         }
         let import: LuaFunction = g.get("import")?;
-        let uimain: LuaTable = import.call("/lua/ui/uimain.lua")?;
-        if let Some(f) = uimain.get::<Option<LuaFunction>>("NoteGameOver")?
-            && let Err(e) = f.call::<()>(()) {
+        let uimain: LuaTable = import.call(callbacks::Uimain::PATH)?;
+        if let Some(f) = uimain.get::<Option<LuaFunction>>(callbacks::Uimain::NOTE_GAME_OVER)?
+            && let Err(e) = callbacks::Uimain::call_note_game_over(&f) {
             tracing::error!(target: "lua", "Error running '/lua/ui/uimain.lua:NoteGameOver': {e}");
         }
         Ok(())
@@ -1559,17 +1600,13 @@ impl UserVm {
             return Ok(());
         }
         let import: LuaFunction = g.get("import")?;
-        let main: LuaTable = import.call("/lua/ui/game/gamemain.lua")?;
+        let main: LuaTable = import.call(callbacks::Gamemain::PATH)?;
         if paused {
-            if let Some(f) = main.get::<Option<LuaFunction>>("OnPause")? {
-                f.call::<()>((0, 3))?;
-            }
-        } else if let Some(f) = main.get::<Option<LuaFunction>>("OnResume")? {
-            f.call::<()>(())?;
+            callbacks::Gamemain::on_pause(&main, 0, 3)?;
+        } else {
+            callbacks::Gamemain::on_resume(&main)?;
         }
-        if let Some(f) = main.get::<Option<LuaFunction>>("OnUserPause")? {
-            f.call::<()>(paused)?;
-        }
+        callbacks::Gamemain::on_user_pause(&main, paused)?;
         Ok(())
     }
 
@@ -1577,10 +1614,8 @@ impl UserVm {
     /// reclaim labels and pings while it's held (`OnCommandGraphShow`).
     pub fn command_graph_show(&self, show: bool) -> LuaResult<()> {
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let graph: LuaTable = import.call("/lua/ui/game/commandgraph.lua")?;
-        if let Some(f) = graph.get::<Option<LuaFunction>>("OnCommandGraphShow")? {
-            f.call::<()>(show)?;
-        }
+        let graph: LuaTable = import.call(callbacks::Commandgraph::PATH)?;
+        callbacks::Commandgraph::on_command_graph_show(&graph, show)?;
         Ok(())
     }
 
@@ -1588,10 +1623,8 @@ impl UserVm {
     /// `commandgraph.OnCommandDragBegin()`.
     pub fn command_drag_begin(&self) -> LuaResult<()> {
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let graph: LuaTable = import.call("/lua/ui/game/commandgraph.lua")?;
-        if let Some(f) = graph.get::<Option<LuaFunction>>("OnCommandDragBegin")? {
-            f.call::<()>(())?;
-        }
+        let graph: LuaTable = import.call(callbacks::Commandgraph::PATH)?;
+        callbacks::Commandgraph::on_command_drag_begin(&graph)?;
         Ok(())
     }
 
@@ -1600,13 +1633,13 @@ impl UserVm {
     /// `MouseX` / `MouseY`, which its disabled trash button reads).
     pub fn command_drag_end(&self, x: f32, y: f32, command: u32) -> LuaResult<()> {
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let graph: LuaTable = import.call("/lua/ui/game/commandgraph.lua")?;
-        if let Some(f) = graph.get::<Option<LuaFunction>>("OnCommandDragEnd")? {
+        let graph: LuaTable = import.call(callbacks::Commandgraph::PATH)?;
+        if let Some(f) = graph.get::<Option<LuaFunction>>(callbacks::Commandgraph::ON_COMMAND_DRAG_END)? {
             let event = self.lua.create_table_with_capacity(0, 3)?;
             event.raw_set("Type", "ButtonRelease")?;
             event.raw_set("MouseX", x)?;
             event.raw_set("MouseY", y)?;
-            f.call::<()>((event, command))?;
+            callbacks::Commandgraph::call_on_command_drag_end(&f, event, command)?;
         }
         Ok(())
     }
@@ -1616,10 +1649,8 @@ impl UserVm {
     /// panel's sake).
     pub fn application_resized(&self, width: f32, height: f32) -> LuaResult<()> {
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let main: LuaTable = import.call("/lua/ui/uimain.lua")?;
-        if let Some(f) = main.get::<Option<LuaFunction>>("OnApplicationResize")? {
-            f.call::<()>((1, width, height))?;
-        }
+        let main: LuaTable = import.call(callbacks::Uimain::PATH)?;
+        callbacks::Uimain::on_application_resize(&main, 1, width, height)?;
         Ok(())
     }
 
@@ -1665,7 +1696,47 @@ impl UserVm {
     /// Tells the interface about an order the player gave (moho's
     /// `OnCommandIssued(command)`, FAF's `commandmode.lua`: ends command
     /// mode unless shift-queued, per-type follow-ups, command feedback).
-    pub fn command_issued(&self, kind: crate::engine::sim::command::CommandKind, target: crate::engine::sim::command::CommandTarget, queue: bool, blueprint: Option<&str>, units: &[u32], script: &[(String, String)]) -> LuaResult<()> {
+    pub fn command_issued(&self, kind: crate::engine::sim::command::CommandKind, target: crate::engine::sim::command::CommandTarget, queue: bool, blueprint: Option<&str>, units: &[u32], script: Option<&crate::engine::sim::lua_data::LuaData>) -> LuaResult<()> {
+        let cmd = self.user_command(kind, target, queue, blueprint, units, script)?;
+        // A script order (an enhancement) is in its units' queues before
+        // FAF hears of it, as moho's are (units.lua).
+        if kind == crate::engine::sim::command::CommandKind::Script {
+            if let Some(f) = self.lua.globals().raw_get::<Option<LuaFunction>>("__engine_predict_command")? {
+                f.call::<()>((units, "Script", !queue))?;
+            }
+            let now = self.time();
+            let mut predicted = self.lua.remove_app_data::<PredictedOrders>().unwrap_or_default();
+            predicted.0.extend(units.iter().map(|&u| (u, now)));
+            self.lua.set_app_data(predicted);
+        }
+        let import: LuaFunction = self.lua.globals().get("import")?;
+        let cm: LuaTable = import.call(callbacks::Commandmode::PATH)?;
+        callbacks::Commandmode::on_command_issued(&cm, cmd)?;
+        Ok(())
+    }
+
+    /// A click on the world at `at` in the script command mode
+    /// (`RULEUCC_Script`: a unit ability aimed at a spot). FAF's
+    /// `VerifyScriptCommand` (`/lua/user/UserScriptCommand.lua`) is asked
+    /// about it, as moho asks: its table is the order's (the task's
+    /// `commandData`), but for `AuthorizedUnits`, the units the order goes
+    /// to. `None` when it leaves `UserValidated` unset: no order.
+    pub fn verify_script_command(&self, at: crate::engine::sim::math::FxVec3, queue: bool, selection: &[u32]) -> LuaResult<Option<(Vec<u32>, crate::engine::sim::lua_data::LuaData)>> {
+        use crate::engine::sim::command::{CommandKind, CommandTarget};
+        let cmd = self.user_command(CommandKind::Script, CommandTarget::Ground(at), queue, None, selection, None)?;
+        let import: LuaFunction = self.lua.globals().get("import")?;
+        let module: LuaTable = import.call(callbacks::UserScriptCommand::PATH)?;
+        let Some(LuaValue::Table(result)) = callbacks::UserScriptCommand::verify_script_command(&module, cmd)? else { return Ok(None) };
+        if !matches!(result.raw_get::<LuaValue>("UserValidated")?, LuaValue::Boolean(true)) {
+            return Ok(None);
+        }
+        let units = result.raw_get::<Option<LuaTable>>("AuthorizedUnits")?.map(|t| orders::ids(&t)).unwrap_or_default();
+        result.raw_set("AuthorizedUnits", LuaNil)?;
+        Ok(Some((units, crate::engine::sim::lua_data::LuaData::from_lua(&LuaValue::Table(result)))))
+    }
+
+    /// An order as FAF's interface is handed it (moho's `UserCommand`).
+    fn user_command(&self, kind: crate::engine::sim::command::CommandKind, target: crate::engine::sim::command::CommandTarget, queue: bool, blueprint: Option<&str>, units: &[u32], script: Option<&crate::engine::sim::lua_data::LuaData>) -> LuaResult<LuaTable> {
         use crate::engine::sim::command::CommandTarget as T;
         let cmd = self.lua.create_table()?;
         cmd.set("CommandType", Self::command_type_name(kind))?;
@@ -1688,12 +1759,8 @@ impl UserVm {
             }
             _ => cmd.set("Blueprint", "")?,
         }
-        if !script.is_empty() {
-            let params = self.lua.create_table_with_capacity(0, script.len())?;
-            for (k, v) in script {
-                params.set(k.as_str(), v.as_str())?;
-            }
-            cmd.set("LuaParams", params)?;
+        if let Some(script) = script {
+            cmd.set("LuaParams", script.to_lua(&self.lua)?)?;
         }
         let t = self.lua.create_table()?;
         match target {
@@ -1721,32 +1788,14 @@ impl UserVm {
             }
         }
         cmd.set("Units", list)?;
-        // A script order (an enhancement) is in its units' queues before
-        // FAF hears of it, as moho's are (units.lua).
-        if kind == crate::engine::sim::command::CommandKind::Script {
-            if let Some(f) = self.lua.globals().raw_get::<Option<LuaFunction>>("__engine_predict_command")? {
-                f.call::<()>((units, "Script", !queue))?;
-            }
-            let now = self.time();
-            let mut predicted = self.lua.remove_app_data::<PredictedOrders>().unwrap_or_default();
-            predicted.0.extend(units.iter().map(|&u| (u, now)));
-            self.lua.set_app_data(predicted);
-        }
-        let import: LuaFunction = self.lua.globals().get("import")?;
-        let cm: LuaTable = import.call("/lua/ui/game/commandmode.lua")?;
-        if let Some(f) = cm.get::<Option<LuaFunction>>("OnCommandIssued")? {
-            f.call::<()>(cmd)?;
-        }
-        Ok(())
+        Ok(cmd)
     }
 
     /// Ends FAF's command mode (`isCancel`: the player cancelled it).
     pub fn end_command_mode(&self, cancel: bool) -> LuaResult<()> {
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let cm: LuaTable = import.call("/lua/ui/game/commandmode.lua")?;
-        if let Some(f) = cm.get::<Option<LuaFunction>>("EndCommandMode")? {
-            f.call::<()>(cancel)?;
-        }
+        let cm: LuaTable = import.call(callbacks::Commandmode::PATH)?;
+        callbacks::Commandmode::end_command_mode(&cm, cancel)?;
         Ok(())
     }
 
@@ -1768,8 +1817,8 @@ impl UserVm {
             }
         }
         g.raw_set("Sync", sync)?;
-        if let Some(f) = g.raw_get::<Option<LuaFunction>>("OnSync")? {
-            f.call::<()>(())?;
+        if let Some(f) = g.raw_get::<Option<LuaFunction>>(callbacks::UserGlobals::ON_SYNC)? {
+            callbacks::UserGlobals::call_on_sync(&f)?;
         }
         Ok(())
     }
@@ -2127,17 +2176,17 @@ pub fn console(lua: &Lua, line: &str) -> LuaResult<()> {
         // (MohoEngine.dll imports `/lua/ui/dialogs/createunit.lua`; the sim
         // checks cheats when a spawn arrives).
         "popupcreateunitmenu" => {
-            let dialog: LuaTable = import()?.call("/lua/ui/dialogs/createunit.lua")?;
-            dialog.get::<LuaFunction>("CreateDialog")?.call::<()>(())?;
+            let dialog: LuaTable = import()?.call(callbacks::CreateUnitDialog::PATH)?;
+            callbacks::CreateUnitDialog::create_dialog(&dialog)?;
         }
         // `StartCommandMode order RULEUCC_Attack` / `build ueb0101`.
         "startcommandmode" => {
             let mut words = rest.split_whitespace();
             let (mode, name) = (words.next().unwrap_or("order"), words.next().unwrap_or(""));
-            let cm: LuaTable = import()?.call("/lua/ui/game/commandmode.lua")?;
+            let cm: LuaTable = import()?.call(callbacks::Commandmode::PATH)?;
             let data = lua.create_table()?;
             data.set("name", name)?;
-            cm.get::<LuaFunction>("StartCommandMode")?.call::<()>((mode, data))?;
+            callbacks::Commandmode::start_command_mode(&cm, mode, data)?;
         }
         // FAF's score board: an army's line, or the Observer line (-1).
         "setfocusarmy" => match rest.parse::<i64>() {
@@ -2149,11 +2198,11 @@ pub fn console(lua: &Lua, line: &str) -> LuaResult<()> {
         // Control groups live in FAF's selection.lua.
         "ui_makeselectionset" => {
             let sel: LuaTable = import()?.call("/lua/ui/game/selection.lua")?;
-            sel.get::<LuaFunction>("AddCurrentSelectionSet")?.call::<()>(rest)?;
+            callbacks::SelectionSets::add_current_selection_set(&sel, rest)?;
         }
         "ui_applyselectionset" => {
             let sel: LuaTable = import()?.call("/lua/ui/game/selection.lua")?;
-            sel.get::<LuaFunction>("ApplySelectionSet")?.call::<()>(rest)?;
+            callbacks::SelectionSets::apply_selection_set(&sel, rest)?;
         }
         _ => {
             let queue: LuaTable = match lua.globals().raw_get::<Option<LuaTable>>("__engine_console")? {

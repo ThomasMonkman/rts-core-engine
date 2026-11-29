@@ -203,6 +203,10 @@ cargo run -- --screenshot menu.png --ui-lua "<Lua that opens it>"
 In the main menu (no session), `--screenshot-tick` counts interface time (10 = 1 s) and is at least
 6 s, so the menu's opening animations have finished.
 
+`--ui-lua` code can use the mouse: `ConExecute('dev_mouse X Y')` moves it to a window point
+(physical pixels, as `--cursor`) and `ConExecute('dev_click X Y')` left-clicks there, through the
+same path as a real click (the interface first, then the world).
+
 ## Replays
 
 Every windowed game is recorded unless you pass `--no-record`. Recordings go to
@@ -241,6 +245,7 @@ and a map from a vault needs the same `--vault`. File format and internals:
 | `--player <army>` | the army you play: a human slot with its commander | none (observer) |
 | `--no-ai` | no AI and no starting commanders (a `--script` drives the units) | off |
 | `--ai <[N=]KEY>` | the AI the armies get, by lobby key (repeatable): `KEY` for every AI army, `N=KEY` for army N. E.g. `--ai RNGStandard --ai 1=easy --ai 2=adaptive`: slot 1 runs easy, slot 2 adaptive, and every other AI slot RNGStandard. An AI mod's keys need its `--mod`. `--ai list` stops with the keys there are (the game's lobby list plus the session's mods' `CustomAIs_v2`); an unknown key does too. Ignored with a lobby launch; recorded in the replay | FAF: `adaptive`; other game code: its lobby's first |
+| `--faction <[N=]KEY>` | the faction the armies play, by its key in the game's `/lua/factions.lua` (repeatable): `KEY` for every army, `N=KEY` for army N. E.g. `--faction uef --faction 2=cybran`. A faction a mod adds counts too (Nomads: `nomads`). `--faction list` stops with the keys there are; an unknown key does too. Ignored with a lobby launch; recorded in the replay | one of each of the first four in turn |
 | `--prebuilt` | FAF's PrebuiltUnits option: each army starts with a small base | off |
 | `--fog <none\|explored\|unexplored>` | the FogOfWar option | explored |
 | `--victory <condition>` | the Victory option: `sandbox` (never ends), `demoralization`, `domination`, `eradication`, `decapitation` | sandbox |
@@ -272,6 +277,7 @@ and `--parent-pid` ([replays.md](../architecture/replays.md)). Networked games u
 | `--hold-shift` | Shift counts as held (screenshot queued orders, reclaim labels) |
 | `--prefs <file>` | the `Game.prefs` to read and save ([ui.md](../architecture/ui.md#preferences)). Screenshot runs use none unless given this |
 | `--window-size WxH` | the window's size in pixels, whatever the display (profile at another machine's resolution) |
+| `--ui-scale N` | the interface's scale (pixels per interface pixel), whatever the display's: `--ui-scale 1 --window-size 2560x1440` draws as a 2560x1440 screen at scale 1 does, for comparing screenshots with the real game's |
 | `--second-head <windowed\|offscreen\|w,h,hz>` | FAF's second head: a second window, drawn offscreen, or borderless on another monitor |
 | `--no-aa` | start with anti-aliasing off |
 | `--gpu-passes` | log each render pass's GPU time every 120 frames ([rendering.md](../architecture/rendering.md#gpu-time-per-pass---gpu-passes)) |
@@ -375,6 +381,7 @@ The other scripts in `dev/scenes/stress/` (each one's header has its command lin
 | `headon.lua` | two armies of 2000 moving straight at each other |
 | `city.lua` | two armies of 1000 crossing a city of ~14k structures |
 | `crossing.lua` | on any map with start markers: every army crosses to the farthest start |
+| `survival_defence.lua` | on a survival map from a vault (`--player 1 --armies 1`): a ring of heavily buffed defences round the player's start, so the game runs to its end with nobody playing; logs a `SURVDEF` line every 30 game seconds |
 
 ```sh
 cargo run --release -- --no-audio --vault dev/vault --no-ai --armies 0 --player 1 \
@@ -410,13 +417,14 @@ kill $(jobs -p)
 ## LOUD
 
 LOUD (github.com/LOUD-Project/Git-LOUD) isn't an FAF mod. It replaces the base game's Lua and data,
-and it is launched with its own init file, which `--fa` takes like FAF's:
+and it is launched with its own init file, given with `--init` (another name for `--fa`, which takes a
+folder or an init file):
 
 ```sh
 # Git-LOUD checked out as <FA>/Git-LOUD (its README's layout): its dev init file
-cargo run -- --fa "<FA>/Git-LOUD/bin/SupComDataPath.lua" --game-dir "<FA>" --vault "<FA>"
+cargo run -- --init "<FA>/Git-LOUD/bin/SupComDataPath.lua" --game-dir "<FA>" --vault "<FA>"
 # a headless game: 8 LOUD AIs on Seton's Clutch
-cargo run -- --fa "<FA>/Git-LOUD/bin/SupComDataPath.lua" --game-dir "<FA>" --vault "<FA>" \
+cargo run -- --init "<FA>/Git-LOUD/bin/SupComDataPath.lua" --game-dir "<FA>" --vault "<FA>" \
     --headless --map /maps/scmp_009/scmp_009_scenario.lua --ticks 3000
 ```
 

@@ -787,6 +787,9 @@ pub struct UnitDetail {
     /// Blueprints its `BuildableCategory` allows but build restrictions
     /// forbid now (sorted ids).
     pub restricted: Vec<String>,
+    /// Its command and toggle caps now, when a script has changed them from
+    /// the blueprint's (`AddCommandCap`, `RemoveToggleCap`, ...).
+    pub caps: Option<(u32, u32)>,
     /// Unit statistics (`SetStat` / `UpdateStat`: veterancy level and
     /// experience, mass reclaimed, ...), name order, for the interface's
     /// `UserUnit:GetStat`.
@@ -1014,6 +1017,9 @@ pub struct Snapshot {
     /// The game is over (`EndGame` in an earlier tick): the sim no longer
     /// advances. The user layer's `SessionIsGameOver`, `NoteGameOver`.
     pub game_over: bool,
+    /// The sim has set `Sync.CampaignMode` (`sync::CampaignMode`): the game
+    /// interface is built by it.
+    pub campaign_mode: bool,
     /// The sim's counts for the interface's `__EngineStats`.
     pub engine_counts: EngineCounts,
 }
@@ -2630,6 +2636,7 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
                         r.dedup();
                         r
                     },
+                    caps: ((u.command_caps, u.toggle_caps) != (u.blueprint_command_caps, u.blueprint_toggle_caps)).then_some((u.command_caps, u.toggle_caps)),
                     // `BTreeMap` iterates in name order (deterministic).
                     stats: u.stats.iter().map(|(k, v)| (k.clone(), *v as f32)).collect(),
                 })
@@ -2931,7 +2938,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     let view = fog::view(lua, &request);
     let domain = crate::engine::api::categories::domain(lua).ok();
     let structure = domain.as_ref().and_then(|d| d.named.get("STRUCTURE"));
-    let mut snap = Snapshot { tick: sink.tick, sim_tick: crate::engine::api::sim_time::current_tick(lua), game_over: crate::engine::api::sim_time::has_ended(lua), ..Default::default() };
+    let mut snap = Snapshot { tick: sink.tick, sim_tick: crate::engine::api::sim_time::current_tick(lua), game_over: crate::engine::api::sim_time::has_ended(lua), campaign_mode: crate::engine::sync::campaign_mode(lua), ..Default::default() };
     // Props changed since the last delivered snapshot.
     drop(head_span);
     let mut prop_ids = std::mem::take(&mut sink.pending_props);
