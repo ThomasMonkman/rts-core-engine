@@ -1,4 +1,5 @@
 pub mod api;
+pub mod bench;
 pub mod assets;
 pub mod keyframe;
 pub mod replay;
@@ -49,6 +50,8 @@ pub struct Engine {
     /// Carry on from the latest keyframe at or before this tick once
     /// started (`set_keyframes`).
     resume_at: Option<u64>,
+    /// `--bench`'s measurements (`set_bench`), for `run_ticks`.
+    bench: Option<bench::Recorder>,
 }
 
 /// The recording notes how far the game got (`# end`) when its engine
@@ -126,6 +129,7 @@ impl Engine {
             watchdog,
             keyframes: None,
             resume_at: None,
+            bench: None,
         })
     }
 
@@ -281,6 +285,12 @@ impl Engine {
         self.sim_lua.set_app_data(watchdog::StageTimes::default());
     }
 
+    /// Times every tick of `run_ticks` for `--bench`, printing the summary
+    /// when it ends.
+    pub fn set_bench(&mut self, recorder: bench::Recorder) {
+        self.bench = Some(recorder);
+    }
+
     /// Runs `n` sim ticks back to back (headless runs, tests, benches).
     /// Logs progress every 1000 ticks (wall time is for the log only).
     pub fn run_ticks(&mut self, n: u64) -> LuaResult<()> {
@@ -332,9 +342,15 @@ impl Engine {
             if let (Some(control), Some((_, step))) = (&pace, speed_at.filter(|(t, _)| *t == i)) {
                 control.set_speed(snapshot::SimControl::percent_of(step));
             }
+            if let Some(b) = self.bench.as_mut() {
+                b.before(i, &self.sim_lua);
+            }
             let step_started = std::time::Instant::now();
             self.step()?;
             self.after_step()?;
+            if let Some(b) = self.bench.as_mut() {
+                b.after(i, step_started.elapsed(), &self.sim_lua);
+            }
             self.note_net_tick(step_started);
             // `--headless-with-ui`: the interface handles this tick first.
             snapshot::await_consumer(&self.sim_lua, || self.watchdog.beat());
@@ -397,6 +413,9 @@ impl Engine {
             info!(tick = n, "stage ms/tick: {}", t.report(n % 1000));
         }
         info!(ticks = n, "sim ticks complete");
+        if let Some(b) = self.bench.take() {
+            b.finish(self.checksum(), &self.sim_lua);
+        }
         if let Some(armies) = self.sim_lua.app_data_ref::<sim::army::Armies>() {
             for a in &armies.list {
                 let (m, e) = (&a.economy.mass, &a.economy.energy);
@@ -947,7 +966,7 @@ fn init_vault(lua: &Lua) -> PathBuf {
 /// mounted ahead of everything else.
 /// Files under [`ENGINE_HOOK`] are the engine's own hooks, applied after
 /// the init file's.
-const LUA_OVERRIDES: &[(&str, &[u8])] = &[
+pub(crate) const LUA_OVERRIDES: &[(&str, &[u8])] = &[
     ("/engine_hook/lua/gamecolors.lua", include_bytes!("../lua_overrides/engine_hook/lua/gamecolors.lua")),
     ("/engine_hook/lua/ui/lobby/lobby.lua", include_bytes!("../lua_overrides/engine_hook/lua/ui/lobby/lobby.lua")),
     ("/engine_hook/lua/ui/lobby/lobbycomm.lua", include_bytes!("../lua_overrides/engine_hook/lua/ui/lobby/lobbycomm.lua")),
@@ -970,7 +989,7 @@ const LUA_OVERRIDES: &[(&str, &[u8])] = &[
 /// The engine's hook folder, after the init file's `hook` folders: its
 /// files are appended to FAF's scripts of the same path, so FAF's files
 /// stay untouched and FAF's own hooks still apply.
-const ENGINE_HOOK: &str = "/engine_hook";
+pub(crate) const ENGINE_HOOK: &str = "/engine_hook";
 
 /// FAF's development init file mounts the repository at
 /// `local locationOfRepository = '<path>'`, a path each developer edits
