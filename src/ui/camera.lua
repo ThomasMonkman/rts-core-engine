@@ -65,7 +65,8 @@ methods.MoveToRegion = function(self, region, seconds)
     if not region then return end
     local cx, cz = (region.x0 + region.x1) / 2, (region.y0 + region.y1) / 2
     local size = math.max(region.x1 - region.x0, region.y1 - region.y0)
-    request(self, { focus = { cx, GetTerrainHeight and GetTerrainHeight(cx, cz) or 0, cz }, zoom = size, seconds = seconds or 0 })
+    -- The height stays the camera's: the renderer eases it to the ground.
+    request(self, { focus = { cx, state(self).focus[2], cz }, zoom = size, seconds = seconds or 0 })
 end
 -- Follows the units (user units, or entity ids as the sim's camera requests
 -- send) at their middle, from `zoom`, until the camera is moved by hand or
