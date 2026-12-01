@@ -234,15 +234,17 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
         }
         s.world.cameras.insert(&name, cam);
     }
-    // Every camera stays over the map (nearer its middle the further out
-    // it is), its look-at height easing toward the ground under it.
+    // Every camera stays over the map, or over the playable area the sim
+    // synced (a campaign's), nearer its middle the further out it is, its
+    // look-at height easing toward the ground under it.
     let free = s.cam_free;
+    let area = s.ui.as_ref().and_then(|vm| vm.playable_rect()).unwrap_or([0.0, 0.0, map.0, map.1]);
     let mine: Vec<bool> = s.world.cameras.iter().map(|(name, _)| owner(s, name) == head).collect();
     let heights: Vec<f32> = s.world.cameras.iter().map(|(_, c)| s.world.height_at(c.target.x, c.target.z)).collect();
     for (((_, cam), h), mine) in s.world.cameras.iter_mut().zip(heights).zip(mine) {
         if mine {
             cam.step_revert(dt);
-            cam.clamp_to(map.0, map.1, free);
+            cam.clamp_to(area, free);
             cam.target.y += (h - cam.target.y) * (dt * 5.0).min(1.0);
         }
     }

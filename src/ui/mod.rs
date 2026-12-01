@@ -1851,6 +1851,15 @@ impl UserVm {
         user_api::request_focus_army(&self.lua, index)
     }
 
+    /// The playable area the sim last synced (`SyncPlayableRect`) as
+    /// `[x0, z0, x1, z1]`, if any: the cameras keep over it.
+    pub fn playable_rect(&self) -> Option<[f32; 4]> {
+        let t = self.lua.named_registry_value::<Option<LuaTable>>("user.playable_rect").ok().flatten()?;
+        let v: Vec<f32> = t.sequence_values::<f32>().collect::<LuaResult<_>>().ok()?;
+        let [x0, z0, x1, z1] = v[..] else { return None };
+        Some([x0.min(x1), z0.min(z1), x0.max(x1), z0.max(z1)])
+    }
+
     /// The army the UI shows as, if any (observers: `None`): moho's sound
     /// listener army.
     pub fn focus_army(&self) -> Option<u32> {

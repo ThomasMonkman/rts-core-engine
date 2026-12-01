@@ -397,16 +397,17 @@ impl Camera {
         w.cursor.filter(|_| self.zoom < old)
     }
 
-    /// Keeps the target over the map, nearer its middle the further out the
+    /// Keeps the target over the area `[x0, z0, x1, z1]` (the map, or a
+    /// campaign's playable area), nearer its middle the further out the
     /// zoom (moho 0x7b08b0): it stays the zoom's share of the farthest zoom
-    /// times half the map's size from each edge, so fully zoomed out the
-    /// view is centred on the map and fully in it reaches the edges. `free`
-    /// (`cam_Free`, which skips moho's clamp) only keeps it on the map.
-    pub fn clamp_to(&mut self, map_w: f32, map_h: f32, free: bool) {
+    /// times half the area's size from each edge, so fully zoomed out the
+    /// view is centred on the area and fully in it reaches the edges. `free`
+    /// (`cam_Free`, which skips moho's clamp) only keeps it on the area.
+    pub fn clamp_to(&mut self, [x0, z0, x1, z1]: [f32; 4], free: bool) {
         let share = if free { 0.0 } else { (self.zoom / self.max_zoom.max(1e-3)).clamp(0.0, 1.0) * 0.5 };
-        let (mx, mz) = (map_w * share, map_h * share);
-        self.target.x = self.target.x.clamp(mx, map_w - mx);
-        self.target.z = self.target.z.clamp(mz, map_h - mz);
+        let (mx, mz) = ((x1 - x0) * share, (z1 - z0) * share);
+        self.target.x = self.target.x.clamp(x0 + mx, x1 - mx);
+        self.target.z = self.target.z.clamp(z0 + mz, z1 - mz);
     }
 
     /// World position -> screen pixels (`None` if behind the camera).
@@ -887,14 +888,14 @@ mod tests {
         let mut c = Camera::new(1000.0, 500.0);
         c.zoom = c.max_zoom;
         c.target = Vec3::new(900.0, 0.0, 10.0);
-        c.clamp_to(1000.0, 500.0, false);
+        c.clamp_to([0.0, 0.0, 1000.0, 500.0], false);
         assert!((c.target.x - 500.0).abs() < 1e-3 && (c.target.z - 250.0).abs() < 1e-3, "{}", c.target);
         c.zoom = c.max_zoom * 0.25;
         c.target = Vec3::new(990.0, 0.0, 10.0);
-        c.clamp_to(1000.0, 500.0, false);
+        c.clamp_to([0.0, 0.0, 1000.0, 500.0], false);
         assert!((c.target.x - 875.0).abs() < 1e-3 && (c.target.z - 62.5).abs() < 1e-3, "{}", c.target);
         c.target = Vec3::new(1200.0, 0.0, 10.0);
-        c.clamp_to(1000.0, 500.0, true);
+        c.clamp_to([0.0, 0.0, 1000.0, 500.0], true);
         assert_eq!((c.target.x, c.target.z), (1000.0, 10.0));
     }
 

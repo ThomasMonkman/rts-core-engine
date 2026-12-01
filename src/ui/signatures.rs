@@ -155,7 +155,6 @@ signatures! {
         SetInvertMidMouseButton(flag: bool);
         /// Range overlay names; an empty list turns them off.
         SetPreference(key: String, obj: LuaValue);
-        SyncPlayableRect(region: Rect);
         UISelectAndZoomTo(userunit: Obj<moho::UserUnit>, seconds: Option<f64>);
         UIZoomTo(units: Vec<Obj<moho::UserUnit>>, seconds: Option<f64>);
         ValidateUnitsList(units: Vec<Obj<moho::UserUnit>>) -> Vec<Obj<moho::UserUnit>>;

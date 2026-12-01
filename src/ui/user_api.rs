@@ -960,6 +960,17 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
                 None => preference.call((options, lua.create_table()?)),
             }
         })?;
+    lua_fn!(lua, global,
+        /// The sim's playable area (`SetPlayableArea`: campaign operations
+        /// grow it as they go), as the user layer's camera bounds: the world
+        /// cameras keep over it rather than the whole map
+        /// (`UserVm::playable_rect`). `region` is `{x0, y0, x1, y1}` in
+        /// world units, y along the map's z.
+        SyncPlayableRect = |lua, region: crate::lua_api::shapes::Rect| {
+            let t = region.0;
+            let rect = lua.create_sequence_from([t.get::<f64>("x0")?, t.get::<f64>("y0")?, t.get::<f64>("x1")?, t.get::<f64>("y1")?])?;
+            lua.set_named_registry_value("user.playable_rect", rect)
+        })?;
     lua.set_named_registry_value("user.focus_army", -1)?;
     lua_fn!(lua, global,
         /// The army the player sees as, 1-based (`--player`, else observer: -1).
