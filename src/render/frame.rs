@@ -1182,6 +1182,15 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     // Pause both ways: the interface's pause button reaches the engine, and
     // any pause (the debug panel, the button) reaches the interface.
     // The interface's ground decals (range rings under the cursor).
+    // The economy overlay: its look to the presenter, and the units' net
+    // economy asked of the sim while it is on.
+    let econ = vm.econ_overlay();
+    if s.frame_input.econ_overlay.as_deref() != econ.as_ref() {
+        s.frame_input.econ_overlay = econ.map(std::sync::Arc::new);
+    }
+    if let Ok(mut r) = s.request.lock() {
+        r.econ_overlay = s.frame_input.econ_overlay.is_some();
+    }
     if let Ok(Some(decals)) = vm.user_decals() {
         s.frame_input.user_decals = Some(std::sync::Arc::new(decals));
     }

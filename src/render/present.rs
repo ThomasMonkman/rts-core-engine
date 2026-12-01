@@ -283,6 +283,7 @@ impl Presenter {
             let _s = rts_core_engine::prof_span!("strategic icons");
             let sources = super::overlays::Sources { scene: &self.scene, input: &input };
             let (mut items, rects) = super::overlays::icon_items(&sources, &mut self.icon_cache);
+            items.extend(super::overlays::econ_items(&sources, &mut self.ui_renderer, &mut self.icon_cache));
             items.extend(late.ui_items);
             let _u = rts_core_engine::prof_span!("interface upload");
             self.ui_renderer.scale = late.ui_scale;

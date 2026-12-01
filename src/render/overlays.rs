@@ -726,3 +726,86 @@ mod bar_tests {
         assert_eq!(super::lifebar_color(0.25), Color32::from_rgb(255, 0, 0), "at the bad cutoff: bad");
     }
 }
+
+/// Moho's number format for the economy overlay (SupremeCommander.exe
+/// 0x85edea): under 10 either way with a decimal (`%+4.1f`), else whole
+/// (`%+4i`, truncated).
+fn econ_number(v: f32) -> String {
+    if v > -10.0 && v < 10.0 { format!("{v:+4.1}") } else { format!("{:+4}", v as i32) }
+}
+
+/// The economy overlay (`RenderOverlayEconomy`, moho's world view draw
+/// 0x85e970): over each unit with an economy (the sim's
+/// `DebugData::unit_econ`: its own side's), its net mass a second above its
+/// net energy, each green for a gain and red for a drain (the game's
+/// `EconOverlayParams` colours) with a black shadow, on a backing of the
+/// params' left / middle / right pieces as wide as the wider line, centred
+/// on the unit. Sizes are logical pixels, as the interface's.
+pub fn econ_items(scene: &Sources, text: &mut super::ui::UiRenderer, cache: &mut IconCache) -> Vec<rts_core_engine::ui::controls::DrawItem> {
+    use rts_core_engine::ui::controls::DrawItem;
+    let input = scene.input;
+    let mut out = Vec::new();
+    let (Some(params), Some(latest)) = (input.econ_overlay.as_deref(), scene.scene.latest.as_ref()) else { return out };
+    let econ = &latest.debug.unit_econ;
+    if econ.is_empty() {
+        return out;
+    }
+    let vfs = scene.scene.vfs().cloned();
+    let px = input.ui_scale;
+    let mut size_of = |path: &str| -> (f32, f32) {
+        let (w, h) = *cache.sizes.entry(path.to_owned()).or_insert_with(|| {
+            let header = vfs.as_ref().and_then(|v| v.read().ok()?.read(path).ok());
+            rts_core_engine::engine::assets::dds::image_size(header.as_deref().unwrap_or(&[])).unwrap_or((0, 0))
+        });
+        (w as f32 * px, h as f32 * px)
+    };
+    let pieces: Vec<Option<(String, (f32, f32))>> = params.textures.iter().map(|t| t.as_ref().map(|p| (p.clone(), size_of(p)))).collect();
+    let font_size = params.font_size * px;
+    let line_h = (params.energy_top - params.mass_top).max(0.0) * px + font_size;
+    let height = pieces.iter().flatten().map(|(_, (_, h))| *h).fold(line_h + 2.0 * px, f32::max);
+    let side = |i: usize| pieces[i].as_ref().map_or(0.0, |(_, (w, _))| *w);
+    let entities = scene.entities();
+    for view in &input.views {
+        let Some(cam) = input.cameras.get(&view.camera) else { continue };
+        let [l, t, r, b] = view.rect;
+        for &(id, [mass, energy]) in econ {
+            let Ok(i) = entities.binary_search_by_key(&id, |e| e.id) else { continue };
+            let Some([x, y]) = view.project(cam, glam::Vec3::from_array(entities[i].position)) else { continue };
+            if x < l || y < t || x > r || y > b {
+                continue;
+            }
+            let (mass_text, energy_text) = (econ_number(mass) + " ", econ_number(energy));
+            let width = text.measure(&params.font, font_size, &mass_text).max(text.measure(&params.font, font_size, &energy_text));
+            let total = side(0) + width + side(2);
+            let (left, top) = ((x - total / 2.0).round(), (y - height / 2.0).round());
+            let mut at = left;
+            for (k, w) in [(0, side(0)), (1, width), (2, side(2))] {
+                if let Some((path, _)) = &pieces[k]
+                    && let Some((rect, uv)) = clip_quad([at, top, at + w, top + height], view.rect) {
+                    out.push(DrawItem::Quad { rect, texture: Some(path.clone()), uv, color: [1.0; 4], tiled: false });
+                }
+                at += w;
+            }
+            for (value, line, offset) in [(mass, mass_text, params.mass_top), (energy, energy_text, params.energy_top)] {
+                let color = if value >= 0.0 { params.positive } else { params.negative };
+                let y0 = top + (offset * px).round();
+                out.push(DrawItem::Text { rect: [left + side(0), y0, left + side(0) + width, y0 + font_size], text: line, family: params.font.clone(), size: font_size, color, shadow: true, vertical: false });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod econ_tests {
+    /// Moho's `%+4.1f` under 10 either way, `%+4i` (truncated) from 10.
+    #[test]
+    fn econ_numbers_as_moho_formats_them() {
+        assert_eq!(super::econ_number(0.0), "+0.0");
+        assert_eq!(super::econ_number(2.5), "+2.5");
+        assert_eq!(super::econ_number(-9.94), "-9.9");
+        assert_eq!(super::econ_number(10.0), " +10");
+        assert_eq!(super::econ_number(-281.7), "-281");
+        assert_eq!(super::econ_number(2656.0), "+2656");
+    }
+}

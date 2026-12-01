@@ -123,6 +123,9 @@ pub struct FrameInput {
     pub interface_meshes: Vec<rts_core_engine::ui::world_mesh::InterfaceMesh>,
     /// The interface's ground decals (range rings under the cursor).
     pub user_decals: Option<Arc<Vec<crate::engine::assets::scmap::Decal>>>,
+    /// The interface's economy overlay, while it is on (`RenderOverlayEconomy`):
+    /// its look (`overlays::econ_items` draws it).
+    pub econ_overlay: Option<Arc<rts_core_engine::ui::EconOverlay>>,
     /// The active range overlay filters, and each kind's own style.
     pub range_filters: Arc<Vec<rts_core_engine::ui::OverlayFilter>>,
     pub range_styles: Arc<Vec<Option<rts_core_engine::ui::RangeStyle>>>,
@@ -158,6 +161,7 @@ impl Default for FrameInput {
             command_drag: None,
             interface_meshes: Vec::new(),
             user_decals: None,
+            econ_overlay: None,
             range_filters: Arc::new(Vec::new()),
             range_styles: Arc::new(Vec::new()),
             army_rgb: Arc::new(Vec::new()),

@@ -843,6 +843,22 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             }
             Ok(())
         })?;
+    lua_fn!(lua, global,
+        /// The economy overlay: each of the player's units shows its net mass
+        /// and energy a second over it (`UserVm::econ_overlay`). Turned on, it
+        /// reads its look from `/lua/ui/game/econoverlayparams.lua`'s
+        /// `EconOverlayParams` (moho reads that table when the overlay is
+        /// first drawn).
+        RenderOverlayEconomy = |lua, render: bool| {
+            if render && lua.named_registry_value::<Option<LuaTable>>("user.econ_params")?.is_none() {
+                let import: LuaFunction = lua.globals().get("import")?;
+                match import.call::<LuaTable>("/lua/ui/game/econoverlayparams.lua").and_then(|m| m.get::<LuaTable>("EconOverlayParams")) {
+                    Ok(params) => lua.set_named_registry_value("user.econ_params", params)?,
+                    Err(e) => tracing::warn!(target: "lua", "RenderOverlayEconomy: no EconOverlayParams: {e}"),
+                }
+            }
+            lua.set_named_registry_value("user.econ_overlay", render)
+        })?;
     lua_fn!(lua, global, LaunchReplaySession = |lua, filename: String| launch_replay_session(lua, &filename))?;
     lua_fn!(lua, global,
         /// Starts a game with no lobby (the campaign's operations and

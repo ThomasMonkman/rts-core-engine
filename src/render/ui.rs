@@ -548,6 +548,12 @@ impl UiRenderer {
     }
 
     /// Builds this frame's vertices from the draw list (`screen` in pixels).
+    /// The advance of `text` in `family` at `size` (physical pixels), as a
+    /// text item draws it; 0 before the game's files are known.
+    pub fn measure(&mut self, family: &str, size: f32, text: &str) -> f32 {
+        self.fonts.as_mut().map_or(0.0, |f| f.measure(family, size, text).advance)
+    }
+
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[DrawItem], screen: [f32; 2]) {
         self.reload_changed();
         queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&[screen[0], screen[1], if self.gamma_view { 0.0 } else { 1.0 }, 0.0]));

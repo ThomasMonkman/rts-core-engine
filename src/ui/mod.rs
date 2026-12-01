@@ -320,6 +320,22 @@ struct FrameRate {
 #[derive(Default)]
 struct PredictedOrders(std::collections::BTreeMap<u32, f64>);
 
+/// How the economy overlay looks (the game's `EconOverlayParams`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EconOverlay {
+    /// Text colours for a gain and a drain.
+    pub positive: [f32; 4],
+    pub negative: [f32; 4],
+    /// The backing's left, middle (stretched) and right pieces.
+    pub textures: [Option<String>; 3],
+    pub font: String,
+    /// Interface pixels.
+    pub font_size: f32,
+    /// The mass and energy lines' tops, from the backing's top.
+    pub mass_top: f32,
+    pub energy_top: f32,
+}
+
 /// A camera move the interface asked for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CameraRequest {
@@ -1859,6 +1875,27 @@ impl UserVm {
     /// the interface asks it: true if the focus is now `index`.
     pub fn request_focus_army(&self, index: i64) -> LuaResult<bool> {
         user_api::request_focus_army(&self.lua, index)
+    }
+
+    /// The economy overlay's look while it is on (`RenderOverlayEconomy`),
+    /// from the game's `EconOverlayParams`; `None` while it is off.
+    pub fn econ_overlay(&self) -> Option<EconOverlay> {
+        if !self.lua.named_registry_value::<Option<bool>>("user.econ_overlay").ok().flatten().unwrap_or(false) {
+            return None;
+        }
+        let p = self.lua.named_registry_value::<Option<LuaTable>>("user.econ_params").ok().flatten();
+        let text = |k: &str| p.as_ref().and_then(|p| p.get::<Option<String>>(k).ok().flatten());
+        let num = |k: &str, d: f32| p.as_ref().and_then(|p| p.get::<Option<f32>>(k).ok().flatten()).unwrap_or(d);
+        let color = |k: &str, d: [f32; 4]| text(k).as_deref().and_then(controls::parse_color).unwrap_or(d);
+        Some(EconOverlay {
+            positive: color("positiveColor", [0.0, 0.816, 0.0, 1.0]),
+            negative: color("negativeColor", [1.0, 0.0, 0.0, 1.0]),
+            textures: [text("leftTexture"), text("midTexture"), text("rightTexture")],
+            font: text("fontName").unwrap_or_else(|| "Arial".into()),
+            font_size: num("fontSize", 9.0),
+            mass_top: num("massTopOffset", 1.0),
+            energy_top: num("energyTopOffset", 13.0),
+        })
     }
 
     /// The playable area the sim last synced (`SyncPlayableRect`) as

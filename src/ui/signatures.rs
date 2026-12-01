@@ -139,7 +139,6 @@ signatures! {
         PlayTutorialVO(params: LuaValue);
         PrefetchSession(mapname: String, mods: Vec<LuaTable>, hipri: Option<bool>);
         RemoveProfileDirectories(profile: String);
-        RenderOverlayEconomy(render: bool);
         RenderOverlayIntel(render: bool);
         RenderOverlayMilitary(render: bool);
         SavePreferences();
