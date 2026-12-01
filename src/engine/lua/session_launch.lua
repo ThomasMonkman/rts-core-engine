@@ -224,6 +224,13 @@ if launch then
     -- and LOUD's leave every player at the default 1).
     local config = launch.Config
     scenario.Options = config.GameOptions or {}
+    -- A launch with no lobby (`LaunchSinglePlayerSession`) brings the rest of
+    -- its scenario info: the campaign's `campaignInfo` (where the operation
+    -- sits in its campaign, for the end of the operation) and `tutorial`.
+    -- The scenario file's own fields stay.
+    for k, v in config.ScenarioInfo or {} do
+        if scenario[k] == nil then scenario[k] = v end
+    end
     local players = config.PlayerOptions or {}
     for spot = 1, table.getn(starts) do
         local name, player = starts[spot], players[spot]

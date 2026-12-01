@@ -845,6 +845,18 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         })?;
     lua_fn!(lua, global, LaunchReplaySession = |lua, filename: String| launch_replay_session(lua, &filename))?;
     lua_fn!(lua, global,
+        /// Starts a game with no lobby (the campaign's operations and
+        /// tutorial, FAF's command-line skirmish) from the main menu, from
+        /// the session info `/lua/SinglePlayerLaunch.lua` makes: it becomes
+        /// the launch a lobby leaves (`single_player.lua`).
+        LaunchSinglePlayerSession = |lua, session_info: LuaTable| {
+            if crate::ui::session::state(lua).ui_state != UiState::Frontend {
+                tracing::warn!(target: "lua", "LaunchSinglePlayerSession: only from the main menu for now");
+                return Ok(());
+            }
+            lua.load(include_str!("single_player.lua")).set_name("=[engine LaunchSinglePlayerSession]").call::<()>(session_info)
+        })?;
+    lua_fn!(lua, global,
         /// A copy of what `SetFrontEndData` kept under `key` (nil if nothing).
         GetFrontEndData = |lua, key: String| match front_end_data().get(&key) {
             Some(data) => data.to_lua(lua),
@@ -1147,6 +1159,39 @@ mod special_file_tests {
         assert!(launch_replay_session(&lua, &ours).unwrap());
         assert_eq!(lua.globals().raw_get::<String>("__engine_launch_replay").unwrap(), ours);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `LaunchSinglePlayerSession`'s session info (the retail campaign's
+    /// `SetupCampaignSession`) becomes a lobby's launch: the options with
+    /// the scenario file, each army's player (the human one this
+    /// machine's), the mods, and the scenario's other fields.
+    #[test]
+    fn single_player_session_becomes_a_launch() {
+        let lua = Lua::new();
+        let info: LuaTable = lua
+            .load(
+                r#"return {
+                    scenarioInfo = { file = '/maps/X1CA_001/X1CA_001_scenario.lua', name = 'Op 1',
+                        Options = { Difficulty = 3, FACampaignFaction = 'aeon' },
+                        campaignInfo = { opKey = 'X1CA_001' }, tutorial = false },
+                    teamInfo = { { PlayerName = 'Me', Human = true, Faction = 2 }, { PlayerName = 'Seraphim', Human = false, Faction = 1 } },
+                    scenarioMods = { { uid = 'abc' } },
+                }"#,
+            )
+            .eval()
+            .unwrap();
+        lua.load(include_str!("single_player.lua")).call::<()>(info).unwrap();
+        let report: String = lua
+            .load(
+                r#"local r = __engine_launch_request
+                local c = r.Config
+                return table.concat({ r.LocalID, c.GameOptions.ScenarioFile, tostring(c.GameOptions.Difficulty),
+                    tostring(c.PlayerOptions[1].OwnerID), tostring(c.PlayerOptions[2].OwnerID), c.GameMods[1].uid,
+                    c.ScenarioInfo.campaignInfo.opKey, tostring(c.ScenarioInfo.tutorial), tostring(c.ScenarioInfo.file) }, ' ')"#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(report, "0 /maps/X1CA_001/X1CA_001_scenario.lua 3 0 nil abc X1CA_001 false nil");
     }
 }
 

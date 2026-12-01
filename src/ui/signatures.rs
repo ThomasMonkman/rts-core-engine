@@ -133,7 +133,6 @@ signatures! {
         KeycodeMSWToMaui(charcode: f64) -> f64;
         KeycodeMauiToMSW(charcode: f64) -> f64;
         LaunchGPGNet();
-        LaunchSinglePlayerSession(session_info: LuaTable);
         LoadSavedGame(filename: String) -> bool;
         OpenURL(url: String);
         OrientFromDir(vector: Vector) -> Quaternion;
