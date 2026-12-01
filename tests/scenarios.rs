@@ -894,6 +894,63 @@ fn ai_game_runs_clean() {
     assert!(errors.is_empty(), "{} Lua errors in the AI game, first ones:\n  {}", errors.len(), errors.iter().take(5).cloned().collect::<Vec<_>>().join("\n  "));
 }
 
+/// A Forged Alliance campaign operation on the retail game's own Lua (its
+/// `bin/SupComDataPath.lua`; FAF turns the campaign off): set up as the
+/// retail front end's `SetupCampaignSession` does, with the player in the
+/// first army and the operation scripting the rest, and the opening runs
+/// with no Lua errors.
+#[test]
+fn campaign_operation_starts() {
+    use tracing_subscriber::prelude::*;
+    let init = format!("{FA_PATH}/bin/SupComDataPath.lua");
+    if !rts_core_engine::test_data::require("campaign test", &[init.as_str(), FA_PATH]) {
+        return;
+    }
+    let errors = LuaErrors::default();
+    let subscriber = tracing_subscriber::registry().with(errors.clone());
+    let report = tracing::subscriber::with_default(subscriber, || {
+        let mut engine = engine::Engine::new(&init, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let session = engine::session::SessionConfig {
+            scenario: "/maps/X1CA_001/X1CA_001_scenario.lua".into(),
+            ticks: Some(0),
+            create_initial_units: true,
+            ai: true,
+            difficulty: Some(3),
+            factions: engine::session::AiChoice::parse_flag("--faction", "faction", &["aeon".into()]).unwrap(),
+            ..Default::default()
+        };
+        engine.start(&session).expect("session");
+        for _ in 0..100 {
+            engine.tick().expect("tick");
+        }
+        engine
+            .sim_lua()
+            .load(
+                r#"
+                local bad = {}
+                local function want(what, got, expected)
+                    if got ~= expected then table.insert(bad, what .. ' = ' .. tostring(got) .. ', want ' .. tostring(expected)) end
+                end
+                local o, setup = ScenarioInfo.Options, ScenarioInfo.ArmySetup
+                want('Difficulty', o.Difficulty, 3)
+                want('FACampaignFaction', o.FACampaignFaction, 'aeon')
+                want('Player human', setup.Player.Human, true)
+                want('Player faction', setup.Player.Faction, 2)
+                want('Seraphim human', setup.Seraphim.Human, false)
+                want('Seraphim AI', setup.Seraphim.AIPersonality, '')
+                want('focus army', GetFocusArmy(), 1)
+                want('armies', table.getn(ArmyBrains), 5)
+                return table.concat(bad, '; ')
+                "#,
+            )
+            .eval::<String>()
+            .expect("report")
+    });
+    assert!(report.is_empty(), "{report}");
+    let errors: Vec<String> = errors.0.lock().unwrap().iter().filter(|m| !expected_noise(m)).cloned().collect();
+    assert!(errors.is_empty(), "{} Lua errors in the operation, first ones:\n  {}", errors.len(), errors.iter().take(5).cloned().collect::<Vec<_>>().join("\n  "));
+}
+
 /// The AIs of [`ai_game_runs_clean`] get their economy going, without
 /// spinning: by tick 2000 every AI army has built mass extractors and
 /// produced mass, and the game has issued a bounded number of commands.

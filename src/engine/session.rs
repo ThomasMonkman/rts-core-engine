@@ -51,6 +51,9 @@ pub struct SessionConfig {
     /// The game's `Victory` option, replacing the launch's (`'sandbox'`
     /// without a lobby). `None` keeps the launch's.
     pub victory: Option<String>,
+    /// The game's `Difficulty` option (1..3), replacing the launch's (2
+    /// without a lobby). `None` keeps the launch's.
+    pub difficulty: Option<u32>,
     /// Mods (uids) to run besides a launch's `GameMods` (`--mod`): sim mods
     /// in the sim, UI-only ones in the interface (`engine::mods`).
     pub mods: Vec<String>,
@@ -175,6 +178,7 @@ impl Default for SessionConfig {
             net_bot: false,
             fog_of_war: None,
             victory: None,
+            difficulty: None,
             mods: Vec::new(),
             ai_choice: AiChoice::default(),
             factions: AiChoice::default(),
@@ -228,6 +232,10 @@ pub fn setup(lua: &Lua, cfg: &SessionConfig) -> LuaResult<()> {
     if let Some(victory) = &cfg.victory {
         let options: LuaTable = lua.globals().get::<LuaTable>("ScenarioInfo")?.get("Options")?;
         options.set("Victory", victory.as_str())?;
+    }
+    if let Some(difficulty) = cfg.difficulty {
+        let options: LuaTable = lua.globals().get::<LuaTable>("ScenarioInfo")?.get("Options")?;
+        options.set("Difficulty", difficulty)?;
     }
     // Moho takes CheatsEnabled from the launch options ('true' or true).
     let cheats = lua

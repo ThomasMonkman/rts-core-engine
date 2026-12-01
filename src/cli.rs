@@ -73,6 +73,11 @@ pub struct Cli {
     #[arg(long, value_name = "CONDITION", value_parser = ["sandbox", "demoralization", "domination", "eradication", "decapitation"])]
     pub victory: Option<String>,
 
+    /// The game's difficulty (the `Difficulty` option): 1 easy, 2 normal
+    /// (the default), 3 hard. Campaign operations read it.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=3))]
+    pub difficulty: Option<u32>,
+
     /// Armies start with a prebuilt base (FAF's PrebuiltUnits lobby option:
     /// a factory, generators and extractors).
     #[arg(long)]
@@ -542,7 +547,7 @@ fn parse_overlay(s: &str) -> Result<Overlay, String> {
 /// Options that only mean something in a game session: giving any of them
 /// skips the main menu, as `--session` does.
 const SESSION_OPTIONS: &[&str] = &[
-    "ticks", "map", "armies", "teams", "auto_teams", "fog", "victory", "prebuilt", "no_ai", "ai", "faction", "seed", "script", "camera", "overlay", "select", "player", "record", "replay",
+    "ticks", "map", "armies", "teams", "auto_teams", "fog", "victory", "difficulty", "prebuilt", "no_ai", "ai", "faction", "seed", "script", "camera", "overlay", "select", "player", "record", "replay",
     "profile_stages", "net_host", "net_join", "net_bot", "mods",
 ];
 
@@ -601,6 +606,7 @@ impl Cli {
             net_bot: self.net_bot,
             fog_of_war: self.fog.clone(),
             victory: self.victory.clone(),
+            difficulty: self.difficulty,
             mods: self.mods.clone(),
             ai_choice: AiChoice::parse(&self.ai).expect("checked when parsed"),
             factions: AiChoice::parse_flag("--faction", "faction", &self.faction).expect("checked when parsed"),

@@ -249,6 +249,7 @@ and a map from a vault needs the same `--vault`. File format and internals:
 | `--prebuilt` | FAF's PrebuiltUnits option: each army starts with a small base | off |
 | `--fog <none\|explored\|unexplored>` | the FogOfWar option | explored |
 | `--victory <condition>` | the Victory option: `sandbox` (never ends), `demoralization`, `domination`, `eradication`, `decapitation` | sandbox |
+| `--difficulty <1-3>` | the Difficulty option: 1 easy, 2 normal, 3 hard (campaign operations read it; recorded in the replay) | 2 |
 | `--mod <uid>` | run a mod as if the lobby had it on (repeatable; recorded in the replay) | none |
 | `--vault <dir>` | mount a FAF vault folder's `maps/` and `mods/` (either may be missing: a folder with only `mods/` works), e.g. `--vault ../faf-vault` | none |
 | `--log <file>` | log file; give runs in parallel separate files | `game.log` |
@@ -460,6 +461,28 @@ What runs differently on game code that isn't FAF's (`engine::game_code::GameCod
 
 LOUD's AI logs a lot when asked: set `ScenarioInfo.EngineerDialog`, `PriorityDialog`,
 `DisplayFactoryBuilds`, `PlatoonDialog` or `InstanceDialog` to `true` in a `--script`.
+
+## Campaign
+
+FAF turns the campaign off, so the Forged Alliance campaign runs on the retail game's own Lua: its
+`bin/SupComDataPath.lua` init file. A `--map` whose scenario is `type = 'campaign'` is set up as
+the retail front end's `SetupCampaignSession` does: the first army (`Player`) is yours, every
+other army is the operation's (scripted, no AI personality), and the options are the campaign's
+(`Difficulty`, `FACampaignFaction`). `--faction` picks your faction (default UEF), `--difficulty`
+the difficulty.
+
+```sh
+# the first operation, on hard, as Aeon
+cargo run -- --fa "<FA>/bin/SupComDataPath.lua" --game-dir "<FA>" \
+  --map /maps/X1CA_001/X1CA_001_scenario.lua --difficulty 3 --faction aeon
+```
+
+The operations are `/maps/X1CA_001/X1CA_001_scenario.lua` to `X1CA_006`, and the tutorial
+`/maps/X1CA_TUT/x1ca_tut_scenario.lua`. The first operation asks for your faction in a dialog
+after its opening. The cinematics wait on the interface (camera moves, movies), so a headless
+run needs `--headless-with-ui` to get past them; the faction dialog and the tutorial's tasks need a
+player (or a `--script` answering them: `import('/lua/ScenarioFramework.lua').OnFactionSelect({
+Faction = 'uef' })`).
 
 ## Comparing against the real game
 
