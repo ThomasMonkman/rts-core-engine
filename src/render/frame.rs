@@ -198,8 +198,31 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
     follows.retain(|f| tracks.iter().any(|(n, _)| n.eq_ignore_ascii_case(&f.camera)));
     s.tracks = tracks;
     s.projectile_follows = follows;
+    // Each camera's clock: the frame's time, or the game time since it last
+    // looked (`UseGameClock`), which its timed move and spin go by.
+    let game_time = s.game_time;
+    let clock_dt: Vec<(String, f32)> = s
+        .world
+        .cameras
+        .iter()
+        .filter(|(name, _)| owner(s, name) == head)
+        .map(|(name, _)| name.to_owned())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(|name| {
+            let cam = s.world.cameras.get_mut(&name)?;
+            let game_dt = (game_time - cam.game_clock_at).max(0.0) as f32;
+            cam.game_clock_at = game_time;
+            let dt = if cam.game_clock { game_dt } else { dt };
+            cam.step_spin(dt);
+            Some((name, dt))
+        })
+        .collect();
     let mut moves = std::mem::take(&mut s.camera_moves);
-    moves.retain_mut(|(name, m)| owner(s, name) != head || s.world.cameras.get_mut(name).is_some_and(|cam| !m.step(cam, dt)));
+    moves.retain_mut(|(name, m)| {
+        let Some(&(_, dt)) = clock_dt.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) else { return true };
+        s.world.cameras.get_mut(name).is_some_and(|cam| !m.step(cam, dt))
+    });
     s.camera_moves = moves;
     if let Some(view) = pointer
         && let Some(cam) = s.world.cameras.get_mut(&view.camera) {
@@ -318,6 +341,16 @@ pub fn track(s: &mut RenderState, name: &str, ids: Vec<u32>) {
     s.tracks.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
     s.projectile_follows.retain(|f| !f.camera.eq_ignore_ascii_case(name));
     s.tracks.push((name.to_owned(), ids));
+}
+
+/// The game clock the cameras that ask for it go by (`UseGameClock`):
+/// game seconds, running at the game's speed and held within the tick the
+/// sim has reached, so it stops while the game is paused (or waits on a
+/// slow sim) and catches up when the sim does.
+fn advance_game_clock(s: &mut RenderState, dt: f32) {
+    let rate = if s.control.paused() { 0.0 } else { f64::from(s.control.speed()) / 100.0 };
+    let reached = s.world.sim_tick as f64 / 10.0;
+    s.game_time = (s.game_time + f64::from(dt) * rate).clamp(reached, reached + 0.1);
 }
 
 /// Camera `name` was moved by hand: it stops following and its timed move
@@ -801,7 +834,7 @@ fn update_seek(s: &mut RenderState) {
     s.control.set_hold_at(u64::MAX);
     s.control.set_speed(seek.speed);
     if let Some(focus) = seek.focus {
-        let request = rts_core_engine::ui::CameraRequest { camera: None, focus: Some(focus), zoom: Some(SEEK_ZOOM), reset: false, wheel: None, seconds: 0.0, max_zoom_mult: None, track: None, hold_rotation: false, revert_rotation: false, rotation: None };
+        let request = rts_core_engine::ui::CameraRequest { camera: None, focus: Some(focus), zoom: Some(SEEK_ZOOM), reset: false, wheel: None, seconds: 0.0, max_zoom_mult: None, track: None, hold_rotation: false, revert_rotation: false, rotation: None, ..Default::default() };
         s.camera_waiting.push((0, request));
     }
     s.seek = None;
@@ -1023,6 +1056,12 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             // Where the request leaves the camera (a timed move starts
             // from where the camera is now).
             let (mut x, mut z, mut zoom) = (cam.target.x, cam.target.z, cam.zoom);
+            if let Some(game) = r.game_clock {
+                cam.game_clock = game;
+            }
+            if let Some(ease) = r.ease {
+                cam.ease = ease;
+            }
             if r.hold_rotation {
                 cam.hold_rotation();
             }
@@ -1050,6 +1089,8 @@ fn update_ui(s: &mut RenderState, dt: f32) {
                 (x, z) = (mx, mz);
             }
             if r.reset || r.focus.is_some() || r.zoom.is_some() || follow.is_some() || r.rotation.is_some() {
+                // A move or a new view ends a spin (it leaves moho's spin mode).
+                cam.spin = None;
                 let timed = (r.seconds > 0.0).then(|| {
                     let m = crate::render::camera::CameraMove::new(cam, x, z, zoom, r.seconds);
                     match r.rotation {
@@ -1066,6 +1107,9 @@ fn update_ui(s: &mut RenderState, dt: f32) {
                 }
                 s.camera_moves.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
                 s.camera_moves.extend(timed.map(|m| (name.clone(), m)));
+            }
+            if let (Some((heading_rate, zoom_rate)), Some(cam)) = (r.spin, s.world.cameras.get_mut(&name)) {
+                cam.start_spin(heading_rate, zoom_rate);
             }
             match follow {
                 Some((ids, _)) => {
@@ -2107,6 +2151,7 @@ pub fn render_frame(s: &mut RenderState) {
         s.timed_tick = s.world.sim_tick;
         s.tick_times.push(s.world.tick_ms);
     }
+    advance_game_clock(s, dt);
     {
         let _s = rts_core_engine::prof_span!("camera");
         update_camera(s, 0, dt);

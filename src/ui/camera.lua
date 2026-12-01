@@ -84,15 +84,18 @@ methods.Reset = function(self) request(self, { reset = true }) end
 -- the usual view; `HoldRotation` keeps its heading and pitch as it zooms.
 methods.RevertRotation = function(self) request(self, { revert_rotation = true }) end
 methods.HoldRotation = function(self) request(self, { hold_rotation = true }) end
--- How a move is timed and eased (the sim's cinematics ask for these:
--- `SimCamera` `UseGameClock` / `EnableEaseInOut` ...). Not modelled: the
--- renderer times every move on its frame clock with its one easing.
-methods.EnableEaseInOut = function(self) end
-methods.DisableEaseInOut = function(self) end
-methods.UseGameClock = function(self) end
-methods.UseSystemClock = function(self) end
+-- How the camera's moves go (the sim's cinematics ask for these through
+-- `SimCamera`): eased in and out (the default) or at an even pace, timed on
+-- the system clock (the default) or the game's, which slows with the game
+-- and stops while it's paused.
+methods.EnableEaseInOut = function(self) request(self, { ease = true }) end
+methods.DisableEaseInOut = function(self) request(self, { ease = false }) end
+methods.UseGameClock = function(self) request(self, { game_clock = true }) end
+methods.UseSystemClock = function(self) request(self, { game_clock = false }) end
 methods.SetAccMode = function(self, mode) end
-methods.Spin = function(self, headingRate, zoomRate) end
+-- Turns `headingRate` turns a second about the vertical (and zooms
+-- `zoomRate` a second) until the camera is moved, reset or reverted.
+methods.Spin = function(self, headingRate, zoomRate) request(self, { spin_heading = headingRate or 0, spin_zoom = zoomRate or 0 }) end
 
 -- `UIZoomTo(units, seconds)`: frames the units.
 function UIZoomTo(units, seconds)

@@ -48,6 +48,21 @@ pub struct Camera {
     reverting: bool,
     /// A wheel zoom under way: `zoom` is easing to its goal.
     wheel: Option<WheelZoom>,
+    /// The camera times its moves and spin on the game clock
+    /// (`UseGameClock`, camera +0x3bc = 1: the cinematics' moves slow with
+    /// the game and stop when it pauses), else the system clock
+    /// (`UseSystemClock`, 0, the default).
+    pub game_clock: bool,
+    /// The game clock when the camera last read it (moho's +0x3c8): its
+    /// moves advance by the game time since.
+    pub game_clock_at: f64,
+    /// Timed moves ease in and out (`EnableEaseInOut`, camera +0x3cc, on by
+    /// default); off (`DisableEaseInOut`), a move goes at an even pace.
+    pub ease: bool,
+    /// `Spin(headingRate, zoomRate)` (camera mode 4, rates +0x374 / +0x378):
+    /// turns per second about the vertical and zoom per second, until the
+    /// camera is moved, reset or its rotation reverted.
+    pub spin: Option<(f32, f32)>,
 }
 
 /// A wheel zoom the camera is easing through (moho's target zoom, camera
@@ -163,6 +178,10 @@ impl Camera {
             rotation_held: false,
             reverting: false,
             wheel: None,
+            game_clock: false,
+            game_clock_at: 0.0,
+            ease: true,
+            spin: None,
         };
         c.fit_map(map_w, map_h);
         c.zoom = c.max_zoom;
@@ -271,6 +290,7 @@ impl Camera {
     /// `RevertRotation` (vtable +0x74, 0x7ae3d0): a held rotation eases
     /// back to the zoom's pitch and the default heading.
     pub fn revert_rotation(&mut self) {
+        self.spin = None;
         if self.rotation_held {
             self.reverting = true;
         }
@@ -290,7 +310,24 @@ impl Camera {
 
     /// Drops any rotation at once (a reset view).
     pub fn clear_rotation(&mut self) {
+        self.spin = None;
         (self.heading, self.rotation_held, self.reverting) = (DEFAULT_HEADING, false, false);
+    }
+
+    /// `Spin` (SupremeCommander.exe 0x7b4ea0 sets it; the camera update
+    /// 0x7b070e turns it): the heading turns `heading_rate` turns a second
+    /// and the zoom moves `zoom_rate` a second, held as `HoldRotation`
+    /// holds it, `dt` seconds on the camera's clock.
+    pub fn start_spin(&mut self, heading_rate: f32, zoom_rate: f32) {
+        self.hold_rotation();
+        self.spin = Some((heading_rate, zoom_rate));
+    }
+
+    /// Advances a spin by `dt` seconds (of the camera's clock).
+    pub fn step_spin(&mut self, dt: f32) {
+        let Some((heading_rate, zoom_rate)) = self.spin else { return };
+        self.heading = nearest_heading(0.0, self.heading + heading_rate * dt * std::f32::consts::TAU);
+        self.zoom = (self.zoom + zoom_rate * dt).clamp(self.min_zoom, self.max_zoom);
     }
 
     /// Eases a reverting camera back by `dt` seconds (moho's camera update,
@@ -544,12 +581,15 @@ pub struct CameraMove {
     rotation: Option<((f32, f32), (f32, f32))>,
     seconds: f32,
     elapsed: f32,
+    /// Eased in and out, as the camera was set when the move began
+    /// ([`Camera::ease`]; moho sets the move's curve up then, 0x7afed0).
+    ease: bool,
 }
 
 impl CameraMove {
     /// From `cam`'s current view to look at `(x, z)` at `zoom`.
     pub fn new(cam: &Camera, x: f32, z: f32, zoom: f32, seconds: f32) -> Self {
-        Self { from: (cam.target.x, cam.target.z, cam.zoom), to: (x, z, zoom), rotation: None, seconds, elapsed: 0.0 }
+        Self { from: (cam.target.x, cam.target.z, cam.zoom), to: (x, z, zoom), rotation: None, seconds, elapsed: 0.0, ease: cam.ease }
     }
 
     /// The move also turns the camera to `heading` and `pitch` (`MoveTo`'s
@@ -572,7 +612,10 @@ impl CameraMove {
     pub fn step(&mut self, cam: &mut Camera, dt: f32) -> bool {
         self.elapsed += dt;
         let t = (self.elapsed / self.seconds.max(1e-6)).clamp(0.0, 1.0);
-        let e = t * t * (3.0 - 2.0 * t);
+        // Eased, the move's curve has no speed at its ends; not eased (0x7afed0
+        // takes the whole move as both tangents of its Hermite curve), it is
+        // straight in time.
+        let e = if self.ease { t * t * (3.0 - 2.0 * t) } else { t };
         let (x0, z0, zoom0) = self.from;
         let (x1, z1, zoom1) = self.to;
         if let Some(((h0, p0), (h1, p1))) = self.rotation {
@@ -831,6 +874,39 @@ mod tests {
         assert!((cam.target.x - (x0 + 100.0) / 2.0).abs() < 0.01);
         assert!(m.step(&mut cam, 0.5), "arrived");
         assert_eq!((cam.target.x, cam.target.z, cam.zoom), (100.0, 400.0, 40.0));
+    }
+
+    /// `DisableEaseInOut`: a move goes at an even pace (a quarter of the way
+    /// at a quarter of the time); eased, it has gone less (smoothstep).
+    #[test]
+    fn a_move_without_ease_goes_at_an_even_pace() {
+        let mut cam = Camera::new(512.0, 512.0);
+        let x0 = cam.target.x;
+        cam.ease = false;
+        let mut m = CameraMove::new(&cam, x0 + 100.0, cam.target.z, cam.zoom, 1.0);
+        cam.ease = true;
+        m.step(&mut cam, 0.25);
+        assert!((cam.target.x - (x0 + 25.0)).abs() < 1e-3, "{}", cam.target.x);
+        let mut eased = Camera::new(512.0, 512.0);
+        let mut m = CameraMove::new(&eased, x0 + 100.0, eased.target.z, eased.zoom, 1.0);
+        m.step(&mut eased, 0.25);
+        assert!((eased.target.x - (x0 + 15.625)).abs() < 1e-3, "{}", eased.target.x);
+    }
+
+    /// `Spin(0.25, -10)`: a quarter turn and 10 closer a second, held; a
+    /// revert ends it.
+    #[test]
+    fn spin_turns_by_turns_a_second() {
+        let mut cam = Camera::new(512.0, 512.0);
+        let (h0, z0) = (cam.heading, cam.zoom);
+        cam.start_spin(0.25, -10.0);
+        cam.step_spin(1.0);
+        let turned = nearest_heading(h0, cam.heading) - h0;
+        assert!((turned - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "{turned}");
+        assert!((cam.zoom - (z0 - 10.0)).abs() < 1e-3);
+        assert!(cam.rotation_held);
+        cam.revert_rotation();
+        assert!(cam.spin.is_none());
     }
 
     /// The wheel moves the zoom's goal and the zoom eases to it (moho

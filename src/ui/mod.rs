@@ -321,7 +321,7 @@ struct FrameRate {
 struct PredictedOrders(std::collections::BTreeMap<u32, f64>);
 
 /// A camera move the interface asked for.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CameraRequest {
     /// The camera it is for (`None`: the main one, `WorldCamera`).
     pub camera: Option<String>,
@@ -346,6 +346,13 @@ pub struct CameraRequest {
     /// `SnapTo` / `MoveTo` / `RestoreSettings`' orientation: heading and
     /// pitch, radians (moho's camera holds them from then on).
     pub rotation: Option<(f32, f32)>,
+    /// `UseGameClock` (true) / `UseSystemClock` (false): the clock the
+    /// camera times its moves and spin on.
+    pub game_clock: Option<bool>,
+    /// `EnableEaseInOut` (true) / `DisableEaseInOut` (false).
+    pub ease: Option<bool>,
+    /// `Spin(headingRate, zoomRate)`: turns a second, zoom a second.
+    pub spin: Option<(f32, f32)>,
 }
 
 /// A world camera as the interface reads it (`GetCamera(name)`'s zoom,
@@ -1412,6 +1419,9 @@ impl UserVm {
                     (Some(h), Some(p)) => Some((h, p)),
                     _ => None,
                 },
+                game_clock: r.raw_get("game_clock")?,
+                ease: r.raw_get("ease")?,
+                spin: r.raw_get::<Option<f32>>("spin_heading")?.map(|h| Ok::<_, LuaError>((h, r.raw_get::<Option<f32>>("spin_zoom")?.unwrap_or(0.0)))).transpose()?,
             });
         }
         Ok(out)
