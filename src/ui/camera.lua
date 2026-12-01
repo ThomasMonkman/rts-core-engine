@@ -83,7 +83,13 @@ methods.Reset = function(self) request(self, { reset = true }) end
 -- the usual view; `HoldRotation` keeps its heading and pitch as it zooms.
 methods.RevertRotation = function(self) request(self, { revert_rotation = true }) end
 methods.HoldRotation = function(self) request(self, { hold_rotation = true }) end
+-- How a move is timed and eased (the sim's cinematics ask for these:
+-- `SimCamera` `UseGameClock` / `EnableEaseInOut` ...). Not modelled: the
+-- renderer times every move on its frame clock with its one easing.
 methods.EnableEaseInOut = function(self) end
+methods.DisableEaseInOut = function(self) end
+methods.UseGameClock = function(self) end
+methods.UseSystemClock = function(self) end
 methods.SetAccMode = function(self, mode) end
 methods.Spin = function(self, headingRate, zoomRate) end
 

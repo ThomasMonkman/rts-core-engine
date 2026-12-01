@@ -1383,6 +1383,7 @@ user math.tan native
 user math.tanh native
 user moho.CPrefetchSet.Reset native
 user moho.CPrefetchSet.Update native
+user moho.CameraImpl_methods.DisableEaseInOut luau
 user moho.CameraImpl_methods.EnableEaseInOut luau
 user moho.CameraImpl_methods.GetFocusPosition luau
 user moho.CameraImpl_methods.GetMaxZoom luau
@@ -1403,6 +1404,8 @@ user moho.CameraImpl_methods.SetZoom luau
 user moho.CameraImpl_methods.SnapTo luau
 user moho.CameraImpl_methods.Spin luau
 user moho.CameraImpl_methods.TrackEntities luau
+user moho.CameraImpl_methods.UseGameClock luau
+user moho.CameraImpl_methods.UseSystemClock luau
 user moho.UIWorldView.CameraReset native
 user moho.UIWorldView.EnableResourceRendering native
 user moho.UIWorldView.GetRightMouseButtonOrder native
