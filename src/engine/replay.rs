@@ -275,7 +275,7 @@ fn session_map(session: &SessionConfig) -> String {
         .launch
         .as_ref()
         .and_then(|l| field(l, "Config"))
-        .and_then(|c| field(c, "ScenarioFile"))
+        .and_then(|c| field(c, "ScenarioFile").or_else(|| field(c, "GameOptions").and_then(|o| field(o, "ScenarioFile"))).or_else(|| field(c, "ScenarioInfo").and_then(|i| field(i, "file"))))
         .and_then(|s| match s {
             LuaData::String(b) => Some(String::from_utf8_lossy(b).into_owned()),
             _ => None,

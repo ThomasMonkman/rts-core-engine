@@ -241,7 +241,9 @@ if launch then
             opts.AIPersonality = opts.AIPersonality or ''
             opts.Civilian = opts.Civilian or false
             armySetup[name] = opts
-            if opts.Human and opts.OwnerID == launch.LocalID then localArmy = index end
+            -- A single-player launch's human army is this machine's (its
+            -- players have no owner).
+            if opts.Human and (opts.OwnerID == launch.LocalID or launch.SinglePlayer) then localArmy = index end
         end
     end
     starts = {}
@@ -368,7 +370,10 @@ if isLoud and scenario.Options.PlayerCount == nil then
     scenario.Options.PlayerCount = count
 end
 
-local extras = scenario.Configurations.standard.customprops
+-- A map's extra armies, as civilians: a lobby's launch makes them, a
+-- single-player launch makes only the armies it lists (FAF's skirmish setup
+-- lists them; the campaign's doesn't: `probe_sp_launch`).
+local extras = not (launch and launch.SinglePlayer) and scenario.Configurations.standard.customprops
     and scenario.Configurations.standard.customprops.ExtraArmies
 if extras then
     -- In written order (STR_GetTokens is 0-based, and `for k, v in` would

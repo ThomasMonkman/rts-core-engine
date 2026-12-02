@@ -315,12 +315,17 @@ fn initialize_prebuilt_units(lua: &Lua) -> LuaResult<()> {
 }
 
 /// The session's scenario file as a VFS path: the lobby launch's
-/// `ScenarioFile`, else the configured one.
+/// `ScenarioFile`, a single-player launch's scenario info `file`
+/// (`LaunchSinglePlayerSession`), else the configured one.
 fn scenario_file(lua: &Lua, launch: Option<&LuaValue>, cfg: &SessionConfig) -> LuaResult<String> {
     let scenario = match launch {
         Some(LuaValue::Table(l)) => {
-            let options: LuaTable = l.get::<LuaTable>("Config")?.get("GameOptions")?;
-            options.get::<String>("ScenarioFile")?
+            let config: LuaTable = l.get("Config")?;
+            let options: LuaTable = config.get("GameOptions")?;
+            match options.get::<Option<String>>("ScenarioFile")? {
+                Some(file) => file,
+                None => config.get::<LuaTable>("ScenarioInfo")?.get::<String>("file")?,
+            }
         }
         _ => cfg.scenario.clone(),
     };

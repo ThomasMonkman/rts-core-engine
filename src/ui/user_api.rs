@@ -1178,9 +1178,10 @@ mod special_file_tests {
     }
 
     /// `LaunchSinglePlayerSession`'s session info (the retail campaign's
-    /// `SetupCampaignSession`) becomes a lobby's launch: the options with
-    /// the scenario file, each army's player (the human one this
-    /// machine's), the mods, and the scenario's other fields.
+    /// `SetupCampaignSession`) becomes a single-player launch: the options as
+    /// given, each army's player as given (no owner, as the real game's
+    /// ArmySetup: `probe_sp_launch`), the mods, and the scenario info's other
+    /// fields, its `file` among them.
     #[test]
     fn single_player_session_becomes_a_launch() {
         let lua = Lua::new();
@@ -1201,13 +1202,13 @@ mod special_file_tests {
             .load(
                 r#"local r = __engine_launch_request
                 local c = r.Config
-                return table.concat({ r.LocalID, c.GameOptions.ScenarioFile, tostring(c.GameOptions.Difficulty),
-                    tostring(c.PlayerOptions[1].OwnerID), tostring(c.PlayerOptions[2].OwnerID), c.GameMods[1].uid,
+                return table.concat({ r.LocalID, tostring(r.SinglePlayer), tostring(c.GameOptions.ScenarioFile), tostring(c.GameOptions.Difficulty),
+                    tostring(c.PlayerOptions[1].Human), tostring(c.PlayerOptions[1].OwnerID), c.GameMods[1].uid,
                     c.ScenarioInfo.campaignInfo.opKey, tostring(c.ScenarioInfo.tutorial), tostring(c.ScenarioInfo.file) }, ' ')"#,
             )
             .eval()
             .unwrap();
-        assert_eq!(report, "0 /maps/X1CA_001/X1CA_001_scenario.lua 3 0 nil abc X1CA_001 false nil");
+        assert_eq!(report, "0 true nil 3 true nil abc X1CA_001 false /maps/X1CA_001/X1CA_001_scenario.lua");
     }
 }
 
