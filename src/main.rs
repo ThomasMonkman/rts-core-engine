@@ -319,7 +319,7 @@ fn main() -> std::process::ExitCode {
     let watchdog = cli.watchdog();
     // `--audit-test` plays on the audit map, in the repo's test vault.
     let vault = if cli.audit_test.is_some() { Some(std::path::PathBuf::from(audit::VAULT)) } else { cli.vault.clone() };
-    let (record, replay) = (cli.record.clone(), cli.replay.clone());
+    let (record, replay, load) = (cli.record.clone(), cli.replay.clone(), cli.load.clone());
     // The interface saves the game (windowed, `--headless-with-ui`).
     let serve_saves = !headless || cli.headless_with_ui;
     let bench_out = cli.bench_out.clone();
@@ -447,6 +447,27 @@ fn main() -> std::process::ExitCode {
                 },
                 _ => session.clone(),
             };
+            // A save game: its session, carried on from its keyframe.
+            let save_file = match &launched {
+                Some(engine::session::Launch::Save(path)) => Some(path.clone()),
+                Some(_) => None,
+                None => load.clone(),
+            };
+            let session = match &save_file {
+                Some(path) => match engine::save::SaveGame::read(path) {
+                    Ok(game) => {
+                        tracing::info!(path = %path.display(), name = %game.name, tick = game.keyframe.tick, "loading a save game");
+                        let saved = engine::session::SessionConfig { ticks: session.ticks, ..game.session.clone() };
+                        engine.load_save(game);
+                        saved
+                    }
+                    Err(e) => {
+                        tracing::error!("save game {}: {e}", path.display());
+                        return false;
+                    }
+                },
+                None => session,
+            };
             // Keyframes for a replay: the run-ahead process's own (its
             // folder given), or the watched replay's, with a process playing
             // ahead to write them when the options ask.
@@ -471,7 +492,9 @@ fn main() -> std::process::ExitCode {
                 run_ahead = None;
             }
             last = launched;
-            if let Some(root) = record_root.as_deref().filter(|_| !engine.is_replay()) {
+            // A game carried on from a save isn't recorded: its commands
+            // from the start aren't in the save.
+            if let Some(root) = record_root.as_deref().filter(|_| !engine.is_replay() && !engine.is_loaded_save()) {
                 engine.record_into(&engine::replay::profile_dir(root, profile.as_deref().unwrap_or(engine::replay::DEFAULT_PROFILE)));
             }
             // Headless network test: the lobby is the harness.

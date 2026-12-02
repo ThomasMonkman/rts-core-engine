@@ -440,4 +440,8 @@ pub enum Launch {
     /// keyframe at or before this tick (a replay seek; from the start
     /// without one).
     Seek(u64),
+    /// A save game (`LoadSavedGame`, `--load`): its file. Its session starts
+    /// to the base, loads the save's keyframe and plays on live
+    /// (`engine::save`).
+    Save(std::path::PathBuf),
 }

@@ -198,7 +198,6 @@ pub const USER_GLOBALS: &[&str] = &[
     "KeycodeMauiToMSW",
     "LaunchGPGNet",
     "LaunchReplaySession",
-    "LoadSavedGame",
     "LaunchSinglePlayerSession",
     "MapBorderAdd",
     "MapBorderClear",
@@ -438,7 +437,7 @@ fn front_end_data() -> std::sync::MutexGuard<'static, BTreeMap<String, crate::en
 /// `oncompletion` function (`InternalSaveGame`).
 const SAVE_CALLBACKS: &str = "user.save_callbacks";
 
-/// A networked game: no saving in it.
+/// A networked game: no saving or loading in it.
 fn networked() -> bool {
     crate::net::core::current().is_some_and(|n| !n.session_clients().is_empty())
 }
@@ -489,6 +488,32 @@ pub(crate) fn deliver_save_results(lua: &Lua) -> LuaResult<()> {
         }
     }
     Ok(())
+}
+
+/// moho `LoadSavedGame(filename)`: checks the save (read whole, so a bad one
+/// is reported here, not by a session that won't start) and leaves it for
+/// the renderer to launch (`__engine_load_save`).
+fn load_saved_game(lua: &Lua, filename: &str) -> LuaResult<(bool, Option<String>, Option<String>)> {
+    if networked() {
+        return Ok((false, Some("InternalError".into()), Some("a networked game can't load a save".into())));
+    }
+    let path = crate::engine::replay::find_file(filename.as_ref());
+    match crate::engine::save::SaveGame::read(&path) {
+        Ok(_) => {
+            lua.globals().raw_set("__engine_load_save", path.to_string_lossy())?;
+            Ok((true, None, None))
+        }
+        Err(e) => {
+            // No file there is an answer, not a fault (the quick load key
+            // with no quick save yet): the interface reports it.
+            if matches!(e, crate::engine::save::LoadError::CantOpen(_)) {
+                tracing::info!(target: "lua", filename, "LoadSavedGame: {e}");
+            } else {
+                tracing::warn!(target: "lua", filename, "LoadSavedGame: {e}");
+            }
+            Ok((false, Some(e.code().into()), Some(e.detail().into())))
+        }
+    }
 }
 
 /// moho `LaunchReplaySession(filename)`: from the main menu, leaves the
@@ -937,9 +962,12 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             Ok(())
         })?;
     lua_fn!(lua, global,
-        /// Saved games don't load yet: every load fails as moho's does for a
-        /// file it can't open, which FAF reports in its own dialog.
-        LoadSavedGame = |_, _args: LuaMultiValue| Ok((false, "CantOpen")))?;
+        /// Loads a save game (`engine::save`) and plays on from it: true, or
+        /// false with moho's reason (`CantOpen`, `InvalidFormat`,
+        /// `WrongVersion`) and the detail. From the main menu or a game, not
+        /// a networked one. The renderer starts it
+        /// (`UserVm::take_load_request`); this interface makes way.
+        LoadSavedGame = |lua, filename: String| load_saved_game(lua, &filename))?;
     lua_fn!(lua, global,
         /// Saves the game to `filename` (where `GetSpecialFilePath` says; an
         /// `engine::save` file): the sim saves at the end of its next

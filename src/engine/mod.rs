@@ -55,6 +55,10 @@ pub struct Engine {
     bench: Option<bench::Recorder>,
     /// The session as started (a save game holds it).
     session: Option<session::SessionConfig>,
+    /// A save game's keyframe to carry on from once started (`load_save`).
+    pending_load: Option<keyframe::Keyframe>,
+    /// This session carries on from a save game.
+    loaded_save: bool,
     /// Take the interface's save requests (`serve_saves`).
     serves_saves: bool,
     /// Save games being written (`serve_save_requests`).
@@ -141,6 +145,8 @@ impl Engine {
             resume_at: None,
             bench: None,
             session: None,
+            pending_load: None,
+            loaded_save: false,
             serves_saves: false,
             saving: Mutex::new(Vec::new()),
         })
@@ -209,6 +215,10 @@ impl Engine {
                 let _s = crate::prof_span!("resume from a keyframe");
                 k.resume(&self.sim_lua, tick)?;
             }
+            if let Some(k) = self.pending_load.take() {
+                let _s = crate::prof_span!("load a save game");
+                self.load_keyframe(&k)?;
+            }
         }
         self.watchdog.arm();
         match session.ticks {
@@ -236,6 +246,53 @@ impl Engine {
             Some(k) => k.after_tick(&self.sim_lua, tick),
             None => Ok(()),
         }
+    }
+
+    /// Carries on from a save game once started: the session to its base,
+    /// then the save's keyframe and the game code's `OnPostLoad`. Start it
+    /// with the save's session.
+    pub fn load_save(&mut self, game: save::SaveGame) {
+        self.pending_load = Some(game.keyframe);
+    }
+
+    /// This session carried on from a save game ([`load_save`](Self::load_save)).
+    pub fn is_loaded_save(&self) -> bool {
+        self.loaded_save || self.pending_load.is_some()
+    }
+
+    /// Loads a save game's keyframe into the engine at its base, then tells
+    /// the game code as moho does after a load: `SimSync.lua`'s
+    /// `SyncPlayableRect` with the playable area, then `OnPostLoad()`
+    /// (`simInit.lua`: the objectives, unit data, transmissions and
+    /// campaign flag go to the fresh interface again). A failing
+    /// `OnPostLoad` is logged, as moho's ("OnPostLoad() failed").
+    fn load_keyframe(&mut self, k: &keyframe::Keyframe) -> LuaResult<()> {
+        if !keyframe::fits(&self.sim_lua, k) {
+            return Err(LuaError::runtime("the save game's session starts up differently here (other game files, mods or vault?): it can't be loaded"));
+        }
+        keyframe::load(&self.sim_lua, k)?;
+        self.loaded_save = true;
+        info!(tick = k.tick, "loaded a save game");
+        let rect = self.sim_lua.app_data_ref::<api::terrain::PlayableRect>().map(|r| *r);
+        if let Some(r) = rect {
+            let sync = self.sim_lua.load(
+                "local x0, y0, x1, y1 = ... import('/lua/SimSync.lua').SyncPlayableRect(Rect(x0, y0, x1, y1))",
+            );
+            let args = (r.min_x.to_num::<f64>(), r.min_z.to_num::<f64>(), r.max_x.to_num::<f64>(), r.max_z.to_num::<f64>());
+            if let Err(e) = sync.set_name("=[engine post-load]").call::<()>(args) {
+                warn!(target: "lua", "Error running SyncPlayableRect in /lua/SimSync.lua: {e}");
+            }
+        }
+        match self.sim_lua.globals().get::<Option<LuaFunction>>(api::callbacks::SimGlobals::ON_POST_LOAD) {
+            Ok(Some(f)) => {
+                if let Err(e) = api::callbacks::SimGlobals::call_on_post_load(&f) {
+                    warn!(target: "lua", "OnPostLoad() failed: {e}");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => warn!(target: "lua", "OnPostLoad() failed: {e}"),
+        }
+        Ok(())
     }
 
     /// Takes the interface's save requests (`InternalSaveGame`, through

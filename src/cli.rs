@@ -283,6 +283,12 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     pub replay: Option<PathBuf>,
 
+    /// Load a save game (the in-game Save dialog's, or a quick save) and
+    /// play on from it: its session, at the tick it was saved. `--ticks`
+    /// runs that many more. Not recorded.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["replay", "record", "net_host", "net_join"])]
+    pub load: Option<PathBuf>,
+
     /// With `--replay`: write a keyframe every `--keyframe-every` ticks into
     /// this folder as the replay plays, carrying on from the latest one
     /// already there (the viewer's run-ahead process; `docs/architecture/replays.md`).
@@ -547,7 +553,7 @@ fn parse_overlay(s: &str) -> Result<Overlay, String> {
 /// Options that only mean something in a game session: giving any of them
 /// skips the main menu, as `--session` does.
 const SESSION_OPTIONS: &[&str] = &[
-    "ticks", "map", "armies", "teams", "auto_teams", "fog", "victory", "difficulty", "prebuilt", "no_ai", "ai", "faction", "seed", "script", "camera", "overlay", "select", "player", "record", "replay",
+    "ticks", "map", "armies", "teams", "auto_teams", "fog", "victory", "difficulty", "prebuilt", "no_ai", "ai", "faction", "seed", "script", "camera", "overlay", "select", "player", "record", "replay", "load",
     "profile_stages", "net_host", "net_join", "net_bot", "mods",
 ];
 

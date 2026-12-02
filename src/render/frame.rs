@@ -736,7 +736,7 @@ fn launch_game(s: &mut RenderState, launched: rts_core_engine::engine::session::
             true
         }
         Launch::Restart | Launch::Seek(_) => s.replay,
-        Launch::Game { .. } => {
+        Launch::Game { .. } | Launch::Save(_) => {
             s.timeline = None;
             s.keyframes = None;
             false
@@ -1167,7 +1167,10 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         let profile = || vm.profile_name().inspect_err(|e| tracing::warn!("profile name: {e}")).ok().flatten();
         match game {
             Some(config) => Some(rts_core_engine::engine::session::Launch::Game { config, profile: profile() }),
-            None => vm.take_replay_request().ok().flatten().map(rts_core_engine::engine::session::Launch::Replay),
+            None => match vm.take_replay_request().ok().flatten() {
+                Some(path) => Some(rts_core_engine::engine::session::Launch::Replay(path)),
+                None => vm.take_load_request().ok().flatten().map(rts_core_engine::engine::session::Launch::Save),
+            },
         }
     } else {
         None
@@ -1352,6 +1355,15 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     if !s.front_end && vm.take_menu_request().unwrap_or(false) {
         let carried = vm.prefs().inspect_err(|e| tracing::warn!("game preferences: {e}")).ok();
         return_to_front_end(s, carried);
+        return;
+    }
+    // A save game loaded from the game's Load dialog: this session makes way
+    // for it, as for a restart.
+    if !s.front_end && let Some(path) = vm.take_load_request().ok().flatten() {
+        tracing::info!(path = %path.display(), "loading a save game");
+        s.seek = None;
+        close_session(s, crate::render::player::SessionEnd::FrontEnd);
+        launch_game(s, rts_core_engine::engine::session::Launch::Save(path));
         return;
     }
     if !s.front_end && vm.take_restart_request().unwrap_or(false) {

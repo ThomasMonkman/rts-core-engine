@@ -1464,6 +1464,17 @@ impl UserVm {
         Ok(request.map(std::path::PathBuf::from))
     }
 
+    /// A save game the Load dialog picked (`LoadSavedGame`): its file,
+    /// taken once.
+    pub fn take_load_request(&self) -> LuaResult<Option<std::path::PathBuf>> {
+        let g = self.lua.globals();
+        let request: Option<String> = g.raw_get("__engine_load_save")?;
+        if request.is_some() {
+            g.raw_set("__engine_load_save", LuaNil)?;
+        }
+        Ok(request.map(std::path::PathBuf::from))
+    }
+
     /// The current profile's name (FAF's `Prefs.GetCurrentProfile().Name`),
     /// if there is one.
     pub fn profile_name(&self) -> LuaResult<Option<String>> {
