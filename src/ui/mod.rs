@@ -1948,6 +1948,7 @@ impl UserVm {
         self.lua.set_app_data(world_draw::FrameDelta(dt));
         controls::on_frame(&self.lua, dt)?;
         movie::tick(&self.lua, dt)?;
+        user_api::deliver_save_results(&self.lua)?;
         self.update_frame_rate(dt)?;
         engine_stats::update_cursor(&self.lua)?;
         engine_stats::update_lua_tasks(&self.lua)?;

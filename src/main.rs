@@ -320,6 +320,8 @@ fn main() -> std::process::ExitCode {
     // `--audit-test` plays on the audit map, in the repo's test vault.
     let vault = if cli.audit_test.is_some() { Some(std::path::PathBuf::from(audit::VAULT)) } else { cli.vault.clone() };
     let (record, replay) = (cli.record.clone(), cli.replay.clone());
+    // The interface saves the game (windowed, `--headless-with-ui`).
+    let serve_saves = !headless || cli.headless_with_ui;
     let bench_out = cli.bench_out.clone();
     let bench_graph = cli.bench_graph.clone();
     let (keyframes_out, keyframe_every) = (cli.keyframes_out.clone(), cli.keyframe_every);
@@ -367,6 +369,9 @@ fn main() -> std::process::ExitCode {
                 }
             };
             engine.profile_stages();
+            if serve_saves {
+                engine.serve_saves();
+            }
             if let Some((case, warmup, ticks)) = bench {
                 engine.set_bench(engine::bench::Recorder::new(bench::name(case), warmup, ticks, process_start, bench_out.clone(), bench_graph.clone()));
             }

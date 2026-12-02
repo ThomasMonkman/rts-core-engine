@@ -339,6 +339,17 @@ pub fn replays_dir() -> Option<PathBuf> {
     config_dir().map(|d| d.join("replays"))
 }
 
+/// Where save games go (a folder per profile, as replays; see
+/// `engine::save`): `savegames/` in a source checkout's working directory,
+/// else in [`config_dir`]. Not the real game's folder: our saves aren't
+/// moho's.
+pub fn saves_dir() -> Option<PathBuf> {
+    if is_dev_checkout() {
+        return Some(PathBuf::from("savegames"));
+    }
+    config_dir().map(|d| d.join("savegames"))
+}
+
 /// Where replays' keyframes are kept (a folder per replay; see
 /// `engine::keyframe::recorder`).
 pub fn keyframes_dir() -> Option<PathBuf> {

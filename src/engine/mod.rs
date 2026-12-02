@@ -3,6 +3,7 @@ pub mod bench;
 pub mod assets;
 pub mod keyframe;
 pub mod replay;
+pub mod save;
 pub mod session;
 pub mod snapshot;
 pub mod sync;
@@ -52,14 +53,23 @@ pub struct Engine {
     resume_at: Option<u64>,
     /// `--bench`'s measurements (`set_bench`), for `run_ticks`.
     bench: Option<bench::Recorder>,
+    /// The session as started (a save game holds it).
+    session: Option<session::SessionConfig>,
+    /// Take the interface's save requests (`serve_saves`).
+    serves_saves: bool,
+    /// Save games being written (`serve_save_requests`).
+    saving: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 /// The recording notes how far the game got (`# end`) when its engine
 /// goes (a run of `--ticks`, a test); a real-time session notes it when it
-/// ends or closes.
+/// ends or closes. Save games being written are finished.
 impl Drop for Engine {
     fn drop(&mut self) {
         api::replay::end_recording(&self.sim_lua);
+        for writer in std::mem::take(&mut *self.saving.lock().unwrap_or_else(|e| e.into_inner())) {
+            let _ = writer.join();
+        }
     }
 }
 
@@ -130,10 +140,14 @@ impl Engine {
             keyframes: None,
             resume_at: None,
             bench: None,
+            session: None,
+            serves_saves: false,
+            saving: Mutex::new(Vec::new()),
         })
     }
 
     pub fn start(&mut self, session: &session::SessionConfig) -> LuaResult<()> {
+        self.session = Some(session.clone());
         self.start_recording(session);
         {
             let _s = crate::prof_span!("game startup");
@@ -211,11 +225,96 @@ impl Engine {
         self.resume_at = resume_at;
     }
 
-    /// End of a tick: a keyframe if one is due.
+    /// End of a tick: a keyframe if one is due, and the interface's saves
+    /// at a collection tick.
     fn after_step(&self) -> LuaResult<()> {
+        let tick = api::sim_time::current_tick(&self.sim_lua);
+        if sim::gc::due(tick) {
+            self.serve_save_requests();
+        }
         match &self.keyframes {
-            Some(k) => k.after_tick(&self.sim_lua, api::sim_time::current_tick(&self.sim_lua)),
+            Some(k) => k.after_tick(&self.sim_lua, tick),
             None => Ok(()),
+        }
+    }
+
+    /// Takes the interface's save requests (`InternalSaveGame`, through
+    /// `save::request`): a windowed or `--headless-with-ui` session.
+    pub fn serve_saves(&mut self) {
+        self.serves_saves = true;
+    }
+
+    /// Why this game can't be saved: a replay (moho saves only the game
+    /// being played) or a networked game (one player can't load it alone).
+    fn save_refusal(&self) -> Option<&'static str> {
+        if self.is_replay() {
+            Some("A replay can't be saved.")
+        } else if self.sim_lua.app_data_ref::<crate::net::lockstep::Lockstep>().is_some() && crate::net::core::current().is_some_and(|n| !n.session_clients().is_empty()) {
+            Some("A multiplayer game can't be saved.")
+        } else if self.session.is_none() {
+            Some("No game is running.")
+        } else {
+            None
+        }
+    }
+
+    /// The game as it is now, as a save game named `name`: the end of a
+    /// tick. Off a collection tick the heap is collected first (a keyframe
+    /// holds only live objects; collecting changes when weak tables empty,
+    /// which only this game sees).
+    pub fn capture_save(&self, name: &str) -> Result<save::SaveGame, String> {
+        if let Some(why) = self.save_refusal() {
+            return Err(why.to_string());
+        }
+        let tick = api::sim_time::current_tick(&self.sim_lua);
+        let _s = crate::prof_span!("save game");
+        if !sim::gc::due(tick) {
+            sim::gc::collect(&self.sim_lua).map_err(|e| e.to_string())?;
+        }
+        let keyframe = keyframe::save(&self.sim_lua, tick).map_err(|e| e.to_string())?;
+        let session = self.session.clone().map(|s| session::SessionConfig { ticks: None, ..s }).unwrap_or_default();
+        Ok(save::SaveGame { build: crate::net::core::build_id(), session, name: name.to_string(), keyframe })
+    }
+
+    /// Saves the game as it is now to `path` (tests, tools).
+    pub fn save_game(&self, path: &Path, name: &str) -> Result<(), String> {
+        self.capture_save(name)?.write(path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The interface's waiting saves, if it asked for any: the game is
+    /// saved now (the end of a collection tick, or paused), and each file
+    /// compressed and written on a thread of its own, which reports how it
+    /// went (`save::finish`).
+    fn serve_save_requests(&self) {
+        if !self.serves_saves || !save::pending() {
+            return;
+        }
+        for request in save::take_requests() {
+            let game = match self.capture_save(&request.name) {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!(path = %request.path.display(), "save game: {e}");
+                    save::finish(request.id, Err(e));
+                    continue;
+                }
+            };
+            info!(path = %request.path.display(), tick = game.keyframe.tick, "saving the game");
+            let spawned = std::thread::Builder::new().name("save game".into()).spawn(move || {
+                let outcome = game.write(&request.path).map_err(|e| format!("{}: {e}", request.path.display()));
+                match &outcome {
+                    Ok(()) => info!(path = %request.path.display(), "game saved"),
+                    Err(e) => warn!("save game not written: {e}"),
+                }
+                save::finish(request.id, outcome);
+            });
+            match spawned {
+                Ok(writer) => {
+                    let mut saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+                    saving.retain(|w| !w.is_finished());
+                    saving.push(writer);
+                }
+                Err(e) => save::finish(request.id, Err(format!("save game: {e}"))),
+            }
         }
     }
 
@@ -478,6 +577,11 @@ impl Engine {
             if control.paused() || tick >= control.hold_at() {
                 // Paused on purpose (or held for a screenshot): not a stall.
                 self.watchdog.beat();
+                // A save asked for while paused is taken now, not at the
+                // next collection tick (which won't come until resumed).
+                if control.paused() {
+                    self.serve_save_requests();
+                }
                 if tick >= control.hold_at() {
                     snapshot::republish(&self.sim_lua);
                 }

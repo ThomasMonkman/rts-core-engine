@@ -127,7 +127,6 @@ signatures! {
         InternalCreateDiscoveryService(service_class: LuaTable) -> Obj<moho::DiscoveryService>;
         /// nil when the lobby can't be created (the network port is taken).
         InternalCreateLobby(lobby_com_class: LuaTable, protocol: String, local_port: f64, max_connections: f64, player_name: String, player_uid: Option<mlua::Either<String, f64>>, nat_traversal_provider: Option<LuaValue>) -> Option<Obj<moho::Lobby>>;
-        InternalSaveGame(filename: String, friendlyname: String, oncompletion: LuaFunction);
         /// `lua_params` is any serialisable value, sent with the command.
         /// `lua_params` is any serialisable value, sent with the command.
         KeycodeMSWToMaui(charcode: f64) -> f64;

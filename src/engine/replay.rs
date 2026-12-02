@@ -179,6 +179,12 @@ pub fn find_file(path: &Path) -> PathBuf {
 /// The recordings in `root` by profile folder (`GetSpecialFiles`): each
 /// profile's base names, sorted (a stable order for the interface).
 pub fn list(root: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
+    list_files(root, EXTENSION)
+}
+
+/// The files with extension `ext` in `root`'s profile folders (recordings,
+/// save games), as [`list`].
+pub fn list_files(root: &Path, ext: &str) -> std::collections::BTreeMap<String, Vec<String>> {
     let mut out = std::collections::BTreeMap::new();
     let Ok(profiles) = std::fs::read_dir(root) else { return out };
     for profile in profiles.flatten().filter(|e| e.path().is_dir()) {
@@ -186,7 +192,7 @@ pub fn list(root: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
         let mut names: Vec<String> = files
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == EXTENSION))
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == ext))
             .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
             .collect();
         names.sort();
@@ -196,9 +202,21 @@ pub fn list(root: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
 }
 /// The header lines for a game of `session` played by `build`.
 pub fn header(build: &str, session: &SessionConfig) -> String {
+    format!("{MAGIC}\n# build {build}\n# session {}\n", session_hex(session))
+}
+
+/// The session as a header's `# session` line holds it (save games' too).
+pub fn session_hex(session: &SessionConfig) -> String {
     let mut bytes = Vec::new();
     encode_session(session).encode(&mut bytes);
-    format!("{MAGIC}\n# build {build}\n# session {}\n", data_encoding::HEXLOWER.encode(&bytes))
+    data_encoding::HEXLOWER.encode(&bytes)
+}
+
+/// The session from a `# session` line's hex ([`session_hex`]).
+pub fn parse_session_hex(hex: &str) -> Result<SessionConfig, String> {
+    let bytes = data_encoding::HEXLOWER.decode(hex.trim().as_bytes()).map_err(|e| format!("session header: {e}"))?;
+    let data = LuaData::decode(&mut bytes.as_slice())?;
+    decode_session(&data)
 }
 
 /// Writes the header to `out`, flushed (commands flush as they're written,
@@ -223,9 +241,7 @@ pub fn read_header(text: &str) -> Result<Header, String> {
         if let Some(b) = line.strip_prefix("# build ") {
             h.build = Some(b.trim().to_string());
         } else if let Some(hex) = line.strip_prefix("# session ") {
-            let bytes = data_encoding::HEXLOWER.decode(hex.trim().as_bytes()).map_err(|e| format!("session header: {e}"))?;
-            let data = LuaData::decode(&mut bytes.as_slice())?;
-            h.session = Some(decode_session(&data)?);
+            h.session = Some(parse_session_hex(hex)?);
         }
     }
     Ok(h)

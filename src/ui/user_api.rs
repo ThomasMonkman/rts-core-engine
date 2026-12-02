@@ -186,7 +186,6 @@ pub const USER_GLOBALS: &[&str] = &[
     "InternalCreateText",
     "InternalCreateWldUIProvider",
     "InternalCreateWorldMesh",
-    "InternalSaveGame",
     "IsKeyDown",
     "IsObserver",
     "IssueBlueprintCommand",
@@ -199,8 +198,8 @@ pub const USER_GLOBALS: &[&str] = &[
     "KeycodeMauiToMSW",
     "LaunchGPGNet",
     "LaunchReplaySession",
-    "LaunchSinglePlayerSession",
     "LoadSavedGame",
+    "LaunchSinglePlayerSession",
     "MapBorderAdd",
     "MapBorderClear",
     "OpenURL",
@@ -355,27 +354,21 @@ pub const CORE_GLOBALS: &[&str] = &[
     "exists",
 ];
 
-/// Where moho keeps its saves: the game's folder under Documents (the
-/// layout is inferred; docs/research/verifying-against-the-binary.md). Saves aren't
-/// supported yet, so this is only a name.
-fn saves_dir() -> String {
-    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
-    format!("{home}/Documents/My Games/Gas Powered Games/Supreme Commander Forged Alliance/savegames/").replace('\\', "/")
-}
-
 /// moho's special file types: their folder (`/`-terminated, with a folder
-/// per profile in it) and extension. Replays are our recordings
-/// (`engine::replay`: our own format, in the engine's replays folder), not
-/// moho's `.SCFAReplay`s. `None` for an unknown type.
+/// per profile in it) and extension. Replays and saves are ours
+/// (`engine::replay`, `engine::save`: our own formats, in the engine's
+/// folders), not moho's `.SCFAReplay`, `.SCFASaveGame` and
+/// `.SCFACampaignSave` (moho's extension is `SCFA` and the type's name;
+/// both kinds of save share its `savegames` folder, as ours do). `None`
+/// for an unknown type.
 fn special_folder(kind: &str) -> Option<(String, &'static str)> {
-    match kind {
-        "SaveGame" | "CampaignSave" => Some((saves_dir(), "SCFAsave")),
-        "Replay" => {
-            let root = crate::install::replays_dir()?;
-            Some((format!("{}/", root.to_string_lossy().replace('\\', "/").trim_end_matches('/')), crate::engine::replay::EXTENSION))
-        }
-        _ => None,
-    }
+    let (root, ext) = match kind {
+        "SaveGame" => (crate::install::saves_dir()?, crate::engine::save::EXTENSION),
+        "CampaignSave" => (crate::install::saves_dir()?, crate::engine::save::CAMPAIGN_EXTENSION),
+        "Replay" => (crate::install::replays_dir()?, crate::engine::replay::EXTENSION),
+        _ => return None,
+    };
+    Some((format!("{}/", root.to_string_lossy().replace('\\', "/").trim_end_matches('/')), ext))
 }
 
 /// moho `GetSpecialFilePath(profile, basename, type)`: where a save or
@@ -389,13 +382,10 @@ fn special_file_path(profile: &str, name: &str, kind: &str) -> Option<String> {
 /// moho `GetSpecialFiles(type)`: `{directory, extension, files = {[profile]
 /// = {basename, ...}}}` (FAF's file picker builds a file's path as
 /// `directory .. profile .. '/' .. name .. '.' .. extension`). Profiles and
-/// names in sorted order. No saves are listed (not supported).
+/// names in sorted order.
 fn special_files(lua: &Lua, kind: &str) -> LuaResult<Option<Shaped<SpecialFiles>>> {
     let Some((dir, ext)) = special_folder(kind) else { return Ok(None) };
-    let listed = match kind {
-        "Replay" => crate::install::replays_dir().map(|root| crate::engine::replay::list(&root)).unwrap_or_default(),
-        _ => Default::default(),
-    };
+    let listed = crate::engine::replay::list_files(std::path::Path::new(&dir), ext);
     let files = lua.create_table_with_capacity(0, listed.len())?;
     for (profile, names) in listed {
         files.raw_set(profile, lua.create_sequence_from(names)?)?;
@@ -442,6 +432,63 @@ static FRONT_END_DATA: std::sync::Mutex<BTreeMap<String, crate::engine::sim::lua
 
 fn front_end_data() -> std::sync::MutexGuard<'static, BTreeMap<String, crate::engine::sim::lua_data::LuaData>> {
     FRONT_END_DATA.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The interface's save requests waiting for their outcome: id to the
+/// `oncompletion` function (`InternalSaveGame`).
+const SAVE_CALLBACKS: &str = "user.save_callbacks";
+
+/// A networked game: no saving in it.
+fn networked() -> bool {
+    crate::net::core::current().is_some_and(|n| !n.session_clients().is_empty())
+}
+
+/// moho `InternalSaveGame(filename, friendlyname, oncompletion)`.
+fn internal_save_game(lua: &Lua, filename: String, name: String, done: LuaFunction) -> LuaResult<()> {
+    let refusal = if crate::ui::session::state(lua).ui_state != UiState::Game {
+        Some("No game is running.")
+    } else if lua.globals().raw_get::<Option<bool>>("__engine_replay")?.unwrap_or(false) {
+        Some("A replay can't be saved.")
+    } else if networked() {
+        Some("A multiplayer game can't be saved.")
+    } else {
+        None
+    };
+    let id = match refusal {
+        Some(why) => {
+            tracing::warn!(target: "lua", filename, "InternalSaveGame: {why}");
+            crate::engine::save::refuse(why)
+        }
+        None => crate::engine::save::request(crate::engine::replay::find_file(filename.as_ref()), name),
+    };
+    let waiting = match lua.named_registry_value::<Option<LuaTable>>(SAVE_CALLBACKS)? {
+        Some(t) => t,
+        None => {
+            let t = lua.create_table()?;
+            lua.set_named_registry_value(SAVE_CALLBACKS, &t)?;
+            t
+        }
+    };
+    waiting.raw_set(id, done)
+}
+
+/// Calls the `oncompletion` of each of this interface's saves that's done:
+/// `(true)` or `(false, why)`. Each frame.
+pub(crate) fn deliver_save_results(lua: &Lua) -> LuaResult<()> {
+    let Some(waiting) = lua.named_registry_value::<Option<LuaTable>>(SAVE_CALLBACKS)? else { return Ok(()) };
+    let done = crate::engine::save::take_results(|id| waiting.raw_get::<Option<LuaFunction>>(id).ok().flatten().is_some());
+    for (id, outcome) in done {
+        let Some(f) = waiting.raw_get::<Option<LuaFunction>>(id)? else { continue };
+        waiting.raw_set(id, LuaNil)?;
+        let called = match outcome {
+            Ok(()) => f.call::<()>(true),
+            Err(why) => f.call::<()>((false, why)),
+        };
+        if let Err(e) = called {
+            tracing::warn!(target: "lua", "InternalSaveGame's oncompletion: {e}");
+        }
+    }
+    Ok(())
 }
 
 /// moho `LaunchReplaySession(filename)`: from the main menu, leaves the
@@ -890,9 +937,18 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             Ok(())
         })?;
     lua_fn!(lua, global,
-        /// Saved games aren't supported: every load fails as moho's does for a
+        /// Saved games don't load yet: every load fails as moho's does for a
         /// file it can't open, which FAF reports in its own dialog.
         LoadSavedGame = |_, _args: LuaMultiValue| Ok((false, "CantOpen")))?;
+    lua_fn!(lua, global,
+        /// Saves the game to `filename` (where `GetSpecialFilePath` says; an
+        /// `engine::save` file): the sim saves at the end of its next
+        /// collection tick (at once while paused), and `oncompletion` is
+        /// called on a later frame with true, or false and why. Refused (false)
+        /// in a replay, a networked game or the main menu.
+        InternalSaveGame = |lua, (filename, friendlyname, oncompletion): (String, String, LuaFunction)| {
+            internal_save_game(lua, filename, friendlyname, oncompletion)
+        })?;
     lua_fn!(lua, global, WorldIsLoading = |_, ()| Ok(false))?;
     lua_fn!(lua, global,
         /// The modifier keys, by name or Windows virtual key (the renderer sets
