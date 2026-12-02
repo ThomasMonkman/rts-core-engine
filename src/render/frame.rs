@@ -1093,10 +1093,12 @@ fn update_ui(s: &mut RenderState, dt: f32) {
                 cam.spin = None;
                 let timed = (r.seconds > 0.0).then(|| {
                     let m = crate::render::camera::CameraMove::new(cam, x, z, zoom, r.seconds);
-                    match r.rotation {
+                    let m = match r.rotation {
                         Some((heading, pitch)) => m.with_rotation(cam, heading, pitch),
                         None => m,
-                    }
+                    };
+                    m.keep_tangents(cam);
+                    m
                 });
                 if timed.is_none() {
                     (cam.target.x, cam.target.z, cam.zoom) = (x, z, zoom);

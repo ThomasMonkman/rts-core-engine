@@ -63,6 +63,12 @@ pub struct Camera {
     /// turns per second about the vertical and zoom per second, until the
     /// camera is moved, reset or its rotation reverted.
     pub spin: Option<(f32, f32)>,
+    /// The tangents of the last move made without easing (x, z, zoom,
+    /// heading, pitch: that move's whole change; moho's +0x3f8..+0x424,
+    /// zero from the constructor). Eased moves use them as they are, so
+    /// after a `DisableEaseInOut` move later eased moves keep its pace
+    /// (`probe_cam_clock`: `EnableEaseInOut` doesn't bring the easing back).
+    pub move_tangents: [f32; 5],
 }
 
 /// A wheel zoom the camera is easing through (moho's target zoom, camera
@@ -182,6 +188,7 @@ impl Camera {
             game_clock_at: 0.0,
             ease: true,
             spin: None,
+            move_tangents: [0.0; 5],
         };
         c.fit_map(map_w, map_h);
         c.zoom = c.max_zoom;
@@ -291,6 +298,7 @@ impl Camera {
     /// back to the zoom's pitch and the default heading.
     pub fn revert_rotation(&mut self) {
         self.spin = None;
+        self.heading = nearest_heading(0.0, self.heading);
         if self.rotation_held {
             self.reverting = true;
         }
@@ -326,7 +334,9 @@ impl Camera {
     /// Advances a spin by `dt` seconds (of the camera's clock).
     pub fn step_spin(&mut self, dt: f32) {
         let Some((heading_rate, zoom_rate)) = self.spin else { return };
-        self.heading = nearest_heading(0.0, self.heading + heading_rate * dt * std::f32::consts::TAU);
+        // Moho's heading runs on unwrapped (`probe_cam_clock`: 3.14 to 6.29
+        // over a turn); a revert wraps it first.
+        self.heading += heading_rate * dt * std::f32::consts::TAU;
         self.zoom = (self.zoom + zoom_rate * dt).clamp(self.min_zoom, self.max_zoom);
     }
 
@@ -584,12 +594,17 @@ pub struct CameraMove {
     /// Eased in and out, as the camera was set when the move began
     /// ([`Camera::ease`]; moho sets the move's curve up then, 0x7afed0).
     ease: bool,
+    /// The curve's tangents (x, z, zoom, heading, pitch): not eased, the
+    /// whole change (a straight pace); eased, the camera's
+    /// [`Camera::move_tangents`] as they were (zero: smoothstep).
+    tangents: [f32; 5],
 }
 
 impl CameraMove {
     /// From `cam`'s current view to look at `(x, z)` at `zoom`.
     pub fn new(cam: &Camera, x: f32, z: f32, zoom: f32, seconds: f32) -> Self {
-        Self { from: (cam.target.x, cam.target.z, cam.zoom), to: (x, z, zoom), rotation: None, seconds, elapsed: 0.0, ease: cam.ease }
+        let tangents = if cam.ease { cam.move_tangents } else { [x - cam.target.x, z - cam.target.z, zoom - cam.zoom, 0.0, 0.0] };
+        Self { from: (cam.target.x, cam.target.z, cam.zoom), to: (x, z, zoom), rotation: None, seconds, elapsed: 0.0, ease: cam.ease, tangents }
     }
 
     /// The move also turns the camera to `heading` and `pitch` (`MoveTo`'s
@@ -599,8 +614,20 @@ impl CameraMove {
     /// whose tangents are the whole turn, so straight along the eased
     /// time). The rotation is held all the way and after.
     pub fn with_rotation(mut self, cam: &Camera, heading: f32, pitch: f32) -> Self {
-        self.rotation = Some(((cam.heading, cam.pitch()), (nearest_heading(cam.heading, heading), pitch)));
+        let ((h0, p0), (h1, p1)) = ((cam.heading, cam.pitch()), (nearest_heading(cam.heading, heading), pitch));
+        self.rotation = Some(((h0, p0), (h1, p1)));
+        if !self.ease {
+            (self.tangents[3], self.tangents[4]) = (h1 - h0, p1 - p0);
+        }
         self
+    }
+
+    /// A move made without easing leaves its tangents on the camera for
+    /// the eased moves after it (moho writes them only then, 0x7afed0).
+    pub fn keep_tangents(&self, cam: &mut Camera) {
+        if !self.ease {
+            cam.move_tangents = self.tangents;
+        }
     }
 
     /// The move heads for `(x, z)` instead (a followed unit moved).
@@ -612,23 +639,28 @@ impl CameraMove {
     pub fn step(&mut self, cam: &mut Camera, dt: f32) -> bool {
         self.elapsed += dt;
         let t = (self.elapsed / self.seconds.max(1e-6)).clamp(0.0, 1.0);
-        // Eased, the move's curve has no speed at its ends; not eased (0x7afed0
-        // takes the whole move as both tangents of its Hermite curve), it is
-        // straight in time.
-        let e = if self.ease { t * t * (3.0 - 2.0 * t) } else { t };
+        // Moho's move is a Hermite curve (0x7afed0 sets it up, the camera
+        // update 0x7b1607 runs it) whose tangents are both `tangents`: zero
+        // (eased, the default) is a smoothstep, the whole change (not eased)
+        // a straight pace (`probe_cam_clock`).
+        let (h01, h1x) = (t * t * (3.0 - 2.0 * t), t * (1.0 - t) * (1.0 - t) - t * t * (1.0 - t));
+        let curve = |a: f32, b: f32, m: f32| a + (b - a) * h01 + m * h1x;
         let (x0, z0, zoom0) = self.from;
         let (x1, z1, zoom1) = self.to;
+        let m = self.tangents;
         if let Some(((h0, p0), (h1, p1))) = self.rotation {
-            (cam.heading, cam.held_pitch) = if t >= 1.0 { (h1, p1) } else { (h0 + (h1 - h0) * e, p0 + (p1 - p0) * e) };
+            (cam.heading, cam.held_pitch) = if t >= 1.0 { (h1, p1) } else { (curve(h0, h1, m[3]), curve(p0, p1, m[4])) };
             (cam.rotation_held, cam.reverting) = (true, false);
         }
         if t >= 1.0 {
             (cam.target.x, cam.target.z, cam.zoom) = (x1, z1, zoom1);
             return true;
         }
-        cam.target.x = x0 + (x1 - x0) * e;
-        cam.target.z = z0 + (z1 - z0) * e;
-        cam.zoom = zoom0 * (zoom1 / zoom0.max(1e-3)).powf(e);
+        cam.target.x = curve(x0, x1, m[0]);
+        cam.target.z = curve(z0, z1, m[1]);
+        // With no zoom tangent the zoom eases evenly in log zoom, so a
+        // fly-in from the whole map slows as it closes in.
+        cam.zoom = if m[2] == 0.0 { zoom0 * (zoom1 / zoom0.max(1e-3)).powf(h01) } else { curve(zoom0, zoom1, m[2]).max(1e-3) };
         false
     }
 }
@@ -893,6 +925,22 @@ mod tests {
         assert!((eased.target.x - (x0 + 15.625)).abs() < 1e-3, "{}", eased.target.x);
     }
 
+    /// After a move without easing, `EnableEaseInOut` moves keep that
+    /// move's pace: their tangents are the ones it left (`probe_cam_clock`,
+    /// the real game's moves after `DisableEaseInOut` / `EnableEaseInOut`).
+    #[test]
+    fn eased_moves_keep_the_last_straight_moves_tangents() {
+        let mut cam = Camera::new(512.0, 512.0);
+        let x0 = cam.target.x;
+        cam.ease = false;
+        let m = CameraMove::new(&cam, x0 + 100.0, cam.target.z, cam.zoom, 1.0);
+        m.keep_tangents(&mut cam);
+        cam.ease = true;
+        let mut m = CameraMove::new(&cam, x0 + 100.0, cam.target.z, cam.zoom, 1.0);
+        m.step(&mut cam, 0.25);
+        assert!((cam.target.x - (x0 + 25.0)).abs() < 1e-3, "{}", cam.target.x);
+    }
+
     /// `Spin(0.25, -10)`: a quarter turn and 10 closer a second, held; a
     /// revert ends it.
     #[test]
@@ -901,9 +949,10 @@ mod tests {
         let (h0, z0) = (cam.heading, cam.zoom);
         cam.start_spin(0.25, -10.0);
         cam.step_spin(1.0);
-        let turned = nearest_heading(h0, cam.heading) - h0;
-        assert!((turned - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "{turned}");
-        assert!((cam.zoom - (z0 - 10.0)).abs() < 1e-3);
+        cam.step_spin(1.0);
+        // Unwrapped, as moho's (`probe_cam_clock`: 3.14 to 6.29 in a turn).
+        assert!((cam.heading - h0 - std::f32::consts::PI).abs() < 1e-4, "{}", cam.heading);
+        assert!((cam.zoom - (z0 - 20.0)).abs() < 1e-3);
         assert!(cam.rotation_held);
         cam.revert_rotation();
         assert!(cam.spin.is_none());
