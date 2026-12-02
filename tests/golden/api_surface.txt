@@ -1209,7 +1209,7 @@ user TeamColorMode native
 user ToggleFireState native
 user ToggleScriptBit native
 user Trace native
-user UISelectAndZoomTo native
+user UISelectAndZoomTo luau
 user UISelectionByCategory native
 user UIZoomTo luau
 user UI_DrawCircle native

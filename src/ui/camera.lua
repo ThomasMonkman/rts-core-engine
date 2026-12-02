@@ -97,7 +97,10 @@ methods.SetAccMode = function(self, mode) end
 -- `zoomRate` a second) until the camera is moved, reset or reverted.
 methods.Spin = function(self, headingRate, zoomRate) request(self, { spin_heading = headingRate or 0, spin_zoom = zoomRate or 0 }) end
 
--- `UIZoomTo(units, seconds)`: frames the units.
+-- `UIZoomTo(units, seconds)`: frames the units. moho's (0x86ce20) frames
+-- their positions' box widened 20 each way, which sets the zoom to the box's
+-- larger side (0x7af970): one unit zooms to 40, two 40 apart to 80
+-- (`probe_select_zoom`).
 function UIZoomTo(units, seconds)
     local x0, z0, x1, z1
     for _, u in units or {} do
@@ -109,6 +112,16 @@ function UIZoomTo(units, seconds)
     end
     if not x0 then return end
     local cx, cz = (x0 + x1) / 2, (z0 + z1) / 2
-    local size = math.max(x1 - x0, z1 - z0, 25)
-    request({}, { focus = { cx, 0, cz }, zoom = size * 1.5, seconds = seconds or 0 })
+    request({}, { focus = { cx, 0, cz }, zoom = math.max(x1 - x0, z1 - z0) + 40, seconds = seconds or 0 })
+end
+
+-- `UISelectAndZoomTo(userunit, seconds)`: selects the unit and frames it (the
+-- commander and idle-engineer avatars). moho's (0x86cba0) selects it, then
+-- has the world camera frame a box 20 out from the unit's position each way
+-- (0x7afb10), the box UIZoomTo frames for one unit (0x86ce20). (The real
+-- game's box is the unit's bounds: a T1 tank zooms to 40.84, not 40.)
+function UISelectAndZoomTo(unit, seconds)
+    if not unit or unit:IsDead() then return end
+    SelectUnits({ unit })
+    UIZoomTo({ unit }, seconds)
 end

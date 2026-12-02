@@ -740,6 +740,15 @@ fn camera_api_drives_the_camera() {
     vm.lua().load("UIZoomTo({ GetUnitById('3') }, 0)").exec().unwrap();
     let r = vm.take_camera_requests().unwrap();
     assert_eq!(r.last().and_then(|r| r.focus).map(|f| (f[0], f[2])), Some((300.0, 700.0)));
+    // The units' box widened 20 each way (the real game's, probe_select_zoom).
+    assert_eq!(r.last().and_then(|r| r.zoom), Some(40.0));
+    // UISelectAndZoomTo (the avatars): selects the unit and frames it as UIZoomTo does.
+    let zoom_to = r.last().and_then(|r| r.zoom);
+    vm.lua().load("SelectUnits(nil); UISelectAndZoomTo(GetUnitById('3'), 1)").exec().unwrap();
+    let r = vm.take_camera_requests().unwrap();
+    assert_eq!(r.last().map(|r| (r.focus.map(|f| (f[0], f[2])), r.zoom, r.seconds)), Some((Some((300.0, 700.0)), zoom_to, 1.0)));
+    let selected: String = vm.lua().load("local s = GetSelectedUnits(); return s and s[1]:GetEntityId() or 'none'").eval().unwrap();
+    assert_eq!(selected, "3");
     // TrackEntities takes user units or the sim's entity ids
     // (`usercamera.lua`'s CAMERA_TRACK_ENTITIES), for any named camera.
     // (A world view makes its camera, as moho's do.)
