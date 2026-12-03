@@ -217,11 +217,21 @@ fn targeted(lua: &Lua, name: &'static str, kind: CommandKind) -> LuaResult<()> {
             let target = target_of(&target)?;
             // (Script orders never clear, so the checks that need a clearing
             // order don't apply.)
-            let all = sorted_unique(&units);
-            units.retain(|&u| !refuses(lua, u, kind, target, false, &all));
+            // A plain move for a unit still on its factory's pad rolls it
+            // off ([`on_factory_pad`]); attached there it isn't carried, so
+            // the order isn't refused as a transport's cargo's is.
+            let rolls_off = kind == CommandKind::Move && on_factory_pad(lua, &units)?;
+            let target = if rolls_off { roll_off_target(lua, &units, target)? } else { target };
+            if !rolls_off {
+                let all = sorted_unique(&units);
+                units.retain(|&u| !refuses(lua, u, kind, target, false, &all));
+            }
             // (A ferry order's `OnFerryPointSet` comes as a transport starts
             // it: `transport::ferry_tasks`.)
             let handle = issue(lua, &units, kind, target, None, 0);
+            if rolls_off && let Some(c) = commands(lua).get_mut(handle.0) {
+                c.off_factory = true;
+            }
             // An air transport comes for the units ordered aboard it.
             if kind == CommandKind::TransportLoadUnits {
                 crate::engine::api::transport::join_pickup(lua, handle.0, false);
@@ -456,25 +466,63 @@ fn move_off_factory(lua: &Lua) -> LuaResult<()> {
         /// factory.
         IssueMoveOffFactory = |lua, (units, target): (shapes::Units, shapes::OrderTarget)| {
             let units = capable(lua, "IssueMoveOffFactory", units_of(lua, &units)?);
-            let mut target = target_of(&target)?;
-            if let (CommandTarget::Ground(p), Some(&unit)) = (target, units.first()) {
-                match roll_off_goal(lua, unit, p) {
-                    Some(spot) => target = CommandTarget::Ground(spot),
-                    // No open ground near (a factory a script put on a
-                    // slope or in the water): out past its skirt instead.
-                    None => {
-                        if let Some(out) = clear_of_factory(lua, unit, p)? {
-                            target = CommandTarget::Ground(out);
-                        }
-                    }
-                }
-            }
+            let target = roll_off_target(lua, &units, target_of(&target)?)?;
             let handle = issue(lua, &units, CommandKind::Move, target, None, 0);
             if let Some(c) = commands(lua).get_mut(handle.0) {
                 c.off_factory = true;
             }
             Ok(handle)
         })
+}
+
+/// Where a roll-off order for `target` sends its units: the open cell at
+/// (or nearest round) the point ([`roll_off_goal`]).
+fn roll_off_target(lua: &Lua, units: &[EntityId], target: CommandTarget) -> LuaResult<CommandTarget> {
+    let (CommandTarget::Ground(p), Some(&unit)) = (target, units.first()) else { return Ok(target) };
+    Ok(match roll_off_goal(lua, unit, p) {
+        Some(spot) => CommandTarget::Ground(spot),
+        // No open ground near (a factory a script put on a slope or in
+        // the water): out past its skirt instead.
+        None => clear_of_factory(lua, unit, p)?.map_or(target, CommandTarget::Ground),
+    })
+}
+
+/// Whether a plain `IssueMove` on `units` is their roll-off: every one is a
+/// surface unit with no orders yet, still attached to a `FACTORY` structure
+/// (the one that built it). The base game's scripts roll a unit off that
+/// way (`FactoryUnit.RollOffUnit`: `IssueMove({unit}, rollOffPoint)` from
+/// `OnStopBuild`, before it's detached; LOUD's still do), where FAF calls
+/// `IssueMoveOffFactory`. Treated as that order, the unit drives out
+/// through the factory and down off the raised pad; as a plain move it
+/// dropped to the ground the tick it was released. (That moho handles the
+/// two alike is inferred from the base game's scripts, not read from the
+/// binary. Orders behind the first, FAF's rally point moves, stay plain;
+/// aircraft leave a factory their own way: [`hover_off_factory`].)
+fn on_factory_pad(lua: &Lua, units: &[EntityId]) -> LuaResult<bool> {
+    if units.is_empty() {
+        return Ok(false);
+    }
+    let mut factories = Vec::new();
+    {
+        let w = entity::world(lua);
+        let c = commands(lua);
+        for &unit in units {
+            let Some(e) = w.get(unit).filter(|e| !e.destroyed) else { return Ok(false) };
+            let surface = e.unit.as_deref().is_some_and(|u| !matches!(u.motion_params.kind, crate::engine::sim::movement::MotionKind::Air | crate::engine::sim::movement::MotionKind::None));
+            let Some(parent) = e.attachment.map(|a| a.parent).filter(|_| surface && c.is_idle(unit)) else { return Ok(false) };
+            let structure = w.get(parent).is_some_and(|f| !f.destroyed && f.unit.as_deref().is_some_and(|u| u.motion_params.kind == crate::engine::sim::movement::MotionKind::None));
+            if !structure {
+                return Ok(false);
+            }
+            factories.push(parent);
+        }
+    }
+    for factory in factories {
+        if !crate::engine::api::construction::has_category(lua, factory, "FACTORY")? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The goal a unit rolling off a factory heads for: moho's move goal for
