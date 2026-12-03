@@ -411,6 +411,11 @@ fn auto_land() {
 }
 
 #[test]
+fn auto_initiate_events() {
+    scenario("auto_initiate_events", 200);
+}
+
+#[test]
 fn land_bodies() {
     scenario("land_bodies", 800);
 }
@@ -486,6 +491,14 @@ fn beam_refire() {
 #[test]
 fn novax() {
     scenario("novax", 1500);
+}
+
+/// A Novax fires on an ordered target (a cruiser too) about 8 s after the
+/// order when its army has the energy, and holds fire until its store reaches
+/// the shot's 72000 when it hasn't, as in the real game.
+#[test]
+fn novax_energy() {
+    scenario("novax_energy", 1000);
 }
 
 /// Every Fatboy weapon (artillery, riot guns, AA) engages dummy targets.
@@ -789,6 +802,11 @@ fn carrier() {
 #[test]
 fn footfall() {
     scenario("footfall", 200);
+}
+
+#[test]
+fn no_army_marks() {
+    scenario("no_army_marks", 10);
 }
 
 #[test]
@@ -1359,6 +1377,16 @@ fn attack_order_waits_for_range() {
 }
 
 #[test]
+fn hover_circling() {
+    scenario("hover_circling", 500);
+}
+
+#[test]
+fn hover_stop() {
+    scenario("hover_stop", 400);
+}
+
+#[test]
 fn patrol_single() {
     scenario("patrol_single", 400);
 }
@@ -1635,6 +1663,16 @@ fn retarget_on_miss() {
 #[test]
 fn build_site_snap() {
     scenario("build_site_snap", 200);
+}
+
+#[test]
+fn build_site_ground() {
+    scenario("build_site_ground", 20);
+}
+
+#[test]
+fn build_order_checks() {
+    scenario("build_order_checks", 260);
 }
 
 #[test]

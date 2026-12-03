@@ -102,8 +102,9 @@ pub struct MotionParams {
     pub turn_rate: Fx,
     /// Air: height above the surface.
     pub elevation: Fx,
-    /// `Physics.AttackElevation` (moho's default 0): scales a hovering
-    /// aircraft's height wobble while circling.
+    /// `Physics.AttackElevation` (`Elevation` when left 0, moho's
+    /// `ComputeDerivedQuantities`): the height a hovering aircraft circles
+    /// at, and what its height wobble while circling scales.
     pub attack_elevation: Fx,
     /// Air (`Air.*`): winged aircraft can't hover: they keep `min_speed`,
     /// circle when idle and make attack runs (break off inside
@@ -1547,7 +1548,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         // (It looks for a spot only once nearly stopped over its point:
         // every plane in the real-game probe started down from a hover.
         // Inferred.)
-        let (mut s, search) = landing_state(p, state, pos, holding && docking.is_none() && state.speed < Fx::ONE, holding, env.tick.unwrap_or(0));
+        let (mut s, search) = landing_state(p, state, pos, pos, holding && docking.is_none() && state.speed < Fx::ONE, holding, env.tick.unwrap_or(0));
         if docking.is_some() {
             s.landing = docking;
         }
@@ -1611,7 +1612,19 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         // What its weapons are shooting at: a unit, else a ground point
         // (attack-ground orders), which it circles all the same.
         let chases = !immobile && !order_first;
-        let target = if chases { env.air_targets.and_then(|m| m.get(&unit)).and_then(|t| world.get(*t)).filter(|t| !t.destroyed) } else { None };
+        // An attack order's target, not what the weapons picked on the way:
+        // it closes on that target and circles it at weapon range. The real
+        // game's Novax ordered onto a generator 66 away circled it at 17-28
+        // with its beam on it from T+100, ignoring an enemy radar beside its
+        // start (ours circled the radar 35-90 from the target; FAF probe
+        // probe_rf_combat lane A).
+        let ordered = cmd.filter(|c| chases && matches!(c.kind, CommandKind::Attack | CommandKind::FormAttack)).and_then(|c| match c.target {
+            CommandTarget::Entity(t) => world.get(t).filter(|t| !t.destroyed && !t.cold.killed),
+            _ => None,
+        });
+        // (Not a dead one: the real one stops circling the tick its target
+        // dies, its climb no longer held to the circling D's.)
+        let target = if chases { ordered.or_else(|| env.air_targets.and_then(|m| m.get(&unit)).and_then(|t| world.get(*t)).filter(|t| !t.destroyed && !t.cold.killed)) } else { None };
         let aim = target
             .map(|t| (t.position(), t.unit.as_deref().is_some_and(|u| u.layer == crate::engine::sim::layer::Layer::Air)))
             .or_else(|| if chases { env.ground_targets.and_then(|m| m.get(&unit)).map(|&p| (p, false)) } else { None });
@@ -1622,9 +1635,27 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
             goal = Some((g, Fx::ZERO, false));
         }
         let transport_dip = cmd.is_some_and(|c| c.kind.is_transport_load_unload());
-        let aim_range = env.aim_ranges.and_then(|m| m.get(&unit)).copied().unwrap_or(data.attack_range);
+        let aim_range = if ordered.is_some() { env.order_ranges } else { env.aim_ranges }.and_then(|m| m.get(&unit)).copied().unwrap_or(data.attack_range);
+        // It flies at an ordered target and starts circling once within
+        // weapon range (then keeps to its ring): moho circles only with a
+        // target in hand. The real game's Novax closed at 8.8 a second,
+        // climbing at 5, until 30 out (its weapon's 32), then slowed onto
+        // its ring (probe_rf_novax); circling all the way, ours crawled in
+        // under the circle's speed cap while it climbed.
+        let aim = aim.filter(|&(at, _)| ordered.is_none() || state.circle.is_some() || dist2(pos, at) <= aim_range);
         let idle = cmd.is_none() && data.navigator_goal.is_none();
-        let (hover_state, search) = landing_state(p, state, pos, idle && aim.is_none(), idle, env.tick.unwrap_or(0));
+        // Idle, it steers for where it would be a second on at the speed it
+        // had when its orders ran out (or it stopped circling), and slows
+        // onto that point under its controller: the real game's Novax and
+        // UEF gunship, their orders cleared at speed, their attack target
+        // killed, or a move ended, slid on to pos + v x 1 s and settled
+        // there (fitted KMove x (P - x) - damping x v to every tick, within
+        // 0.5 of it; dev/probes probe_hover_stop). Ours stopped at once
+        // (no D: damping `KMoveDamping`, a Novax's 10).
+        let v = velocity(e);
+        let coast = FxVec3 { x: pos.x + v.x, y: pos.y, z: pos.z + v.z };
+        let state = if state.circle.is_some() && aim.is_none() { MotionState { hold: None, ..state } } else { state };
+        let (hover_state, search) = landing_state(p, state, pos, coast, idle && aim.is_none(), idle, env.tick.unwrap_or(0));
         // (Moho's state numbers are one past our bit index: its
         // `IsUnitState(8)` here is `TransportLoading`.)
         static LOADING: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| crate::engine::sim::unit_state::UnitStates::index("TransportLoading").expect("state"));
@@ -2494,15 +2525,15 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
 /// order (`idle` false) it forgets its wait and any landing; idle, it keeps
 /// the tick its orders ran out and where it was. Whether it should look for
 /// a landing spot now: not landing yet, `AutoLandTime` set and
-/// floor(that x 10) ticks gone, and within `StartTurnDistance` of where it
-/// went idle. `may_land` false (circling a weapon target: inferred) holds
-/// it in the air.
-fn landing_state(p: &MotionParams, state: MotionState, pos: FxVec3, may_land: bool, idle: bool, tick: u64) -> (MotionState, bool) {
+/// floor(that x 10) ticks gone, and within `StartTurnDistance` of its hold
+/// point. `may_land` false (circling a weapon target: inferred) holds
+/// it in the air. `start` is the hold point taken when it goes idle.
+fn landing_state(p: &MotionParams, state: MotionState, pos: FxVec3, start: FxVec3, may_land: bool, idle: bool, tick: u64) -> (MotionState, bool) {
     if !idle {
         return (MotionState { idle_since: None, hold: None, landing: None, ..state }, false);
     }
     let since = state.idle_since.unwrap_or(tick);
-    let hold = state.hold.unwrap_or(pos);
+    let hold = state.hold.unwrap_or(start);
     let next = MotionState { idle_since: Some(since), hold: Some(hold), ..state };
     let wait = (p.air.auto_land_time * 10).floor().to_num::<u64>();
     let (dx, dz) = (pos.x - hold.x, pos.z - hold.z);
@@ -2800,6 +2831,10 @@ fn winged_lift(q: FxQuat, lift: Fx, elevation: Fx, height: Fx) -> Fx {
     }
 }
 
+/// How near its hold point, and how slow, an idle hovering aircraft is at
+/// rest there (`hover_step`).
+const SETTLED: Fx = Fx::lit("0.05");
+
 /// One tick of a hovering (not `Winged`) aircraft in the air.
 ///
 /// Moho flies these with a PD controller on a physics body
@@ -2810,20 +2845,35 @@ fn winged_lift(q: FxQuat, lift: Fx, elevation: Fx, height: Fx) -> Fx {
 /// - vertically, force KLift x (followed ground + elevation - height) -
 ///   KLiftDamping x vertical speed, the followed ground moving at most
 ///   `LiftFactor` x 0.1 a tick (half going down);
-/// - with its weapons on a target, or building / repairing / reclaiming /
+/// - with its weapons on a target (an attack order's own target, whatever
+///   they shoot on the way), or building / repairing / reclaiming /
 ///   capturing, it circles (`CalcCirclingOrientation` 0x1029c7a0): every
 ///   U[F, 2F) s (`CirclingFlightChangeFrequency`) it re-rolls the
 ///   direction (`CirclingDirChange`), a radius ratio in
 ///   [`CirclingRadiusChangeMinRatio`, `MaxRatio`] and a height offset of
-///   up to +-`CirclingElevationChangeRatio` x `AttackElevation` (moho reads
-///   Physics+0x68, default 0: most hold their height). The radius is
-///   weapon range x ratio (x `CirclingRadiusVsAirMult` against aircraft),
-///   or `StartTurnDistance` x ratio round work. The steering point is on
-///   that circle, ahead of the unit's position along the tangent by
-///   `MinAirspeed` (else `MaxAirspeed`), its yaw gain x `CirclingTurnMult`;
+///   up to +-`CirclingElevationChangeRatio` x `AttackElevation` (Physics
+///   +0x68, `Elevation` when left 0: a Novax wanders +-18.75 about 75, a
+///   UEF gunship 6-17). The radius is weapon range x ratio (x
+///   `CirclingRadiusVsAirMult` against aircraft), or `StartTurnDistance` x
+///   ratio round work. The steering point is on that circle, ahead of the
+///   unit's position along the tangent by `MinAirspeed` (`MaxAirspeed`
+///   when left 0, `RUnitBlueprintAir::ComputeDerivedQuantities`
+///   0x1010dacc), its yaw gain x `CirclingTurnMult`. The circling D is 3D,
+///   up to `AttackElevation` + the height offset, its whole length capped
+///   at `MaxAirspeed`, so a unit far under its circling height circles
+///   slowly while it climbs (the real game's Novax: 1-4 a second climbing
+///   at 0.9, 5-8 once near 75; probe_rf_novax / probe_rf_novax2). An
+///   ordered target is circled once within weapon range; before that it
+///   flies at it;
 /// - `HoverOverAttack` units (the CZAR) hold over the target instead;
-/// - it faces the way it's flying, else a body-slaved weapon's target, at
-///   up to `TurnSpeed`;
+/// - idle with nothing to circle (orders cleared, a move done, its attack
+///   target dead), it steers for its hold point, pos + v x 1 s taken when it
+///   went idle, as a move: it slides on and slows over ~20 ticks, a climbing
+///   Novax past the point and back (the damping takes D's whole length, its
+///   vertical part the flight-height error), then lands after
+///   `AutoLandTime` if it may (probe_hover_stop);
+/// - circling, it faces the ring's centre; otherwise the way it's flying,
+///   else a body-slaved weapon's target, at up to `TurnSpeed`;
 /// - it leans across the nose into its change of velocity, along it too
 ///   with `BankForward` (`CalcHoverOrientation` 0x1029cd30), flown by the
 ///   attitude controller ([`attitude_step`]);
@@ -2849,6 +2899,8 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
         _ => None,
     };
     let mut circle = None;
+    // While circling: the ring's centre and moho's 3D target velocity.
+    let mut circling: Option<(FxVec3, FxVec3)> = None;
     // Steering point, arrival radius, completes, stops there.
     let mut steer = h.goal.map(|(g, r, c)| (g, r, c, true));
     if let (Some((at, _)), true) = (h.aim, air.hover_over_attack) {
@@ -2856,6 +2908,13 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
     }
     if let Some(spot) = landing {
         steer = Some((spot, Fx::ZERO, false, true));
+    }
+    // Idle with nothing to circle: onto its hold point (where its speed
+    // would have taken it in a second when it went idle; see `advance`),
+    // until it is at rest there.
+    let hold = state.hold.filter(|&at| steer.is_none() && centre.is_none() && h.aim.is_none() && !(state.speed == Fx::ZERO && dist2(pos, at) <= SETTLED * SETTLED));
+    if let Some(at) = hold {
+        steer = Some((at, Fx::ZERO, false, true));
     }
     let to_spot = landing.map(|s| {
         let (dx, dz) = (s.x - pos.x, s.z - pos.z);
@@ -2891,6 +2950,19 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
         let a = sqrt(ax.saturating_mul(ax).saturating_add(az.saturating_mul(az)));
         let carrot = if a > Fx::ZERO { FxVec3 { x: c.x + ax * radius / a, y: c.y, z: c.z + az * radius / a } } else { c };
         steer = Some((carrot, Fx::ZERO, false, false));
+        // The circling D is 3D (0x1029cc63..0x1029ccfd): to the carrot and
+        // up to `AttackElevation` + the ring's height over the ground under
+        // the carrot, its whole length capped at `MaxAirspeed`. So an
+        // aircraft well below its circling height circles slowly while it
+        // climbs, at most top x `KLift` / `KLiftDamping` upward: the real
+        // game's Novax, climbing from its spawn, circled at 1-4 a second
+        // and rose at 0.9 (9 x 1 / 10) until near 75, then circled at 5-8
+        // (dev/probes probe_rf_novax / probe_rf_novax2).
+        let dy = surface_height(p.kind, h.env.terrain, carrot.x, carrot.z, Fx::ZERO).map_or(Fx::ZERO, |g| g + p.attack_elevation + ring.height - pos.y);
+        let (dx, dz) = (carrot.x - pos.x, carrot.z - pos.z);
+        let len = sqrt(dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)).saturating_add(dz.saturating_mul(dz)));
+        let d = if len > h.max_speed { FxVec3 { x: dx * h.max_speed / len, y: dy * h.max_speed / len, z: dz * h.max_speed / len } } else { FxVec3 { x: dx, y: dy, z: dz } };
+        circling = Some((c, d));
     }
 
     // Moho's controller (`ComputeAirControl` 0x1029cf60), horizontally:
@@ -2912,6 +2984,22 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
     // headings (10.8 for a UEF gunship, 13.5 in the real game:
     // dev/probes probe_turns).
     let mut target = Fx::ZERO;
+    // The height it flies at (see the vertical controller below).
+    let flight_elevation = |at: FxVec3| {
+        if let Some(d) = to_spot {
+            if h.hover_instead {
+                p.air.transport_hover_height
+            } else if d < Fx::from_num(0.5) {
+                Fx::ZERO
+            } else {
+                p.elevation / 2
+            }
+        } else if p.air.transport_hover_height > Fx::ZERO && h.transport_dip && h.goal.is_some_and(|(g, _, _)| dist2(at, g) <= h.max_speed) {
+            p.air.transport_hover_height
+        } else {
+            p.elevation
+        }
+    };
     if let Some((g, radius, completes, _)) = steer {
         let (dx, dz) = (g.x - pos.x, g.z - pos.z);
         let dist = sqrt(dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)));
@@ -2926,14 +3014,43 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
             (wx, wz) = (dx * want / dist, dz * want / dist);
             target = want;
         }
+        // The damping factor takes D's whole length, its vertical part the
+        // flight-height error: the real game's Novax, climbing 20 under its
+        // height, slowed onto its hold point damped at `KMove` all the way
+        // (1.00 fitted, no rise to `KMoveDamping` as D shrank) and slid
+        // past it and back (dev/probes probe_hover_stop).
+        let dy = surface_height(p.kind, h.env.terrain, pos.x, pos.z, Fx::ZERO).map_or(Fx::ZERO, |g| state.ground.unwrap_or(g) + flight_elevation(pos) - pos.y);
+        // (Never below the horizontal part: a square root rounding low there
+        // would drop a cruising unit off `KMove`, above.)
+        target = target.max(sqrt(target.saturating_mul(target).saturating_add(dy.saturating_mul(dy)))).min(h.max_speed);
+    }
+    if let Some((c, d)) = circling {
+        (wx, wz) = (d.x, d.z);
+        // Moho takes the damping factor from the move's own D (its
+        // `CalcMoveAir` argument, 0x1029d3d2), not the circling one: ours
+        // that of a move onto the ring's centre, D horizontally at most the
+        // top speed and vertically the flight-height error. A Novax at 24
+        // from its target damps at `KMove` and circles at the circling D's
+        // speed; a UEF gunship 12 out at 13.5 / 12 drifts at 2-3 a second,
+        // as the real one does (dev/probes probe_rf_combat run 2).
+        let (dx, dz) = (c.x - pos.x, c.z - pos.z);
+        let mh = sqrt(dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz))).min(h.max_speed);
+        let my = surface_height(p.kind, h.env.terrain, pos.x, pos.z, Fx::ZERO).map_or(Fx::ZERO, |g| state.ground.unwrap_or(g) + p.elevation - pos.y);
+        target = sqrt(mh.saturating_mul(mh).saturating_add(my.saturating_mul(my))).min(h.max_speed);
     }
     let damping = move_damping(air, target, h.max_speed);
     let (ax, az) = (air.k_move.saturating_mul(wx) - damping.saturating_mul(vx), air.k_move.saturating_mul(wz) - damping.saturating_mul(vz));
     let (ex, ez) = (ax * dt, az * dt);
-    let (nvx, nvz) = (vx + ex, vz + ez);
+    let (mut nvx, mut nvz) = (vx + ex, vz + ez);
     let mut speed = sqrt(nvx.saturating_mul(nvx).saturating_add(nvz.saturating_mul(nvz)));
     if speed < Fx::from_num(0.01) && wx == Fx::ZERO && wz == Fx::ZERO {
         speed = Fx::ZERO;
+    }
+    // (At rest on its hold point: within a twentieth of it, crawling
+    // slower than that a second. Not moho: its controller never quite
+    // stops; this lets an idle one sleep.)
+    if hold.is_some_and(|at| speed < SETTLED && dist2(pos, at) <= SETTLED * SETTLED) {
+        (speed, nvx, nvz) = (Fx::ZERO, Fx::ZERO, Fx::ZERO);
     }
     let course = if speed > Fx::ZERO { Some(atan2(nvx, nvz)) } else { state.course };
 
@@ -2947,7 +3064,13 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
     let old_heading = e.orientation.heading();
     // (A move's D only: idle corrections onto its hold point leave the
     // facing be, as the real one's does.)
-    let err = if target > h.max_speed / 4 {
+    // Circling, it faces the ring's centre (`CalcCirclingOrientation`
+    // hands `CalcHoverOrientation` the direction to it): the real game's
+    // Novax kept its target ahead, yawing after it as it drifted round.
+    let err = if let Some((c, _)) = circling {
+        let (dx, dz) = (c.x - pos.x, c.z - pos.z);
+        (dx != Fx::ZERO || dz != Fx::ZERO).then(|| wrap(atan2(dx, dz) - old_heading))
+    } else if target > h.max_speed / 4 {
         Some(wrap(atan2(wx, wz) - old_heading))
     } else if let Some((at, _)) = h.aim {
         let (dx, dz) = (at.x - pos.x, at.z - pos.z);
@@ -2975,19 +3098,7 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
         // the whole leg at the hover height.
         // Landing (`CalcMoveAir` 0x1029df76): down to half its `Elevation`
         // on the way, onto the ground within 0.5 of the spot.
-        let elevation = if let Some(d) = to_spot {
-            if h.hover_instead {
-                p.air.transport_hover_height
-            } else if d < Fx::from_num(0.5) {
-                Fx::ZERO
-            } else {
-                p.elevation / 2
-            }
-        } else if p.air.transport_hover_height > Fx::ZERO && h.transport_dip && h.goal.is_some_and(|(g, _, _)| dist2(next, g) <= h.max_speed) {
-            p.air.transport_hover_height
-        } else {
-            p.elevation
-        };
+        let elevation = flight_elevation(next);
         // Vertically: the ground it follows moves at most `LiftFactor` x 0.1
         // a tick (half that going down); the force is KLift x (that +
         // elevation - height) - KLiftDamping x vertical speed (moho's
@@ -2998,8 +3109,13 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
         let fall: Fx = rise / 2;
         let smooth = (ground - was).clamp(-fall, rise) + was;
         followed = Some(smooth);
-        let y = smooth + elevation + circle.map_or(Fx::ZERO, |c| c.height);
-        let ay = air.k_lift.saturating_mul(y - pos.y) - air.k_lift_damping.saturating_mul(climb);
+        // (Circling: the circling D's capped vertical, at `AttackElevation`.)
+        let y = match circle {
+            Some(c) => smooth + p.attack_elevation + c.height,
+            None => smooth + elevation,
+        };
+        let error = circling.map_or(y - pos.y, |(_, d)| d.y);
+        let ay = air.k_lift.saturating_mul(error) - air.k_lift_damping.saturating_mul(climb);
         lift_push = ay;
         let new_climb = climb + ay * dt;
         next.y = pos.y + ((climb + new_climb) / 2) * dt;
@@ -3587,38 +3703,41 @@ fn advance_all(world: &EntityWorld, commands: &Commands, env: Env, units: &[Enti
 pub fn candidates(world: &EntityWorld, commands: &Commands, out: &mut Vec<EntityId>) {
     out.clear();
     out.extend(commands.busy_units());
-    out.extend(
-        world
-            .units()
-            // Moving, or in the air short of flying height (just took off).
-            .filter(|e| {
-                !e.destroyed
-                    && e.unit.as_deref().is_some_and(|u| {
-                        u.motion_state.speed != Fx::ZERO
-                            || u.navigator_goal.is_some()
-                            // Was turning to face a target: the turn ends.
-                            || u.motion_state.facing
-                            // Diving or surfacing, or levelling off after.
-                            || u.dive.is_some()
-                            || dive_tilting(u.dive_tilt)
-                            || (u.layer == crate::engine::sim::layer::Layer::Air && u.motion_state.vertical != VerticalMotion::Top && e.attachment.is_none())
-                            // Idle aircraft count down to landing.
-                            || (u.layer == crate::engine::sim::layer::Layer::Air
-                                && u.motion_params.kind == MotionKind::Air
-                                && u.motion_params.air.auto_land_time > Fx::ZERO
-                                && e.attachment.is_none()
-                                && e.fraction_complete >= Fx::ONE)
-                            // Hover units wobble at rest, and level out of a lean.
-                            || (u.motion_params.kind == MotionKind::Hover
-                                && (u.motion_params.ground.wobble_factor > Fx::ZERO || leaning(u.motion_state.bank))
-                                && e.attachment.is_none()
-                                && e.fraction_complete >= Fx::ONE)
-                    })
-                    // Not yet standing on the ground (made, finished, set down).
-                    || needs_ground(e)
+    let wanted = |e: &crate::engine::sim::entity::Entity| {
+        !e.destroyed
+            && e.unit.as_deref().is_some_and(|u| {
+                u.motion_state.speed != Fx::ZERO
+                    || u.navigator_goal.is_some()
+                    // Was turning to face a target: the turn ends.
+                    || u.motion_state.facing
+                    // Diving or surfacing, or levelling off after.
+                    || u.dive.is_some()
+                    || dive_tilting(u.dive_tilt)
+                    || (u.layer == crate::engine::sim::layer::Layer::Air && u.motion_state.vertical != VerticalMotion::Top && e.attachment.is_none())
+                    // Idle aircraft count down to landing.
+                    || (u.layer == crate::engine::sim::layer::Layer::Air
+                        && u.motion_params.kind == MotionKind::Air
+                        && u.motion_params.air.auto_land_time > Fx::ZERO
+                        && e.attachment.is_none()
+                        && e.fraction_complete >= Fx::ONE)
+                    // Hover units wobble at rest, and level out of a lean.
+                    || (u.motion_params.kind == MotionKind::Hover
+                        && (u.motion_params.ground.wobble_factor > Fx::ZERO || leaning(u.motion_state.bank))
+                        && e.attachment.is_none()
+                        && e.fraction_complete >= Fx::ONE)
             })
-            .map(|e| e.id),
-    );
+            // Not yet standing on the ground (made, finished, set down).
+            || needs_ground(e)
+    };
+    // (One pass over every unit: in parallel on big games, gathered in id
+    // order.)
+    if world.unit_count() >= PARALLEL_MIN * 4 {
+        use rayon::prelude::*;
+        let ids: Vec<EntityId> = world.par_units().with_min_len(1024).filter(|e| wanted(e)).map(|e| e.id).collect();
+        out.extend(ids);
+    } else {
+        out.extend(world.units().filter(|e| wanted(e)).map(|e| e.id));
+    }
     out.sort_unstable();
     out.dedup();
 }

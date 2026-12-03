@@ -235,11 +235,17 @@ pub fn read_header(text: &str) -> Result<Header, String> {
 /// (UTC; the map is its folder name, e.g. `scmp_009`, cut so the name fits
 /// [`MAX_NAME`]).
 pub fn default_path(dir: &Path, now: std::time::SystemTime, session: &SessionConfig) -> PathBuf {
+    dir.join(format!("{}.{EXTENSION}", stamped_name(now, &session_map(session), MAX_NAME)))
+}
+
+/// `YYYY-MM-DD_HH-MM-SS_<map>` for `now` (UTC), at most `max` characters:
+/// how default recordings and screenshots are named. The map's characters
+/// other than letters, digits, `_` and `-` become `_`.
+pub fn stamped_name(now: std::time::SystemTime, map: &str, max: usize) -> String {
     let secs = now.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let stamp = utc_stamp(secs);
-    let map = session_map(session);
-    let map: String = map.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(MAX_NAME - stamp.len() - 1).collect();
-    dir.join(format!("{stamp}_{map}.{EXTENSION}"))
+    let map: String = map.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(max.saturating_sub(stamp.len() + 1)).collect();
+    format!("{stamp}_{map}")
 }
 
 /// Removes the oldest default recordings in `dir` past the newest `keep`
@@ -281,7 +287,14 @@ fn session_map(session: &SessionConfig) -> String {
             _ => None,
         })
         .unwrap_or_else(|| session.scenario.clone());
-    let parts: Vec<&str> = scenario.split('/').filter(|p| !p.is_empty()).collect();
+    map_folder(&scenario)
+}
+
+/// The map folder a map file's path names, lowercased:
+/// `/maps/scmp_009/scmp_009_scenario.lua` or `.../scmp_009.scmap` is
+/// `scmp_009` (`game` for an empty path).
+pub fn map_folder(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     parts.iter().rev().nth(1).or(parts.last()).map_or("game".to_string(), |s| s.to_lowercase())
 }
 
@@ -359,6 +372,7 @@ fn encode_session(c: &SessionConfig) -> LuaData {
         (s("mods"), string_list(&c.mods)),
         (s("ai_choice"), string_list(&c.ai_choice.values())),
         (s("factions"), string_list(&c.factions.values())),
+        (s("ai_cheat"), opt_s(&c.ai_cheat)),
     ])
 }
 
@@ -409,6 +423,7 @@ fn decode_session(t: &LuaData) -> Result<SessionConfig, String> {
         mods: decode_list(get("mods")),
         ai_choice: AiChoice::parse(&decode_list(get("ai_choice"))).map_err(|e| format!("session ai_choice: {e}"))?,
         factions: AiChoice::parse_flag("--faction", "faction", &decode_list(get("factions"))).map_err(|e| format!("session factions: {e}"))?,
+        ai_cheat: text("ai_cheat"),
     })
 }
 
@@ -461,6 +476,7 @@ mod tests {
             mods: vec!["74A9EAB2-E851-11DB-A1F1-F2C755D89593".into()],
             ai_choice: AiChoice { default: Some("RNGStandard".into()), armies: vec![(2, "adaptive".into())] },
             factions: AiChoice { default: Some("nomads".into()), armies: vec![(3, "uef".into())] },
+            ai_cheat: Some("1.5".into()),
         };
         let text = header("0.1.0+abcd1234, FAF 3839, Lua 0123abcd", &session) + "12 0 0 1 2 0 - - - 5 - 0 - - -\n";
         let h = read_header(&text).unwrap();

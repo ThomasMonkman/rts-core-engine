@@ -149,7 +149,7 @@ fn main() -> std::process::ExitCode {
     let bench = match cli.bench {
         Some(bench::BenchCase::All) => return bench::run_all(cli.bench_out.as_deref(), cli.bench_graph.as_deref()),
         Some(case) => match bench::apply(&mut cli, case) {
-            Ok((warmup, ticks)) => Some((case, warmup, ticks)),
+            Ok((name, warmup, ticks)) => Some((name, warmup, ticks)),
             Err(e) => {
                 eprintln!("--bench: {e}");
                 return std::process::ExitCode::FAILURE;
@@ -367,8 +367,8 @@ fn main() -> std::process::ExitCode {
                 }
             };
             engine.profile_stages();
-            if let Some((case, warmup, ticks)) = bench {
-                engine.set_bench(engine::bench::Recorder::new(bench::name(case), warmup, ticks, process_start, bench_out.clone(), bench_graph.clone()));
+            if let Some((name, warmup, ticks)) = &bench {
+                engine.set_bench(engine::bench::Recorder::new(name, *warmup, *ticks, process_start, bench_out.clone(), bench_graph.clone()));
             }
             if let Some(config) = watchdog
                 && let Err(e) = engine.start_watchdog(config) {
@@ -542,11 +542,22 @@ fn main() -> std::process::ExitCode {
     audio::Audio::start(cli.audio()).install();
 
     let (snapshots, request, control) = snapshots.expect("windowed runs have a snapshot channel");
+    // The player's Forged Alliance settings: what ours lacks of them (key
+    // bindings, interface options, UI mods in the --vault) comes over.
+    let prefs = rts_core_engine::install::choose_prefs(cli.prefs.clone(), cli.screenshot.is_some());
+    if let (Some(faf), Some(own)) = (&prefs.import, &prefs.load) {
+        let ui_mods = cli.vault.as_deref().map(rts_core_engine::ui::prefs::ui_mods_in).unwrap_or_default();
+        match rts_core_engine::ui::prefs::import_faf_file(own, faf, &ui_mods) {
+            Ok(took) if !took.is_empty() => tracing::info!(from = %faf.display(), took = %took.join(", "), "imported Forged Alliance preferences"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("importing Forged Alliance preferences: {e}"),
+        }
+    }
     let options = render::Options {
         screenshot: cli.screenshot.clone().map(|p| (p, cli.screenshot_tick)),
         exit_when_sim_ends: cli.ticks.is_some(),
         camera: cli.camera,
-        prefs: rts_core_engine::install::choose_prefs(cli.prefs.clone(), cli.screenshot.is_some()),
+        prefs,
         player: cli.player.filter(|&a| a > 0),
         select: cli.select,
         ui_lua: cli.ui_lua,

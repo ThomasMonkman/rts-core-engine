@@ -87,7 +87,7 @@ goes back to every army. A player in a live game keeps their own army's view (ch
 | right-click | order by what's under the cursor: attack an enemy, reclaim a prop (engineers), repair a damaged / guard an own unit, else move |
 | right-drag | move in formation, facing the drag direction |
 | shift + order | queue it after the current orders |
-| alt + right-click, or `T` then click | attack-move |
+| alt + right-click, or `T` then click | attack-move (on an enemy: attack it; on a tree or rock: the ground there; selected factories take it as their rally) |
 | `P` then click | patrol |
 | `H` | stop |
 | `F` | cycle formation |
@@ -180,6 +180,16 @@ shows both.
 
 ## Screenshots
 
+**In game:** Ctrl-F (FAF's `cap_frame` key action, the console command `Dump_Frame [folder]`) saves
+the game's picture as a PNG: the world and the interface, without the debug windows or the stats
+bar. It goes into `screenshots/` (in a source checkout; otherwise `screenshots` in the engine's
+settings folder, beside `replays`), or `folder` when given, named `<UTC time>_<map>.png` (`_2`,
+`_3`... when two land in the same second). The file is written on a thread of its own, so the game
+doesn't stall; once it's there a local `System: Screenshot saved: <name>` line shows in the chat
+feed (red if it failed), as TheSuperHackers' Generals does. Moho saved a `.bmp` and asked for a
+folder instead ([verifying-against-the-binary.md](../research/verifying-against-the-binary.md)).
+
+**From the command line:**
 The renderer saves its own frame, so no screen-recording permission is needed. It opens the window,
 waits for the tick, writes a PNG and exits. The sim holds at that tick until the frame is captured,
 so the shot is exactly that tick, even at `--speed max`. A hidden window (behind others, another
@@ -457,6 +467,10 @@ What runs differently on game code that isn't FAF's (`engine::game_code::GameCod
 | `--session`: options the code's lobby defaults (`lobbyoptions.lua`, `/lua/CustomOptions`) | no | yes | yes |
 | `--session`: the AI, when the code's lobby list has no 'adaptive' | - | its first ('loud') | its first |
 | `--session`: LOUD's slot fields (`PlayerCount`, `WheelColor`, `Mult`, `ACT`) | no | yes | no |
+
+LOUD's AI cheats by a multiplier per slot (its lobby's AI Cheat Multiplier, the slot's `Mult`: 1.0 doesn't
+cheat, higher values give more resources, build rate and vision). `--ai-cheat 1.5` sets it for every AI
+slot; it's saved with the replay.
 
 LOUD's AI logs a lot when asked: set `ScenarioInfo.EngineerDialog`, `PriorityDialog`,
 `DisplayFactoryBuilds`, `PlatoonDialog` or `InstanceDialog` to `true` in a `--script`.
