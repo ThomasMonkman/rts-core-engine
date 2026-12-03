@@ -606,7 +606,7 @@ fn command_line_arg(name: &str) -> Option<Vec<String>> {
 
 fn command_line_arg_in(args: &[String], name: &str) -> Option<Vec<String>> {
     let bare = name.trim_start_matches(['/', '-']).to_lowercase();
-    let is_option = |a: &str| a.starts_with('/') || a.starts_with('-');
+    let is_option = |a: &str| a.starts_with('/') || a.strip_prefix('-').is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit() || c == '.'));
     let at = args.iter().position(|a| is_option(a) && a.trim_start_matches(['/', '-']).eq_ignore_ascii_case(&bare))?;
     Some(args[at + 1..].iter().take_while(|a| !is_option(a)).cloned().collect())
 }
@@ -1276,6 +1276,11 @@ mod special_file_tests {
         let session = crate::engine::session::SessionConfig { scenario: "/maps/scmp_009/scmp_009_scenario.lua".into(), ..Default::default() };
         std::fs::write(&ours, crate::engine::replay::header("test", &session)).unwrap();
         let theirs = dir.join("old.rtsreplay");
+        // The FAF client's: a negative rating is a value (lobby.lua reads
+        // `/mean`), `/gameoptions` takes every word after it.
+        let args: Vec<String> = ["/mean", "-120.5", "/deviation", "250", "/gameoptions", "Share:FullShare", "UnitCap:1000"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(command_line_arg_in(&args, "/mean"), Some(vec!["-120.5".to_string()]));
+        assert_eq!(command_line_arg_in(&args, "/gameoptions").map(|v| v.len()), Some(2));
         std::fs::write(&theirs, "12 0 0 1 2 0 - - - 5 - 0 - - -\n").unwrap();
         let (ours, theirs) = (ours.to_string_lossy().into_owned(), theirs.to_string_lossy().into_owned());
 
