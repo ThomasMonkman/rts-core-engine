@@ -15,6 +15,14 @@
 //! [`Event`]: the lobby interface drains the queue each frame, and once a
 //! game is launched the lockstep does (whatever arrives in between waits).
 //!
+//! Launched by the FAF client (GPGNet, `net::gpgnet`) the mesh is the
+//! client's instead: every player's id is its FAF id ([`NetCore::create_with_id`]),
+//! and the client says who to connect to (`JoinGame`, `ConnectToPeer`:
+//! [`NetCore::join_peer`], [`NetCore::connect_peer`]), at loopback addresses
+//! its ICE adapter relays. Nobody hands out ids or addresses, there is no
+//! iroh, and a connection still being made waits for as long as the client
+//! wants it (ICE can take a while); `DisconnectFromPeer` ends it.
+//!
 //! Packets go over UDP or, for peers joined by internet join code, over
 //! iroh ([`Transport`]); the mesh doesn't distinguish them beyond member
 //! addresses. UDP has no encryption or authentication (LAN and direct
@@ -165,6 +173,9 @@ pub struct PingGrid {
 #[derive(Default)]
 struct State {
     hosting: bool,
+    /// Joining by the FAF client's `JoinGame`: the host's connection isn't
+    /// made yet (then [`Event::Welcomed`]).
+    awaiting_host: bool,
     local_id: Option<u32>,
     host_id: Option<u32>,
     next_id: u32,
@@ -181,6 +192,9 @@ struct State {
 pub struct NetCore {
     name: String,
     uid: String,
+    /// Our id when it is given (the FAF client's player id), not handed out
+    /// by a host.
+    fixed_id: Option<u32>,
     port: u16,
     nonce: u32,
     transport: Transport,
@@ -320,6 +334,22 @@ impl NetCore {
         Ok(net)
     }
 
+    /// The FAF client's lobby (`CreateLobby`): our id is `id` (the player's
+    /// FAF id), the socket is on `port` (where the client's ICE adapter
+    /// sends), and peers are connected as the client says. No iroh.
+    pub fn create_with_id(port: u16, name: &str, id: u32) -> Result<Arc<NetCore>, String> {
+        close_current();
+        let net = Self::open_with_id(port, name, id)?;
+        *CURRENT.lock().map_err(|_| "network state poisoned")? = Some(net.clone());
+        Ok(net)
+    }
+
+    /// As [`create_with_id`](Self::create_with_id), without making it the
+    /// current one (tests).
+    pub fn open_with_id(port: u16, name: &str, id: u32) -> Result<Arc<NetCore>, String> {
+        Self::open_inner(port, name, &id.to_string(), false, Some(id))
+    }
+
     /// Opens a LAN-only connection without making it the current one
     /// (tests run several clients in one process).
     pub fn open(port: u16, name: &str, uid: &str) -> Result<Arc<NetCore>, String> {
@@ -329,6 +359,10 @@ impl NetCore {
     /// As [`open`](Self::open), with an iroh endpoint beside the socket
     /// when `iroh` (internet join codes).
     pub fn open_with(port: u16, name: &str, uid: &str, iroh: bool) -> Result<Arc<NetCore>, String> {
+        Self::open_inner(port, name, uid, iroh, None)
+    }
+
+    fn open_inner(port: u16, name: &str, uid: &str, iroh: bool, fixed_id: Option<u32>) -> Result<Arc<NetCore>, String> {
         let socket = bind(port)?;
         socket.set_read_timeout(Some(POLL)).map_err(|e| e.to_string())?;
         let transport = Transport::new(socket, iroh);
@@ -341,10 +375,11 @@ impl NetCore {
         let net = Arc::new(NetCore {
             name: name.to_owned(),
             uid: uid.to_owned(),
+            fixed_id,
             port,
             nonce,
             transport,
-            state: Mutex::new(State { next_id: 2, ..State::default() }),
+            state: Mutex::new(State { next_id: 2, local_id: fixed_id, ..State::default() }),
             events: Mutex::new(VecDeque::new()),
             arrived: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -392,14 +427,62 @@ impl NetCore {
         self.state.lock().is_ok_and(|s| s.hosting)
     }
 
-    /// Hosts: this client is member 1 and accepts joins.
+    /// Hosts: this client is member 1 (or keeps the id it was given) and
+    /// accepts joins.
     pub fn host(&self) {
         if let Ok(mut s) = self.state.lock() {
+            let id = self.fixed_id.unwrap_or(1);
             s.hosting = true;
-            s.local_id = Some(1);
-            s.host_id = Some(1);
+            s.local_id = Some(id);
+            s.host_id = Some(id);
         }
         self.push(Event::Hosting);
+    }
+
+    /// The FAF client's `JoinGame`: connect to the host, `id` at `addr`;
+    /// [`Event::Welcomed`] once connected. Only with a given id
+    /// ([`create_with_id`](Self::create_with_id)); a LAN join is [`join`](Self::join).
+    pub fn join_peer(&self, addr: &str, name: &str, id: u32) {
+        if self.fixed_id.is_none() {
+            return self.join(addr);
+        }
+        if let Ok(mut s) = self.state.lock() {
+            s.host_id = Some(id);
+            s.awaiting_host = !s.members.contains_key(&id);
+            if !s.awaiting_host {
+                let local_id = s.local_id.unwrap_or(0);
+                drop(s);
+                self.push(Event::Welcomed { local_id, host_id: id });
+                return;
+            }
+        }
+        self.connect_peer(addr, name, id);
+    }
+
+    /// The FAF client's `ConnectToPeer`: connect to player `id` at `addr`
+    /// (both ends are told; whichever `Hello` arrives first makes the
+    /// connection). Nothing outside a lobby with a given id: on a LAN the
+    /// host tells joiners who to connect to.
+    pub fn connect_peer(&self, addr: &str, name: &str, id: u32) {
+        let Some(local) = self.fixed_id else { return };
+        let target = match self.transport.resolve(addr) {
+            Ok(a) => a,
+            Err(reason) => {
+                tracing::warn!(addr, id, reason, "network: can't connect to peer");
+                return;
+            }
+        };
+        let hello = self.hello(Some(local)).encode();
+        let Ok(mut s) = self.state.lock() else { return };
+        if s.members.get(&id).is_some_and(|m| m.addr == target) || s.conns.get(&target).is_some_and(|c| !matches!(c.role, Role::Incoming)) {
+            return;
+        }
+        let mut conn = Conn { link: Link::new(Instant::now()), their_nonce: 0, role: Role::Mesh { id, name: name.to_owned() }, opened: Instant::now(), send_failing: false };
+        conn.link.queue(&hello);
+        s.conns.insert(target, conn);
+        s.closed_addrs.remove(&target);
+        self.flush(&mut s, target);
+        tracing::info!(%target, id, name, "network: connecting to peer");
     }
 
     /// Joins the lobby hosted at `addr` (`host:port`; a name or an address).
@@ -814,6 +897,10 @@ impl NetCore {
                 }
             }
             Role::Joining | Role::Welcomed { .. } => self.push(Event::JoinFailed { reason: reason.to_owned() }),
+            Role::Mesh { id, .. } if s.awaiting_host && s.host_id == Some(id) => {
+                s.awaiting_host = false;
+                self.push(Event::JoinFailed { reason: reason.to_owned() });
+            }
             Role::Mesh { id, name } => self.push(Event::PeerDisconnected { id, name, reason: format!("unreachable: {reason}") }),
             Role::Incoming => {}
         }
@@ -898,6 +985,9 @@ impl NetCore {
         };
         match (kind, msg) {
             (Kind::Member(_), Msg::Bye) => self.drop_conn(s, from, "Left"),
+            // Both ends of a FAF client's `ConnectToPeer` say hello; the
+            // second is news to nobody.
+            (Kind::Member(_), Msg::Hello { .. }) => {}
             (Kind::Member(id), Msg::Established { peers }) => {
                 if let Some(m) = s.members.get_mut(&id) {
                     m.established = peers;
@@ -935,7 +1025,7 @@ impl NetCore {
                     }
                     // A join request: only the host takes them, before the launch.
                     None => {
-                        let refusal = if !s.hosting {
+                        let refusal = if !s.hosting || self.fixed_id.is_some() {
                             Some("NotHosting")
                         } else if s.launched {
                             Some("GameLaunched")
@@ -1034,6 +1124,10 @@ impl NetCore {
             _ => tracing::info!(id, name, %listen, "network: peer connected"),
         }
         self.push(Event::PeerConnected { id, name, uid });
+        if s.awaiting_host && s.host_id == Some(id) {
+            s.awaiting_host = false;
+            self.push(Event::Welcomed { local_id: s.local_id.unwrap_or(0), host_id: id });
+        }
         self.announce(s);
     }
 
@@ -1070,7 +1164,9 @@ impl NetCore {
             let silent = now.duration_since(c.link.last_heard);
             let handshaking = !matches!(c.role, Role::Member(_));
             let handshake_timeout = if transport::is_iroh(addr) { IROH_HANDSHAKE_TIMEOUT } else { HANDSHAKE_TIMEOUT };
-            if silent > LOST_AFTER || (handshaking && now.duration_since(c.opened) > handshake_timeout) {
+            // The FAF client's connections wait until it gives up on them.
+            let waits = self.fixed_id.is_some() && matches!(c.role, Role::Mesh { .. });
+            if !waits && (silent > LOST_AFTER || (handshaking && now.duration_since(c.opened) > handshake_timeout)) {
                 let reason = if handshaking { "TimedOut" } else { "TimedOutToHost" };
                 self.drop_conn(&mut s, addr, reason);
                 continue;
@@ -1200,6 +1296,58 @@ mod tests {
         host.close();
         a.close();
     }
+    /// The FAF client's mesh: ids are the players' FAF ids, the client says
+    /// who connects to whom (both ends of each pair, in any order), and a
+    /// joiner is welcomed once the host's connection is made.
+    #[test]
+    fn faf_client_mesh_keeps_faf_ids() {
+        let host = NetCore::open_with_id(0, "host", 42).unwrap();
+        assert_eq!(host.local_id(), Some(42), "known before hosting");
+        host.host();
+        let a = NetCore::open_with_id(0, "a", 7).unwrap();
+        let b = NetCore::open_with_id(0, "b", 99).unwrap();
+        let at = |n: &NetCore| format!("127.0.0.1:{}", n.port());
+        // JoinGame to each joiner, ConnectToPeer to the host for each.
+        a.join_peer(&at(&host), "host", 42);
+        host.connect_peer(&at(&a), "a", 7);
+        // b's side first this time: the host learns of b by its hello.
+        b.join_peer(&at(&host), "host", 42);
+        wait_until("b reaches the host", || host.peers().iter().any(|p| p.id == 99));
+        host.connect_peer(&at(&b), "b", 99);
+        // a and b are each told of the other.
+        a.connect_peer(&at(&b), "b", 99);
+        b.connect_peer(&at(&a), "a", 7);
+        let all = [&host, &a, &b];
+        wait_until("the mesh", || all.iter().all(|n| n.peers().len() == 2));
+        let ids = |n: &NetCore| n.peers().iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!((ids(&host), ids(&a), ids(&b)), (vec![7, 99], vec![42, 99], vec![7, 42]));
+        for (n, me) in [(&a, 7), (&b, 99)] {
+            let welcomed: Vec<_> = n.poll().into_iter().filter_map(|e| if let Event::Welcomed { local_id, host_id } = e { Some((local_id, host_id)) } else { None }).collect();
+            assert_eq!(welcomed, [(me, 42)], "welcomed once, by the host");
+        }
+        assert_eq!(host.host_id(), Some(42));
+        wait_until("establishedPeers", || all.iter().all(|n| n.peers().iter().all(|p| p.established.len() == 2)));
+        // DisconnectFromPeer: gone at both ends.
+        a.disconnect(99, None);
+        wait_until("a and b apart", || ids(&a) == [42] && ids(&b) == [42]);
+        for n in all {
+            n.close();
+        }
+    }
+
+    /// A LAN-style join request (no id) is refused by a FAF client's lobby.
+    #[test]
+    fn faf_client_lobby_refuses_lan_joins() {
+        let host = NetCore::open_with_id(0, "host", 42).unwrap();
+        host.host();
+        let a = NetCore::open(0, "a", "").unwrap();
+        a.join(&format!("127.0.0.1:{}", host.port()));
+        wait_until("the refusal", || a.poll().iter().any(|e| matches!(e, Event::JoinFailed { .. })));
+        assert!(host.peers().is_empty());
+        host.close();
+        a.close();
+    }
+
     /// Members tell each other their installed sim mods on connecting; the
     /// host's launch check names whoever lacks a game mod or has another
     /// copy of it, and passes once everyone has the same.
