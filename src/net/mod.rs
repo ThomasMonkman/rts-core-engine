@@ -27,6 +27,7 @@ pub mod harness;
 pub mod link;
 pub mod lockstep;
 pub mod map_download;
+pub mod replay_stream;
 pub mod transport;
 pub mod wire;
 

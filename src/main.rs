@@ -340,6 +340,10 @@ fn main() -> std::process::ExitCode {
     // ones, which go where asked), into the player's profile folder.
     let record_root = (!headless && !cli.no_record && !cli.model_viewer && record.is_none() && replay.is_none()).then(rts_core_engine::install::replays_dir).flatten();
     let (net_host, net_join, net_port, net_name) = (cli.net_host, cli.net_join.clone(), cli.net_port, cli.net_name.clone());
+    // Headless under the FAF client (or its test harness): the lobby is the
+    // GPGNet harness, launching once `/players` (FAF's, default 2) are in.
+    let gpgnet_players = (headless && cli.gpgnet.is_some()).then(|| moho_players().unwrap_or(2));
+    let mut save_replay = cli.save_replay.clone();
     // A window runs in real time at --speed (normal by default), --ticks or
     // not. A headless run goes flat out unless given a --speed.
     let pace = cli.pace(headless);
@@ -496,6 +500,11 @@ fn main() -> std::process::ExitCode {
             // Another session: the last replay's run-ahead process stops.
             if replay_file.is_none_or(|p| run_ahead.as_ref().is_some_and(|r| r.replay != p)) {
                 run_ahead = None;
+            }
+            // The FAF client's live replay: the first game played.
+            if replay_file.is_none() && (headless || matches!(launched, Some(engine::session::Launch::Game { .. })))
+                && let Some(url) = save_replay.take() {
+                engine.stream_replay(&url);
             }
             last = launched;
             // A game carried on from a save isn't recorded: its commands
