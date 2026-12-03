@@ -1,4 +1,4 @@
-# Networking (LAN / direct connect / internet join codes)
+# Networking (LAN / direct connect / internet join codes / the FAF client)
 
 SupCom-style peer-to-peer lockstep: every client runs the whole sim, only
 player input crosses the network. Code in `src/net/` (transport, lockstep)
@@ -16,7 +16,8 @@ and `src/ui/net_lobby.rs` + `src/ui/lobby.lua` (FAF's lobby natives).
 | Discovery | `net/discovery.rs` | Host beacon every 1 s (FAF's `GameConfigRequested` table + port) to each interface's subnet broadcast, 255.255.255.255 and multicast 239.255.77.77, port 16000. Listener (SO_REUSEADDR/PORT, several local clients) fills `Address` from the sender. |
 | Lockstep | `net/lockstep.rs` | Turns, input delay, speed, catch-up, desync detection, dropped players (below). |
 | Lobby natives | `ui/net_lobby.rs`, `ui/lobby.lua` | `InternalCreateLobby` for 'UDP'/'TCP' (FAF's LAN screen: Create via `gamecreate.lua`, Join / Direct Connect via `gameselect.lua`), `InternalCreateDiscoveryService`, `ValidateIPAddress`, in-game `SessionSendChatMessage` / `GetSessionClients`. 'None' (Skirmish) stays offline: there `SessionSendChatMessage` to the local client loops back to it (`LocalChat`; FAF's notify overlay, the ACU upgrade ETA). |
-| Harness | `net/harness.rs`, `net/bot.rs` | Headless test games (`--net-host`, `--net-join`, `--net-bot`). |
+| Harness | `net/harness.rs`, `net/bot.rs` | Headless test games (`--net-host`, `--net-join`, `--net-bot`, `--gpgnet`). |
+| FAF client | `net/gpgnet.rs`, `net/replay_stream.rs` | Launched by the FAF client: its control connection (GPGNet) and the live replay ([below](#the-faf-client-gpgnet)). |
 
 No encryption or authentication over UDP (LAN between friends, like
 SupCom's LAN); iroh connections are encrypted and authenticated by key.
@@ -53,6 +54,84 @@ with Ctrl/Cmd+V.
 - **Relays:** n0's public relays are free but rate-limited, with no
   guarantee. For a release, run `iroh-relay` (open source) on a small server
   and point the endpoint at it (`RelayMode::Custom`).
+
+## The FAF client (GPGNet)
+
+The FAF client can run the engine as its game, `bin/ForgedAlliance.exe` of a featured mod, with its
+own ICE adapter (`java-ice-adapter`) carrying the players' packets. Code: `net/gpgnet.rs` (the
+control connection), `net/replay_stream.rs` (the live replay), `ui/front_end.lua` (the commands as
+moho passes them to FAF's lobby), `core.rs` (the mesh with FAF's ids), `net/harness.rs` (headless).
+
+**Launch.** The client runs `ForgedAlliance.exe /init init.lua /nobugreport /<faction> /log <file>
+/gpgnet 127.0.0.1:<port> /mean .. /deviation .. /savereplay gpgnet://127.0.0.1:<port>/<game
+id>/<login>.SCFAreplay /country .. /numgames .. /players .. /startspot .. /map .. /gameoptions
+k:v ...` (`LaunchCommandBuilder.java`). `/init` and `/log` become `--fa` / `--log` (`cli::moho_args`),
+`/gpgnet` and `/savereplay` `--gpgnet` / `--save-replay`; the rest is dropped from our options but
+FAF's Lua reads it as moho's Lua does (`HasCommandLineArg` / `GetCommandLineArg`: `lobby.lua` reads
+`/mean`, `/deviation`, `/clan`, `/country`, `/numgames`, `/init`; `autolobby.lua` `/players` and the
+rest). A negative number (a rating) is a value, not an option.
+
+On Windows the exe's version resource says `ProductName` = `rts-core-engine` (`build.rs`), so the
+client can tell it from moho's exe, which it would patch.
+
+**The control connection** (`GpgNet`): TCP to the adapter, on its own threads (a reader, and a
+writer fed by a queue: nothing in the sim or the interface waits on it). Messages are the adapter's
+format (`gpgnet/FaDataInputStream.java`, `FaDataOutputStream.java`), little-endian: a string (a
+`u32` byte length, UTF-8) naming the command, a `u32` count of arguments, each a type byte and a value
+(`0` an `i32`, anything else a string). We write strings as type `1`, and tabs and newlines in them as
+`/t` and `/n`, which the adapter turns back. The adapter caps a message at 10 arguments.
+
+| When | Game → client | Client → game |
+|---|---|---|
+| connected | `GameState Idle` | `CreateLobby [mode, lobby port, login, FAF id, 1]` |
+| lobby made | `GameState Lobby` (the adapter holds its other commands until this) | `HostGame [map folder]` or `JoinGame [address, host login, host id]` |
+| peers | FAF's lobby: `GameOption`, `PlayerOption`, `ClearSlot`, `GameMods`, `Chat`, `Disconnected` | `ConnectToPeer [address, login, id]`, `DisconnectFromPeer [id]` |
+| launch | FAF's `GameLaunched`: `GameState Launching` (the host's starts the game on the server) | |
+| in game | FAF's `UserSync.lua`: `GameResult`, `JsonStats`, `GameEnded`, `TeamkillHappened`, ... | |
+| exit | `GameState Ended` | |
+
+Under `/gpgnet` the front end shows no main menu: `front_end.lua` polls the commands
+(`__gpgnet_poll`) and calls FAF's lobby module as moho does: `CreateLobby('UDP', port, login, id,
+nil, GetFrame(0), ExitApplication)` (mode 1, the matchmaker's, uses `autolobby.lua`), then
+`HostGame(login, '/maps/<folder>/<folder>_scenario.lua', false)`, `JoinGame(address, false, login,
+id)`, `ConnectToPeer(address, login, id)`, `DisconnectFromPeer(id)`. FAF's lobby does the rest as it
+does under moho. `GpgNetSend(command, ...)` sends numbers as `i32` (fractions dropped), strings as
+strings, booleans as `"true"` / `"false"`, and leaves nil out. `GpgNetActive()` is true under
+`/gpgnet`.
+
+**The mesh.** The adapter gives every peer a loopback address (`127.0.0.1:<port>`, a socket per peer
+that it relays over ICE) and sends what the peers send to our lobby port, so the UDP socket and the
+links are unchanged. What differs (`NetCore::create_with_id`):
+
+- Ids are the players' FAF ids, not handed out by the host (host = 1, joiners 2, 3, ... on a LAN):
+  the lobby port and our id come with `CreateLobby`, a joiner learns the host's from `JoinGame`. FAF's
+  lobby, the session's `OwnerID`s and the lockstep all use them as they are.
+- Nobody introduces anyone: the client tells both ends of each pair (`ConnectToPeer`), and the first
+  `Hello` to arrive makes the connection (the second is ignored). A join request without an id (a LAN
+  `Hello`) is refused. A joiner is `Welcomed` once the host's connection is up.
+- A connection still being made waits as long as the client wants it (ICE can take a while):
+  `DisconnectFromPeer` ends it. FAF's lobby disconnects a peer just before connecting it through the
+  relay (`ConnectToPeer`); that disconnect waits a frame (`ui/lobby.lua`), and a connection that is
+  up at the same address is kept.
+- No iroh, no LAN beacons, no join codes.
+
+**The replay** (`--save-replay`): from the session's start the recording also goes over TCP to the
+client's replay server, after moho's request line `P/<game id>/<login>.SCFAreplay` and a zero byte
+(`ReplayServer.java` drops up to the zero). It's our replay format ([replays.md](replays.md)), not
+moho's: the client saves it as the game's `.fafreplay` and passes it to FAF's replay server, whose
+moho header parsing won't understand it. The stream closes when the game ends, which tells the client
+the replay is complete.
+
+**Headless** (`--headless --gpgnet ADDR`): the lobby is `net::harness::gpgnet`, which answers the
+same commands without FAF's lobby Lua: `GameState Lobby`, then the host waits until `/players`
+(default 2) are connected to each other, sends the map's `GameOption` and each player's
+`PlayerOption`s and `GameState Launching`, and launches on the map `HostGame` named. `tests/gpgnet.rs`
+runs two such games against a fake adapter (GPGNet server and replay server) and checks the states,
+the options and the replay.
+
+Guessed (moho's exe not checked): the game name passed to FAF's `HostGame` (the login), the folder
+name to scenario path, how `GpgNetSend` sends booleans, that `GameState Ended` is ours to send on
+exit, and that the type of a string argument we send is `1`.
 
 ## Ping grid
 
