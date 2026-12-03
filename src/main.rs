@@ -514,6 +514,13 @@ fn main() -> std::process::ExitCode {
             }
             // Headless network test: the lobby is the harness.
             let session = match (&net_host, &net_join) {
+                _ if gpgnet_players.is_some() => match rts_core_engine::net::harness::gpgnet(gpgnet_players.unwrap_or(2), &session) {
+                    Ok(launch) => engine::session::SessionConfig { launch: Some(launch), ..session },
+                    Err(e) => {
+                        tracing::error!("--gpgnet: {e}");
+                        return false;
+                    }
+                },
                 (Some(players), _) => match rts_core_engine::net::harness::host(*players, net_port, &net_name, &session) {
                     Ok(launch) => engine::session::SessionConfig { launch: Some(launch), ..session },
                     Err(e) => {
@@ -634,7 +641,22 @@ fn main() -> std::process::ExitCode {
         orders,
     };
     render::run(collector, debug_ui, snapshots, request, control, options);
+    close_gpgnet();
     std::process::ExitCode::SUCCESS
+}
+
+/// The FAF client's `/players` (how many players its lobby waits for).
+fn moho_players() -> Option<u32> {
+    let args: Vec<String> = std::env::args().collect();
+    let at = args.iter().position(|a| a.eq_ignore_ascii_case("/players"))?;
+    args.get(at + 1)?.parse().ok()
+}
+
+/// The game is closing: the FAF client hears `GameState Ended`.
+fn close_gpgnet() {
+    if let Some(g) = rts_core_engine::net::gpgnet::current() {
+        g.close();
+    }
 }
 
 /// The process playing a watched replay ahead, writing its keyframes
@@ -650,24 +672,9 @@ impl RunAhead {
         if let Err(e) = std::fs::create_dir_all(dir) {
             tracing::warn!("replay keyframes: {e}");
             return None;
-    close_gpgnet();
         }
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--replay").arg(replay)
-/// The FAF client's `/players` (how many players its lobby waits for).
-fn moho_players() -> Option<u32> {
-    let args: Vec<String> = std::env::args().collect();
-    let at = args.iter().position(|a| a.eq_ignore_ascii_case("/players"))?;
-    args.get(at + 1)?.parse().ok()
-}
-
-/// The game is closing: the FAF client hears `GameState Ended`.
-fn close_gpgnet() {
-    if let Some(g) = rts_core_engine::net::gpgnet::current() {
-        g.close();
-    }
-}
-
             .arg("--headless")
             .arg("--ticks").arg(u32::MAX.to_string())
             .arg("--keyframes-out").arg(dir)
