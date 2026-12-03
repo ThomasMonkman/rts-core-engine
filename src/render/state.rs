@@ -53,6 +53,12 @@ pub struct RenderState {
     /// `--screenshot <png> [--screenshot-tick <n>]`: save a frame once the
     /// sim reaches tick n, then exit (visual checks without screen access).
     pub screenshot: Option<(std::path::PathBuf, u64)>,
+    /// `Dump_Frame` (Ctrl-F): this frame is to be saved.
+    pub screenshot_request: Option<super::present::Capture>,
+    /// Screenshots written in the background (`present::Capture::Dump`):
+    /// their files, or why not, for the chat feed.
+    pub screenshot_tx: std::sync::mpsc::Sender<Result<std::path::PathBuf, String>>,
+    pub screenshot_rx: std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>,
     /// See `Options::exit_when_sim_ends`.
     pub exit_when_sim_ends: bool,
     /// `--camera x,z,distance`: initial camera (applied once the map loads).
@@ -116,6 +122,8 @@ pub struct RenderState {
     /// there, the snapshot tick then). It draws there until a snapshot shows
     /// the move (the sim takes it a tick or more later).
     pub command_moved: Option<(u32, CommandTarget, [f32; 3], u64)>,
+    /// Orders just given, drawn until a snapshot shows them.
+    pub pending_orders: crate::render::pending_orders::PendingOrders,
     /// The window resized since the interface was last told.
     pub ui_resized: bool,
     /// Physical pixels per logical pixel (the window's scale factor, the
@@ -459,7 +467,8 @@ impl RenderState {
                     .unwrap_or(surface_caps.formats[0])
             });
 
-        // COPY_SRC (when offered) lets `--screenshot` read the frame back.
+        // COPY_SRC (when offered) lets a frame to save be read back from the
+        // window; without it, that frame is drawn offscreen.
         let copy = surface_caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | if copy { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
@@ -494,6 +503,7 @@ impl RenderState {
         let presenter = super::present::PresentThread::spawn(presenter, "present", move || {
             let _ = ready.send_event(super::app::UserEvent::PresentReady(0));
         });
+        let (screenshot_tx, screenshot_rx) = std::sync::mpsc::channel();
         Self {
             window,
             device,
@@ -521,6 +531,9 @@ impl RenderState {
             tick_times: Percentiles::new(300),
             timed_tick: 0,
             screenshot: options.screenshot,
+            screenshot_request: None,
+            screenshot_tx,
+            screenshot_rx,
             exit_when_sim_ends: options.exit_when_sim_ends,
             camera_override: options.camera,
             request,
@@ -544,6 +557,7 @@ impl RenderState {
             hover_command: None,
             command_drag: None,
             command_moved: None,
+            pending_orders: Default::default(),
             tracks: Vec::new(),
             projectile_follows: Vec::new(),
             camera_moves: Vec::new(),
