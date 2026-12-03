@@ -14,12 +14,26 @@ const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
 const FA_PATH: &str = "../Supreme Commander Forged Alliance";
 
 fn vm() -> Option<UserVm> {
-    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_max_level(tracing::Level::WARN).try_init();
     // Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
     if !rts_core_engine::test_data::require_game("UI tests") {
         return None;
     }
-    let engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    Some(vm_on(INIT_LUA_PATH))
+}
+
+/// The retail game's own Lua (its `bin/SupComDataPath.lua`, as the
+/// campaign runs), or `None` without the retail install.
+fn retail_vm() -> Option<UserVm> {
+    let init = format!("{FA_PATH}/bin/SupComDataPath.lua");
+    if !rts_core_engine::test_data::require("retail UI tests", &[init.as_str(), FA_PATH]) {
+        return None;
+    }
+    Some(vm_on(&init))
+}
+
+fn vm_on(init: &str) -> UserVm {
+    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_max_level(tracing::Level::WARN).try_init();
+    let engine = engine::Engine::new(init, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
     let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
     vm.init().expect("userInit.lua");
     // A session always has a map and an army: FAF's game start
@@ -37,7 +51,7 @@ fn vm() -> Option<UserVm> {
     ]))
     .expect("scenario");
     vm.set_armies(&[rts_core_engine::engine::snapshot::ArmyInfo { index: 1, name: "ARMY_1".into(), nickname: "Player".into(), faction: 1, human: true, civilian: false }]).expect("armies");
-    Some(vm)
+    vm
 }
 
 #[test]
@@ -2825,6 +2839,24 @@ fn game_over_reaches_the_interface() {
     assert!(vm.take_menu_request().unwrap());
     assert!(!vm.take_menu_request().unwrap(), "taken once");
     assert!(!vm.exit_requested().unwrap(), "ExitGame returns to the menu, not out of the engine");
+}
+
+/// The retail game's score screen reads `scoreaccum.scoreData` (it has no
+/// FAF `hotstats.lua`): `SessionEndGame` fills that one, without importing
+/// a file the retail game doesn't have (the campaign's end screen called
+/// it and stopped there).
+#[test]
+fn session_end_fills_the_retail_score_data() {
+    let Some(vm) = retail_vm() else { return };
+    vm.set_screen(1280.0, 720.0).unwrap();
+    vm.set_focus_army(1).unwrap();
+    vm.lua().load("SessionEndGame()").exec().expect("SessionEndGame on the retail Lua");
+    let score: f64 = vm
+        .lua()
+        .load("return import('/lua/ui/game/scoreaccum.lua').scoreData.current[1].general.score")
+        .eval()
+        .expect("the retail score data");
+    assert_eq!(score, 0.0);
 }
 
 /// Ending a session with no game over (FAF's `/end-mission`, quitting):
