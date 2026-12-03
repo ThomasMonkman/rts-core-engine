@@ -600,6 +600,23 @@ pub fn register_stubs(lua: &Lua) -> LuaResult<()> {
 /// The ones implemented (simple ones here; controls, prefs in their modules).
 /// The values after option `name` (`/nomusic`, also `--nomusic`) on the
 /// process command line, up to the next option; `None` when it isn't there.
+/// `GpgNetSend`'s arguments as GPGNet values.
+fn gpgnet_args(args: &[LuaValue]) -> LuaResult<Vec<crate::net::gpgnet::Value>> {
+    use crate::net::gpgnet::Value;
+    let mut out = Vec::with_capacity(args.len());
+    for a in args {
+        out.push(match a {
+            LuaNil => continue,
+            LuaValue::Integer(i) => Value::Int(*i),
+            LuaValue::Number(n) => Value::Int(n.trunc().clamp(i32::MIN as f64, i32::MAX as f64) as i32),
+            LuaValue::String(s) => Value::Str(s.to_string_lossy()),
+            LuaValue::Boolean(b) => Value::Str(b.to_string()),
+            other => Value::Str(other.to_string()?),
+        });
+    }
+    Ok(out)
+}
+
 fn command_line_arg(name: &str) -> Option<Vec<String>> {
     command_line_arg_in(&std::env::args().skip(1).collect::<Vec<_>>(), name)
 }
@@ -890,8 +907,20 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             }))
         })?;
     lua_fn!(lua, global, CopyToClipboard = |_, text: LuaString| Ok(crate::ui::clipboard::set(&text.to_string_lossy())))?;
-    lua_fn!(lua, global, GpgNetActive = |_, ()| Ok(false))?;
-    lua_fn!(lua, global, GpgNetSend = |_, _args: LuaMultiValue| Ok(()))?;
+    lua_fn!(lua, global,
+        /// Whether the game was started by the FAF client (`/gpgnet
+        /// host:port`) and talks to it (`net::gpgnet`).
+        GpgNetActive = |_, ()| Ok(crate::net::gpgnet::active()))?;
+    lua_fn!(lua, global,
+        /// Sends `command` and its arguments to the FAF client (nothing
+        /// without `/gpgnet`). Numbers go as 32-bit integers (a fraction is
+        /// dropped), strings as strings; anything else as its `tostring`
+        /// (`true`, `false`), and nil is left out.
+        GpgNetSend = |_, (command, rest): (String, mlua::Variadic<LuaValue>)| {
+            let Some(net) = crate::net::gpgnet::current() else { return Ok(()) };
+            net.send(&command, gpgnet_args(&rest)?);
+            Ok(())
+        })?;
     lua_fn!(lua, global,
         /// Whether moho's command line (`/nomusic`, `/faction 2`, ...: the
         /// process arguments, `/name` or `--name`) has the option.
@@ -1247,6 +1276,11 @@ mod command_line_tests {
         assert_eq!(command_line_arg_in(&args, "/victory"), Some(vec!["demoralization".to_string()]));
         assert_eq!(command_line_arg_in(&args, "/nomusic"), Some(vec![]));
         assert_eq!(command_line_arg_in(&args, "/nofog"), None);
+        // The FAF client's: a negative rating is a value (lobby.lua reads
+        // `/mean`), `/gameoptions` takes every word after it.
+        let args: Vec<String> = ["/mean", "-120.5", "/deviation", "250", "/gameoptions", "Share:FullShare", "UnitCap:1000"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(command_line_arg_in(&args, "/mean"), Some(vec!["-120.5".to_string()]));
+        assert_eq!(command_line_arg_in(&args, "/gameoptions").map(|v| v.len()), Some(2));
     }
 }
 
@@ -1276,11 +1310,6 @@ mod special_file_tests {
         let session = crate::engine::session::SessionConfig { scenario: "/maps/scmp_009/scmp_009_scenario.lua".into(), ..Default::default() };
         std::fs::write(&ours, crate::engine::replay::header("test", &session)).unwrap();
         let theirs = dir.join("old.rtsreplay");
-        // The FAF client's: a negative rating is a value (lobby.lua reads
-        // `/mean`), `/gameoptions` takes every word after it.
-        let args: Vec<String> = ["/mean", "-120.5", "/deviation", "250", "/gameoptions", "Share:FullShare", "UnitCap:1000"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(command_line_arg_in(&args, "/mean"), Some(vec!["-120.5".to_string()]));
-        assert_eq!(command_line_arg_in(&args, "/gameoptions").map(|v| v.len()), Some(2));
         std::fs::write(&theirs, "12 0 0 1 2 0 - - - 5 - 0 - - -\n").unwrap();
         let (ours, theirs) = (ours.to_string_lossy().into_owned(), theirs.to_string_lossy().into_owned());
 

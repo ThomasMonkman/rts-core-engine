@@ -233,6 +233,11 @@ fn main() -> std::process::ExitCode {
     if !cli.ignored_moho_args.is_empty() {
         tracing::info!("ignored the game's command-line switches: {}", cli.ignored_moho_args.join(" "));
     }
+    // Launched by the FAF client: its control connection, from the start
+    // (moho says `GameState Idle` as it comes up).
+    if let Some(addr) = &cli.gpgnet {
+        rts_core_engine::net::gpgnet::start(addr);
+    }
 
     // FAF's Lua and the game's data: found, or (windowed) asked for.
     let overrides = install::Overrides { fa: cli.fa.clone(), game: cli.game_dir.clone() };
@@ -544,13 +549,17 @@ fn main() -> std::process::ExitCode {
         engine::tracy::name_thread("interface");
         let options = render::headless_ui::Options { prefs: cli.prefs.clone(), ui_lua: cli.ui_lua.clone(), player: cli.player.filter(|&a| a > 0) };
         render::headless_ui::run(rx, handled, orders, options);
-        return if sim.join().unwrap_or(false) { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
+        let ok = sim.join().unwrap_or(false);
+        close_gpgnet();
+        return if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
     }
     // `--headless`: run the engine to completion without opening a window
     // (used for the scripted run → fix missing API loop).
     if headless {
         engine::tracy::name_thread("sim");
-        return if run_engine() { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
+        let ok = run_engine();
+        close_gpgnet();
+        return if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
     }
 
     // Windowed, the engine runs beside the window: a failed start ends the
@@ -632,9 +641,24 @@ impl RunAhead {
         if let Err(e) = std::fs::create_dir_all(dir) {
             tracing::warn!("replay keyframes: {e}");
             return None;
+    close_gpgnet();
         }
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--replay").arg(replay)
+/// The FAF client's `/players` (how many players its lobby waits for).
+fn moho_players() -> Option<u32> {
+    let args: Vec<String> = std::env::args().collect();
+    let at = args.iter().position(|a| a.eq_ignore_ascii_case("/players"))?;
+    args.get(at + 1)?.parse().ok()
+}
+
+/// The game is closing: the FAF client hears `GameState Ended`.
+fn close_gpgnet() {
+    if let Some(g) = rts_core_engine::net::gpgnet::current() {
+        g.close();
+    }
+}
+
             .arg("--headless")
             .arg("--ticks").arg(u32::MAX.to_string())
             .arg("--keyframes-out").arg(dir)
