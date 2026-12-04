@@ -68,6 +68,14 @@ not on pixels, so results don't depend on the GPU. They check, for example:
 
 They skip without a GPU adapter and fail without the game data.
 
+## Shader validation
+
+`src/render/shader_tests.rs` parses every WGSL module `build.rs` compiled and runs naga's validation
+on it, the check wgpu makes when a pipeline is created. It needs no GPU and no game data, so it runs
+in CI. `build.rs` alone doesn't catch these: the WESL compiler links modules without type-checking
+them, and a type or binding error otherwise shows only when a machine with a device builds the
+pipeline.
+
 ## Scenario tests
 
 Each `tests/scenarios/<name>.lua` sets up a situation with FAF's real unit scripts and records checks in
