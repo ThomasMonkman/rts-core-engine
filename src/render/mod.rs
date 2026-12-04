@@ -129,6 +129,7 @@ pub mod sky;
 pub mod smaa;
 pub mod state;
 pub mod status_bar;
+pub mod techniques;
 pub mod terrain;
 pub mod texture_load;
 pub mod ui;
