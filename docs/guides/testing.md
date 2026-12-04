@@ -76,6 +76,14 @@ in CI. `build.rs` alone doesn't catch these: the WESL compiler links modules wit
 them, and a type or binding error otherwise shows only when a machine with a device builds the
 pipeline.
 
+## Technique table
+
+`render/techniques.rs` maps each mesh technique to a pixel shader per look and Fidelity.
+`matches_the_mounted_mesh_fx` parses the technique blocks of FAF's and the base game's `mesh.fx`
+and fails, naming the technique, when a block binds a different pixel shader than the table: a
+port mistake, or FAF re-pointing a technique after we ported it. It needs the game data.
+`shader_constants_match` keeps the shader's `PS_*` constants equal to the Rust enum.
+
 ## Scenario tests
 
 Each `tests/scenarios/<name>.lua` sets up a situation with FAF's real unit scripts and records checks in

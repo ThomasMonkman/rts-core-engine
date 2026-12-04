@@ -2025,7 +2025,8 @@ impl Scene {
                     None => [0.0, 1.0, 1.0, 0.0],
                 },
                 shadow_reach: [cascades.ends[cascades.count - 1], 0.0, 0.0, 0.0],
-                graphics: [self.input.settings.fidelity as f32, self.look() as u8 as f32, 0.0, 0.0],
+                graphics: [self.input.settings.fidelity as f32, self.look() as u8 as f32, super::techniques::tier(self.look(), self.input.settings.fidelity) as f32, 0.0],
+                mesh_ps: super::techniques::table(self.look(), self.input.settings.fidelity),
                 vision: self.vision.globals().0,
                 vision_dims: self.vision.globals().1,
             };
