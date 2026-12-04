@@ -21,7 +21,8 @@ struct Globals {
     terrain: vec4<f32>,
     // x: view depth where sun shadows end.
     shadow_reach: vec4<f32>,
-    // x: FAF's Fidelity (0 low, 1 medium, 2 high).
+    // x: the Fidelity (0 low, 1 medium, 2 high). y: the look (0 classic,
+    // 1 FAF, 2 LOUD; `render/look.rs`).
     graphics: vec4<f32>,
     // Fog of war's vision circles' grid: origin (world xz), cell size,
     // circles (0: none); cells across and down.

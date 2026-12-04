@@ -63,6 +63,9 @@ pub struct RenderSettings {
     pub shadow_size: u32,
     /// `graphics_Fidelity` (0-2): which of FAF's shader tiers meshes use.
     pub fidelity: u8,
+    /// `eng_GraphicsLook`: whose unit shading is drawn; `None` follows the
+    /// mounted data (`Look::detect`).
+    pub look: Option<super::look::Look>,
     /// `ren_Skydome`.
     pub sky: bool,
     /// `ren_MipSkipLevels` (FAF's Texture Detail).
@@ -91,6 +94,7 @@ impl Default for RenderSettings {
             shadow_fidelity: 2,
             shadow_size: super::shadows::SIZE,
             fidelity: 2,
+            look: None,
             sky: true,
             mip_skip: 0,
             always_icons: false,

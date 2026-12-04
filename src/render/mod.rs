@@ -108,6 +108,7 @@ pub mod globals;
 mod gpu_budget;
 pub mod headless_ui;
 pub mod gpu_prof;
+pub mod look;
 pub mod memory;
 pub mod models;
 pub mod overlays;

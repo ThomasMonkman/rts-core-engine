@@ -203,6 +203,12 @@ pub fn run(s: &mut RenderState, line: &str) {
                 s.settings.fidelity = level.clamp(0.0, 2.0) as u8;
             }
         }
+        // Ours: whose unit shading is drawn (`render/look.rs`): `auto`
+        // (follow the mounted data), `classic`, `faf` or `loud`.
+        "eng_graphicslook" => match crate::render::look::Look::parse(rest) {
+            Some(look) => s.settings.look = look,
+            None => tracing::warn!(value = rest, "eng_GraphicsLook: auto, classic, faf or loud"),
+        },
         // FAF's overlay menu (Rollover / Selection): rings of selected and
         // hovered units with no overlay on.
         "range_renderselected" | "range_renderhighlighted" => {
