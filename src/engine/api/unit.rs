@@ -554,6 +554,12 @@ pub fn spawn_unit_built_by(
         }
         None => Vec::new(),
     };
+    // (By the category sets, not the blueprint's `CategoriesHash`: only
+    // FAF's blueprint loader makes that table.)
+    let repairs = {
+        let domain = crate::engine::api::categories::domain(lua)?;
+        ["REPAIR", "REBUILDER"].iter().any(|name| domain.named.get(*name).zip(category_index).is_some_and(|(set, i)| set.contains(i)))
+    };
     let face_to_build = match bp.get::<Option<LuaTable>>("Economy")? {
         Some(e) => e.get::<Option<bool>>("NeedToFaceTargetToBuild")?.unwrap_or(false),
         None => false,
@@ -606,6 +612,7 @@ pub fn spawn_unit_built_by(
             u.guard_scan_radius = crate::engine::sim::math::from_lua(guard_scan);
             u.face_to_build = face_to_build;
             u.raised_platforms = raised_platforms;
+            u.repairs = repairs;
             u.guard_return_radius = crate::engine::sim::math::from_lua(guard_return);
             u.target_bones = target_bones;
         }
