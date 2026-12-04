@@ -259,6 +259,75 @@ fn attached_effects_sit_on_posed_bones() {
     assert!(checked > 0, "no attached Fatboy effects to check");
 }
 
+/// A turret's first muzzle flash is drawn on its muzzle as turned. The
+/// Percival turns a quarter circle to its target; the six flash emitters
+/// of its first shot arrive with the snapshot that shot is in, their
+/// blueprints not yet loaded (first use), and are gone a tick later, so
+/// they are emitted late: from where they were drawn (the posed muzzle),
+/// not from the sim's place for them, which is the rest pose. (Reported:
+/// the first shot's flash where the barrel pointed before the turn.)
+#[test]
+fn first_muzzle_flash_sits_on_the_turned_muzzle() {
+    let Some(mut h) = Harness::new(Some("tests/scenarios/percival_first_shot.lua"), false, None) else { return };
+    h.ticks(5);
+    h.settle();
+    // As a game draws: only effect carriers' bones recorded, the frame
+    // early in the tick, the camera on the unit (one out of view isn't
+    // posed).
+    h.scene.record_all_bones = false;
+    h.scene.fixed_alpha = Some(0.25);
+    {
+        let cam = h.world.camera_mut().expect("camera");
+        cam.target = Vec3::new(420.0, cam.target.y, 600.0);
+        cam.zoom = 60.0;
+    }
+    let percival = {
+        let world = h.engine.sim_lua().app_data_ref::<crate::engine::sim::entity::EntityWorld>().expect("world");
+        world.iter().find(|e| e.cold.blueprint_id == "xel0305" && !e.destroyed).map(|e| e.id).expect("the scenario's Percival")
+    };
+    // (Where the scenario stands it.)
+    let centre = Vec3::new(420.0, 0.0, 600.0);
+    let mut direct = 0;
+    let mut wrong = Vec::new();
+    let mut muzzle = None;
+    for tick in 0..120 {
+        h.engine.tick().expect("tick");
+        h.frame();
+        std::thread::sleep(Duration::from_millis(5));
+        let effects = h.world.latest.as_ref().map_or_else(Vec::new, |s| s.effects.clone());
+        for e in effects.iter().filter(|e| e.attached && e.entity == percival && e.bone != u32::MAX) {
+            let Some(&(anchor, _)) = h.scene.stage.particles.anchors.get(&e.id) else { continue };
+            let Some(bone) = h.scene.bone_world(percival, e.bone) else {
+                wrong.push(format!("tick {tick}: effect {} on bone {}: its bones weren't recorded", e.id, e.bone));
+                continue;
+            };
+            let (_, r, t) = bone.to_scale_rotation_translation();
+            let expected = t + r * Vec3::from_array(e.offset);
+            muzzle = Some(expected);
+            if anchor.distance(expected) > 1e-2 {
+                wrong.push(format!("tick {tick}: effect {} on bone {}: drawn at {anchor}, its posed bone at {expected}", e.id, e.bone));
+            }
+            direct += 1;
+        }
+        if direct >= 6 && tick > 40 {
+            break;
+        }
+    }
+    let muzzle = muzzle.expect("the Percival fired");
+    // The target is to the east: the turned muzzle is east of the unit, the
+    // rest pose's to its south.
+    assert!(muzzle.x - centre.x > 0.5, "the muzzle didn't turn east: {muzzle} from {centre}");
+    let late: Vec<_> = h.scene.stage.particles.late_placed.iter().filter(|(_, entity, _)| *entity == percival).collect();
+    for (id, _, at) in &late {
+        if at.distance(muzzle) > 0.4 {
+            wrong.push(format!("effect {id} emitted late at {at}: the turned muzzle is at {muzzle}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(direct >= 6, "only {direct} muzzle flash emitters seen");
+    eprintln!("first shot: {direct} flash emitters placed, {} emitted late", late.len());
+}
+
 /// A normal AI game on SCMP_009: after loading, nothing with a mesh is
 /// still a box and no model, map or effect asset failed to load.
 #[test]
