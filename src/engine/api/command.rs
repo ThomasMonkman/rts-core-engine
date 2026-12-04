@@ -217,15 +217,12 @@ fn targeted(lua: &Lua, name: &'static str, kind: CommandKind) -> LuaResult<()> {
             let target = target_of(&target)?;
             // (Script orders never clear, so the checks that need a clearing
             // order don't apply.)
+            let all = sorted_unique(&units);
+            units.retain(|&u| !refuses(lua, u, kind, target, false, &all));
             // A plain move for a unit still on its factory's pad rolls it
-            // off ([`on_factory_pad`]); attached there it isn't carried, so
-            // the order isn't refused as a transport's cargo's is.
+            // off ([`on_factory_pad`]).
             let rolls_off = kind == CommandKind::Move && on_factory_pad(lua, &units)?;
             let target = if rolls_off { roll_off_target(lua, &units, target)? } else { target };
-            if !rolls_off {
-                let all = sorted_unique(&units);
-                units.retain(|&u| !refuses(lua, u, kind, target, false, &all));
-            }
             // (A ferry order's `OnFerryPointSet` comes as a transport starts
             // it: `transport::ferry_tasks`.)
             let handle = issue(lua, &units, kind, target, None, 0);
@@ -363,8 +360,12 @@ pub(crate) fn refuses(lua: &Lua, unit: EntityId, kind: CommandKind, target: Comm
     if clear && kind != K::Stop && enhancing {
         return true;
     }
-    // Carried by a transport (moho's `GetTransportedBy`): attached, finished.
-    let carrier = e.attachment.as_ref().map(|a| a.parent).filter(|&p| world.get(p).is_some_and(|p| p.kind == EntityKind::Unit));
+    // Carried by a transport (moho's `GetTransportedBy`, which is all the
+    // check reads: 0x102ca906 for the moves): on one of its attach points
+    // or in its storage. A unit attached by script (on its factory's build
+    // bone) isn't: the base game's factories roll their unit off with an
+    // `IssueMove` while it's still attached.
+    let carrier = crate::engine::api::transport::transported_by(&world, unit);
     let carried_not_pod = carrier.is_some() && !is(unit, "POD");
     let carried_move = carried_not_pod && !carrier.is_some_and(|c| is(c, "CARRIER"));
     let alliance = |t: EntityId| -> Option<Alliance> {
@@ -492,12 +493,19 @@ fn roll_off_target(lua: &Lua, units: &[EntityId], target: CommandTarget) -> LuaR
 /// (the one that built it). The base game's scripts roll a unit off that
 /// way (`FactoryUnit.RollOffUnit`: `IssueMove({unit}, rollOffPoint)` from
 /// `OnStopBuild`, before it's detached; LOUD's still do), where FAF calls
-/// `IssueMoveOffFactory`. Treated as that order, the unit drives out
-/// through the factory and down off the raised pad; as a plain move it
-/// dropped to the ground the tick it was released. (That moho handles the
-/// two alike is inferred from the base game's scripts, not read from the
-/// binary. Orders behind the first, FAF's rally point moves, stay plain;
-/// aircraft leave a factory their own way: [`hover_off_factory`].)
+/// `IssueMoveOffFactory`. In the real game the two leave the factory alike:
+/// straight out through it to the same spot (dev/probes
+/// probe_plainrolloff: both tanks stop 3.4 east of the centre).
+///
+/// Moho's two orders differ only in the factory flag
+/// (`CUnitCommand::IsFactoryOrder`, +0x142), whose one reader is the move
+/// task's constructor (MohoEngine.dll 0x10203227: for a unit's only order
+/// it rounds the goal, searches for a free spot, 0x102154c0, and reserves
+/// it); its pathfinder doesn't read it. Ours finds the way out through the
+/// factory's own cells only for a flagged order (`sim::movement`), so the
+/// plain move gets the flag too. (Orders behind the first, FAF's rally
+/// point moves, stay plain; aircraft leave a factory their own way:
+/// [`hover_off_factory`].)
 fn on_factory_pad(lua: &Lua, units: &[EntityId]) -> LuaResult<bool> {
     if units.is_empty() {
         return Ok(false);

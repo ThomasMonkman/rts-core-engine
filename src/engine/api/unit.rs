@@ -547,6 +547,13 @@ pub fn spawn_unit_built_by(
     } else {
         None
     };
+    let raised_platforms: Vec<crate::engine::sim::entity::RaisedQuad> = match bp.get::<Option<LuaTable>>("Physics")?.map(|p| p.get::<Option<LuaTable>>("RaisedPlatforms")).transpose()?.flatten() {
+        Some(list) => {
+            let n: Vec<Fx> = list.sequence_values::<f64>().filter_map(Result::ok).map(crate::engine::sim::math::from_lua).collect();
+            n.chunks_exact(12).map(|q| [[q[0], q[1], q[2]], [q[3], q[4], q[5]], [q[6], q[7], q[8]], [q[9], q[10], q[11]]]).collect()
+        }
+        None => Vec::new(),
+    };
     let face_to_build = match bp.get::<Option<LuaTable>>("Economy")? {
         Some(e) => e.get::<Option<bool>>("NeedToFaceTargetToBuild")?.unwrap_or(false),
         None => false,
@@ -598,6 +605,7 @@ pub fn spawn_unit_built_by(
             u.staging = staging;
             u.guard_scan_radius = crate::engine::sim::math::from_lua(guard_scan);
             u.face_to_build = face_to_build;
+            u.raised_platforms = raised_platforms;
             u.guard_return_radius = crate::engine::sim::math::from_lua(guard_return);
             u.target_bones = target_bones;
         }
