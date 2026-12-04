@@ -121,6 +121,8 @@ pub mod resource_icons;
 #[cfg(test)]
 mod render_tests;
 pub mod scene;
+#[cfg(test)]
+mod shader_tests;
 pub mod shadows;
 pub mod sky;
 pub mod smaa;
