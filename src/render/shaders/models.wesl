@@ -471,8 +471,27 @@ fn aeon_build_puddle_low(i: MeshOut) -> vec3<f32> {
     return albedo + environment(reflect(-sun_dir(), normalize(i.normal)), 0.0) * 0.15;
 }
 
-// The colour of technique `shading` at FAF's Fidelity `fidelity`: High is
-// the PBR set; Medium and Low swap the techniques that have their own.
+// Whether FAF's look is drawn. The classic one otherwise: LOUD's own High
+// shaders aren't ported, so it draws as classic.
+fn faf_look() -> bool {
+    return u32(g.graphics.y + 0.5) == 1u;
+}
+
+// The tier of FAF's techniques a mesh draws with at the Fidelity option:
+// FAF's own, or for the classic look the base game's, whose High shaders
+// FAF kept as its Medium (`mesh.fx`: FAF's `Unit_MedFidelity` binds
+// `NormalMappedPS(true, true, true, ...)`, the base game's
+// `Unit_HighFidelity`).
+fn mesh_tier() -> u32 {
+    let fidelity = u32(g.graphics.x + 0.5);
+    if (fidelity == 2u && !faf_look()) {
+        return 1u;
+    }
+    return fidelity;
+}
+
+// The colour of technique `shading` at tier `fidelity` (`mesh_tier`): High
+// is the PBR set; Medium and Low swap the techniques that have their own.
 fn mesh_colour(i: MeshOut, shading: u32, fidelity: u32) -> vec3<f32> {
     if (fidelity == 0u) {
         switch shading {
@@ -505,7 +524,12 @@ fn mesh_colour(i: MeshOut, shading: u32, fidelity: u32) -> vec3<f32> {
         case 7u, 14u: { return normal_mapped(i); }
         case 15u: { return wreckage(i); }
         case 16u: { return blackened(i); }
-        case 17u: { return aeon_build_puddle(i); }
+        case 17u: {
+            if (faf_look()) {
+                return aeon_build_puddle(i);
+            }
+            return aeon_build_puddle_classic(i);
+        }
         case 45u: { return map_imager(i); }
         case 46u: { return clutter(i); }
         default: { return normal_mapped_terrain(i); }
@@ -547,6 +571,25 @@ fn aeon_build_puddle(i: MeshOut) -> vec3<f32> {
     let albedo = to_gamma(textureSample(albedo_tex, smp, j.uv).rgb);
     let s = textureSample(spec_tex, smp, j.uv);
     return pbr(j, albedo, 1.0, s.g, n, 0.04, 1.0);
+}
+
+// `AeonBuildPuddlePS` (the base game's): the same drifting texture, lit
+// with Phong and the environment cube.
+fn aeon_build_puddle_classic(i: MeshOut) -> vec3<f32> {
+    let t = fa_time();
+    var j = i;
+    j.uv = i.uv + vec2<f32>(-t * 0.002, t * 0.0042);
+    j.uv1 = j.uv;
+    let n = compute_normal(j);
+    let albedo = to_gamma(textureSample(albedo_tex, smp, j.uv).rgb);
+    let s = textureSample(spec_tex, smp, j.uv);
+    let v = normalize(g.camera.xyz - i.world);
+    let env = environment(reflect(-v, n), 0.0);
+    let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
+    var light = g.sun_color.rgb * clamp(dot(sun_dir(), n), 0.0, 1.0) * shadow_at(i) + g.ambience.rgb;
+    light = 0.6 * g.sun_color.w * light + (vec3<f32>(1.0) - light) * g.shadow_fill.rgb;
+    // (`glowMultiplier` is 2.)
+    return albedo * (2.0 * s.b + light + s.r * env) + vec3<f32>(pow(phong, 8.0) * s.g);
 }
 
 // `NormalMappedTerrainPS` (rocks).
@@ -683,7 +726,7 @@ fn mesh_glow(i: MeshOut, shading: u32, fidelity: u32) -> f32 {
     }
     // FAF's shaders (not for technique-less effect meshes).
     if (shading != 0u && i.params.w < 0.5) {
-        let fidelity = u32(g.graphics.x + 0.5);
+        let fidelity = mesh_tier();
         let c = mesh_colour(i, shading, fidelity);
         return fogged(scene_out(vec4<f32>(to_target_rgb(c), i.team.a), mesh_glow(i, shading, fidelity)), i.world.xz);
     }
@@ -998,7 +1041,7 @@ fn build_lit(i: MeshOut, uv: vec2<f32>, team_factor: f32) -> vec3<f32> {
 fn seraphim_build(i: MeshOut) -> vec4<f32> {
     let f = clamp(i.team.a, 0.0, 1.0);
     let alpha = max(f, 0.25);
-    let fidelity = u32(g.graphics.x + 0.5);
+    let fidelity = mesh_tier();
     if (fidelity == 0u) {
         // `CybranBuildLoFiPS` (`SeraphimBuildLofiVS`: no ripple).
         let albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
@@ -1051,7 +1094,7 @@ fn cybran_build(i: MeshOut) -> vec4<f32> {
     let f = clamp(i.team.a, 0.0, 1.0);
     let alpha = select(0.4, 0.4 + 0.6 * ((f - 0.7) * 3.33), f >= 0.7);
     let ramp = team_ramp(f) * team_factor(i);
-    let fidelity = u32(g.graphics.x + 0.5);
+    let fidelity = mesh_tier();
     if (fidelity == 2u) {
         return vec4<f32>(pbr_cybran_team(i, ramp), alpha);
     }

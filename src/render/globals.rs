@@ -46,7 +46,8 @@ pub struct Globals {
     /// `ren_ShadowLOD` over the LOD scale, or where the view meets the
     /// ground); nothing past it is shadowed.
     pub shadow_reach: [f32; 4],
-    /// x = `graphics_Fidelity` (0 low, 1 medium, 2 high).
+    /// x = `graphics_Fidelity` (0 low, 1 medium, 2 high), y = the look
+    /// (`Look`: 0 classic, 1 FAF, 2 LOUD).
     pub graphics: [f32; 4],
     /// Fog of war's vision circles' grid (`render/vision.rs`): origin
     /// (world xz), cell size, circles (0: none).
