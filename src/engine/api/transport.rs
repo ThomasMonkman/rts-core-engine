@@ -609,7 +609,11 @@ fn detach(lua: &Lua, transport: EntityId, unit: EntityId) -> LuaResult<()> {
 /// unit stored inside a carrier, on a factory's build bone, or on any
 /// other `AttachBoneTo` parent.
 fn carried_by(lua: &Lua, unit: EntityId) -> Option<EntityId> {
-    let w = entity::world(lua);
+    on_attach_point(&entity::world(lua), unit)
+}
+
+/// [`carried_by`] with the world in hand.
+fn on_attach_point(w: &crate::engine::sim::entity::EntityWorld, unit: EntityId) -> Option<EntityId> {
     let e = w.get(unit)?;
     let a = e.attachment?;
     if e.unit.as_deref()?.stored_in.is_some() {
@@ -619,6 +623,16 @@ fn carried_by(lua: &Lua, unit: EntityId) -> Option<EntityId> {
     let carries = parent.unit.as_deref()?.blueprint_command_caps & 0x100 != 0 || parent.unit.as_deref()?.staging.is_some();
     let slot = parent.cold.skeleton.as_ref()?.bones.get(a.parent_bone? as usize).is_some_and(|b| slot_class(&b.name).is_some());
     (carries && slot).then_some(a.parent)
+}
+
+/// Moho's `Unit::GetTransportedBy` (unit +0x4b0): the transport carrying
+/// `unit` on an attach point or holding it in storage. Only a transport's
+/// own attach sets it (`CAiTransportImpl::TransportAttachUnit`,
+/// MohoEngine.dll 0x101d3a50, and `TransportAddToStorage`, 0x101d44d2);
+/// script `AttachBoneTo` / `AttachTo` (`Unit::AttachTo`, 0x1028aa80) never
+/// does, so a unit on its factory's build bone isn't transported.
+pub(crate) fn transported_by(w: &crate::engine::sim::entity::EntityWorld, unit: EntityId) -> Option<EntityId> {
+    w.get(unit)?.unit.as_deref()?.stored_in.or_else(|| on_attach_point(w, unit))
 }
 
 /// `Entity:DetachFrom` on a transport's cargo: the transport hears
