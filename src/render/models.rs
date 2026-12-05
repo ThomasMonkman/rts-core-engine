@@ -100,9 +100,22 @@ pub struct GpuModel {
     pub sort_order: i32,
     secondary: Option<wgpu::BindGroup>,
     pub shading: crate::engine::api::mesh::Shading,
+    /// Its `ShaderName` where that is no technique of the games' own
+    /// (`RenderAsset::technique`), and the mod technique drawing it.
+    technique: Option<String>,
+    mod_technique: Option<u32>,
     /// Farthest vertex from the origin (mesh units).
     pub radius: f32,
     pub skeleton: rts_core_engine::render_pose::Skeleton,
+}
+
+impl GpuModel {
+    /// What its instances carry as their technique (`MeshInstance::shading`
+    /// x): its [`Shading`](crate::engine::api::mesh::Shading), or a mod's
+    /// technique past them (`mod_shaders::FIRST`).
+    pub fn technique_value(&self) -> f32 {
+        self.mod_technique.map_or(self.shading as u8 as f32, |id| (super::mod_shaders::FIRST + id) as f32)
+    }
 }
 
 /// Every mesh's vertices and indices in a few big buffers, appended as the
@@ -286,6 +299,12 @@ pub struct Models {
     /// `ren_MipSkipLevels`: each texture's largest levels left out at load.
     skip: u32,
     pub(super) layout: wgpu::BindGroupLayout,
+    /// What the pipelines are built over, kept to build them again when
+    /// the mounted files bring mesh techniques of their own.
+    globals_layout: wgpu::BindGroupLayout,
+    formats: (wgpu::TextureFormat, wgpu::TextureFormat),
+    /// The mods' techniques linked into the pipelines' shader.
+    mod_shaders: super::mod_shaders::ModShaders,
     sampler: wgpu::Sampler,
     /// Stand-ins for a texture that failed to load: white albedo, no team
     /// colour / specular.
@@ -317,6 +336,177 @@ pub struct Models {
     effect_pipelines: [wgpu::RenderPipeline; 7],
 }
 
+/// The models' pipelines: one set per shader module (the built-in one, or it
+/// with mods' techniques linked in).
+struct Pipelines {
+    pipeline: wgpu::RenderPipeline,
+    cutout_pipeline: wgpu::RenderPipeline,
+    effect_pipeline: wgpu::RenderPipeline,
+    place_pipeline: wgpu::RenderPipeline,
+    build_pipeline: wgpu::RenderPipeline,
+    build_overlay_pipeline: wgpu::RenderPipeline,
+    build_cube_pipeline: wgpu::RenderPipeline,
+    shield_pipeline: wgpu::RenderPipeline,
+    shield_fill_pipeline: wgpu::RenderPipeline,
+    shield_offset_pipeline: wgpu::RenderPipeline,
+    shield_add_pipeline: wgpu::RenderPipeline,
+    effect_pipelines: [wgpu::RenderPipeline; 7],
+}
+
+/// The pipelines of the models' shader `wgsl`, over the models' bind group
+/// layouts.
+#[allow(clippy::too_many_arguments)]
+fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout, layout: &wgpu::BindGroupLayout, palette_layout: &wgpu::BindGroupLayout, secondary_layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Pipelines {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("models: shader"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("models: pipeline layout"), bind_group_layouts: &[Some(globals), Some(layout), Some(palette_layout)], immediate_size: 0 });
+    let build_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("models: build pipeline layout"),
+        bind_group_layouts: &[Some(globals), Some(layout), Some(palette_layout), Some(secondary_layout)],
+        immediate_size: 0,
+    });
+    use super::globals::GlowWrite;
+    let blended_pipeline = |label: &str, layout: &wgpu::PipelineLayout, cull: Option<wgpu::Face>, depth_write: bool, compare: wgpu::CompareFunction, blend: wgpu::BlendState, glow: GlowWrite, (vs, fs): (&str, &str)| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some(vs),
+            buffers: &VERTEX_LAYOUTS,
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some(fs),
+            targets: &super::globals::scene_targets(format, Some(blend), glow),
+            compilation_options: Default::default(),
+        }),
+        // Triangles wind counter-clockwise about their stored normals in
+        // this (right-handed) view.
+        primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Ccw, cull_mode: cull, ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth,
+            depth_write_enabled: Some(depth_write),
+            depth_compare: Some(compare),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let pipeline_with = |label: &str, layout: &wgpu::PipelineLayout, cull: Option<wgpu::Face>, depth_write: bool, compare: wgpu::CompareFunction, glow: GlowWrite, entry: (&str, &str)| blended_pipeline(label, layout, cull, depth_write, compare, wgpu::BlendState::ALPHA_BLENDING, glow, entry);
+    let pipeline = |label, cull, depth_write, glow, entry| pipeline_with(label, &pipeline_layout, cull, depth_write, wgpu::CompareFunction::Less, glow, entry);
+    let build_pipeline = pipeline_with("models: build", &build_layout, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Less, GlowWrite::Keep, ("vs_build", "fs_build"));
+    let build_overlay_pipeline = pipeline_with("models: build overlay", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build_overlay"));
+    let build_cube_pipeline = pipeline_with("models: UEF build cube", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build"));
+    // Shields (moho's scheme, `mesh.fx` ~7501-7713): each bubble's
+    // second, depth-only mesh (`MeshZ`, technique `ShieldFill`,
+    // `SortOrder` 999) writes its front faces into the depth first;
+    // then every shield's colour pass (`SortOrder` 1000) draws both
+    // faces, blended, writing no depth (`Rasterizer_Cull_None`,
+    // `Depth_Enable_LessEqual_Write_None`). So only the outer surface
+    // of overlapping bubbles shows, once: no rims inside other bubbles,
+    // no doubled tint. The Seraphim bubble adds
+    // (`AlphaBlend_SrcAlpha_One`). (Their alpha blends into the glow
+    // too: `Write_RGBA`.)
+    let shield_pipeline = pipeline_with("models: shield", &pipeline_layout, None, false, wgpu::CompareFunction::LessEqual, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_mesh", "fs_shield"));
+    let shield_offset_pipeline = pipeline_with("models: shield offset", &pipeline_layout, None, false, wgpu::CompareFunction::LessEqual, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_shield_offset", "fs_shield"));
+    // `ShieldFill`: `AlphaBlend_Disable_Write_None`, `Rasterizer_Cull_CW`
+    // (front faces), `Depth_Enable` (LessEqual, writing).
+    let shield_fill_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("models: shield fill (depth only)"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_mesh"), buffers: &VERTEX_LAYOUTS, compilation_options: Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_fill"),
+            targets: &[
+                Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::empty() }),
+                Some(wgpu::ColorTargetState { format: super::globals::GLOW_FORMAT, blend: None, write_mask: wgpu::ColorWrites::empty() }),
+            ],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Ccw, cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let shield_add_pipeline = {
+        let add = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+        };
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("models: shield (additive)"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_mesh"), buffers: &VERTEX_LAYOUTS, compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shield"),
+                // `AlphaBlend_SrcAlpha_One_Write_RGB`: no alpha write,
+                // so nothing goes into the glow (bloom).
+                targets: &super::globals::scene_targets(format, Some(add), GlowWrite::Keep),
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    // Effect techniques after the water, by `EffectPass` (`fs_effect`).
+    let effect_pipelines = {
+        use wgpu::{BlendComponent as C, BlendFactor as F, BlendOperation as O, CompareFunction as Z};
+        let alpha = wgpu::BlendState::ALPHA_BLENDING;
+        let add = wgpu::BlendState { color: C { src_factor: F::SrcAlpha, dst_factor: F::One, operation: O::Add }, alpha: C { src_factor: F::Zero, dst_factor: F::One, operation: O::Add } };
+        let premultiplied = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        let fx = ("vs_mesh", "fs_effect");
+        let back = Some(wgpu::Face::Back);
+        [
+            blended_pipeline("models: effect alpha", &pipeline_layout, back, false, Z::LessEqual, alpha, GlowWrite::Keep, fx),
+            blended_pipeline("models: effect alpha + depth", &pipeline_layout, back, true, Z::Less, alpha, GlowWrite::Keep, fx),
+            blended_pipeline("models: effect alpha two-sided", &pipeline_layout, None, false, Z::LessEqual, alpha, GlowWrite::Blend(alpha), fx),
+            blended_pipeline("models: effect additive", &pipeline_layout, back, false, Z::LessEqual, add, GlowWrite::Blend(add), fx),
+            blended_pipeline("models: effect premultiplied", &pipeline_layout, back, false, Z::LessEqual, premultiplied, GlowWrite::Blend(premultiplied), fx),
+            blended_pipeline("models: effect overlay", &pipeline_layout, back, false, Z::LessEqual, alpha, GlowWrite::Blend(alpha), ("vs_overlay", "fs_effect")),
+            // `Depth_Disable`, `Write_RGB`: order feedback over everything.
+            blended_pipeline("models: order feedback", &pipeline_layout, back, false, Z::Always, alpha, GlowWrite::Keep, ("vs_feedback", "fs_effect")),
+        ]
+    };
+    Pipelines {
+    // Opaque meshes write their glow; alpha-tested and effect meshes
+    // keep what's behind (`Write_RGB`).
+    pipeline: pipeline("models: opaque", Some(wgpu::Face::Back), true, GlowWrite::Replace, MESH),
+    cutout_pipeline: pipeline("models: cutout", None, true, GlowWrite::Keep, MESH),
+    effect_pipeline: pipeline("models: effect (no technique)", None, false, GlowWrite::Keep, MESH),
+    // `UnitPlace_LowFidelity`: blended, back faces culled, depth
+    // tested and written (`Depth_Enable_Less`), so the ghost shows
+    // its outer surface only.
+    place_pipeline: pipeline("models: placement ghost", Some(wgpu::Face::Back), true, GlowWrite::Keep, ("vs_place", "fs_place")),
+    build_pipeline,
+    build_overlay_pipeline,
+    build_cube_pipeline,
+    shield_pipeline,
+    shield_fill_pipeline,
+    shield_offset_pipeline,
+    shield_add_pipeline,
+    effect_pipelines,
+    }
+}
 /// A 1x1 texture of one colour (a stand-in where a texture is missing).
 pub(super) fn solid(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, rgba: [u8; 4], format: wgpu::TextureFormat) -> wgpu::TextureView {
     let tex = device.create_texture_with_data(
@@ -503,7 +693,6 @@ impl Models {
             entries: &[tex_entry(0), tex_entry(1), wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None }, tex_entry(3), tex_entry(4)],
         });
         let sampler = model_sampler(device);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("models: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let palette_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("models: bone palette layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -513,139 +702,11 @@ impl Models {
                 count: None,
             }],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("models: pipeline layout"), bind_group_layouts: &[Some(globals), Some(&layout), Some(&palette_layout)], immediate_size: 0 });
         let secondary_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("models: build texture layout"),
             entries: &[tex_entry(0), wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None }],
         });
-        let build_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("models: build pipeline layout"),
-            bind_group_layouts: &[Some(globals), Some(&layout), Some(&palette_layout), Some(&secondary_layout)],
-            immediate_size: 0,
-        });
-        use super::globals::GlowWrite;
-        let blended_pipeline = |label: &str, layout: &wgpu::PipelineLayout, cull: Option<wgpu::Face>, depth_write: bool, compare: wgpu::CompareFunction, blend: wgpu::BlendState, glow: GlowWrite, (vs, fs): (&str, &str)| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some(vs),
-                buffers: &VERTEX_LAYOUTS,
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(fs),
-                targets: &super::globals::scene_targets(format, Some(blend), glow),
-                compilation_options: Default::default(),
-            }),
-            // Triangles wind counter-clockwise about their stored normals in
-            // this (right-handed) view.
-            primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Ccw, cull_mode: cull, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth,
-                depth_write_enabled: Some(depth_write),
-                depth_compare: Some(compare),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let pipeline_with = |label: &str, layout: &wgpu::PipelineLayout, cull: Option<wgpu::Face>, depth_write: bool, compare: wgpu::CompareFunction, glow: GlowWrite, entry: (&str, &str)| blended_pipeline(label, layout, cull, depth_write, compare, wgpu::BlendState::ALPHA_BLENDING, glow, entry);
-        let pipeline = |label, cull, depth_write, glow, entry| pipeline_with(label, &pipeline_layout, cull, depth_write, wgpu::CompareFunction::Less, glow, entry);
-        let build_pipeline = pipeline_with("models: build", &build_layout, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Less, GlowWrite::Keep, ("vs_build", "fs_build"));
-        let build_overlay_pipeline = pipeline_with("models: build overlay", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build_overlay"));
-        let build_cube_pipeline = pipeline_with("models: UEF build cube", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build"));
-        // Shields (moho's scheme, `mesh.fx` ~7501-7713): each bubble's
-        // second, depth-only mesh (`MeshZ`, technique `ShieldFill`,
-        // `SortOrder` 999) writes its front faces into the depth first;
-        // then every shield's colour pass (`SortOrder` 1000) draws both
-        // faces, blended, writing no depth (`Rasterizer_Cull_None`,
-        // `Depth_Enable_LessEqual_Write_None`). So only the outer surface
-        // of overlapping bubbles shows, once: no rims inside other bubbles,
-        // no doubled tint. The Seraphim bubble adds
-        // (`AlphaBlend_SrcAlpha_One`). (Their alpha blends into the glow
-        // too: `Write_RGBA`.)
-        let shield_pipeline = pipeline_with("models: shield", &pipeline_layout, None, false, wgpu::CompareFunction::LessEqual, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_mesh", "fs_shield"));
-        let shield_offset_pipeline = pipeline_with("models: shield offset", &pipeline_layout, None, false, wgpu::CompareFunction::LessEqual, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_shield_offset", "fs_shield"));
-        // `ShieldFill`: `AlphaBlend_Disable_Write_None`, `Rasterizer_Cull_CW`
-        // (front faces), `Depth_Enable` (LessEqual, writing).
-        let shield_fill_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("models: shield fill (depth only)"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_mesh"), buffers: &VERTEX_LAYOUTS, compilation_options: Default::default() },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_fill"),
-                targets: &[
-                    Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::empty() }),
-                    Some(wgpu::ColorTargetState { format: super::globals::GLOW_FORMAT, blend: None, write_mask: wgpu::ColorWrites::empty() }),
-                ],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Ccw, cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let shield_add_pipeline = {
-            let add = wgpu::BlendState {
-                color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-                alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-            };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("models: shield (additive)"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_mesh"), buffers: &VERTEX_LAYOUTS, compilation_options: Default::default() },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_shield"),
-                    // `AlphaBlend_SrcAlpha_One_Write_RGB`: no alpha write,
-                    // so nothing goes into the glow (bloom).
-                    targets: &super::globals::scene_targets(format, Some(add), GlowWrite::Keep),
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        // Effect techniques after the water, by `EffectPass` (`fs_effect`).
-        let effect_pipelines = {
-            use wgpu::{BlendComponent as C, BlendFactor as F, BlendOperation as O, CompareFunction as Z};
-            let alpha = wgpu::BlendState::ALPHA_BLENDING;
-            let add = wgpu::BlendState { color: C { src_factor: F::SrcAlpha, dst_factor: F::One, operation: O::Add }, alpha: C { src_factor: F::Zero, dst_factor: F::One, operation: O::Add } };
-            let premultiplied = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
-            let fx = ("vs_mesh", "fs_effect");
-            let back = Some(wgpu::Face::Back);
-            [
-                blended_pipeline("models: effect alpha", &pipeline_layout, back, false, Z::LessEqual, alpha, GlowWrite::Keep, fx),
-                blended_pipeline("models: effect alpha + depth", &pipeline_layout, back, true, Z::Less, alpha, GlowWrite::Keep, fx),
-                blended_pipeline("models: effect alpha two-sided", &pipeline_layout, None, false, Z::LessEqual, alpha, GlowWrite::Blend(alpha), fx),
-                blended_pipeline("models: effect additive", &pipeline_layout, back, false, Z::LessEqual, add, GlowWrite::Blend(add), fx),
-                blended_pipeline("models: effect premultiplied", &pipeline_layout, back, false, Z::LessEqual, premultiplied, GlowWrite::Blend(premultiplied), fx),
-                blended_pipeline("models: effect overlay", &pipeline_layout, back, false, Z::LessEqual, alpha, GlowWrite::Blend(alpha), ("vs_overlay", "fs_effect")),
-                // `Depth_Disable`, `Write_RGB`: order feedback over everything.
-                blended_pipeline("models: order feedback", &pipeline_layout, back, false, Z::Always, alpha, GlowWrite::Keep, ("vs_feedback", "fs_effect")),
-            ]
-        };
+        let p = pipelines(device, SHADER, globals, &layout, &palette_layout, &secondary_layout, format, depth);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let palette_capacity = 1024;
         let palette = palette_buffer(device, palette_capacity);
@@ -681,26 +742,53 @@ impl Models {
             plain_spec: solid(device, queue, "models: black (missing spec / lookup)", [0; 4], wgpu::TextureFormat::Rgba8Unorm),
             flat_normals: solid(device, queue, "models: flat normals (missing)", [128, 128, 255, 128], wgpu::TextureFormat::Rgba8Unorm),
             layout,
+            globals_layout: globals.clone(),
+            formats: (format, depth),
+            mod_shaders: Default::default(),
             sampler,
-            // Opaque meshes write their glow; alpha-tested and effect meshes
-            // keep what's behind (`Write_RGB`).
-            pipeline: pipeline("models: opaque", Some(wgpu::Face::Back), true, GlowWrite::Replace, MESH),
-            cutout_pipeline: pipeline("models: cutout", None, true, GlowWrite::Keep, MESH),
-            effect_pipeline: pipeline("models: effect (no technique)", None, false, GlowWrite::Keep, MESH),
-            // `UnitPlace_LowFidelity`: blended, back faces culled, depth
-            // tested and written (`Depth_Enable_Less`), so the ghost shows
-            // its outer surface only.
-            place_pipeline: pipeline("models: placement ghost", Some(wgpu::Face::Back), true, GlowWrite::Keep, ("vs_place", "fs_place")),
+            pipeline: p.pipeline,
+            cutout_pipeline: p.cutout_pipeline,
+            effect_pipeline: p.effect_pipeline,
+            place_pipeline: p.place_pipeline,
             secondary_layout,
-            build_pipeline,
-            build_overlay_pipeline,
-            build_cube_pipeline,
-            shield_pipeline,
-            shield_fill_pipeline,
-            shield_offset_pipeline,
-            shield_add_pipeline,
-            effect_pipelines,
+            build_pipeline: p.build_pipeline,
+            build_overlay_pipeline: p.build_overlay_pipeline,
+            build_cube_pipeline: p.build_cube_pipeline,
+            shield_pipeline: p.shield_pipeline,
+            shield_fill_pipeline: p.shield_fill_pipeline,
+            shield_offset_pipeline: p.shield_offset_pipeline,
+            shield_add_pipeline: p.shield_add_pipeline,
+            effect_pipelines: p.effect_pipelines,
         }
+    }
+
+    /// Takes the mounted files' mesh techniques (`mod_shaders::load`): the
+    /// pipelines are built again from the shader with them linked in (or
+    /// from the built-in one, when there were some and now are none), and
+    /// the loaded meshes that name one draw with it.
+    pub fn set_mod_shaders(&mut self, device: &wgpu::Device, mods: super::mod_shaders::ModShaders) {
+        if mods == self.mod_shaders {
+            return;
+        }
+        let p = pipelines(device, mods.wgsl.as_deref().unwrap_or(SHADER), &self.globals_layout, &self.layout, &self.palette_layout, &self.secondary_layout, self.formats.0, self.formats.1);
+        self.pipeline = p.pipeline;
+        self.cutout_pipeline = p.cutout_pipeline;
+        self.effect_pipeline = p.effect_pipeline;
+        self.place_pipeline = p.place_pipeline;
+        self.build_pipeline = p.build_pipeline;
+        self.build_overlay_pipeline = p.build_overlay_pipeline;
+        self.build_cube_pipeline = p.build_cube_pipeline;
+        self.shield_pipeline = p.shield_pipeline;
+        self.shield_fill_pipeline = p.shield_fill_pipeline;
+        self.shield_offset_pipeline = p.shield_offset_pipeline;
+        self.shield_add_pipeline = p.shield_add_pipeline;
+        self.effect_pipelines = p.effect_pipelines;
+        for slot in self.slots.iter_mut().chain(&mut self.interface_slots) {
+            if let Slot::Ready(model) = slot {
+                model.mod_technique = model.technique.as_deref().and_then(|name| mods.id(name));
+            }
+        }
+        self.mod_shaders = mods;
     }
 
     /// The pipeline an effect technique's after-water pass draws with.
@@ -895,6 +983,7 @@ impl Models {
         };
         let (specteam, normals) = (named("_specteam.dds"), named("_normalsts.dds"));
         self.interface_assets.push(RenderAsset {
+            technique: None,
             mesh: key.0.clone(),
             albedo: key.1.clone(),
             specteam,
@@ -1098,6 +1187,8 @@ impl Models {
                         build,
                         secondary,
                         shading: asset.map_or(Default::default(), |a| a.shading),
+                        mod_technique: asset.and_then(|a| a.technique.as_deref()).and_then(|name| self.mod_shaders.id(name)),
+                        technique: asset.and_then(|a| a.technique.clone()),
                         scrolling: asset.is_some_and(|a| a.scrolling),
                         vertex_motion: asset.map_or(Default::default(), |a| a.vertex_motion),
                         sort_order: asset.map_or(0, |a| a.sort_order),
