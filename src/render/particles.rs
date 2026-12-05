@@ -639,8 +639,16 @@ impl Particles {
         // Particle techniques write colour only (`Write_RGB`).
         let particle_pipelines = (0..BLENDS).map(|m| pipeline(&format!("particles: sprites, {}", BLEND_NAMES[m]), "vs_particle", &[], if m == REFRACT as usize { "fs_refract" } else { "fs" }, blend_state(m), GlowWrite::Keep, true)).collect();
         let trail_pipelines = (0..BLENDS).map(|m| pipeline(&format!("particles: trails, {}", BLEND_NAMES[m]), "vs_trail", &[], if m == REFRACT as usize { "fs_refract" } else { "fs" }, blend_state(m), GlowWrite::Keep, true)).collect();
-        // Beams and lights write RGBA: their alpha goes to the glow.
-        let beam_pipelines = (0..BLENDS).map(|m| pipeline(&format!("particles: beams, {}", BLEND_NAMES[m]), "vs_ribbon", &ribbon_layout, "fs_glow", blend_state(m), GlowWrite::Blend(glow_blend(m)), true)).collect();
+        // Beams and lights write RGBA: their alpha goes to the glow. Not
+        // the two modulating beam techniques (`TBeam_*_MODULATEINVERSE`,
+        // `_MODULATE2XINVERSE`: colour only), or the Galactic Colossus'
+        // phason beam (mode 2) would bloom into a white bar.
+        let beam_pipelines = (0..BLENDS)
+            .map(|m| {
+                let (fs, glow) = if m == 1 || m == 2 { ("fs", GlowWrite::Keep) } else { ("fs_glow", GlowWrite::Blend(glow_blend(m))) };
+                pipeline(&format!("particles: beams, {}", BLEND_NAMES[m]), "vs_ribbon", &ribbon_layout, fs, blend_state(m), glow, true)
+            })
+            .collect();
         let light_pipeline = pipeline("particles: lights", "vs_particle", &[], "fs_glow", blend_state(3), GlowWrite::Blend(glow_blend(3)), false);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let background_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("particles: refraction background sampler"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
