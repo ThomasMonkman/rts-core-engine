@@ -119,6 +119,8 @@ pub mod present;
 pub mod ranges;
 pub mod resource_icons;
 #[cfg(test)]
+mod golden;
+#[cfg(test)]
 mod render_tests;
 pub mod scene;
 #[cfg(test)]

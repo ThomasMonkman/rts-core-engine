@@ -49,11 +49,16 @@ before committing it.
 |---|---|---|
 | `fight.txt` | `dev/scenes/fight.lua`'s per-tick sim checksum | `UPDATE_GOLDEN=1 cargo test --test golden_fight` |
 | `weapon_audit.txt` | every weapon's audit row ([audits.md](audits.md#weapon-audit)) | `UPDATE_GOLDEN=1 cargo test --test weapon_audit` |
-| `images/*.png` | two rendered scenes: the UEF start area close up, the whole map zoomed out | `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine golden_images`, then look at the new images |
+| `images/*.jxl` | two rendered scenes: the UEF start area close up, the whole map zoomed out | `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine golden_images`, then look at the new images |
 
 The image comparison tolerates GPU rounding (mean channel difference under 2, under 1% of pixels off
-by more than 32), and a failure saves `<name>.actual.png` beside the golden. The images were recorded
-on Apple silicon (Metal); another GPU may need its own.
+by more than 32). The images were recorded on Apple silicon (Metal); another GPU may need its own.
+
+Golden images are lossless JPEG XL (`src/render/golden.rs`): the pixels come back exactly, and the nine
+scene images take 4.6 MB where their PNGs took 5.6 MB. GitHub and most browsers don't show JPEG XL, so a
+failing comparison writes two PNGs beside the golden (both ignored by git): `<name>.actual.png`, the
+frame, and `<name>.diff.png`, grey where the two agree and red where they differ. To look at a golden
+itself, open it in Preview (macOS) or convert it with `djxl`.
 
 ## Render-state tests
 
