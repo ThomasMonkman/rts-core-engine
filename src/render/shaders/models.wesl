@@ -1396,22 +1396,32 @@ fn secondary_at(uv: vec2<f32>) -> vec4<f32> {
 
 // `UEFBuild` pass 0: the unit lit by its faction's own shader at the
 // Fidelity (High `PBR_UEFBuildPS`: `PBR_UEF`; Medium, and the base game's
-// High, `UEFBuildHiFiPS`: `NormalMappedPS`'s lighting; Low
-// `UEFBuildLoFiPS`), team colour ramped in over the last 10%, under the
-// grid pattern pulsing toward blue, which gives way to the unit as it
-// completes; at least half opaque. Gamma-space colour.
+// High, `UEFBuildHiFiPS`: `NormalMappedPS`'s lighting), team colour ramped in
+// over the last 10%, giving way from a grey version of itself as it
+// completes; at least half opaque, blended over what's behind it.
+// Gamma-space colour.
+//
+// The grey is what the game's compiler makes of `mesh.fx`'s line
+// `float3 current = lerp(color + secondary.rgb, float3(0,0,1), t)` with
+// `float1 t`: a one-component vector, not a scalar, so the D3D9 compiler cuts
+// every argument down to its first component and spreads the result over
+// the three channels. Read as written it would turn the unit blue; in the
+// real game it is grey, the grid texture's lines white in it, the whole
+// pulsing darker and lighter as `t` (0.35 to 0.7) runs with game time.
+// Measured in the real game by drawing the shader's terms as colours
+// (`dev/probes/maps/probe_gfx_uefbuild` with a changed `mesh.fx`): `current`
+// came out grey (r = g = b), `t` 0.35, `material.y` the fraction.
 fn uef_build(i: MeshOut) -> vec4<f32> {
     let f = clamp(i.team.a, 0.0, 1.0);
     let ramp = team_ramp(f) * team_factor(i);
     let tier = mesh_tier();
-    let blue = vec3<f32>(0.0, 0.0, 1.0);
     let alpha = max(f, 0.5);
     if (tier == 0u) {
-        // `UEFBuildLoFiPS`: team colour at a quarter of the fraction.
-        let s = textureSample(spec_tex, smp, i.uv);
-        let albedo = mix(team_of(i) * team_factor(i) * f * 0.25, to_gamma(textureSample(albedo_tex, smp, i.uv).rgb), clamp(1.0 - s.a, 0.0, 1.0));
-        let light = compute_light(dot(sun_dir(), normalize(i.normal)), 1.0);
-        return vec4<f32>(clamp(2.0 * light * light * albedo, vec3<f32>(0.0), vec3<f32>(1.0)) + (1.0 - f) * blue, alpha);
+        // `UEFBuildLoFiPS` ends `float4 color = ( <lit colour + blue>,
+        // max(material.y, 0.5) )`: HLSL's comma operator, so the colour is
+        // that last number in every channel (the real game's Low draws
+        // these as flat grey to white solids).
+        return vec4<f32>(vec3<f32>(alpha), alpha);
     }
     var color: vec3<f32>;
     if (tier == 2u) {
@@ -1429,7 +1439,7 @@ fn uef_build(i: MeshOut) -> vec4<f32> {
     let t = fa_time();
     let secondary = secondary_at(i.uv * 50.0 + vec2<f32>(0.0, t * 0.62));
     let k = clamp(fract(0.02 * t), 0.35, 0.7);
-    let current = mix(color + secondary.rgb, blue, k);
+    let current = vec3<f32>(mix(color.r + secondary.r, 0.0, k));
     return vec4<f32>(mix(current, color, f), alpha);
 }
 
@@ -1558,13 +1568,19 @@ fn build_overlay(i: MeshOut) -> vec4<f32> {
     return vec4<f32>(to_target_rgb(c.rgb), c.a);
 }
 
-@fragment fn fs_build_overlay(i: MeshOut) -> @location(0) vec4<f32> {
+// The overlay's alpha is its glow too: UEF's and Cybran's write it into the
+// frame's alpha (`Write_RGBA`, blended as the colour), so their grid lines
+// and circuits bloom; Aeon's (`Write_RGB`) draws with a pipeline that keeps
+// the glow.
+@fragment fn fs_build_overlay(i: MeshOut) -> SceneOut {
+    var c: vec4<f32>;
     if (u32(i.params.x + 0.5) == 2u) {
-        let c = cybran_build_overlay(i);
-        return vec4<f32>(to_target_rgb(c.rgb), c.a);
+        c = cybran_build_overlay(i);
+    } else {
+        c = build_overlay(i);
     }
-    let c = build_overlay(i);
-    return vec4<f32>(to_target_rgb(c.rgb), clamp(c.a, 0.0, 1.0));
+    let a = clamp(c.a, 0.0, 1.0);
+    return scene_out(vec4<f32>(to_target_rgb(c.rgb), a), a);
 }
 
 // ---- Effect techniques (moho's `mesh.fx` effect section), drawn after the

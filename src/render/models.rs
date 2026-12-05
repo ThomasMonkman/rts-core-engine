@@ -329,6 +329,9 @@ pub struct Models {
     secondary_layout: wgpu::BindGroupLayout,
     pub build_pipeline: wgpu::RenderPipeline,
     pub build_overlay_pipeline: wgpu::RenderPipeline,
+    /// The same, blending the overlay's alpha into the glow (UEF, Cybran:
+    /// `AlphaBlend_SrcAlpha_InvSrcAlpha_Write_RGBA`).
+    pub build_overlay_glow_pipeline: wgpu::RenderPipeline,
     pub build_cube_pipeline: wgpu::RenderPipeline,
     /// Shield bubbles (`fs_shield`): blended, the Cybran second pass, and
     /// the additive Seraphim one.
@@ -352,6 +355,7 @@ struct Pipelines {
     place_pipeline: wgpu::RenderPipeline,
     build_pipeline: wgpu::RenderPipeline,
     build_overlay_pipeline: wgpu::RenderPipeline,
+    build_overlay_glow_pipeline: wgpu::RenderPipeline,
     build_cube_pipeline: wgpu::RenderPipeline,
     shield_pipeline: wgpu::RenderPipeline,
     shield_fill_pipeline: wgpu::RenderPipeline,
@@ -405,6 +409,7 @@ fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout,
     let pipeline = |label, cull, depth_write, glow, entry| pipeline_with(label, &pipeline_layout, cull, depth_write, wgpu::CompareFunction::Less, glow, entry);
     let build_pipeline = pipeline_with("models: build", &build_layout, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Less, GlowWrite::Keep, ("vs_build", "fs_build"));
     let build_overlay_pipeline = pipeline_with("models: build overlay", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build_overlay"));
+    let build_overlay_glow_pipeline = pipeline_with("models: build overlay (glow)", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_build", "fs_build_overlay"));
     let build_cube_pipeline = pipeline_with("models: UEF build cube", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build"));
     // Shields (moho's scheme, `mesh.fx` ~7501-7713): each bubble's
     // second, depth-only mesh (`MeshZ`, technique `ShieldFill`,
@@ -508,6 +513,7 @@ fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout,
     place_pipeline: pipeline("models: placement ghost", Some(wgpu::Face::Back), true, GlowWrite::Keep, ("vs_place", "fs_place")),
     build_pipeline,
     build_overlay_pipeline,
+    build_overlay_glow_pipeline,
     build_cube_pipeline,
     shield_pipeline,
     shield_fill_pipeline,
@@ -764,6 +770,7 @@ impl Models {
             secondary_layout,
             build_pipeline: p.build_pipeline,
             build_overlay_pipeline: p.build_overlay_pipeline,
+            build_overlay_glow_pipeline: p.build_overlay_glow_pipeline,
             build_cube_pipeline: p.build_cube_pipeline,
             shield_pipeline: p.shield_pipeline,
             shield_fill_pipeline: p.shield_fill_pipeline,
@@ -790,6 +797,7 @@ impl Models {
         self.place_pipeline = p.place_pipeline;
         self.build_pipeline = p.build_pipeline;
         self.build_overlay_pipeline = p.build_overlay_pipeline;
+        self.build_overlay_glow_pipeline = p.build_overlay_glow_pipeline;
         self.build_cube_pipeline = p.build_cube_pipeline;
         self.shield_pipeline = p.shield_pipeline;
         self.shield_fill_pipeline = p.shield_fill_pipeline;
