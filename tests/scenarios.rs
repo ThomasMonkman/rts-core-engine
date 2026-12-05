@@ -486,6 +486,13 @@ fn beam_refire() {
     scenario("beam_refire", 400);
 }
 
+/// A beam that hits a unit is as long as the unit's centre point is far, so
+/// it ends inside the hull, not at its near face.
+#[test]
+fn beam_end() {
+    scenario("beam_end", 400);
+}
+
 /// The Novax satellite's beam reaches the ground from its elevation, and the
 /// satellite holds its height on station.
 #[test]
