@@ -417,6 +417,22 @@ fn to_target(c: vec3<f32>) -> vec3<f32> {
     let pbr = has(8u);
     let m0 = textureSample(mask_low, clamp_smp, uv);
     let m1 = textureSample(mask_high, clamp_smp, uv);
+    if (g.graphics.x < 0.5) {
+        // Low Fidelity (`LowFidelityTerrain` x `LowFidelityLighting`, any
+        // map): the lower layer and the first four strata by half-range
+        // masks, lit by the heightfield's normal alone. No normal maps,
+        // specular or water tint.
+        var low = textureSample(lower_a, wrap, uv * tile_a(0u)).rgb;
+        let m = saturate(2.0 * m0 - vec4<f32>(1.0));
+        low = mix(low, textureSample(a0, wrap, uv * tile_a(1u)).rgb, m.x);
+        low = mix(low, textureSample(a1, wrap, uv * tile_a(2u)).rgb, m.y);
+        low = mix(low, textureSample(a2, wrap, uv * tile_a(3u)).rgb, m.z);
+        low = mix(low, textureSample(a3, wrap, uv * tile_a(4u)).rgb, m.w);
+        let shadow = textureLoad(light_buffer, vec2<i32>(i.clip.xy), 0).x;
+        var light = p.sun_color.rgb * saturate(dot(normalize(p.sun_dir.xyz), normalize(i.normal))) * shadow + p.ambience.rgb;
+        light = p.sun_dir.w * light + p.shadow_fill.rgb * (vec3<f32>(1.0) - light);
+        return vec4<f32>(to_target(overlay(i.world.xz, low * light)), 1.0);
+    }
     var a = textureSample(lower_a, wrap, uv * tile_a(0u));
     if (pbr) { a.a = roughness_at(uv * tile_a(0u), vec2<f32>(0.0, 0.0), true); }
     if (0u < strata) {
@@ -783,6 +799,21 @@ fn water_sun(r: vec3<f32>, v: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let time = g.params.y;
     let sum = wave(waves0, 0u, i.world.xz, time) + wave(waves1, 1u, i.world.xz, time) + wave(waves2, 2u, i.world.xz, time) + wave(waves3, 3u, i.world.xz, time);
     let crest = saturate(sum.a - WAVE_CREST_THRESHOLD);
+    if (g.graphics.x < 1.5) {
+        // `Water_MedFidelity` / `Water_LowFidelity`: a flat colour over
+        // what's behind, more of it with depth (Medium a pale blue up to
+        // 30%, Low a strong blue from 10% up to all of it), then the wave
+        // crests. Two blended passes in the game; one here.
+        let d = textureSample(water_map, clamp_smp, i.world.xz * p.size.xy).g;
+        var flat = vec3<f32>(0.7647, 0.8784, 0.9647);
+        var a0 = clamp(d, 0.0, 0.3);
+        if (g.graphics.x < 0.5) {
+            flat = vec3<f32>(0.1, 0.5, 1.0);
+            a0 = clamp(d, 0.1, 1.0);
+        }
+        let rgb = flat * a0 * (1.0 - crest) + WAVE_CREST_COLOR * crest;
+        return vec4<f32>(to_target(overlay(i.world.xz, rgb)), 1.0 - (1.0 - a0) * (1.0 - crest));
+    }
     let nt = 2.0 * sum.xyz - 4.0;
     let n = normalize(vec3<f32>(nt.x, nt.z, nt.y));
     let v = normalize(g.camera.xyz - i.world);
