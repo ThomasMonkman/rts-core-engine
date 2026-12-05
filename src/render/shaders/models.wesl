@@ -1,6 +1,6 @@
 // Models (`render/models.rs`): FAF's `mesh.fx` ports, shields, build-in
 // techniques, effect techniques.
-import package::globals::{Globals, g, overlay_tex, overlay_smp, shadow_map, shadow_cmp, horizon_tex, environment_cube, brdf_lut, env_smp, insect_lut, sun_shadow, terrain_shadow, frame_rgb, fog_factor};
+import package::globals::{Globals, g, overlay_tex, overlay_smp, shadow_map, shadow_cmp, horizon_tex, environment_cube, environment_aeon, environment_seraphim, brdf_lut, env_smp, insect_lut, sun_shadow, terrain_shadow, frame_rgb, fog_factor};
 import package::vertex_motion::{STILL, motion_local, motion_world};
 
 @group(1) @binding(0) var albedo_tex: texture_2d<f32>;
@@ -123,9 +123,19 @@ fn cube_dir(d: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(d.x, d.y, -d.z);
 }
 
+// Which of the map's environment cubes this mesh reflects (`techniques::Env`:
+// 0 its default, 1 `<aeon>`, 2 `<seraphim>`), as its technique's
+// `string environment` in mesh.fx says; set by `fs_mesh`.
+var<private> env_kind: u32;
+
 // FAF picks mips as if cube faces were 256 texels (`texCUBEgrad`).
 fn environment(d: vec3<f32>, lod: f32) -> vec3<f32> {
-    return textureSampleLevel(environment_cube, env_smp, cube_dir(d), max(lod + g.ambience.w, 0.0)).rgb;
+    let level = max(lod + g.ambience.w, 0.0);
+    switch env_kind {
+        case 1u: { return textureSampleLevel(environment_aeon, env_smp, cube_dir(d), level).rgb; }
+        case 2u: { return textureSampleLevel(environment_seraphim, env_smp, cube_dir(d), level).rgb; }
+        default: { return textureSampleLevel(environment_cube, env_smp, cube_dir(d), level).rgb; }
+    }
 }
 
 // `ComputeNormal`: x from green, y from alpha, onto (binormal, tangent, normal).
@@ -157,6 +167,10 @@ fn classic_look() -> bool {
 // The same pixel shader then reflects the environment the other way and
 // shows the sun's highlight only where FAF's would hide it, so the base
 // game's metal reads matte from above where FAF's Medium has a sheen.
+// (The depth turns in against the camera's forward: moho's view space
+// looks down -z. Checked against the real game: with it the base game's
+// Seraphim units are its dark steel with yellow trim; the other way they
+// are black.)
 fn view_direction(world: vec3<f32>) -> vec3<f32> {
     if (!classic_look()) {
         return normalize(g.camera.xyz - world);
@@ -166,7 +180,7 @@ fn view_direction(world: vec3<f32>) -> vec3<f32> {
     let forward = normalize(g.forward.xyz);
     let right = normalize(cross(forward, vec3<f32>(0.0, 1.0, 0.0)));
     let up = cross(right, forward);
-    return screen.x * right + screen.y * up + screen.z * forward;
+    return screen.x * right + screen.y * up - screen.z * forward;
 }
 
 // `ComputeLight`: sun + ambient, the absence of light filled with the
@@ -451,7 +465,10 @@ fn unit_falloff(i: MeshOut) -> vec3<f32> {
     // the rest one yellow; the real game's blue army shows that yellow
     // trim, so the last row.
     let classic = classic_look();
-    let falloff = textureSampleLevel(lookup_tex, smp, vec2<f32>(ndv, select(0.0, 1.0, classic)), 0.0);
+    // (Inside the edge texels: the sampler wraps, and at the edge would
+    // blend the ramp's two ends, and its last row with its first.)
+    let ramp = clamp(vec2<f32>(ndv, select(0.0, 1.0, classic)), vec2<f32>(0.002), vec2<f32>(0.998));
+    let falloff = textureSampleLevel(lookup_tex, smp, ramp, 0.0);
     let additive = vec3<f32>(0.5, 0.6, 0.7) * pow(clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0), 9.0) * s.g;
     let env = environment(reflect(-v, n), 0.0) * s.r * falloff.a;
     let ambient = g.ambience.rgb;
@@ -549,9 +566,10 @@ const PS_AEON_BUILD_PUDDLE: u32 = 24u;
 const PS_MAP_IMAGER: u32 = 25u;
 const PS_CLUTTER: u32 = 26u;
 
-// The pixel shader technique `shading` draws with this frame
-// (`Globals::mesh_ps`, `techniques::table`).
-fn mesh_ps(shading: u32) -> u32 {
+// What technique `shading` draws with this frame (`Globals::mesh_ps`,
+// `techniques::table`): its pixel shader in the low byte, its environment
+// cube above it.
+fn mesh_slot(shading: u32) -> u32 {
     return g.mesh_ps[shading / 4u][shading % 4u];
 }
 
@@ -761,7 +779,9 @@ fn mesh_glow(i: MeshOut, ps: u32) -> f32 {
     }
     // `mesh.fx`'s shaders (not for technique-less effect meshes).
     if (shading != 0u && i.params.w < 0.5) {
-        let ps = mesh_ps(shading);
+        let slot = mesh_slot(shading);
+        let ps = slot & 0xffu;
+        env_kind = slot >> 8u;
         let c = mesh_colour(i, ps);
         return fogged(scene_out(vec4<f32>(to_target_rgb(c), i.team.a), mesh_glow(i, ps)), i.world.xz);
     }

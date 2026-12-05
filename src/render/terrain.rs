@@ -153,6 +153,9 @@ struct Loaded {
     /// (`/textures/engine/anisotropiclookup.dds`, mesh.fx's
     /// `anisotropicTexture`).
     environment: Option<[dds::Texture; 6]>,
+    /// The map's `<aeon>` and `<seraphim>` cubes (mesh.fx techniques name
+    /// theirs with `string environment`), where it lists them.
+    faction_environments: [Option<[dds::Texture; 6]>; 2],
     brdf: Option<dds::Texture>,
     /// mesh.fx's `insectTexture` (`/textures/engine/insectlookup.dds`).
     insect: Option<dds::Texture>,
@@ -301,6 +304,11 @@ fn load(vfs: &RwLock<Vfs>, path: &str, bc: bool) -> std::io::Result<Loaded> {
                 dds::read_cube(&b, bc).ok().flatten()
             })
         },
+        faction_environments: ["<aeon>", "<seraphim>"].map(|name| {
+            let path = render.environment_cubes.iter().find(|(n, _)| n == name).map(|(_, p)| p.to_lowercase())?;
+            let b = vfs.read().ok()?.read(&path).ok()?;
+            dds::read_cube(&b, bc).ok().flatten()
+        }),
         // (Uncompressed: the lookup must stay exact.)
         brdf: vfs.read().ok().and_then(|v| v.read("/textures/engine/anisotropiclookup.dds").ok()).and_then(|b| dds::read(&b, false).ok()),
         insect: vfs.read().ok().and_then(|v| v.read("/textures/engine/insectlookup.dds").ok()).and_then(|b| dds::read(&b, false).ok()),
@@ -591,6 +599,7 @@ struct Ready {
     sky: super::sky::Sky,
     /// Units' environment cube and BRDF lookup (see `Loaded`).
     environment: Option<(wgpu::TextureView, u32)>,
+    faction_environments: [Option<wgpu::TextureView>; 2],
     brdf: Option<wgpu::TextureView>,
     insect: Option<wgpu::TextureView>,
     lighting: scmap::Lighting,
@@ -1152,6 +1161,7 @@ impl TerrainRenderer {
             water: water.map(|w| w.levels.surface),
             sun: lg.sun_direction,
             environment: l.environment.as_ref().and_then(|f| upload_cube(device, queue, "map: environment cube", f).map(|v| (v, f[0].width))),
+            faction_environments: [0, 1].map(|i| l.faction_environments[i].as_ref().and_then(|f| upload_cube(device, queue, ["map: Aeon environment cube", "map: Seraphim environment cube"][i], f))),
             brdf: l.brdf.as_ref().and_then(|t| super::models::upload_texture(device, queue, t, false, "anisotropic lookup /textures/engine/anisotropiclookup.dds")),
             insect: l.insect.as_ref().and_then(|t| super::models::upload_texture(device, queue, t, false, "insect lookup /textures/engine/insectlookup.dds")),
             lighting: *lg,
@@ -1188,6 +1198,12 @@ impl TerrainRenderer {
     /// The terrain's baked self-shadow, once loaded.
     pub fn horizon(&self) -> Option<&wgpu::TextureView> {
         self.ready.as_ref().map(|r| &r.horizon)
+    }
+
+    /// The map's `<aeon>` (0) or `<seraphim>` (1) environment cube, where
+    /// it has one.
+    pub fn faction_environment(&self, which: usize) -> Option<&wgpu::TextureView> {
+        self.ready.as_ref().and_then(|r| r.faction_environments[which].as_ref())
     }
 
     /// Units' environment cube (and its face size), once loaded.
