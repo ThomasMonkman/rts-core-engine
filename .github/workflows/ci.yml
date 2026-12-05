@@ -1,8 +1,8 @@
 # Builds and tests on Linux (the Mac is the development machine; Windows and
 # macOS runners bill extra on a private repo).
 # CI has no game data (../fa, the game install, the vault maps), so the tests
-# that need it skip (RTS_SKIP_DATA_TESTS) and the GPU tests skip without an
-# adapter: this catches build breaks, unit tests and the data-free suites.
+# that need it skip (RTS_SKIP_DATA_TESTS): this catches build breaks, unit
+# tests, the data-free suites and, on Mesa's software GPU, the shader lab.
 # See docs/guides/testing.md "Continuous integration".
 name: CI
 
@@ -23,6 +23,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RTS_SKIP_DATA_TESTS: "1"
+  # The shader lab fails without a GPU adapter where it would skip
+  # (src/render/shader_lab.rs): lavapipe is installed below.
+  RTS_REQUIRE_GPU: "1"
   # A fresh CI checkout gains nothing from incremental builds.
   CARGO_INCREMENTAL: "0"
   # No debug info: the test binaries with it fill the runner's ~14 GB disk
@@ -50,8 +53,9 @@ jobs:
           persist-credentials: false
 
       # cpal links ALSA (docs/guides/packaging.md); Vulkan, X11 and Wayland load at run time.
+      # mesa-vulkan-drivers is lavapipe, the software GPU the shader lab draws on.
       - name: Linux packages
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev mesa-vulkan-drivers
 
       # The pinned nightly from rust-toolchain.toml.
       - name: Toolchain

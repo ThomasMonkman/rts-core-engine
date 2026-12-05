@@ -219,6 +219,11 @@ luau0-src = { path = "vendor/luau0-src" }
 
 [dev-dependencies]
 criterion = "0.5"
+# Golden images are lossless JPEG XL (src/render/golden.rs): a pure-Rust
+# encoder and decoder.
+zune-jpegxl = "0.5.3"
+zune-core = "0.5"
+jxl-oxide = "0.12.6"
 
 [[bench]]
 name = "engine"
