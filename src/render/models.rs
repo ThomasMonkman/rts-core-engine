@@ -1272,3 +1272,7 @@ impl Models {
         self.draws.set(self.draws.get() + 1);
     }
 }
+
+#[cfg(test)]
+#[path = "shader_lab.rs"]
+mod shader_lab;

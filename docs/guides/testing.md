@@ -11,6 +11,7 @@ cargo test --test scenarios                   # one suite: tests/scenarios/*.lua
 cargo test --test scenarios transport         # one test in it
 cargo test --test player_orders               # player commands: stream, army check, queueing, replay == record
 cargo test --bin rts-core-engine              # render-state tests and golden images (needs a GPU)
+cargo test --bin rts-core-engine shader_lab   # the unit shaders on a made-up sphere (a GPU, no game data)
 cargo check --workspace --benches             # the benches still compile
 ```
 
@@ -118,6 +119,33 @@ in CI. `build.rs` alone doesn't catch these: the WESL compiler links modules wit
 them, and a type or binding error otherwise shows only when a machine with a device builds the
 pipeline.
 
+## Shader lab
+
+`src/render/shader_lab.rs` runs the models' real pipelines and shader on a GPU device with no
+engine and no game data, so it runs in CI, on Mesa's software GPU (lavapipe). Two tests:
+
+- `unit_shaders_match_their_sheet` draws a sphere with made-up textures under a fixed sun through
+  every pixel shader of the unit pass, each by a look, Fidelity and technique whose `mesh.fx` block
+  names it, and compares the contact sheet with `tests/golden/shader_lab/unit_shaders.png`. A
+  lighting change in any unit shader fails it, and the message names the shaders whose tiles
+  differ. Tiles run in `techniques::Ps::ALL`'s order, eight shaders to a row; each shader has its
+  colour on the left and its glow (what the bloom picks up) on the right. After an intended
+  change: `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine unit_shaders_match`, then look at the
+  sheet. Its tolerance is tight (mean channel difference under 0.25, under 0.7% of pixels off by
+  more than 6): lavapipe differs from the Mac's GPU by a mean of 0.12, with 0.34% of pixels off
+  by more than 6 (silhouettes, and the noise the wreckage shaders tile ten times).
+- `lighting_matches_hand_worked_numbers` runs `shaders/lab.wesl`, a fragment shader that calls
+  lighting functions of `models.wesl` with known inputs, one case per pixel of a float target. The
+  test compares what comes back with numbers worked by hand from FAF's `mesh.fx` (the HLSL, with
+  the working in comments): the light helpers, the physically based set's terms, the four Medium
+  unit shaders whole and the glow each shader writes. A port error is a wrong number, not a
+  picture someone must judge. To cover another function, add a case to `lab.wesl` and its number
+  to the test.
+
+Both skip without a GPU adapter, unless `RTS_REQUIRE_GPU=1` (CI sets it, so a missing driver fails
+there and doesn't pass by skipping). To run them as CI does on another machine, use a Linux
+container with `mesa-vulkan-drivers` installed.
+
 ## Technique table
 
 `render/techniques.rs` maps each mesh technique to a pixel shader per look and Fidelity.
@@ -179,8 +207,9 @@ tick) and diff the two logs.
 ## Continuous integration
 
 `.github/workflows/ci.yml` builds and tests on Linux for every push to `main` / `develop` and every
-pull request. CI has no game data, so it sets `RTS_SKIP_DATA_TESTS=1`: the data tests skip, the GPU
-tests skip without an adapter, and what's left is the build, the unit tests, the data-free suites,
+pull request. CI has no game data, so it sets `RTS_SKIP_DATA_TESTS=1`: the data tests skip, and
+what's left is the build, the unit tests, the data-free suites, the [shader lab](#shader-lab) on
+Mesa's software GPU (the runner has no graphics card; the workflow installs `mesa-vulkan-drivers`),
 the doctests, `cargo check --benches` and [clippy](#clippy). `--no-fail-fast` reports every failing suite.
 
 The player downloads are built by a separate workflow: [packaging.md](packaging.md#builds-in-ci-and-releases).
