@@ -519,15 +519,18 @@ fn blend_order(blend: u32) -> u8 {
     }
 }
 
-/// A camera-facing ribbon through `points` of `width` (full); `at(k, d)`
-/// gives (uv at point `k`, distance `d` along it, ramp uv, colour); u runs
-/// across, v along via `at`.
-fn strip(points: &[Vec3], width: f32, eye: Vec3, tint: [f32; 3], at: impl Fn(usize, f32) -> ([f32; 2], [f32; 2], [f32; 4])) -> Vec<Vertex> {
+/// A ribbon through `points` of `width` (full), flat to the camera's
+/// `forward` axis; `at(k, d)` gives (the texture's scroll in u and its v at
+/// point `k`, distance `d` along it; ramp uv; colour).
+fn strip(points: &[Vec3], width: f32, forward: Vec3, tint: [f32; 3], at: impl Fn(usize, f32) -> ([f32; 2], [f32; 2], [f32; 4])) -> Vec<Vertex> {
     let mut out = Vec::with_capacity((points.len() - 1) * 6);
     let mut d = 0.0;
     let side = |k: usize| {
         let dir = if k + 1 < points.len() { points[k + 1] - points[k] } else { points[k] - points[k - 1] };
-        (points[k] - eye).cross(dir).normalize_or(Vec3::X) * (width * 0.5)
+        // `BeamVS`: across the beam and the camera's forward axis (not the
+        // line of sight to the point), so a beam running away from the
+        // camera off-centre is sheared narrower, as in FA.
+        forward.cross(dir).normalize_or(Vec3::X) * (width * 0.5)
     };
     for k in 0..points.len() - 1 {
         let seg = points[k].distance(points[k + 1]);
@@ -535,11 +538,12 @@ fn strip(points: &[Vec3], width: f32, eye: Vec3, tint: [f32; 3], at: impl Fn(usi
         let (ua, ra, ca) = at(k, d);
         let (ub, rb, cb) = at(k + 1, d + seg);
         let v = |p: Vec3, uv: [f32; 2], ramp: [f32; 2], color: [f32; 4]| Vertex { position: p.to_array(), uv, ramp, color, tint };
-        // Texture u across the ribbon, v along (FA's beams: u across, v along).
-        let l0 = v(points[k] - a, [0.0, ua[1] + ua[0]], ra, ca);
-        let r0 = v(points[k] + a, [1.0, ua[1] + ua[0]], ra, ca);
-        let l1 = v(points[k + 1] - b, [0.0, ub[1] + ub[0]], rb, cb);
-        let r1 = v(points[k + 1] + b, [1.0, ub[1] + ub[0]], rb, cb);
+        // Texture u across the ribbon, v along (FA's beams: u across plus
+        // the `UShift` scroll, v along plus `VShift`'s).
+        let l0 = v(points[k] - a, [ua[0], ua[1]], ra, ca);
+        let r0 = v(points[k] + a, [1.0 + ua[0], ua[1]], ra, ca);
+        let l1 = v(points[k + 1] - b, [ub[0], ub[1]], rb, cb);
+        let r1 = v(points[k + 1] + b, [1.0 + ub[0], ub[1]], rb, cb);
         out.extend_from_slice(&[l0, r0, r1, l0, r1, l1]);
         d += seg;
     }
@@ -1492,7 +1496,7 @@ impl Particles {
         // Nomads' `BeamVS`: a `UShift` past 360 is an army colour (fully
         // saturated), not a scroll rate.
         let (us, tint) = if self.army_tint && us > 360.0 { (0.0, [(us - 361.0) / 60.0, 1.0, 2.0]) } else { (us, [0.0; 3]) };
-        let verts = strip(&pts, 2.0 * thickness, self.view.first().eye, tint, |_, d| {
+        let verts = strip(&pts, 2.0 * thickness, self.view.first().forward, tint, |_, d| {
             let f = d / len;
             let c = [c0[0] + (c1[0] - c0[0]) * f, c0[1] + (c1[1] - c0[1]) * f, c0[2] + (c1[2] - c0[2]) * f, (c0[3] + (c1[3] - c0[3]) * f).max(0.0)];
             // Beam colours carry alpha in w. Additive beams (`One, One`,
@@ -2021,6 +2025,28 @@ fn emit_tick(ctx: &EmitContext, st: &mut State, count: f32, f0: f32, f1: f32, ou
 
 #[cfg(test)]
 mod tests {
+    /// A beam's edges lie `Thickness` to each side across the beam and the
+    /// camera's forward axis (`BeamVS`), wherever the beam is on screen: not
+    /// across the line of sight to it, which drew the Galactic Colossus'
+    /// beam (running away from the camera, off-centre) half as wide again
+    /// as the real game.
+    #[test]
+    fn a_beam_is_flat_to_the_cameras_forward_axis() {
+        let forward = glam::Vec3::new(0.0, -0.6, 0.8);
+        let (a, b) = (glam::Vec3::new(30.0, 5.0, 10.0), glam::Vec3::new(31.0, 1.0, 34.0));
+        let verts = super::strip(&[a, b], 3.1, forward, [0.0; 3], |_, _| ([0.25, 0.5], [0.5, 0.5], [1.0; 4]));
+        assert_eq!(verts.len(), 6);
+        let dir = (b - a).normalize();
+        for v in &verts {
+            let p = glam::Vec3::from_array(v.position);
+            let off = if (p - a).length() < (p - b).length() { p - a } else { p - b };
+            assert!((off.length() - 1.55).abs() < 1e-4, "{off:?}");
+            assert!(off.dot(forward).abs() < 1e-4 && off.dot(dir).abs() < 1e-4, "{off:?}");
+        }
+        // The scroll (`UShift`) moves the texture across the beam.
+        assert_eq!((verts[0].uv, verts[1].uv), ([0.25, 0.5], [1.25, 0.5]));
+    }
+
     use super::*;
 
     fn effect() -> EffectView {
