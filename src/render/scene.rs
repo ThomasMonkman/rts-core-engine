@@ -537,6 +537,7 @@ fn make_bind_group(
             wgpu::BindGroupEntry { binding: 14, resource: vision.lists.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(env.faction_cubes[0].as_ref().or(env.cube.as_ref()).unwrap_or(&env.default_cube)) },
             wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(env.faction_cubes[1].as_ref().or(env.cube.as_ref()).unwrap_or(&env.default_cube)) },
+            wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(env.water_ramp.as_ref().unwrap_or(&env.default_brdf)) },
         ],
     })
 }
@@ -551,6 +552,8 @@ pub struct EnvBindings {
     pub brdf: Option<wgpu::TextureView>,
     /// `/textures/engine/insectlookup.dds` (mesh.fx's `insectTexture`).
     pub insect: Option<wgpu::TextureView>,
+    /// The map's water ramp (mesh.fx's `waterRamp`).
+    pub water_ramp: Option<wgpu::TextureView>,
     pub default_cube: wgpu::TextureView,
     pub default_brdf: wgpu::TextureView,
     pub sampler: wgpu::Sampler,
@@ -579,6 +582,7 @@ impl EnvBindings {
             faction_cubes: [None, None],
             brdf: None,
             insect: None,
+            water_ramp: None,
             default_cube: cube.create_view(&wgpu::TextureViewDescriptor { label: Some("scene: default environment cube"), dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() }),
             default_brdf: super::models::solid(device, queue, "scene: default BRDF lookup", [128, 0, 0, 255], wgpu::TextureFormat::Rgba8Unorm),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1742,6 +1746,7 @@ impl Scene {
             self.env.faction_cubes = [0, 1].map(|i| self.map.faction_environment(i).cloned());
             self.env.brdf = self.map.brdf().cloned();
             self.env.insect = self.map.insect().cloned();
+            self.env.water_ramp = self.map.water_ramp().cloned();
             self.rebind();
             self.horizon_bound = true;
         }
@@ -1986,6 +1991,10 @@ impl Scene {
                 mesh_ps: super::techniques::table(self.look(), self.input.settings.fidelity),
                 vision: self.vision.globals().0,
                 vision_dims: self.vision.globals().1,
+                water: {
+                    let [surface, abyss] = self.map.water_levels().unwrap_or([0.0, 0.0]);
+                    [surface, abyss, 0.0, lighting.is_some_and(|l| l.multiplier > 2.1) as u32 as f32]
+                },
             };
             queue.write_buffer(&v.globals, 0, bytemuck::bytes_of(&globals));
         }

@@ -636,6 +636,8 @@ struct Ready {
     faction_environments: [Option<wgpu::TextureView>; 2],
     brdf: Option<wgpu::TextureView>,
     insect: Option<wgpu::TextureView>,
+    water_ramp: Option<wgpu::TextureView>,
+    water_levels: Option<[f32; 2]>,
     lighting: scmap::Lighting,
     /// Shoreline wave generators (drawn as particles, `particles.rs`).
     waves: Arc<Vec<scmap::WaveGenerator>>,
@@ -1197,12 +1199,14 @@ impl TerrainRenderer {
             views,
             decals,
             decal_groups,
-            water: water.map(|w| w.levels.surface),
+            water: water.as_ref().map(|w| w.levels.surface),
             sun: lg.sun_direction,
             environment: l.environment.clone(),
             faction_environments: l.faction_environments.clone(),
             brdf: l.brdf.clone(),
             insect: l.insect.clone(),
+            water_ramp: l.ramp.clone(),
+            water_levels: water.map(|w| [w.levels.surface, w.levels.abyss]),
             lighting: *lg,
             waves: Arc::new(r.wave_generators.clone()),
             sky: self.sky.sky(device, queue, &l.sky.0, &l.sky.1),
@@ -1257,6 +1261,16 @@ impl TerrainRenderer {
 
     pub fn insect(&self) -> Option<&wgpu::TextureView> {
         self.ready.as_ref().and_then(|r| r.insect.as_ref())
+    }
+
+    /// The map's water ramp, once loaded (the mesh shaders' copy).
+    pub fn water_ramp(&self) -> Option<&wgpu::TextureView> {
+        self.ready.as_ref().and_then(|r| r.water_ramp.as_ref())
+    }
+
+    /// The water's surface and abyss elevations, on a map with water.
+    pub fn water_levels(&self) -> Option<[f32; 2]> {
+        self.ready.as_ref().and_then(|r| r.water_levels)
     }
 
     /// The map's lighting, once loaded.
