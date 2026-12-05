@@ -648,6 +648,9 @@ pub struct TerrainRenderer {
     decal_normals_pipeline: wgpu::RenderPipeline,
     decal_albedo_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
+    behind_layout: wgpu::BindGroupLayout,
+    /// The frame behind the water and its depth ([`Self::set_behind`]).
+    behind: Option<wgpu::BindGroup>,
     wrap: wgpu::Sampler,
     clamp: wgpu::Sampler,
     /// The sky's pipelines (each map's sky is in `Ready`).
@@ -746,6 +749,26 @@ impl TerrainRenderer {
         let water_vertex = wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] };
         let layout = |groups: &[Option<&wgpu::BindGroupLayout>]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("terrain: pipeline layout"), bind_group_layouts: groups, immediate_size: 0 });
         let normals_layout = layout(&[Some(globals), Some(&texture_layout)]);
+        // The water reads what's behind it: the frame so far and its depth
+        // (`water2.fx`'s `RefractionSampler`).
+        let behind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("water: the frame behind"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+            ],
+        });
+        let water_layout = layout(&[Some(globals), Some(&texture_layout), Some(&behind_layout)]);
         let albedo_layout = layout(&[Some(globals), Some(&texture_layout), Some(&normal_layout)]);
         let decal_normals_layout = layout(&[Some(globals), Some(&texture_layout), Some(&decal_layout)]);
         let decal_albedo_layout = layout(&[Some(globals), Some(&texture_layout), Some(&decal_layout), Some(&normal_layout)]);
@@ -793,7 +816,9 @@ impl TerrainRenderer {
             decal_normals_pipeline: pipeline("decals: normals", &decal_normals_layout, "vs_decal", "fs_decal_normals", std::slice::from_ref(&decal_vertex), NORMAL_FORMAT, blend, depth_state(false, C::LessEqual, 0)),
             decal_albedo_pipeline: pipeline("decals: albedo", &decal_albedo_layout, "vs_decal", "fs_decal_albedo", &[decal_vertex], format, blend, depth_state(false, C::LessEqual, 0)),
             splat_pipeline: pipeline("splats", &decal_albedo_layout, "vs_splat", "fs_splat", &[splat_vertex], format, blend, depth_state(false, C::LessEqual, 0)),
-            water_pipeline: pipeline("water: map", &normals_layout, "vs_water", "fs_water", &[water_vertex], format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), depth_state(false, C::Less, 0)),
+            water_pipeline: pipeline("water: map", &water_layout, "vs_water", "fs_water", &[water_vertex], format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), depth_state(false, C::Less, 0)),
+            behind_layout,
+            behind: None,
             wrap: wrap_sampler(device, 0),
             sky: super::sky::SkyRenderer::new(device, globals, format, depth),
             clamp: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1141,7 +1166,7 @@ impl TerrainRenderer {
             water_sun_dir: [wr.sun_direction[0], wr.sun_direction[1], wr.sun_direction[2], 0.0],
             water_color: [wr.surface_color[0], wr.surface_color[1], wr.surface_color[2], wr.sun_shininess],
             water_sun: [wr.sun_color[0], wr.sun_color[1], wr.sun_color[2], wr.sun_strength],
-            water_fresnel: [wr.fresnel_bias, wr.fresnel_power, wr.sky_reflection, 0.0],
+            water_fresnel: [wr.fresnel_bias, wr.fresnel_power, wr.sky_reflection, wr.refraction_scale],
             sky: [sky[0], sky[1], sky[2], 1.0],
         };
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("terrain: map parameters"), contents: bytemuck::bytes_of(&params), usage: wgpu::BufferUsages::UNIFORM });
@@ -1362,12 +1387,33 @@ impl TerrainRenderer {
     }
 
     /// The water surface (after opaque geometry).
+    /// Whether the map's own water will draw (it reads the frame behind
+    /// it: the caller copies that first).
+    pub fn draws_water(&self) -> bool {
+        self.behind.is_some() && self.ready.as_ref().is_some_and(|r| r.water.is_some())
+    }
+
+    pub fn has_behind(&self) -> bool {
+        self.behind.is_some()
+    }
+
+    /// The copies of the frame and its depth the water refracts
+    /// (remade with the frame's buffers).
+    pub fn set_behind(&mut self, device: &wgpu::Device, color: &wgpu::TextureView, depth: &wgpu::TextureView) {
+        self.behind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("water: the frame behind"),
+            layout: &self.behind_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(color) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(depth) }],
+        }));
+    }
+
     pub fn draw_water<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, quad: &'a wgpu::Buffer) -> bool {
         let Some(r) = &self.ready else { return false };
-        if r.water.is_none() {
+        let Some(behind) = self.behind.as_ref().filter(|_| r.water.is_some()) else {
             return true;
-        }
+        };
         pass.set_bind_group(1, &r.textures, &[]);
+        pass.set_bind_group(2, behind, &[]);
         pass.set_pipeline(&self.water_pipeline);
         pass.set_vertex_buffer(0, quad.slice(..));
         pass.draw(0..6, 0..1);

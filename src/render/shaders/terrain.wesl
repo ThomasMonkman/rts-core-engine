@@ -742,43 +742,81 @@ struct WaterOut {
     return o;
 }
 
-// water2.fx's high-fidelity water, without the screen refraction offset:
-// the ground beneath is already drawn (and ramp-tinted), so the surface is
-// a premultiplied blend over it: lerp toward the water colour by the
-// clamped depth, toward the sky cube reflection by fresnel, plus the sun.
+// The frame behind the water and its depth, copied before the water draws
+// (`water2.fx`'s `RefractionSampler`).
+@group(2) @binding(2) var water_behind: texture_2d<f32>;
+@group(2) @binding(3) var water_behind_depth: texture_depth_2d;
+
+// `water2.fx`'s constants (no map sets them).
+const WAVE_CREST_THRESHOLD: f32 = 1.0;
+const WAVE_CREST_COLOR: vec3<f32> = vec3<f32>(1.0, 1.0, 1.0);
+
 fn wave(t: texture_2d<f32>, k: u32, xz: vec2<f32>, time: f32) -> vec4<f32> {
     let w = p.waves[k];
     return textureSample(t, wrap, (xz + w.yz * time) * w.x);
 }
 
+// `calculateSunReflection`: the old glint when the water's sun is under the
+// horizon (the default: maps that never set it), else Cook-Torrance with
+// the roughness from the sun's shininess.
+fn water_sun(r: vec3<f32>, v: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let l = normalize(p.water_sun_dir.xyz);
+    if (p.water_sun_dir.y < 0.0) {
+        return pow(saturate(dot(-r, l)), max(p.water_color.w, 1.0)) * p.water_sun.rgb * (0.06 + 0.94 * pow(1.0 - max(dot(n, v), 0.0), 5.0));
+    }
+    let roughness = 1.0 / max(p.water_color.w, 1.0);
+    let h = normalize(v + l);
+    let ndl = max(dot(n, l), 0.0);
+    let ndv = abs(dot(n, v)) + 0.001;
+    let f = 0.02 + 0.98 * pow(1.0 - max(dot(h, v), 0.0), 5.0);
+    let reflected = PI * ndf(n, h, roughness) * schlick(ndv, roughness) * schlick(ndl, roughness) * f / (4.0 * ndv * ndl + 0.0001);
+    return reflected * p.water_sun.rgb * ndl;
+}
+
+// `water2.fx`'s `HighFidelityPS` (FAF's): the frame behind, read a little
+// off along the waves' normal (more in deep water) and turned toward the
+// water's colour by the clamped depth; the sky cube's reflection by
+// Fresnel; the sun's glint where the map's water texture lets it (red);
+// white wave crests where the waves' alphas pile up, away from the shore
+// (blue, alpha).
 @fragment fn fs_water(i: WaterOut) -> @location(0) vec4<f32> {
     let time = g.params.y;
     let sum = wave(waves0, 0u, i.world.xz, time) + wave(waves1, 1u, i.world.xz, time) + wave(waves2, 2u, i.world.xz, time) + wave(waves3, 3u, i.world.xz, time);
+    let crest = saturate(sum.a - WAVE_CREST_THRESHOLD);
     let nt = 2.0 * sum.xyz - 4.0;
     let n = normalize(vec3<f32>(nt.x, nt.z, nt.y));
     let v = normalize(g.camera.xyz - i.world);
     let r = reflect(-v, n);
-    let depth = textureSample(water_map, clamp_smp, i.world.xz * p.size.xy).g;
+    let wt = textureSample(water_map, clamp_smp, i.world.xz * p.size.xy);
+    let depth = wt.g;
+
+    // What's behind, straight through and refracted. Something nearer than
+    // the surface at the refracted spot stands out of the water (a hull,
+    // the shore): the straight pixel is used there (FA masks by the
+    // frame's alpha).
+    let size = vec2<f32>(textureDimensions(water_behind));
+    let screen = i.clip.xy / size;
+    let behind = textureSampleLevel(water_behind, clamp_smp, screen, 0.0).rgb;
+    let at = screen - sqrt(depth) * p.water_fresnel.w * n.xz * i.clip.w;
+    var refracted = textureSampleLevel(water_behind, clamp_smp, at, 0.0).rgb;
+    let texel = vec2<i32>(clamp(at, vec2<f32>(0.0), vec2<f32>(1.0)) * (size - vec2<f32>(1.0)));
+    if (textureLoad(water_behind_depth, texel, 0) < i.clip.z) {
+        refracted = behind;
+    }
     let factor = clamp(depth, p.water_lerp.x, p.water_lerp.y);
+
     // FA's cube maps are left-handed (D3D): flip z for the lookup.
     let sky = textureSample(sky_cube, wrap, vec3<f32>(r.x, r.y, -r.z)).rgb;
     let fresnel = 0.08 + 0.92 * pow(1.0 - saturate(dot(v, n)), 5.0);
     var sky_amount = p.water_fresnel.z;
     if (sky_amount == 1.5) { sky_amount = 1.0; }
     let f = saturate(fresnel * sky_amount);
-    // Sun glint (water2.fx's legacy form when the water sun is below the
-    // horizon, else a sharp highlight from its shininess).
-    let l = normalize(p.water_sun_dir.xyz);
-    var sun = vec3<f32>(0.0);
-    if (p.water_sun_dir.y < 0.0) {
-        sun = pow(saturate(dot(-r, l)), max(p.water_color.w, 1.0)) * p.water_sun.rgb * (0.06 + 0.94 * pow(1.0 - saturate(dot(n, v)), 5.0));
-    } else {
-        sun = pow(saturate(dot(r, l)), max(p.water_color.w, 1.0)) * p.water_sun.rgb * p.water_sun.w * 0.1;
-    }
-    // No glint where something shades the water.
-    sun *= sun_shadow(i.world, vec3<f32>(0.0, 1.0, 0.0)) * terrain_shadow(i.world.xz);
-    // Premultiplied: what of the ground shows through is (1 - factor)(1 - f).
-    let color = p.water_color.rgb * factor * (1.0 - f) + sky * f + sun;
-    let alpha = 1.0 - (1.0 - factor) * (1.0 - f);
-    return vec4<f32>(to_target(overlay(i.world.xz, color)), alpha);
+    let sun = water_sun(r, v, n) * wt.r;
+    let k = (1.0 - wt.a) * (1.0 - wt.b) * crest;
+
+    // What's behind is already fogged and overlaid: only the water's own
+    // light is here.
+    let own = (p.water_color.rgb * factor * (1.0 - f) + sky * f + sun) * (1.0 - k) + WAVE_CREST_COLOR * k;
+    let through = (1.0 - factor) * (1.0 - f) * (1.0 - k);
+    return vec4<f32>(to_target(refracted * through + overlay(i.world.xz, own)), 1.0);
 }
