@@ -209,6 +209,10 @@ pub fn run(s: &mut RenderState, line: &str) {
             Some(look) => s.settings.look = look,
             None => tracing::warn!(value = rest, "eng_GraphicsLook: auto, classic, faf or loud"),
         },
+        // Ours: every mesh at one level of detail (`auto`: by distance).
+        "eng_forcelod" => {
+            s.settings.force_lod = rest.trim().parse::<u8>().ok();
+        }
         // FAF's overlay menu (Rollover / Selection): rings of selected and
         // hovered units with no overlay on.
         "range_renderselected" | "range_renderhighlighted" => {

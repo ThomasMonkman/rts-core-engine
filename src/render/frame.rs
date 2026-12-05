@@ -758,6 +758,7 @@ fn launch_game(s: &mut RenderState, launched: rts_core_engine::engine::session::
 /// way to the front end the player's army too.
 fn close_session(s: &mut RenderState, end: crate::render::player::SessionEnd) {
     s.control.close();
+    s.settings.force_lod = None;
     s.world.begin_session();
     s.player.end_session(end);
     s.pending_orders.clear();
