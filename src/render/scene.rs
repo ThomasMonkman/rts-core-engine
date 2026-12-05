@@ -535,6 +535,8 @@ fn make_bind_group(
             wgpu::BindGroupEntry { binding: 12, resource: vision.rings.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 13, resource: vision.cells.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 14, resource: vision.lists.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(env.faction_cubes[0].as_ref().or(env.cube.as_ref()).unwrap_or(&env.default_cube)) },
+            wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(env.faction_cubes[1].as_ref().or(env.cube.as_ref()).unwrap_or(&env.default_cube)) },
         ],
     })
 }
@@ -543,6 +545,9 @@ fn make_bind_group(
 /// lookup (neutral stand-ins until the map loads), and their sampler.
 pub struct EnvBindings {
     pub cube: Option<wgpu::TextureView>,
+    /// The map's `<aeon>` and `<seraphim>` cubes (the default one where it
+    /// has none).
+    pub faction_cubes: [Option<wgpu::TextureView>; 2],
     pub brdf: Option<wgpu::TextureView>,
     /// `/textures/engine/insectlookup.dds` (mesh.fx's `insectTexture`).
     pub insect: Option<wgpu::TextureView>,
@@ -571,6 +576,7 @@ impl EnvBindings {
         );
         Self {
             cube: None,
+            faction_cubes: [None, None],
             brdf: None,
             insect: None,
             default_cube: cube.create_view(&wgpu::TextureViewDescriptor { label: Some("scene: default environment cube"), dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() }),
@@ -1273,6 +1279,19 @@ impl Scene {
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
+                // The `<aeon>` and `<seraphim>` environment cubes.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 15,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::Cube, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 16,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::Cube, multisampled: false },
+                    count: None,
+                },
                 // Environment cube, BRDF lookup, their sampler.
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
@@ -1797,6 +1816,7 @@ impl Scene {
         if self.map.horizon().is_some() && !self.horizon_bound {
             // The map's lighting textures come with it.
             self.env.cube = self.map.environment().map(|(v, _)| v.clone());
+            self.env.faction_cubes = [0, 1].map(|i| self.map.faction_environment(i).cloned());
             self.env.brdf = self.map.brdf().cloned();
             self.env.insect = self.map.insect().cloned();
             self.rebind();
