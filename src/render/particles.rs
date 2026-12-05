@@ -107,7 +107,20 @@ struct Waves {
 /// `MedFidelity` / `HighFidelity`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fidelity {
+    Low = 0,
+    Medium = 1,
     High = 2,
+}
+
+impl Fidelity {
+    /// `graphics_Fidelity`'s value (0 to 2; anything above is High).
+    pub fn of(level: u8) -> Self {
+        match level {
+            0 => Self::Low,
+            1 => Self::Medium,
+            _ => Self::High,
+        }
+    }
 }
 
 /// One particle as the shader reads it (FA's instanced vertex).

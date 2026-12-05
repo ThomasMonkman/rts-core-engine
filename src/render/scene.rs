@@ -1625,6 +1625,9 @@ impl Scene {
     /// uploads, map, command graph, overlays, shadows, globals.
     pub fn prepare_finish(&mut self, stage: Stage, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.stage.put(stage);
+        // The Fidelity option picks which emitters show (their blueprints'
+        // `LowFidelity` / `MedFidelity` / `HighFidelity`).
+        self.stage.particles.fidelity = super::particles::Fidelity::of(self.input.settings.fidelity);
         std::mem::swap(&mut self.frame_entities, &mut self.stage.frame_entities);
         std::mem::swap(&mut self.icons, &mut self.stage.icons);
         std::mem::swap(&mut self.icon_cameras, &mut self.stage.icon_cameras);
@@ -2552,7 +2555,7 @@ impl Scene {
             // The map's water refracts what's behind it (`water2.fx`'s
             // `RefractionSampler`): copy the frame so far and its depth,
             // then go on in another pass.
-            if self.water.is_some() && self.map.draws_water() {
+            if self.water.is_some() && self.map.draws_water() && self.input.settings.fidelity >= 2 {
                 drop(pass);
                 self.bloom.copy_background(encoder);
                 encoder.copy_texture_to_texture(self.depth_texture.as_image_copy(), self.shield_depth.0.as_image_copy(), self.depth_texture.size());
