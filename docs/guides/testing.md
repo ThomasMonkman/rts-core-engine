@@ -94,9 +94,11 @@ engine and no game data, so it runs in CI, on Mesa's software GPU (lavapipe). Tw
   differ. Tiles run in `techniques::Ps::ALL`'s order, eight shaders to a row; each shader has its
   colour on the left and its glow (what the bloom picks up) on the right. After an intended
   change: `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine unit_shaders_match`, then look at the
-  sheet. Its tolerance is tight (mean channel difference under 0.25, under 0.7% of pixels off by
-  more than 6): lavapipe differs from the Mac's GPU by a mean of 0.12, with 0.34% of pixels off
-  by more than 6 (silhouettes, and the noise the wreckage shaders tile ten times).
+  sheet. Each shader's pair of tiles is judged on its own, by two measures: its average colour
+  may move by 0.35 of a level per channel (GPUs round both ways, so the Mac's and lavapipe differ
+  by 0.12 at most; a changed constant moves a tile one way), and its mean channel difference
+  stays under 1.5 (lavapipe: 0.58, on silhouettes and the wreckage shaders' noise). Judged over
+  the whole sheet, one shader drawing 4% darker was lost in the rounding.
 - `lighting_matches_hand_worked_numbers` runs `shaders/lab.wesl`, a fragment shader that calls
   lighting functions of `models.wesl` with known inputs, one case per pixel of a float target. The
   test compares what comes back with numbers worked by hand from FAF's `mesh.fx` (the HLSL, with
@@ -104,6 +106,13 @@ engine and no game data, so it runs in CI, on Mesa's software GPU (lavapipe). Tw
   unit shaders whole and the glow each shader writes. A port error is a wrong number, not a
   picture someone must judge. To cover another function, add a case to `lab.wesl` and its number
   to the test.
+
+What the lab catches was checked by changing constants in `models.wesl` one at a time. The sheet
+alone fails for a light or glow constant changed by 5 to 10% (the shadow fill, LOUD's light, a
+shader's glow, the physically based ambient, the metal shader's reflection); the smallest changes
+(one channel of one highlight coefficient, a 0.05 reflection made 0.06) move a tile by less than
+GPUs differ and only the hand-worked numbers fail. A shader with no hand-worked case has the sheet
+alone.
 
 Both skip without a GPU adapter, unless `RTS_REQUIRE_GPU=1` (CI sets it, so a missing driver fails
 there and doesn't pass by skipping). To run them as CI does on another machine, use a Linux

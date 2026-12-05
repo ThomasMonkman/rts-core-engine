@@ -131,8 +131,7 @@ pub fn check(dir: &Path, name: &str, rgba: &[u8], w: u32, h: u32, tolerance: Tol
     if found.within(tolerance) {
         return Ok(());
     }
-    write_png(&actual, rgba, w, h);
-    write_png(&diff, &diff_image(rgba, &want), w, h);
+    let (actual, diff) = save_failure(dir, name, rgba, &want, w, h);
     Err(format!(
         "{name}: frame differs from its golden (mean channel diff {:.2}, {:.2}% pixels off by > {}, largest {}); see {} and {}, re-record with UPDATE_GOLDEN=1 if intended",
         found.mean,
@@ -142,6 +141,30 @@ pub fn check(dir: &Path, name: &str, rgba: &[u8], w: u32, h: u32, tolerance: Tol
         actual.display(),
         diff.display()
     ))
+}
+
+/// Saves a failing frame for review beside its golden: `<name>.actual.png`
+/// and `<name>.diff.png` (the frame against `want`). Returns their paths.
+pub fn save_failure(dir: &Path, name: &str, rgba: &[u8], want: &[u8], w: u32, h: u32) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (actual, diff) = (dir.join(format!("{name}.actual.png")), dir.join(format!("{name}.diff.png")));
+    write_png(&actual, rgba, w, h);
+    write_png(&diff, &diff_image(rgba, want), w, h);
+    (actual, diff)
+}
+
+/// How far `rgba`'s average colour is from `want`'s: the largest of the
+/// three channels' mean differences, signed ones, so rounding that goes
+/// both ways cancels and a picture that is lighter or darker throughout
+/// doesn't.
+pub fn shift(rgba: &[u8], want: &[u8]) -> f64 {
+    let mut sum = [0i64; 3];
+    for (a, b) in rgba.chunks_exact(4).zip(want.chunks_exact(4)) {
+        for c in 0..3 {
+            sum[c] += a[c] as i64 - b[c] as i64;
+        }
+    }
+    let pixels = (rgba.len() / 4).max(1) as f64;
+    sum.iter().map(|s| (*s as f64 / pixels).abs()).fold(0.0, f64::max)
 }
 
 #[cfg(test)]
@@ -178,5 +201,8 @@ mod tests {
         assert!(!found.within(Tolerance::SCENE));
         assert!(difference(&want, &want, 0).within(Tolerance { mean: f64::MIN_POSITIVE, off_by: 0, off_fraction: f64::MIN_POSITIVE }));
         assert_eq!(diff_image(&got, &want), [2, 2, 2, 255, 255, 0, 0, 255]);
+        // One channel 40 up over two pixels; up and down the same cancels.
+        assert_eq!(shift(&got, &want), 20.0);
+        assert_eq!(shift(&[12, 10, 10, 255, 8, 10, 10, 255], &want), 0.0);
     }
 }
