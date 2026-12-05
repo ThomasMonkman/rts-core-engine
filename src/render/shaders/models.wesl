@@ -58,14 +58,27 @@ fn mesh_vertex(
         model = model * palette[bones.x + bone];
     }
     var o: MeshOut;
+    var local = pos;
+    var fade = 0.0;
+    if (shading.x == 55.0) {
+        // `SonanceFadeVS`: the draw scale's whole part is how far the mote
+        // is still faded out, in tenths; its fraction the mote's size.
+        let scale = length(m0.xyz);
+        let size = fract(scale);
+        fade = clamp(1.0 - 0.1 * (scale - size), 0.0, 1.0);
+        local = pos * (size / max(scale, 1e-6));
+    }
     o.normal = normalize((model * vec4<f32>(normal, 0.0)).xyz);
     o.tangent = (model * vec4<f32>(tangent, 0.0)).xyz;
     o.binormal = (model * vec4<f32>(binormal, 0.0)).xyz;
-    o.world = (model * vec4<f32>(pos, 1.0)).xyz;
+    o.world = (model * vec4<f32>(local, 1.0)).xyz;
     if (params.x > 0.5) {
         o.world = crumple(o.world, m3.xyz);
     }
     o.shading = shading;
+    if (shading.x == 55.0) {
+        o.shading.y = fade;
+    }
     // Wrecks scroll their noise by a per-wreck amount (FA's `material.x`).
     if (params.x > 0.5) {
         o.shading.z = length(m3.xyz);
@@ -1729,6 +1742,13 @@ fn phase_shield(i: MeshOut, age: f32, s1: f32, d1: vec2<f32>, s2: f32, d2: vec2<
         // `CommandFeedback3` (ping markers): `CommandFeedbackPS0(false)`
         // with no alpha test.
         case 47u: { c = albedo_at(i.uv); }
+        // FAF's `SonanceFadePS(3.0)`: unlit and additive, the albedo
+        // brightened, weighted by its alpha and the vertex shader's fade.
+        case 55u: {
+            let a = albedo_at(i.uv);
+            c = vec4<f32>(a.rgb * 3.0 * i.shading.y, a.a);
+            glow = 0.0;
+        }
         // `StunnedUnit`.
         default: { c = vec4<f32>(0.0, 0.0, 0.0, 0.66); }
     }
