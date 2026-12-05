@@ -64,11 +64,14 @@ fn mask_n(m: f32) -> f32 { return select(m, saturate(m * 2.0 - 1.0), has(2u)); }
 
 // Terrain2xx: every other stratum turned by SpecularColor.(b, a) (30 deg).
 fn rotate_uv(uv: vec2<f32>) -> vec2<f32> {
-    let b = p.specular.z;
-    let a = p.specular.w;
+    // (Terrain301: always 30 degrees.)
+    let b = select(p.specular.z, 0.866, has(128u));
+    let a = select(p.specular.w, 0.5, has(128u));
     return vec2<f32>(uv.x * b + uv.y * a, -uv.x * a + uv.y * b);
 }
 fn unrotate(n: vec2<f32>) -> vec2<f32> {
+    // (Terrain301 leaves the turned strata's normals as sampled.)
+    if (has(128u)) { return n; }
     let b = p.specular.z;
     let a = p.specular.w;
     return vec2<f32>(b * n.x - a * n.y, a * n.x + b * n.y);
@@ -76,9 +79,14 @@ fn unrotate(n: vec2<f32>) -> vec2<f32> {
 
 // The 2x2 PBR atlas in the upper slot (padded tiles).
 fn atlas(uv: vec2<f32>, offset: vec2<f32>) -> vec4<f32> {
+    let t = fract(uv) / 4.0 + offset + vec2<f32>(0.125, 0.125);
+    if (has(128u)) {
+        // Terrain301 keeps it in the stratum 7 normal slot, heights in x
+        // and z, roughness in y and w (`atlas2D` on `Stratum7NormalSampler`).
+        return textureSampleGrad(n7, wrap, t, dpdx(uv) / 4.0, dpdy(uv) / 4.0).yxwz;
+    }
     let dx = dpdx(uv) / 8.0;
     let dy = dpdy(uv) / 8.0;
-    let t = fract(uv) / 4.0 + offset + vec2<f32>(0.125, 0.125);
     return textureSampleGrad(upper_a, wrap, t, dx, dy);
 }
 fn height_at(uv: vec2<f32>, near: f32, far: f32, offset: vec2<f32>, first: bool) -> f32 {
@@ -91,6 +99,16 @@ fn roughness_at(uv: vec2<f32>, offset: vec2<f32>, first: bool) -> f32 {
     return select(a.z, a.x, first);
 }
 fn splat_factor(h0: f32, opacity: f32) -> f32 {
+    if (has(128u)) {
+        // `splatLerp_old`: the layer's height against the full height of
+        // what's under it.
+        let b = p.specular.x;
+        let h2 = h0 * (1.0 - 2.0 * b) + b + opacity;
+        let ma = max(1.0, h2) - b;
+        let f1 = max(1.0 - ma, 0.0);
+        let f2 = max(h2 - ma, 0.0);
+        return f2 / max(f1 + f2, 1e-6);
+    }
     let blur = max(p.specular.x, 0.001);
     var h = mix(h0, 0.5, blur);
     h = (1.0 + p.specular.y) * h - 0.5 * p.specular.y;
@@ -102,6 +120,11 @@ fn splat_lerp(a: vec4<f32>, b: vec4<f32>, h: f32, opacity: f32) -> vec4<f32> {
     return mix(a, b, splat_factor(h, opacity));
 }
 fn splat_normal(a: vec3<f32>, b: vec3<f32>, h: f32, opacity: f32) -> vec3<f32> {
+    if (has(128u)) {
+        // `splatBlendNormal_old`: both weights raised, not one.
+        let f2 = splat_factor(h, opacity);
+        return normalize(vec3<f32>(a.xy * pow(1.0 - f2, 0.6) + b.xy * pow(f2, 0.6), a.z));
+    }
     let f = pow(splat_factor(h, opacity), 0.6);
     return normalize(vec3<f32>(a.xy * (1.0 - f) + b.xy * f, a.z));
 }
@@ -332,14 +355,20 @@ fn light_at(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     // map's baked info texture (FAF shaders) or the horizon map.
     var shadow = sun_shadow(world, n);
     var ao = 1.0;
-    if (has(4u)) {
+    var depth = textureSample(water_map, clamp_smp, uv).g;
+    if (has(128u)) {
+        // Terrain301: the map's utility texture is the upper albedo
+        // (water depth in blue, the terrain's shadow in alpha); no AO.
+        let utility = textureSample(upper_a, clamp_smp, uv);
+        shadow *= utility.a;
+        depth = utility.b;
+    } else if (has(4u)) {
         let info = textureSample(a7, clamp_smp, uv);
         shadow *= info.a;
         ao = info.g;
     } else {
         shadow *= terrain_shadow(world.xz);
     }
-    let depth = textureSample(water_map, clamp_smp, uv).g;
     return vec4<f32>(shadow, ao, depth, 1.0);
 }
 
@@ -500,7 +529,14 @@ fn to_target(c: vec3<f32>) -> vec3<f32> {
     }
     let n = normalize(textureLoad(normal_buffer, vec2<i32>(i.clip.xy), 0).xyz * 2.0 - 1.0);
     // Stratum 7's mask varies the roughness (0.5 neutral) in FAF's shaders.
-    let roughness_mod = select(0.5, m1.w, has(4u));
+    var roughness_mod = select(0.5, m1.w, has(4u));
+    if (has(128u)) {
+        // Terrain301: stratum 7's albedo is a colour laid over the whole
+        // map, its mask (half range, as the others) the roughness.
+        let mapwide = textureSample(a7, clamp_smp, uv);
+        a = vec4<f32>(mix(a.rgb, mapwide.rgb, mapwide.a), a.a);
+        roughness_mod = mask_a(m1.w);
+    }
     let c = shade(i.world, n, a, roughness_mod, textureLoad(light_buffer, vec2<i32>(i.clip.xy), 0));
     return vec4<f32>(to_target(overlay(i.world.xz, c)), 1.0);
 }

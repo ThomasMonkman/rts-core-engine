@@ -64,12 +64,19 @@ pub struct ShaderKind {
     pub upper_macro: bool,
     /// Lower albedo blended on top: 0 none, 1 lerp, 2 multiply.
     pub lower_macro: u32,
+    /// `Terrain301` (maps from versions 1.11 to 1.14 of the Neroxis map
+    /// generator): FAF's older layout. The height / roughness atlas is the
+    /// stratum 7 normal, stratum 7's albedo a colour over the whole map,
+    /// the upper albedo the utility texture (water depth, shadow), every
+    /// other stratum turned a fixed 30 degrees, the earlier splat maths.
+    pub old: bool,
 }
 
 impl ShaderKind {
     pub fn parse(name: &str) -> Self {
-        let xp = Self { strata: 8, albedo_half: true, normal_half: false, info: false, pbr: false, height_splat: false, tterrain_spec: false, upper_macro: true, lower_macro: 0 };
+        let xp = Self { strata: 8, albedo_half: true, normal_half: false, info: false, pbr: false, height_splat: false, tterrain_spec: false, upper_macro: true, lower_macro: 0, old: false };
         match name {
+            "Terrain301" => Self { strata: 7, normal_half: true, pbr: true, height_splat: true, upper_macro: false, old: true, ..xp },
             "TTerrain" => Self { strata: 4, tterrain_spec: true, ..xp },
             "TTerrainXP" => xp,
             "TTerrainXPExt" => Self { strata: 7, info: true, ..xp },
@@ -86,6 +93,7 @@ impl ShaderKind {
                         tterrain_spec: false,
                         upper_macro: *a == 0,
                         lower_macro: *c,
+                        old: false,
                     },
                     _ => xp,
                 }
@@ -101,6 +109,7 @@ impl ShaderKind {
             | (self.height_splat as u32) << 4
             | (self.tterrain_spec as u32) << 5
             | (self.upper_macro as u32) << 6
+            | (self.old as u32) << 7
     }
 }
 
@@ -1091,7 +1100,9 @@ impl TerrainRenderer {
         let mut views: Vec<&wgpu::TextureView> = Vec::with_capacity(25);
         for (i, a) in albedo.iter().enumerate() {
             // Info texture slot defaults to "lit, unoccluded".
-            let fallback = if kind.info && i == 8 { &white } else if i == ALBEDO_SLOTS - 1 { &black } else { &grey };
+            // (Terrain301's stratum 7 is a colour over the whole map: none
+            // without the texture.)
+            let fallback = if kind.info && i == 8 { &white } else if i == ALBEDO_SLOTS - 1 || (kind.old && i == 8) { &black } else { &grey };
             views.push(a.as_ref().unwrap_or(fallback));
         }
         for n in &normals {
@@ -1714,6 +1725,11 @@ mod tests {
         assert_eq!((a.strata, a.albedo_half, a.pbr, a.height_splat, a.info, a.upper_macro), (7, false, true, true, true, false));
         let b = ShaderKind::parse("Terrain152B");
         assert_eq!((b.albedo_half, b.normal_half, b.pbr, b.height_splat, b.lower_macro), (true, true, true, false, 2));
+        // FAF's `Terrain301AlbedoPS(true)`: half-range masks, no info
+        // texture, no macro texture on top.
+        let o = ShaderKind::parse("Terrain301");
+        assert_eq!((o.strata, o.albedo_half, o.normal_half, o.pbr, o.height_splat, o.info, o.upper_macro, o.lower_macro, o.old), (7, true, true, true, true, false, false, 0, true));
+        assert!(!a.old);
         let e = ShaderKind::parse("TTerrainXPExt");
         assert_eq!((e.strata, e.info, e.upper_macro, e.albedo_half), (7, true, true, true));
     }
