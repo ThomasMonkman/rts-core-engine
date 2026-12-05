@@ -205,6 +205,7 @@ impl Lab {
                 wgpu::BindGroupEntry { binding: 14, resource: lists.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 15, resource: view(&around.cubes[1]) },
                 wgpu::BindGroupEntry { binding: 16, resource: view(&around.cubes[2]) },
+                wgpu::BindGroupEntry { binding: 17, resource: view(&plain) },
             ],
         })
     }

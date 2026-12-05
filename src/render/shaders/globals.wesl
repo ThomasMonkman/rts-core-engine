@@ -29,6 +29,10 @@ struct Globals {
     // circles (0: none); cells across and down.
     vision: vec4<f32>,
     vision_dims: vec4<u32>,
+    // The map's water for the mesh shaders (mesh.fx's `surfaceElevation`,
+    // `abyssElevation`): surface (0: no water), abyss; w: the map uses
+    // FAF's advanced water (`MapUsesAdvancedWater`).
+    water: vec4<f32>,
     // Per mesh technique (`Shading`), four to a vector (`techniques::table`):
     // the unit pass's pixel shader in the low byte, its environment cube
     // above it.
@@ -39,6 +43,8 @@ struct Globals {
 @group(0) @binding(10) var<storage, read> heights: array<f32>;
 // mesh.fx's `insectTexture` (Cybran units at Medium Fidelity).
 @group(0) @binding(11) var insect_lut: texture_2d<f32>;
+// mesh.fx's `waterRamp` (the map's water ramp; FAF tints what's under water).
+@group(0) @binding(17) var water_ramp: texture_2d<f32>;
 
 // The terrain mesh's vertex at sample (x, z): the same floats as its vertex
 // buffer (`terrain::mesh_vertex`), so a grid built from it rasterises to the

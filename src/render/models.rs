@@ -315,6 +315,11 @@ pub struct Models {
     /// Closed meshes (back faces culled) and alpha-tested two-sided ones.
     pub pipeline: wgpu::RenderPipeline,
     pub cutout_pipeline: wgpu::RenderPipeline,
+    /// The same two for the water's reflection pass: the scene mirrored in
+    /// the water's surface (so front faces wind the other way), written
+    /// whole, alpha included (the water's mask of what is reflected).
+    pub mirror_pipeline: wgpu::RenderPipeline,
+    pub mirror_cutout_pipeline: wgpu::RenderPipeline,
     /// Effect overlays: two-sided, blended, no depth writes.
     pub effect_pipeline: wgpu::RenderPipeline,
     /// The build placement ghost (FAF's `UnitPlace` technique).
@@ -324,6 +329,9 @@ pub struct Models {
     secondary_layout: wgpu::BindGroupLayout,
     pub build_pipeline: wgpu::RenderPipeline,
     pub build_overlay_pipeline: wgpu::RenderPipeline,
+    /// The same, blending the overlay's alpha into the glow (UEF, Cybran:
+    /// `AlphaBlend_SrcAlpha_InvSrcAlpha_Write_RGBA`).
+    pub build_overlay_glow_pipeline: wgpu::RenderPipeline,
     pub build_cube_pipeline: wgpu::RenderPipeline,
     /// Shield bubbles (`fs_shield`): blended, the Cybran second pass, and
     /// the additive Seraphim one.
@@ -341,10 +349,13 @@ pub struct Models {
 struct Pipelines {
     pipeline: wgpu::RenderPipeline,
     cutout_pipeline: wgpu::RenderPipeline,
+    mirror_pipeline: wgpu::RenderPipeline,
+    mirror_cutout_pipeline: wgpu::RenderPipeline,
     effect_pipeline: wgpu::RenderPipeline,
     place_pipeline: wgpu::RenderPipeline,
     build_pipeline: wgpu::RenderPipeline,
     build_overlay_pipeline: wgpu::RenderPipeline,
+    build_overlay_glow_pipeline: wgpu::RenderPipeline,
     build_cube_pipeline: wgpu::RenderPipeline,
     shield_pipeline: wgpu::RenderPipeline,
     shield_fill_pipeline: wgpu::RenderPipeline,
@@ -398,6 +409,7 @@ fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout,
     let pipeline = |label, cull, depth_write, glow, entry| pipeline_with(label, &pipeline_layout, cull, depth_write, wgpu::CompareFunction::Less, glow, entry);
     let build_pipeline = pipeline_with("models: build", &build_layout, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Less, GlowWrite::Keep, ("vs_build", "fs_build"));
     let build_overlay_pipeline = pipeline_with("models: build overlay", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build_overlay"));
+    let build_overlay_glow_pipeline = pipeline_with("models: build overlay (glow)", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_build", "fs_build_overlay"));
     let build_cube_pipeline = pipeline_with("models: UEF build cube", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build"));
     // Shields (moho's scheme, `mesh.fx` ~7501-7713): each bubble's
     // second, depth-only mesh (`MeshZ`, technique `ShieldFill`,
@@ -492,6 +504,8 @@ fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout,
     // keep what's behind (`Write_RGB`).
     pipeline: pipeline("models: opaque", Some(wgpu::Face::Back), true, GlowWrite::Replace, MESH),
     cutout_pipeline: pipeline("models: cutout", None, true, GlowWrite::Keep, MESH),
+    mirror_pipeline: blended_pipeline("models: opaque, mirrored in the water", &pipeline_layout, Some(wgpu::Face::Front), true, wgpu::CompareFunction::Less, wgpu::BlendState::REPLACE, GlowWrite::Keep, MESH),
+    mirror_cutout_pipeline: blended_pipeline("models: cutout, mirrored in the water", &pipeline_layout, None, true, wgpu::CompareFunction::Less, wgpu::BlendState::REPLACE, GlowWrite::Keep, MESH),
     effect_pipeline: pipeline("models: effect (no technique)", None, false, GlowWrite::Keep, MESH),
     // `UnitPlace_LowFidelity`: blended, back faces culled, depth
     // tested and written (`Depth_Enable_Less`), so the ghost shows
@@ -499,6 +513,7 @@ fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout,
     place_pipeline: pipeline("models: placement ghost", Some(wgpu::Face::Back), true, GlowWrite::Keep, ("vs_place", "fs_place")),
     build_pipeline,
     build_overlay_pipeline,
+    build_overlay_glow_pipeline,
     build_cube_pipeline,
     shield_pipeline,
     shield_fill_pipeline,
@@ -748,11 +763,14 @@ impl Models {
             sampler,
             pipeline: p.pipeline,
             cutout_pipeline: p.cutout_pipeline,
+            mirror_pipeline: p.mirror_pipeline,
+            mirror_cutout_pipeline: p.mirror_cutout_pipeline,
             effect_pipeline: p.effect_pipeline,
             place_pipeline: p.place_pipeline,
             secondary_layout,
             build_pipeline: p.build_pipeline,
             build_overlay_pipeline: p.build_overlay_pipeline,
+            build_overlay_glow_pipeline: p.build_overlay_glow_pipeline,
             build_cube_pipeline: p.build_cube_pipeline,
             shield_pipeline: p.shield_pipeline,
             shield_fill_pipeline: p.shield_fill_pipeline,
@@ -773,10 +791,13 @@ impl Models {
         let p = pipelines(device, mods.wgsl.as_deref().unwrap_or(SHADER), &self.globals_layout, &self.layout, &self.palette_layout, &self.secondary_layout, self.formats.0, self.formats.1);
         self.pipeline = p.pipeline;
         self.cutout_pipeline = p.cutout_pipeline;
+        self.mirror_pipeline = p.mirror_pipeline;
+        self.mirror_cutout_pipeline = p.mirror_cutout_pipeline;
         self.effect_pipeline = p.effect_pipeline;
         self.place_pipeline = p.place_pipeline;
         self.build_pipeline = p.build_pipeline;
         self.build_overlay_pipeline = p.build_overlay_pipeline;
+        self.build_overlay_glow_pipeline = p.build_overlay_glow_pipeline;
         self.build_cube_pipeline = p.build_cube_pipeline;
         self.shield_pipeline = p.shield_pipeline;
         self.shield_fill_pipeline = p.shield_fill_pipeline;
