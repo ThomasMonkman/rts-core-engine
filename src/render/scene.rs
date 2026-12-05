@@ -940,7 +940,7 @@ impl Stage {
                         } else {
                             (0.0, 0.0)
                         };
-                        super::models::MeshInstance { model: model.to_cols_array_2d(), team, params: [wreck as u32 as f32, cutout as u32 as f32, 0.0, effect as u32 as f32], bones: [bones, m.vertex_motion as u32, 0, 0], shading: [m.shading as u8 as f32, s1, s2, age] }
+                        super::models::MeshInstance { model: model.to_cols_array_2d(), team, params: [wreck as u32 as f32, cutout as u32 as f32, 0.0, effect as u32 as f32], bones: [bones, m.vertex_motion as u32, 0, 0], shading: [m.technique_value(), s1, s2, age] }
                     }
                 };
                 (p.mesh, instance)
@@ -1521,6 +1521,8 @@ impl Scene {
             {
                 self.data_look = super::look::Look::detect(&files);
                 tracing::info!(look = self.data_look.name(), "the mounted data's look");
+                // And the mesh techniques its mods bring.
+                self.stage.models.set_mod_shaders(device, super::mod_shaders::load(&files));
             }
             self.vfs = vfs;
         }
