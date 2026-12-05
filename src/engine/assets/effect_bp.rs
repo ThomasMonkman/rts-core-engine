@@ -127,17 +127,32 @@ impl<'a> Parser<'a> {
                         _ => Err(invalid(format!("unexpected identifier {id} at byte {save}"))),
                     };
                 }
-                let start = self.o;
-                while self.o < self.s.len() && matches!(self.s[self.o], b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E') {
-                    self.o += 1;
+                // Blueprints are Lua, and a few write a product or a
+                // quotient for a number (Nomads: `y=30.000/2`).
+                let mut n = self.number()?;
+                loop {
+                    match self.peek() {
+                        Some(b'*') => {
+                            self.o += 1;
+                            n *= self.number()?;
+                        }
+                        Some(b'/') => {
+                            self.o += 1;
+                            n /= self.number()?;
+                        }
+                        _ => return Ok(Value::Number(n)),
+                    }
                 }
-                std::str::from_utf8(&self.s[start..self.o])
-                    .ok()
-                    .and_then(|t| t.parse::<f64>().ok())
-                    .map(Value::Number)
-                    .ok_or_else(|| invalid(format!("bad value at byte {start}")))
             }
         }
+    }
+    fn number(&mut self) -> io::Result<f64> {
+        self.skip();
+        let start = self.o;
+        while self.o < self.s.len() && matches!(self.s[self.o], b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E') {
+            self.o += 1;
+        }
+        std::str::from_utf8(&self.s[start..self.o]).ok().and_then(|t| t.parse::<f64>().ok()).ok_or_else(|| invalid(format!("bad value at byte {start}")))
     }
     fn table(&mut self) -> io::Result<Value> {
         self.expect(b'{')?;
@@ -588,5 +603,20 @@ EmitterBlueprint {
             n += 1;
         }
         assert!(n > 2000, "{n}");
+    }
+
+    /// A number written as a quotient or a product (Nomads' impact
+    /// emitters), and every Nomads effect blueprint where the mod is on
+    /// disk beside the repo.
+    #[test]
+    fn parses_arithmetic_in_numbers() {
+        let (_, v) = parse_literal("EmitterBlueprint { A = 30.000/2, B = 2 * 3 / 4, Keys = { { x=3.00,y=30.000/2,z=0.000 } } }").unwrap();
+        assert_eq!((v.num("A"), v.num("B")), (Some(15.0), Some(1.5)));
+        if let Ok(dir) = std::fs::read_dir("../nomads/effects/emitters") {
+            for f in dir.flatten().filter(|f| f.path().extension().is_some_and(|e| e == "bp")) {
+                let src = String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()).into_owned();
+                EffectBp::parse(&src).unwrap_or_else(|e| panic!("{}: {e}", f.path().display()));
+            }
+        }
     }
 }
