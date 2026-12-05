@@ -213,6 +213,13 @@ pub fn run(s: &mut RenderState, line: &str) {
         "eng_forcelod" => {
             s.settings.force_lod = rest.trim().parse::<u8>().ok();
         }
+        // Ours: whether a camera following a launcher goes with what it
+        // fires (moho's `CameraFollowsProjectile`).
+        "eng_camerafollowsprojectiles" => {
+            if let Some(on) = console_bool(rest) {
+                s.settings.follow_projectiles = on;
+            }
+        }
         // FAF's overlay menu (Rollover / Selection): rings of selected and
         // hovered units with no overlay on.
         "range_renderselected" | "range_renderhighlighted" => {

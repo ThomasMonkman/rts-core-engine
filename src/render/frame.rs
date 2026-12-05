@@ -173,7 +173,9 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
     // the middle of the view.
     let mut track_heights: Vec<(String, f32)> = Vec::new();
     let mut follows = std::mem::take(&mut s.projectile_follows);
-    start_follows(&mut tracks, &mut follows, &std::mem::take(&mut s.world.camera_follows));
+    // (`eng_CameraFollowsProjectiles` off: the launches are dropped.)
+    let launches = std::mem::take(&mut s.world.camera_follows);
+    start_follows(&mut tracks, &mut follows, if s.settings.follow_projectiles { &launches } else { &[] });
     tracks.retain_mut(|(name, ids)| {
         if owner(s, name) != head {
             return true;
@@ -190,7 +192,7 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
                 }
             }
         }
-        let Some([x, y, z]) = middle(s.world.entities(), ids) else { return false };
+        let Some([x, y, z]) = middle(|id| s.world.drawn_position(id), ids) else { return false };
         track_heights.push((name.clone(), y));
         match s.camera_moves.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
             Some((_, m)) => m.retarget(x, z),
@@ -401,19 +403,19 @@ fn start_follows(tracks: &mut [(String, Vec<u32>)], follows: &mut Vec<Projectile
     }
 }
 
-/// The middle (x, z) of the entities `ids` still in this frame's
-/// `entities` (sorted by id), dropping the ones gone; `None` once none
-/// are left.
-fn middle(entities: &[rts_core_engine::engine::snapshot::EntityView], ids: &mut Vec<u32>) -> Option<[f32; 3]> {
+/// The middle of the entities `ids` that `at` still places (where each
+/// is drawn this frame: `World::drawn_position`), dropping the ones gone;
+/// `None` once none are left.
+fn middle(at: impl Fn(u32) -> Option<[f32; 3]>, ids: &mut Vec<u32>) -> Option<[f32; 3]> {
     let mut sum = [0.0f32; 3];
-    ids.retain(|id| match entities.binary_search_by_key(id, |e| e.id) {
-        Ok(i) => {
-            for (s, p) in sum.iter_mut().zip(entities[i].position) {
+    ids.retain(|&id| match at(id) {
+        Some(position) => {
+            for (s, p) in sum.iter_mut().zip(position) {
                 *s += p;
             }
             true
         }
-        Err(_) => false,
+        None => false,
     });
     let n = ids.len() as f32;
     (n > 0.0).then(|| sum.map(|s| s / n))
@@ -773,6 +775,7 @@ fn launch_game(s: &mut RenderState, launched: rts_core_engine::engine::session::
 fn close_session(s: &mut RenderState, end: crate::render::player::SessionEnd) {
     s.control.close();
     s.settings.force_lod = None;
+    s.settings.follow_projectiles = true;
     s.world.begin_session();
     s.player.end_session(end);
     s.pending_orders.clear();
@@ -1061,7 +1064,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             let name = r.camera.unwrap_or_else(|| MAIN.to_owned());
             // `TrackEntities`: heads for the entities' middle and follows
             // them; another place to look at ends the following.
-            let follow = r.track.and_then(|mut ids| middle(s.world.entities(), &mut ids).map(|at| (ids, at)));
+            let follow = r.track.and_then(|mut ids| middle(|id| s.world.drawn_position(id), &mut ids).map(|at| (ids, at)));
             let Some(cam) = s.world.cameras.get_mut(&name) else { continue };
             // Where the request leaves the camera (a timed move starts
             // from where the camera is now).
@@ -2368,10 +2371,11 @@ mod follow_middle_tests {
         let at = |id, x, z| EntityView { id, kind: ViewKind::Unit, army: 1, position: [x, z / 4.0, z], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
         let entities = [at(2, 10.0, 20.0), at(5, 30.0, 40.0)];
         let mut ids = vec![2, 4, 5];
-        assert_eq!(super::middle(&entities, &mut ids), Some([20.0, 7.5, 30.0]));
+        let place = |id: u32| entities.iter().find(|e| e.id == id).map(|e| e.position);
+        assert_eq!(super::middle(place, &mut ids), Some([20.0, 7.5, 30.0]));
         assert_eq!(ids, [2, 5]);
         let mut gone = vec![1, 3];
-        assert_eq!(super::middle(&entities, &mut gone), None);
+        assert_eq!(super::middle(place, &mut gone), None);
         assert!(gone.is_empty());
     }
 
