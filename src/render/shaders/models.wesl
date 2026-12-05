@@ -1,6 +1,6 @@
 // Models (`render/models.rs`): FAF's `mesh.fx` ports, shields, build-in
 // techniques, effect techniques.
-import package::globals::{Globals, g, overlay_tex, overlay_smp, shadow_map, shadow_cmp, horizon_tex, environment_cube, brdf_lut, env_smp, insect_lut, sun_shadow, terrain_shadow, frame_rgb, fog_factor};
+import package::globals::{Globals, g, overlay_tex, overlay_smp, shadow_map, shadow_cmp, horizon_tex, environment_cube, environment_aeon, environment_seraphim, brdf_lut, env_smp, insect_lut, sun_shadow, terrain_shadow, frame_rgb, fog_factor};
 import package::vertex_motion::{STILL, motion_local, motion_world};
 
 @group(1) @binding(0) var albedo_tex: texture_2d<f32>;
@@ -123,9 +123,19 @@ fn cube_dir(d: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(d.x, d.y, -d.z);
 }
 
+// Which of the map's environment cubes this mesh reflects (`techniques::Env`:
+// 0 its default, 1 `<aeon>`, 2 `<seraphim>`), as its technique's
+// `string environment` in mesh.fx says; set by `fs_mesh`.
+var<private> env_kind: u32;
+
 // FAF picks mips as if cube faces were 256 texels (`texCUBEgrad`).
 fn environment(d: vec3<f32>, lod: f32) -> vec3<f32> {
-    return textureSampleLevel(environment_cube, env_smp, cube_dir(d), max(lod + g.ambience.w, 0.0)).rgb;
+    let level = max(lod + g.ambience.w, 0.0);
+    switch env_kind {
+        case 1u: { return textureSampleLevel(environment_aeon, env_smp, cube_dir(d), level).rgb; }
+        case 2u: { return textureSampleLevel(environment_seraphim, env_smp, cube_dir(d), level).rgb; }
+        default: { return textureSampleLevel(environment_cube, env_smp, cube_dir(d), level).rgb; }
+    }
 }
 
 // `ComputeNormal`: x from green, y from alpha, onto (binormal, tangent, normal).
@@ -139,6 +149,38 @@ fn compute_normal(i: MeshOut) -> vec3<f32> {
 
 fn shadow_at(i: MeshOut) -> f32 {
     return sun_shadow(i.world, normalize(i.normal)) * terrain_shadow(i.world.xz);
+}
+
+// Whether the base game's look is drawn (LOUD's too: its own High shaders
+// aren't ported). Where the base game's and FAF's `mesh.fx` have the same
+// pixel shader with a line changed, the line is chosen by this.
+fn classic_look() -> bool {
+    return u32(g.graphics.y + 0.5) != 1u;
+}
+
+// The view direction as the look's vertex shaders give the pixel shaders
+// theirs (`viewDirection`, which they all use negated). FAF's: from the
+// vertex to the camera. The base game's, and LOUD's: the vertex's place on
+// screen (x and y across the view, z its depth) normalised and turned into
+// the world (`normalize(position.xyz / position.w)` through `viewMatrix`),
+// which points roughly from the camera to the vertex: the other way round.
+// The same pixel shader then reflects the environment the other way and
+// shows the sun's highlight only where FAF's would hide it, so the base
+// game's metal reads matte from above where FAF's Medium has a sheen.
+// (The depth turns in against the camera's forward: moho's view space
+// looks down -z. Checked against the real game: with it the base game's
+// Seraphim units are its dark steel with yellow trim; the other way they
+// are black.)
+fn view_direction(world: vec3<f32>) -> vec3<f32> {
+    if (!classic_look()) {
+        return normalize(g.camera.xyz - world);
+    }
+    let clip = g.view_proj * vec4<f32>(world, 1.0);
+    let screen = normalize(clip.xyz / clip.w);
+    let forward = normalize(g.forward.xyz);
+    let right = normalize(cross(forward, vec3<f32>(0.0, 1.0, 0.0)));
+    let up = cross(right, forward);
+    return screen.x * right + screen.y * up - screen.z * forward;
 }
 
 // `ComputeLight`: sun + ambient, the absence of light filled with the
@@ -178,7 +220,7 @@ fn geometry_schlick(nv: f32, r: f32) -> f32 {
 
 // FAF's `PBR()`: Cook-Torrance sun light plus the environment cube.
 fn pbr(i: MeshOut, albedo: vec3<f32>, metallic: f32, roughness: f32, n: vec3<f32>, facing: f32, ao: f32) -> vec3<f32> {
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let r = reflect(-v, n);
     var env_reflection = environment(r, roughness * 10.0);
     var env_irradiance = environment(n, 5.0);
@@ -290,7 +332,7 @@ fn pbr_seraphim(i: MeshOut) -> vec3<f32> {
     let raw = textureSample(albedo_tex, smp, i.uv);
     var albedo = vec4<f32>(to_gamma(raw.rgb), raw.a);
     let s = textureSample(spec_tex, smp, i.uv);
-    var ndv = clamp(dot(normalize(g.camera.xyz - i.world), n), 0.0, 1.0);
+    var ndv = clamp(dot(view_direction(i.world), n), 0.0, 1.0);
     ndv = 2.0 * pow(ndv, 6.0) - 2.0 * ndv + 1.5;
     let team = ndv * team_of(i);
     let whiteness = clamp(albedo.rgb - vec3<f32>(0.4), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -352,7 +394,7 @@ fn normal_mapped(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(i);
     let albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
     let s = textureSample(spec_tex, smp, i.uv);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
     let additive = vec3<f32>(0.6, 0.8, 0.9) * pow(phong, 2.0) * s.g;
@@ -369,7 +411,7 @@ fn normal_mapped_team(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(i);
     let s = textureSample(spec_tex, smp, i.uv);
     let albedo = mix(to_gamma(textureSample(albedo_tex, smp, i.uv).rgb), team_of(i), s.a * team_factor(i));
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
     let additive = vec3<f32>(0.6, 0.8, 0.9) * pow(phong, 2.0) * s.g;
@@ -382,11 +424,12 @@ fn insect_medium(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(i);
     let s = textureSample(spec_tex, smp, i.uv);
     let albedo = mix(to_gamma(textureSample(albedo_tex, smp, i.uv).rgb), team_of(i), s.a * team_factor(i));
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let ndl = dot(sun_dir(), n);
     let aniso = textureSampleLevel(insect_lut, env_smp, clamp(vec2<f32>(dot(reflect(sun_dir(), n), -v), ndl), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-    let additive = (aniso.rgb * s.g + 0.05 * s.r * env) * (1.0 - s.a);
+    // (FAF cut the base game's reflection to a tenth.)
+    let additive = (aniso.rgb * s.g + select(0.05, 0.5, classic_look()) * s.r * env) * (1.0 - s.a);
     var light = 2.0 * g.sun_color.rgb * clamp(ndl, 0.0, 1.0) * shadow_at(i) + g.ambience.rgb;
     light = g.sun_color.w * light + (vec3<f32>(1.0) - light) * g.shadow_fill.rgb;
     return albedo * (2.0 * s.b + light) + additive;
@@ -397,7 +440,7 @@ fn aeon_medium(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(i);
     let s = textureSample(spec_tex, smp, i.uv);
     let albedo = mix(to_gamma(textureSample(albedo_tex, smp, i.uv).rgb), team_of(i), s.a * team_factor(i));
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
     let additive = vec3<f32>(0.8, 0.85, 1.1) * pow(phong, 3.0) * s.g;
@@ -414,13 +457,28 @@ fn unit_falloff(i: MeshOut) -> vec3<f32> {
     let raw = textureSample(albedo_tex, smp, i.uv);
     let diffuse = to_gamma(raw.rgb);
     let s = textureSample(spec_tex, smp, i.uv);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     var ndv = pow(1.0 - clamp(dot(v, n), 0.0, 1.0), 0.6);
-    let falloff = textureSampleLevel(lookup_tex, smp, vec2<f32>(ndv, 0.0), 0.0);
+    // The base game's ramp row is the engine's `colorLookup` for the army
+    // (`UnitFalloffVS`), whose mapping from an army's colour isn't known.
+    // The ramp's first ten bands are colours (red, green, blue, ...) and
+    // the rest one yellow; the real game's blue army shows that yellow
+    // trim, so the last row.
+    let classic = classic_look();
+    // (Inside the edge texels: the sampler wraps, and at the edge would
+    // blend the ramp's two ends, and its last row with its first.)
+    let ramp = clamp(vec2<f32>(ndv, select(0.0, 1.0, classic)), vec2<f32>(0.002), vec2<f32>(0.998));
+    let falloff = textureSampleLevel(lookup_tex, smp, ramp, 0.0);
     let additive = vec3<f32>(0.5, 0.6, 0.7) * pow(clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0), 9.0) * s.g;
     let env = environment(reflect(-v, n), 0.0) * s.r * falloff.a;
     let ambient = g.ambience.rgb;
     let light = ambient + (vec3<f32>(1.0) - ambient) * g.shadow_fill.rgb;
+    if (classic) {
+        // The base game's: the ramp's own colour where the albedo's alpha
+        // marks it, not the army's (its Seraphim units show next to no
+        // team colour).
+        return diffuse * light + env + additive + falloff.rgb * raw.a;
+    }
     ndv = 2.0 * pow(ndv, 6.0) - 2.0 * ndv + 1.5;
     return diffuse * light + env + additive + ndv * team_of(i) * raw.a * team_factor(i);
 }
@@ -448,7 +506,7 @@ fn unit_falloff_low(i: MeshOut) -> vec3<f32> {
     let s = textureSample(spec_tex, smp, i.uv);
     let diffuse = mix(team_of(i), s.g * s.r * (vec3<f32>(1.0) - albedo), s.g);
     let n = normalize(i.normal);
-    let highlight = pow(clamp(dot(reflect(-normalize(g.camera.xyz - i.world), n), sun_dir()), 0.0, 1.0), 5.0);
+    let highlight = pow(clamp(dot(reflect(-view_direction(i.world), n), sun_dir()), 0.0, 1.0), 5.0);
     return diffuse * compute_light(dot(sun_dir(), n), 1.0) + vec3<f32>(highlight);
 }
 
@@ -508,9 +566,10 @@ const PS_AEON_BUILD_PUDDLE: u32 = 24u;
 const PS_MAP_IMAGER: u32 = 25u;
 const PS_CLUTTER: u32 = 26u;
 
-// The pixel shader technique `shading` draws with this frame
-// (`Globals::mesh_ps`, `techniques::table`).
-fn mesh_ps(shading: u32) -> u32 {
+// What technique `shading` draws with this frame (`Globals::mesh_ps`,
+// `techniques::table`): its pixel shader in the low byte, its environment
+// cube above it.
+fn mesh_slot(shading: u32) -> u32 {
     return g.mesh_ps[shading / 4u][shading % 4u];
 }
 
@@ -563,7 +622,7 @@ fn blackened(i: MeshOut) -> vec3<f32> {
     let raw = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
     let albedo = vec3<f32>(dot(raw, vec3<f32>(0.1)));
     let s = textureSample(spec_tex, smp, i.uv);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
     let light = compute_light(dot(sun_dir(), n), shadow_at(i));
@@ -593,7 +652,7 @@ fn aeon_build_puddle_classic(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(j);
     let albedo = to_gamma(textureSample(albedo_tex, smp, j.uv).rgb);
     let s = textureSample(spec_tex, smp, j.uv);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
     var light = g.sun_color.rgb * clamp(dot(sun_dir(), n), 0.0, 1.0) * shadow_at(i) + g.ambience.rgb;
@@ -606,7 +665,9 @@ fn aeon_build_puddle_classic(i: MeshOut) -> vec3<f32> {
 fn normal_mapped_terrain(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(i);
     let albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
-    return compute_light(dot(sun_dir(), n), shadow_at(i)) * albedo;
+    // (FAF added the shadow: the base game's rocks take none.)
+    let shadow = select(shadow_at(i), 1.0, classic_look());
+    return compute_light(dot(sun_dir(), n), shadow) * albedo;
 }
 
 // `WreckagePS`: the albedo lit without shadows, crunched by the noise
@@ -664,7 +725,7 @@ fn metal(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(i);
     var albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
     let s = textureSample(spec_tex, smp, i.uv);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let ndl = dot(sun_dir(), n);
     let aniso = textureSampleLevel(brdf_lut, env_smp, clamp(vec2<f32>(dot(reflect(sun_dir(), n), -v), ndl), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
@@ -718,7 +779,9 @@ fn mesh_glow(i: MeshOut, ps: u32) -> f32 {
     }
     // `mesh.fx`'s shaders (not for technique-less effect meshes).
     if (shading != 0u && i.params.w < 0.5) {
-        let ps = mesh_ps(shading);
+        let slot = mesh_slot(shading);
+        let ps = slot & 0xffu;
+        env_kind = slot >> 8u;
         let c = mesh_colour(i, ps);
         return fogged(scene_out(vec4<f32>(to_target_rgb(c), i.team.a), mesh_glow(i, ps)), i.world.xz);
     }
@@ -874,7 +937,7 @@ fn shield_aeon(i: MeshOut) -> vec4<f32> {
     let spec = textureSample(spec_tex, smp, u.b).rgb;
     let spec2 = textureSample(spec_tex, smp, u.c).rgb;
     let n = shield_normal(i, u.d * 4.0);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let phong = clamp(dot(reflect(-v, n), v), 0.0, 1.0) * 0.6;
     let env = environment(reflect(-v, n), 0.0);
     let c1 = vec3<f32>(phong) + env - albedo.ggg;
@@ -896,7 +959,7 @@ fn shield_seraphim(i: MeshOut) -> vec4<f32> {
     let dp = abs(cos(n.y));
     let channel = 0.453 - clamp(1.0 - dp, 0.0, 0.453);
     let t = abs(normalize(i.normal).y);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let dp2 = abs(dot(v, n));
     var m = 1.0;
     if (t >= 0.753) {
@@ -1057,7 +1120,7 @@ fn seraphim_build(i: MeshOut) -> vec4<f32> {
     }
     // `SeraphimBuildPS`.
     let n = compute_normal(j);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let ndv = clamp(dot(v, n), 0.0, 1.0);
     // The falloff ramp's row is `material.x`, the mesh's age in ticks, which
     // the clamped point sampler holds at the last row after the first tick.
@@ -1100,7 +1163,7 @@ fn cybran_build(i: MeshOut) -> vec4<f32> {
     }
     // `CybranBuildPS`.
     let n = compute_normal(i);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let ndl = dot(sun_dir(), n);
     let aniso = textureSampleLevel(insect_lut, env_smp, clamp(vec2<f32>(dot(reflect(sun_dir(), n), -v), ndl), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
@@ -1170,7 +1233,7 @@ fn build_overlay_linear(i: MeshOut) -> vec4<f32> {
     let liquid = mix(vec3<f32>(m1.r - m2.g + m1.g * m2.r), vec3<f32>(0.5), 0.75);
     let n = normalize(i.normal);
     let diffuse = max(dot(n, -g.light_dir.xyz), 0.0);
-    let view = normalize(g.camera.xyz - i.world);
+    let view = view_direction(i.world);
     let shine = pow(max(dot(reflect(g.light_dir.xyz, n), view), 0.0), 16.0);
     let color = liquid * (0.45 + 0.65 * diffuse) + vec3<f32>(shine * 0.6);
     return vec4<f32>(color, color.r * 2.0 * fade_last(f));
@@ -1311,7 +1374,7 @@ fn glass(i: MeshOut) -> vec4<f32> {
     let n = compute_normal(i);
     let raw = textureSample(albedo_tex, smp, i.uv);
     let s = textureSample(spec_tex, smp, i.uv);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let ndl = dot(sun_dir(), n);
     let albedo = mix(to_gamma(raw.rgb), team_of(i), team_factor(i) * s.a);
@@ -1327,7 +1390,7 @@ fn cloak(i: MeshOut) -> vec4<f32> {
     var albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
     let s = textureSample(spec_tex, smp, i.uv);
     albedo = mix(albedo, team_of(i), team_factor(i) * s.a);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
     let light = compute_light(dot(sun_dir(), n), shadow_at(i));

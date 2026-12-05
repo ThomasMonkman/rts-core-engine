@@ -97,6 +97,37 @@ impl Ps {
     ];
 }
 
+/// The environment cube a technique reflects: mesh.fx's `string
+/// environment` annotation, naming one of the cubes the map lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Env {
+    /// The map's `<default>` cube: no annotation.
+    Default = 0,
+    /// `<aeon>`.
+    Aeon = 1,
+    /// `<seraphim>`.
+    Seraphim = 2,
+}
+
+/// The environment cube `technique` reflects, by its mesh.fx block for the
+/// look and the Fidelity option (not the tier: the base game's Seraphim
+/// blocks all name their cube). FAF's ship techniques name `<water>`, which
+/// isn't bound: they reflect the default one.
+pub fn environment(look: Look, fidelity: u8, technique: Shading) -> Env {
+    use Shading as S;
+    match (look, fidelity.min(2), technique) {
+        // The base game (LOUD has the same blocks, and its stunned ones).
+        (Look::Classic | Look::Loud, 2, S::Aeon) => Env::Aeon,
+        (Look::Loud, 2, S::StunnedAeon) => Env::Aeon,
+        (Look::Classic | Look::Loud, _, S::Seraphim | S::PhaseShieldSeraphim) => Env::Seraphim,
+        (Look::Loud, _, S::StunnedSeraphim) => Env::Seraphim,
+        // FAF: its Seraphim High (the physically based one) has no cube.
+        (Look::Faf, 0 | 1, S::Seraphim | S::PhaseShieldSeraphim | S::StunnedSeraphim) => Env::Seraphim,
+        _ => Env::Default,
+    }
+}
+
 /// Slots in [`table`]: one per [`Shading`] value, with room to grow.
 pub const SLOTS: usize = 64;
 
@@ -215,13 +246,14 @@ const TECHNIQUES: [Shading; 48] = {
     ]
 };
 
-/// The pixel shader of every technique for a look and Fidelity, as the
-/// shaders read it: slot `Shading as u8`, four to a vector.
+/// The pixel shader and environment cube of every technique for a look
+/// and Fidelity, as the shaders read them: slot `Shading as u8`, four to a
+/// vector, the pixel shader in the low byte and the cube above it.
 pub fn table(look: Look, fidelity: u8) -> [[u32; 4]; SLOTS / 4] {
     let mut out = [[0u32; 4]; SLOTS / 4];
     for technique in TECHNIQUES {
         let slot = technique as u8 as usize;
-        out[slot / 4][slot % 4] = pixel_shader(look, fidelity, technique) as u32;
+        out[slot / 4][slot % 4] = pixel_shader(look, fidelity, technique) as u32 | (environment(look, fidelity, technique) as u32) << 8;
     }
     out
 }
@@ -279,6 +311,8 @@ mod tests {
         fidelity: Option<u8>,
         shader: String,
         args: Vec<String>,
+        /// Its `string environment` (`<aeon>`, `<seraphim>`, `<water>`).
+        environment: Option<String>,
     }
 
     /// The technique blocks of a `mesh.fx` (comments stripped).
@@ -333,7 +367,8 @@ mod tests {
                 _ => None,
             });
             let technique = between(annotations, "abstractTechnique", ';').map(|t| t.trim_start_matches('=').trim().trim_matches('"').to_string()).unwrap_or(name);
-            out.push(Block { technique, fidelity, shader, args });
+            let environment = between(annotations, "environment", ';').map(|t| t.trim_start_matches('=').trim().trim_matches('"').to_string());
+            out.push(Block { technique, fidelity, shader, args, environment });
         }
         out
     }
@@ -449,6 +484,17 @@ mod tests {
                     let table = pixel_shader(look, fidelity, technique);
                     if ours(&block.shader, &block.args) != Some(table) {
                         wrong.push(format!("{look:?} {} at fidelity {fidelity}: mesh.fx binds {}({}), the table {table:?}", block.technique, block.shader, block.args.join(", ")));
+                    }
+                    // Its environment cube (`<water>` isn't bound).
+                    let cube = match block.environment.as_deref() {
+                        None => Some(Env::Default),
+                        Some("<aeon>") => Some(Env::Aeon),
+                        Some("<seraphim>") => Some(Env::Seraphim),
+                        Some(_) => None,
+                    };
+                    let ours = environment(look, fidelity, technique);
+                    if cube.is_some_and(|c| c != ours) {
+                        wrong.push(format!("{look:?} {} at fidelity {fidelity}: mesh.fx names the cube {:?}, the table {ours:?}", block.technique, block.environment));
                     }
                 }
             }
