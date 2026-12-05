@@ -1126,6 +1126,9 @@ fn shield_seraphim(i: MeshOut) -> vec4<f32> {
         case 11u: { c = shield_aeon(i); }
         case 49u: { c = shield_tdf(i); }
         case 50u: { c = shield_phasing(i); }
+        // `PhasingSeraphim`: the cloak shader at the health fraction, in the
+        // shields' pass (blended, glow written: a whole unit blooms white).
+        case 54u: { c = loud_cloak_base(i, clamp(i.team.a, 0.0, 1.0)); }
         default: { c = shield_seraphim(i); }
     }
     let a = clamp(c.a, 0.0, 1.0);
@@ -1544,16 +1547,16 @@ fn cloak(i: MeshOut) -> vec4<f32> {
 }
 
 // LOUD's cloak and transparent techniques (`UEFCloakPS`, `CybranCloakPS`,
-// `AeonCloakPS`, `SeraphimCloakPS`, `TransparentPS`, ...: one body, the
-// base game's `CybranBuildPS`): the insect lookup's highlights on every
-// faction, the team colour and the alpha ramped by `material.y`. The
-// technique blocks give that as `int parameter = 0.25` (0.35, 0.75, ...),
-// which reads as 0, `PARAM_UNUSED`, so it is `MATERIAL_Y`: opaque, however
-// see-through the numbers were meant to make it. (At High the blocks add
-// an overlay pass, not drawn: the UEF and Cybran ones come to alpha 0 at
-// that `material.y`.)
-fn loud_cloak(i: MeshOut) -> vec4<f32> {
-    let y = MATERIAL_Y;
+// `AeonCloakPS`, `SeraphimCloakPS`, `TransparentPS`, `TransparentGlowPS`:
+// one body, the base game's `CybranBuildPS`): the insect lookup's
+// highlights on every faction, the team colour and the alpha ramped by
+// `material.y` (`y`). The technique blocks give that as `int parameter =
+// 0.25` (0.35, 0.75, ...), which reads as 0, `PARAM_UNUSED`, and moho then
+// passes 0: no team colour, alpha 0.4 (seen in real LOUD,
+// `dev/probes/maps/probe_gfx_loudcloak`: with 1 they would be opaque and
+// in team colour). `PhasingSeraphim` binds the same shader with the
+// health fraction.
+fn loud_cloak_base(i: MeshOut, y: f32) -> vec4<f32> {
     if (mesh_tier() == 0u) {
         // `*CloakLoFiPS`: `float4 color = ( rgb, alpha );` is the comma
         // operator, so the colour is its last term in all four channels.
@@ -1575,6 +1578,60 @@ fn loud_cloak(i: MeshOut) -> vec4<f32> {
     return vec4<f32>(albedo * (2.0 * s.b + light) + additive, alpha);
 }
 
+// `over` blended on `under`, as two alpha-blended passes leave it: the
+// colour and alpha one pass would need.
+fn blend_over(under: vec4<f32>, over: vec4<f32>) -> vec4<f32> {
+    let oa = clamp(over.a, 0.0, 1.0);
+    let ua = clamp(under.a, 0.0, 1.0);
+    let a = 1.0 - (1.0 - ua) * (1.0 - oa);
+    return vec4<f32>((over.rgb * oa + under.rgb * ua * (1.0 - oa)) / max(a, 1e-4), a);
+}
+
+// The cloak techniques' High overlay passes (the build overlays' shaders).
+// They read the mesh's secondary texture and falloff ramp, which a mesh
+// drawn this way doesn't name: moho binds opaque black for a missing
+// texture (real LOUD: the UEF overlay, `rgb = secondary`, `alpha =
+// max(2 secondary.a (1 - y), 0.25)`, is a solid black silhouette), so the
+// lookups are taken as (0, 0, 0, 1).
+// `kind`: 51 UEF, 52 Aeon, 53 Seraphim; Cybran's comes to alpha 0.
+fn loud_cloak(i: MeshOut, kind: u32) -> vec4<f32> {
+    let y = 0.0;
+    let base = loud_cloak_base(i, y);
+    // (The Fidelity itself: the looks that have these techniques draw
+    // High as tier 1.)
+    if (u32(g.graphics.x + 0.5) < 2u || kind == 48u) {
+        return base;
+    }
+    if (kind == 51u) {
+        // `UEFCloakOverlayHiFiPS`.
+        return blend_over(base, vec4<f32>(0.0, 0.0, 0.0, max(2.0 * (1.0 - y), 0.25)));
+    }
+    let v = view_direction(i.world);
+    if (kind == 52u) {
+        // `AeonCloakOverlayPS`: the masks are black, so the liquid is a
+        // flat 0.375 grey, lit with a normal bent halfway to it.
+        let liquid = 0.375;
+        let t = textureSample(normals_tex, smp, i.uv1);
+        var m = mix(mix(vec3<f32>(t.g, t.a, t.a), vec3<f32>(0.0, 1.0, 1.0), 0.5), vec3<f32>(liquid), 0.5);
+        m = 2.0 * m - 1.0;
+        m.z = sqrt(max(1.0 - m.x * m.x - m.y * m.y, 0.0));
+        let n = normalize(m.x * i.binormal + m.y * i.tangent + m.z * normalize(i.normal));
+        let ndl = clamp(dot(sun_dir(), n), 0.0, 1.0);
+        let reflection = normalize(2.0 * ndl * n - sun_dir());
+        let c = liquid * ndl + pow(clamp(dot(reflection, v), 0.0, 1.0), 128.0);
+        return blend_over(base, vec4<f32>(vec3<f32>(c), c * 2.0));
+    }
+    // `SeraphimCloakOverlayPS`: no ripple (the secondary is black); the
+    // falloff ramp adds nothing and its alpha (1) leaves the reflection
+    // whole. Alpha `max(y, 0.25)`.
+    let n = compute_normal(i);
+    let raw = textureSample(albedo_tex, smp, i.uv);
+    let s = textureSample(spec_tex, smp, i.uv);
+    let env = environment(reflect(-v, n), 0.0) * s.r;
+    let c = to_gamma(raw.rgb) * (g.ambience.rgb + (vec3<f32>(1.0) - g.ambience.rgb) * g.shadow_fill.rgb) + env;
+    return blend_over(base, vec4<f32>(c, max(y, 0.25)));
+}
+
 // The phase shields' electricity (`PhaseShieldPS` and kin): three lookups
 // at their own scales and drifts; colour = (shell + electricity) * pulse.
 fn phase_shield(i: MeshOut, age: f32, s1: f32, d1: vec2<f32>, s2: f32, d2: vec2<f32>, s3: f32, d3: vec2<f32>, gain: f32, shell: vec4<f32>, cap: f32) -> vec4<f32> {
@@ -1589,6 +1646,8 @@ fn phase_shield(i: MeshOut, age: f32, s1: f32, d1: vec2<f32>, s2: f32, d2: vec2<
 @fragment fn fs_effect(i: MeshOut) -> SceneOut {
     let age = i.shading.w;
     var c = vec4<f32>(0.0);
+    // The glow written, when it isn't the alpha (negative: the alpha).
+    var glow = -1.0;
     switch u32(i.shading.x + 0.5) {
         // `EffectPS`.
         case 20u: {
@@ -1635,7 +1694,13 @@ fn phase_shield(i: MeshOut, age: f32, s1: f32, d1: vec2<f32>, s2: f32, d2: vec2<
             if (c.a <= 0.137) { discard; }
         }
         case 33u: { c = cloak(i); }
-        case 48u: { c = loud_cloak(i); }
+        // LOUD's cloak techniques: blended over what's behind them
+        // (`AlphaBlend_SrcAlpha_InvSrcAlpha_Write_RGB`: no glow), as real
+        // LOUD shows them.
+        case 48u, 51u, 52u, 53u: {
+            c = loud_cloak(i, u32(i.shading.x + 0.5));
+            glow = 0.0;
+        }
         case 34u: { c = phase_shield(i, age, 0.5, vec2<f32>(0.005, 0.02), 4.0, vec2<f32>(-0.008, 0.008), 0.01, vec2<f32>(-0.0018, 0.0), 1.0, vec4<f32>(0.5, 0.5, 1.0, 1.0), 0.65); }
         case 35u: { c = phase_shield(i, age, 2.0, vec2<f32>(0.005, 0.02), 8.0, vec2<f32>(-0.02, 0.02), 0.03, vec2<f32>(-0.001, 0.0), 0.75, vec4<f32>(0.4, 1.0, 0.6, 0.8), 0.65); }
         // (FA pins the third lookup's v at 4.)
@@ -1663,7 +1728,7 @@ fn phase_shield(i: MeshOut, age: f32, s1: f32, d1: vec2<f32>, s2: f32, d2: vec2<
         default: { c = vec4<f32>(0.0, 0.0, 0.0, 0.66); }
     }
     let a = clamp(c.a, 0.0, 1.0);
-    return scene_out(vec4<f32>(to_target_rgb(c.rgb), a), a);
+    return scene_out(vec4<f32>(to_target_rgb(c.rgb), a), select(a, glow, glow >= 0.0));
 }
 
 // `PositionNormalOffsetVS(0.02)`: phase shield overlays, 0.02 world units
