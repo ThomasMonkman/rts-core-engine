@@ -273,6 +273,10 @@ pub enum Shading {
     /// `PhasingSeraphim`: the cloak shader drawn as a shield is (blended
     /// after the water, glow written), at the health fraction.
     ShieldPhasingSeraphim = 54,
+    /// FAF's `SonanceFade` (the motes swirling into the Aeon T3
+    /// artillery's shell): `SonanceFadePS`, additive, sized and faded by
+    /// the draw scale.
+    SonanceFade = 55,
 }
 
 /// How a technique's vertex shader moves the mesh's vertices over moho's
@@ -354,10 +358,37 @@ pub fn technique_name(name: &str) -> &str {
 }
 
 impl Shading {
-    /// The technique `name` draws with; `Unit`'s for one the games'
-    /// `mesh.fx` doesn't have, as moho falls back.
+    /// The technique `name` draws with: its own, else the nearest one we
+    /// have ([`Self::nearest`]), else `Unit`'s, as moho falls back for a
+    /// name its `mesh.fx` doesn't have.
     pub fn from_shader(name: &str) -> Self {
-        Self::known(name).unwrap_or(Self::Uef)
+        Self::known(name).or_else(|| Self::nearest(name)).unwrap_or(Self::Uef)
+    }
+
+    /// For a technique of the games' `mesh.fx` that isn't ported: the
+    /// ported one that draws in the same pass with the same kind of blend,
+    /// so a shield stays a see-through bubble and a marker stays unlit
+    /// rather than both turning into solid, lit UEF hulls. A mod's own
+    /// shader of that name still wins (`RenderAsset::technique`).
+    pub fn nearest(name: &str) -> Option<Self> {
+        Some(match name {
+            // Nomads (FAF's `mesh.fx` carries its techniques; the mod's
+            // blueprints name some by their `abstractTechnique`).
+            "NomadsUnit" => Self::Uef,
+            "NomadsUnitStunned" => Self::StunnedUef,
+            "NomadsPhaseShield" | "NomadsPowerArmor" => Self::PhaseShieldUef,
+            "ShieldNomads" | "ShieldNomadsStealth" | "StealthShieldNomads" => Self::ShieldUef,
+            // Its build holograms: see-through, as the UEF build cube.
+            "NomadsBuild" | "NOMADSBuild" | "NomadsBuildUnit" | "NOMADSBuildUnit" | "NomadsFactoryBuildRect" | "NomadsBuild2" | "OrangeHolo" => Self::AlphaFade,
+            // The old shield technique (`TMeshShield`).
+            "Shield" => Self::ShieldUef,
+            // `UnitBuild` (`TMeshAlphaGlowFade`), `TABuild`: a fading unit.
+            "UnitBuild" | "TABuild" | "TemporalBubble" => Self::AlphaFade,
+            // Unlit albedo in the world (`FakeRingsPS`, `EditorMarkerPS`,
+            // `CommandFeedbackPS0` on the transport beacons): drawn opaque.
+            "FakeRings" | "FakeRingsNoDepth" | "CommandFeedback4" | "EditorMarker" => Self::Flat,
+            _ => return None,
+        })
     }
 
     /// The technique of the games' `mesh.fx` called `name`.
@@ -387,6 +418,7 @@ impl Shading {
             "PhalanxEffect" => Self::PhalanxEffect,
             "UEFQuantumGate" => Self::UefQuantumGate,
             "ShieldImpact" => Self::ShieldImpact,
+            "SonanceFade" => Self::SonanceFade,
             "CybranShieldImpact" => Self::CybranShieldImpact,
             "GlassAlpha" => Self::GlassAlpha,
             "AlphaFade" => Self::AlphaFade,
@@ -436,7 +468,7 @@ impl Shading {
             Self::Effect | Self::OuterCloud | Self::NukeEmp | Self::NukeQuantum | Self::GlassAlpha | Self::StunnedUef | Self::StunnedCybran | Self::StunnedAeon | Self::StunnedSeraphim => P::Alpha,
             Self::Explosion | Self::Cloud | Self::NukeUef | Self::AlphaFade | Self::Cloak | Self::LoudCloak | Self::LoudCloakUef | Self::LoudCloakAeon | Self::LoudCloakSeraphim => P::AlphaWrite,
             Self::UefQuantumGate | Self::CybranShieldImpact => P::AlphaTwoSided,
-            Self::ShieldImpact => P::Add,
+            Self::ShieldImpact | Self::SonanceFade => P::Add,
             Self::PhalanxEffect => P::Premultiplied,
             Self::PhaseShieldUef | Self::PhaseShieldAeon | Self::PhaseShieldCybran | Self::PhaseShieldSeraphim => P::Overlay,
             Self::CommandFeedback | Self::CommandFeedback2 | Self::CommandFeedback3 | Self::RallyPoint => P::Feedback,
@@ -757,6 +789,23 @@ fn load_skeleton(lua: &Lua, path: String) -> LuaResult<Option<Arc<Skeleton>>> {
 mod tests {
     // FA's clutter techniques (ground clutter, kelp) draw with `ClutterPS`,
     // cut out; before they fell to `Basic` as solid cards.
+    #[test]
+    fn unported_techniques_draw_with_the_nearest_one() {
+        use super::Shading as S;
+        // Not a solid UEF hull: a bubble, an overlay, a fading effect.
+        assert_eq!(S::from_shader("ShieldNomads"), S::ShieldUef);
+        assert_eq!(S::from_shader("StealthShieldNomads"), S::ShieldUef);
+        assert_eq!(S::from_shader("NomadsPowerArmor"), S::PhaseShieldUef);
+        assert_eq!(S::from_shader("NomadsBuild"), S::AlphaFade);
+        assert_eq!(S::from_shader(super::technique_name("TMeshShield")), S::ShieldUef);
+        assert_eq!(S::from_shader("SonanceFade"), S::SonanceFade);
+        assert_eq!(S::from_shader("CommandFeedback4"), S::Flat);
+        // A mod may still bring its own shader for them, and for any name.
+        assert_eq!(S::known("NomadsUnit"), None);
+        // Moho's fallback for a name no `mesh.fx` has.
+        assert_eq!(S::from_shader("NoSuchTechnique"), S::Uef);
+    }
+
     #[test]
     fn clutter_techniques_shade_as_clutter_and_cut_out() {
         for name in ["Clutter", "UnderwaterClutter", "UndulatingClutter", "UnderwaterUndulatingClutter"] {
