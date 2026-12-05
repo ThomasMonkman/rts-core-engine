@@ -301,6 +301,10 @@ impl Default for MotionMults {
     }
 }
 
+/// One quad of `Physics.RaisedPlatforms`: its four corners as (x, z,
+/// height), top left, top right, bottom left, bottom right.
+pub type RaisedQuad = [[Fx; 3]; 4];
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UnitData {
     /// Overcharge auto-fire paused (UI state synced via `SetOverchargePaused`).
@@ -420,6 +424,15 @@ pub struct UnitData {
     pub fuel_recharge: Fx,
     /// Avoidance circle (`sim::avoidance`): half the larger footprint side.
     pub radius: Fx,
+    /// A structure's `Physics.RaisedPlatforms`: quads of (x, z, height)
+    /// corners (top left, top right, bottom left, bottom right; offsets
+    /// from its centre), the raised build pad and the ramps down from it.
+    /// Empty: none.
+    pub raised_platforms: Vec<RaisedQuad>,
+    /// The structure whose raised platform this unit may be standing on:
+    /// set when it's detached from it, cleared once it has moved off
+    /// (`sim::movement`'s `platform_height`).
+    pub platform: Option<EntityId>,
     /// Push mass: `SizeX x SizeY x SizeZ x AverageDensity` (`sim::avoidance`).
     pub mass: Fx,
     /// Air combat tuning (`SetBreakOffTriggerMult` / `SetBreakOffDistanceMult`);

@@ -1000,6 +1000,11 @@ fn factory_rolloff() {
 }
 
 #[test]
+fn factory_rolloff_plain_move() {
+    scenario("factory_rolloff_plain_move", 700);
+}
+
+#[test]
 fn experimental_build() {
     scenario("experimental_build", 400);
 }

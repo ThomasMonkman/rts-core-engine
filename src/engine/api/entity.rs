@@ -146,6 +146,17 @@ fn take_off(lua: &Lua, unit: EntityId, parent: Option<EntityId>) -> LuaResult<()
         crate::engine::api::movement::set_layer(lua, unit, Layer::Air)?;
     }
     if let Some(factory) = parent {
+        // Let go on a structure's raised platform (a factory's build pad):
+        // it stands on it until it has moved off (moho's
+        // `CUnitMotion::NotifyDetached`, MohoEngine.dll 0x10297f40, flags
+        // the motion to look for one).
+        {
+            let mut w = world(lua);
+            let raised = w.get(factory).and_then(|f| f.unit.as_deref()).is_some_and(|f| !f.raised_platforms.is_empty());
+            if raised && let Some(u) = w.get_mut(unit).and_then(|e| e.unit.as_deref_mut()) {
+                u.platform = Some(factory);
+            }
+        }
         crate::engine::api::command::hover_off_factory(lua, unit, factory)?;
     }
     Ok(())

@@ -631,6 +631,9 @@ pub struct Moved {
     /// Stood on the ground this tick (`snap_to_ground`): sets the unit's
     /// `on_ground`.
     pub on_ground: bool,
+    /// No longer over the raised platform it was let go on: clears the
+    /// unit's `platform`.
+    pub off_platform: bool,
 }
 
 /// What an aircraft's landing did this tick.
@@ -1325,6 +1328,52 @@ fn surface_height(kind: MotionKind, terrain: Option<&Terrain>, x: Fx, z: Fx, ele
     })
 }
 
+/// How high a structure's raised platform (`Physics.RaisedPlatforms`: a
+/// factory's build pad and the ramps down from it) holds a unit at `at`
+/// above the ground: the mean over the unit's four footprint corners
+/// (`half` out) of the quad height under each, bilinear between the quad's
+/// corners, 0 for a corner over none. `None` once no corner is over a quad.
+///
+/// Moho's surface motion does this each tick for a unit let go on one,
+/// under any order (`CalcMoveLand` MohoEngine.dll 0x102a17f0 and
+/// `CalcMoveHover` 0x102a1230 -> `FindIntersectingRaisedPlatform`
+/// 0x102a1560, `SnapToGround` 0x1029fa90, the quad 0x10214cb0). The real
+/// game's T1 tank off a UEF land factory (pad 0.5 high out to x 1.1, ramp
+/// to 0 at x 2) reads 0.41 up at 0.88 from the centre, 0.24 at 1.68, 0.04
+/// at 2.41, the same rolled off by `IssueMoveOffFactory`, by a plain
+/// `IssueMove`, or sent 8 away (dev/probes probe_plainrolloff). Ours takes
+/// the quads unrotated (factories face one way) and adds the mean to the
+/// ground height at the unit's centre.
+fn platform_height(world: &EntityWorld, structure: EntityId, at: FxVec3, half: Fx) -> Option<Fx> {
+    let f = world.get(structure).filter(|f| !f.destroyed)?;
+    let quads = &f.unit.as_deref()?.raised_platforms;
+    let centre = f.position();
+    let lerp = |a: Fx, b: Fx, t: Fx| a + (b - a) * t;
+    let part = |v: Fx, lo: Fx, hi: Fx| if hi > lo { (v - lo) / (hi - lo) } else { Fx::ZERO };
+    let under = |x: Fx, z: Fx| -> Option<Fx> {
+        quads.iter().find_map(|q| {
+            let (x0, x1, z0, z1) = (q[0][0].min(q[1][0]), q[0][0].max(q[1][0]), q[0][1].min(q[2][1]), q[0][1].max(q[2][1]));
+            if x < x0 || x > x1 || z < z0 || z > z1 {
+                return None;
+            }
+            let (u, v) = (part(x, q[0][0].min(q[1][0]), x1), part(z, z0, z1));
+            let (left, right) = if q[0][0] <= q[1][0] { (0, 1) } else { (1, 0) };
+            let (top, bottom) = if q[0][1] <= q[2][1] { (0, 2) } else { (2, 0) };
+            Some(lerp(lerp(q[top + left][2], q[top + right][2], u), lerp(q[bottom + left][2], q[bottom + right][2], u), v))
+        })
+    };
+    let (x, z) = (at.x - centre.x, at.z - centre.z);
+    let mut sum = Fx::ZERO;
+    let mut any = false;
+    for (dx, dz) in [(-half, -half), (half, -half), (-half, half), (half, half)] {
+        if let Some(h) = under(x + dx, z + dz) {
+            sum += h;
+            any = true;
+        }
+    }
+    any.then(|| sum / 4)
+}
+
 /// One unit's tick (pure). `None` = nothing to do (stopped, no move order).
 fn advance(unit: EntityId, world: &EntityWorld, commands: &Commands, env: Env) -> Option<Moved> {
     advance_unit(unit, world, commands, env).or_else(|| stand_on_ground(world.get(unit)?, env.terrain?))
@@ -1338,7 +1387,9 @@ fn needs_ground(e: &crate::engine::sim::entity::Entity) -> bool {
         && !e.cold.killed
         && e.attachment.is_none()
         && e.fraction_complete >= Fx::ONE
-        && e.unit.as_deref().is_some_and(|u| !u.on_ground && matches!(u.motion_params.kind, MotionKind::Land | MotionKind::Hover | MotionKind::Amphibious))
+        // (Not one let go on a factory's raised pad: it keeps the pad's
+        // height until it moves off.)
+        && e.unit.as_deref().is_some_and(|u| !u.on_ground && u.platform.is_none() && matches!(u.motion_params.kind, MotionKind::Land | MotionKind::Hover | MotionKind::Amphibious))
 }
 
 /// Stands a unit that didn't move this tick on the ground under it
@@ -2343,6 +2394,9 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     // A winged aircraft's true vertical speed when its lift controller flew
     // it this tick (else its rise this tick).
     let mut lift_speed = None;
+    // The raised platform under it ([`platform_height`]), whatever its
+    // order.
+    let platform = data.platform.filter(|_| p.kind != MotionKind::Air).and_then(|f| platform_height(world, f, next, data.radius));
     if let Some(y) = surface_height(p.kind, terrain, next.x, next.z, elevation) {
         surface = Some(y - elevation);
         // Aircraft climb / descend toward their elevation at `lift`; winged
@@ -2380,17 +2434,9 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
             } else {
                 pos.y + (y - pos.y).clamp(-fall, rise.max(-fall))
             }
-        } else if let (true, Some((g, _, _))) = (off_factory && pos.y > y, goal) {
-            // Down off the raised build pad: height falls in step with the
-            // distance left to the roll-off point (a straight ramp).
-            let left = |q: FxVec3| sqrt((g.x - q.x).saturating_mul(g.x - q.x).saturating_add((g.z - q.z).saturating_mul(g.z - q.z)));
-            let (before, after) = (left(pos), left(next));
-            let ground_now = surface_height(p.kind, terrain, pos.x, pos.z, elevation).unwrap_or(y);
-            if before > Fx::ZERO && after < before {
-                y + (pos.y - ground_now) * (after / before)
-            } else {
-                pos.y.max(y)
-            }
+        } else if let Some(h) = platform {
+            // On its factory's raised build pad or a ramp off it.
+            y + h
         } else {
             y
         };
@@ -2441,7 +2487,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         }
     }
     // Sitting on the ground: height and tilt from the footprint corners
-    // (not on the factory ramp). Hover units add their wobble and lean.
+    // (not on a factory's raised platform). Hover units add their wobble and lean.
     let (mut snapped_heading, mut wobble, mut bank) = (state.heading, state.wobble, state.bank);
     let mut on_ground = false;
     // A submarine that has dived keeps its facing here (its orientation is
@@ -2449,7 +2495,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     if p.kind == MotionKind::Water && state.heading.is_some() {
         snapped_heading = Some(heading);
     }
-    let grounded = matches!(p.kind, MotionKind::Land | MotionKind::Hover | MotionKind::Amphibious) && !off_factory;
+    let grounded = matches!(p.kind, MotionKind::Land | MotionKind::Hover | MotionKind::Amphibious) && platform.is_none();
     if let (true, Some(t)) = (grounded, terrain) {
         let mut extra = (Fx::ZERO, Fx::ZERO);
         if p.kind == MotionKind::Hover {
@@ -2516,6 +2562,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         view,
         land,
         on_ground,
+        off_platform: data.platform.is_some() && platform.is_none(),
     })
 }
 
@@ -2561,6 +2608,7 @@ fn still(unit: EntityId, e: &crate::engine::sim::entity::Entity, state: MotionSt
         view: None,
         land: None,
         on_ground: false,
+        off_platform: false,
     }
 }
 
@@ -3222,6 +3270,7 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
         view: None,
         land,
         on_ground: false,
+        off_platform: false,
     })
 }
 
@@ -3782,6 +3831,9 @@ pub fn apply(world: &mut EntityWorld, commands: &mut Commands, moved: &[Moved], 
             u.motion_state = m.state;
             if m.on_ground {
                 u.on_ground = true;
+            }
+            if m.off_platform {
+                u.platform = None;
             }
             if m.view.is_some() {
                 u.formation_view = m.view;
