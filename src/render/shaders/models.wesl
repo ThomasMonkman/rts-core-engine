@@ -141,6 +141,13 @@ fn shadow_at(i: MeshOut) -> f32 {
     return sun_shadow(i.world, normalize(i.normal)) * terrain_shadow(i.world.xz);
 }
 
+// Whether the base game's look is drawn (LOUD's too: its own High shaders
+// aren't ported). Where the base game's and FAF's `mesh.fx` have the same
+// pixel shader with a line changed, the line is chosen by this.
+fn classic_look() -> bool {
+    return u32(g.graphics.y + 0.5) != 1u;
+}
+
 // The view direction as the look's vertex shaders give the pixel shaders
 // theirs (`viewDirection`, which they all use negated). FAF's: from the
 // vertex to the camera. The base game's, and LOUD's: the vertex's place on
@@ -151,7 +158,7 @@ fn shadow_at(i: MeshOut) -> f32 {
 // shows the sun's highlight only where FAF's would hide it, so the base
 // game's metal reads matte from above where FAF's Medium has a sheen.
 fn view_direction(world: vec3<f32>) -> vec3<f32> {
-    if (u32(g.graphics.y + 0.5) == 1u) {
+    if (!classic_look()) {
         return normalize(g.camera.xyz - world);
     }
     let clip = g.view_proj * vec4<f32>(world, 1.0);
@@ -407,7 +414,8 @@ fn insect_medium(i: MeshOut) -> vec3<f32> {
     let env = environment(reflect(-v, n), 0.0);
     let ndl = dot(sun_dir(), n);
     let aniso = textureSampleLevel(insect_lut, env_smp, clamp(vec2<f32>(dot(reflect(sun_dir(), n), -v), ndl), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-    let additive = (aniso.rgb * s.g + 0.05 * s.r * env) * (1.0 - s.a);
+    // (FAF cut the base game's reflection to a tenth.)
+    let additive = (aniso.rgb * s.g + select(0.05, 0.5, classic_look()) * s.r * env) * (1.0 - s.a);
     var light = 2.0 * g.sun_color.rgb * clamp(ndl, 0.0, 1.0) * shadow_at(i) + g.ambience.rgb;
     light = g.sun_color.w * light + (vec3<f32>(1.0) - light) * g.shadow_fill.rgb;
     return albedo * (2.0 * s.b + light) + additive;
@@ -437,11 +445,23 @@ fn unit_falloff(i: MeshOut) -> vec3<f32> {
     let s = textureSample(spec_tex, smp, i.uv);
     let v = view_direction(i.world);
     var ndv = pow(1.0 - clamp(dot(v, n), 0.0, 1.0), 0.6);
-    let falloff = textureSampleLevel(lookup_tex, smp, vec2<f32>(ndv, 0.0), 0.0);
+    // The base game's ramp row is the engine's `colorLookup` for the army
+    // (`UnitFalloffVS`), whose mapping from an army's colour isn't known.
+    // The ramp's first ten bands are colours (red, green, blue, ...) and
+    // the rest one yellow; the real game's blue army shows that yellow
+    // trim, so the last row.
+    let classic = classic_look();
+    let falloff = textureSampleLevel(lookup_tex, smp, vec2<f32>(ndv, select(0.0, 1.0, classic)), 0.0);
     let additive = vec3<f32>(0.5, 0.6, 0.7) * pow(clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0), 9.0) * s.g;
     let env = environment(reflect(-v, n), 0.0) * s.r * falloff.a;
     let ambient = g.ambience.rgb;
     let light = ambient + (vec3<f32>(1.0) - ambient) * g.shadow_fill.rgb;
+    if (classic) {
+        // The base game's: the ramp's own colour where the albedo's alpha
+        // marks it, not the army's (its Seraphim units show next to no
+        // team colour).
+        return diffuse * light + env + additive + falloff.rgb * raw.a;
+    }
     ndv = 2.0 * pow(ndv, 6.0) - 2.0 * ndv + 1.5;
     return diffuse * light + env + additive + ndv * team_of(i) * raw.a * team_factor(i);
 }
@@ -627,7 +647,9 @@ fn aeon_build_puddle_classic(i: MeshOut) -> vec3<f32> {
 fn normal_mapped_terrain(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(i);
     let albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
-    return compute_light(dot(sun_dir(), n), shadow_at(i)) * albedo;
+    // (FAF added the shadow: the base game's rocks take none.)
+    let shadow = select(shadow_at(i), 1.0, classic_look());
+    return compute_light(dot(sun_dir(), n), shadow) * albedo;
 }
 
 // `WreckagePS`: the albedo lit without shadows, crunched by the noise
