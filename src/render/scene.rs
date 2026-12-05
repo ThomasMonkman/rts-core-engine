@@ -1374,7 +1374,7 @@ impl Scene {
             instance_count: 0,
             depth: depth.1,
             depth_texture: depth.0,
-            shield_depth: depth_texture(device, "scene: depth + shield fill", w, h, wgpu::TextureUsages::COPY_DST),
+            shield_depth: depth_texture(device, "scene: depth + shield fill", w, h, wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING),
             ranges: super::ranges::Ranges::new(device, DEPTH_FORMAT, w, h),
             bloom,
             smaa,
@@ -1398,13 +1398,14 @@ impl Scene {
 
     pub fn resize(&mut self, device: &wgpu::Device, w: u32, h: u32) {
         (self.depth_texture, self.depth) = depth_target(device, w, h);
-        self.shield_depth = depth_texture(device, "scene: depth + shield fill", w, h, wgpu::TextureUsages::COPY_DST);
+        self.shield_depth = depth_texture(device, "scene: depth + shield fill", w, h, wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING);
         self.ranges.resize(device, DEPTH_FORMAT, w, h);
         self.command_graph.resize(w, h);
         self.screen = [w as f32, h as f32];
         self.bloom.resize(device, w, h);
         self.smaa.resize(device, w, h);
         self.stage.particles.set_background(device, &self.bloom.background);
+        self.map.set_behind(device, &self.bloom.background, &self.shield_depth.1);
         self.map.resize(device, w, h);
     }
 
@@ -1754,8 +1755,9 @@ impl Scene {
         // A HiDPI window's scale (2 on Retina) remakes the frame's
         // buffers: the refracting particles then read the new background,
         // not the old one, which nothing draws into any more (black).
-        if self.bloom.set_scale(device, self.input.ui_scale) {
+        if self.bloom.set_scale(device, self.input.ui_scale) || !self.map.has_behind() {
             self.stage.particles.set_background(device, &self.bloom.background);
+            self.map.set_behind(device, &self.bloom.background, &self.shield_depth.1);
         }
         self.bloom.prepare(queue);
         self.smaa.prepare(queue);
@@ -2547,6 +2549,17 @@ impl Scene {
             pass.timed_push("particles: underwater");
             self.stage.particles.draw_underwater(&mut pass);
             pass.timed_pop();
+            // The map's water refracts what's behind it (`water2.fx`'s
+            // `RefractionSampler`): copy the frame so far and its depth,
+            // then go on in another pass.
+            if self.water.is_some() && self.map.draws_water() {
+                drop(pass);
+                self.bloom.copy_background(encoder);
+                encoder.copy_texture_to_texture(self.depth_texture.as_image_copy(), self.shield_depth.0.as_image_copy(), self.depth_texture.size());
+                pass = self.resume_pass(encoder, "world (water)");
+                shown.bind(&mut pass);
+                pass.set_bind_group(0, &v.bind_group, &[]);
+            }
             if let Some((vb, _)) = &self.water {
                 let _s = rts_core_engine::prof_span!("draw water");
                 pass.timed_push("water");
