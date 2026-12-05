@@ -766,6 +766,13 @@ impl TerrainRenderer {
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
+                // The meshes mirrored in the surface (`ReflectionSampler`).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
             ],
         });
         let water_layout = layout(&[Some(globals), Some(&texture_layout), Some(&behind_layout)]);
@@ -1399,11 +1406,11 @@ impl TerrainRenderer {
 
     /// The copies of the frame and its depth the water refracts
     /// (remade with the frame's buffers).
-    pub fn set_behind(&mut self, device: &wgpu::Device, color: &wgpu::TextureView, depth: &wgpu::TextureView) {
+    pub fn set_behind(&mut self, device: &wgpu::Device, color: &wgpu::TextureView, depth: &wgpu::TextureView, reflection: &wgpu::TextureView) {
         self.behind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water: the frame behind"),
             layout: &self.behind_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(color) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(depth) }],
+            entries: &[wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(color) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(depth) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(reflection) }],
         }));
     }
 

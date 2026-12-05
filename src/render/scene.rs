@@ -335,6 +335,10 @@ pub struct Scene {
     /// so the fill hides nothing drawn after the shields (particles, range
     /// overlays, ghosts, selection brackets).
     shield_depth: (wgpu::Texture, wgpu::TextureView),
+    /// What the water reflects (`water2.fx`'s `ReflectionSampler`): the
+    /// meshes above the surface drawn mirrored in it, with its own glow
+    /// (unused) and depth. Made with the frame's buffers ([`Self::remake_behind`]).
+    reflection: Option<[wgpu::TextureView; 3]>,
     ranges: super::ranges::Ranges,
     /// The frame and glow targets, and the bloom that finishes the frame.
     pub bloom: super::bloom::Bloom,
@@ -380,6 +384,10 @@ pub struct Scene {
 struct ViewGpu {
     globals: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// The same for the water's reflection pass: the view mirrored in the
+    /// water's surface.
+    mirror_globals: wgpu::Buffer,
+    mirror_bind_group: wgpu::BindGroup,
     /// The `Scene::bind_generation` its bind group was made for.
     bound: u64,
     /// The terrain's level of detail (an index into `TerrainMesh::lods`),
@@ -1369,6 +1377,7 @@ impl Scene {
             depth: depth.1,
             depth_texture: depth.0,
             shield_depth: depth_texture(device, "scene: depth + shield fill", w, h, wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING),
+            reflection: None,
             ranges: super::ranges::Ranges::new(device, DEPTH_FORMAT, w, h),
             bloom,
             smaa,
@@ -1390,6 +1399,29 @@ impl Scene {
         }
     }
 
+    /// The water's inputs, the size of the frame: the reflection pass's
+    /// targets, and the water's bind group of them with the copies of the
+    /// frame and its depth.
+    fn remake_behind(&mut self, device: &wgpu::Device) {
+        let size = self.bloom.scene_texture.size();
+        let target = |label: &str, format| {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            super::view(&t, label)
+        };
+        let views = [target("water: reflection", super::globals::FRAME_FORMAT), target("water: reflection glow (unused)", super::globals::GLOW_FORMAT), target("water: reflection depth", DEPTH_FORMAT)];
+        self.map.set_behind(device, &self.bloom.background, &self.shield_depth.1, &views[0]);
+        self.reflection = Some(views);
+    }
+
     pub fn resize(&mut self, device: &wgpu::Device, w: u32, h: u32) {
         (self.depth_texture, self.depth) = depth_target(device, w, h);
         self.shield_depth = depth_texture(device, "scene: depth + shield fill", w, h, wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING);
@@ -1399,7 +1431,7 @@ impl Scene {
         self.bloom.resize(device, w, h);
         self.smaa.resize(device, w, h);
         self.stage.particles.set_background(device, &self.bloom.background);
-        self.map.set_behind(device, &self.bloom.background, &self.shield_depth.1);
+        self.remake_behind(device);
         self.map.resize(device, w, h);
     }
 
@@ -1747,7 +1779,7 @@ impl Scene {
         // not the old one, which nothing draws into any more (black).
         if self.bloom.set_scale(device, self.input.ui_scale) || !self.map.has_behind() {
             self.stage.particles.set_background(device, &self.bloom.background);
-            self.map.set_behind(device, &self.bloom.background, &self.shield_depth.1);
+            self.remake_behind(device);
         }
         self.bloom.prepare(queue);
         self.smaa.prepare(queue);
@@ -1793,6 +1825,7 @@ impl Scene {
         let mut v = self.views_gpu[index].take().unwrap_or_else(|| self.view_gpu(device));
         if v.bound != self.bind_generation {
             v.bind_group = self.view_bind_group(device, &v.globals);
+            v.mirror_bind_group = self.view_bind_group(device, &v.mirror_globals);
             v.bound = self.bind_generation;
         }
         if let Some(mesh) = &self.terrain {
@@ -1989,6 +2022,17 @@ impl Scene {
                 },
             };
             queue.write_buffer(&v.globals, 0, bytemuck::bytes_of(&globals));
+            // The reflection pass's: everything turned over in the water's
+            // surface (y -> 2 * surface - y), the eye with it, and the flag
+            // that clips what's under the surface (`water.z`).
+            if globals.water[0] > 0.0 {
+                let surface = globals.water[0];
+                let flip = Mat4::from_translation(Vec3::new(0.0, 2.0 * surface, 0.0)) * Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
+                let mut mirrored = globals;
+                mirrored.view_proj = (c.view_proj() * flip).to_cols_array_2d();
+                mirrored.water[2] = 1.0;
+                queue.write_buffer(&v.mirror_globals, 0, bytemuck::bytes_of(&mirrored));
+            }
         }
         // Scripts' debug lines: the sim canvas (listed once per snapshot)
         // and this view's world shapes.
@@ -2000,9 +2044,12 @@ impl Scene {
     /// A view's own GPU state, empty (`prepare_view` fills it).
     fn view_gpu(&self, device: &wgpu::Device) -> ViewGpu {
         let globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("scene: globals"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mirror_globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("scene: globals (mirrored in the water)"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         ViewGpu {
             bind_group: self.view_bind_group(device, &globals),
             globals,
+            mirror_bind_group: self.view_bind_group(device, &mirror_globals),
+            mirror_globals,
             bound: self.bind_generation,
             terrain_lod: 0,
             terrain_step: 1,
@@ -2543,6 +2590,30 @@ impl Scene {
             // then go on in another pass.
             if self.water.is_some() && self.map.draws_water() && self.input.settings.fidelity >= 2 {
                 drop(pass);
+                // What the water reflects: the opaque meshes, mirrored in
+                // its surface and clipped at it (`mesh.fx`'s `mirrored`).
+                if let Some([color, glow, depth]) = &self.reflection {
+                    let clear = |view, color| Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(color), store: wgpu::StoreOp::Store } });
+                    let mut mirror = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("world (mirrored in the water)"),
+                        color_attachments: &[clear(color, wgpu::Color::TRANSPARENT), clear(glow, wgpu::Color::TRANSPARENT)],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    shown.bind(&mut mirror);
+                    mirror.set_bind_group(0, &v.mirror_bind_group, &[]);
+                    let mut bound = self.stage.models.begin(&mut mirror, &self.model_instances);
+                    for (mesh, range) in &self.model_draws {
+                        let Some(m) = self.stage.models.ready(*mesh) else { continue };
+                        if m.build.is_some() || m.effect || m.shading.is_shield() || m.shading == crate::engine::api::mesh::Shading::ShieldFill || m.shading.effect_only() {
+                            continue;
+                        }
+                        mirror.set_pipeline(if m.cutout { &self.stage.models.mirror_cutout_pipeline } else { &self.stage.models.mirror_pipeline });
+                        self.stage.models.draw(&mut mirror, &mut bound, *mesh, range.clone());
+                    }
+                }
                 self.bloom.copy_background(encoder);
                 encoder.copy_texture_to_texture(self.depth_texture.as_image_copy(), self.shield_depth.0.as_image_copy(), self.depth_texture.size());
                 pass = self.resume_pass(encoder, "world (water)");
