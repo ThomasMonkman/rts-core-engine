@@ -1,0 +1,542 @@
+-- The model viewer's panel (`--model-viewer`): one unit on show, put
+-- through its states, with the graphics settings switched live. The sim
+-- half is `/lua/sim/modelviewer.lua`: this panel asks it for a unit or a
+-- state with `SimCallback`s and follows the unit it reports
+-- (`Sync.ModelViewer`).
+--
+-- Written against what FAF's, LOUD's and the base game's interface Lua
+-- share (the maui controls, `UIUtil`, the combo box), so the one file
+-- serves all three.
+
+local UIUtil = import('/lua/ui/uiutil.lua')
+local LayoutHelpers = import('/lua/maui/layouthelpers.lua')
+local Bitmap = import('/lua/maui/bitmap.lua').Bitmap
+local Grid = import('/lua/maui/grid.lua').Grid
+local Window = import('/lua/maui/window.lua').Window
+local Combo = import('/lua/ui/controls/combo.lua').Combo
+
+-- What the unit fires at, units every game's data has: on the ground a
+-- power generator (weapons don't pick a wall on their own), at sea a
+-- frigate, in the air a transport (it hovers).
+local Target = 'ueb1101'
+local SeaTarget = 'ues0103'
+local AirTarget = 'uea0104'
+
+-- The terrain asked for: 'auto' (land or sea, by the unit), 'land' or
+-- 'sea'.
+local terrain = 'auto'
+
+local panel = false
+local shown = false
+local state = { Move = false, Fire = false, Shield = true, Follow = true, Paused = false, Interface = false, BuildPaused = false }
+-- The unit picked last (on show, or being built).
+local picked = false
+
+-- Units are listed by kind (a structure is one whatever it stands on,
+-- so it is asked first and listed last), then by tech level.
+local Kinds = { 'STRUCTURE', 'AIR', 'LAND', 'NAVAL' }
+local KindOrder = { STRUCTURE = 4, AIR = 1, LAND = 2, NAVAL = 3 }
+local Techs = { 'TECH1', 'TECH2', 'TECH3', 'EXPERIMENTAL' }
+
+-- The grid of unit icons: columns and a cell's size (as many rows as
+-- the screen has room for).
+local Columns = 6
+local Cell = 48
+-- Kept clear at the foot of the screen: the engine's status bar draws
+-- over the interface there.
+local Foot = 90
+
+local function Send(func, args)
+    SimCallback({ Func = func, Args = args or {} })
+end
+
+local function Console(line)
+    ConExecute(line)
+end
+
+-- Where `id` comes among `cats` (category names): its first, else after
+-- them all.
+local function Rank(id, cats)
+    for i, cat in cats do
+        if categories[cat] and EntityCategoryContains(categories[cat], id) then
+            return i
+        end
+    end
+    return table.getn(cats) + 1
+end
+
+-- A unit's build icon, as the construction panel finds it; nil for a
+-- unit that has none (civilians, operation units).
+local function UnitIcon(id)
+    local icon = UIUtil.UIFile('/icons/units/' .. id .. '_icon.dds', true)
+    if icon and DiskGetFileInfo(icon) then
+        return icon
+    end
+end
+
+-- The names of the kinds, in `KindOrder`, and of the units with no icon.
+local KindNames = { 'Air', 'Land', 'Naval', 'Structures', 'Other', 'No icon' }
+
+-- A faction's units in groups, `{ Name =, Ids = }`: by kind (air, land,
+-- naval, structures, the rest), then those with no icon; in a group by
+-- tech level, then id.
+local function Units(faction)
+    local cats = categories[faction]
+    if not cats then
+        return {}
+    end
+    local keyed = {}
+    for _, id in EntityCategoryGetUnitList(cats) do
+        -- Not FAF's upgrade presets (`uel0301_Engineer` and kin: the same
+        -- support commander with its upgrades already fitted), but for
+        -- the fully fitted one, Rambo.
+        local preset = __blueprints[id] and __blueprints[id].EnhancementPresetAssigned
+        if not preset or string.find(string.lower(id), 'rambo', 1, true) then
+            local kind = Kinds[Rank(id, Kinds)]
+            local group = UnitIcon(id) and (kind and KindOrder[kind] or 5) or 6
+            table.insert(keyed, group .. Rank(id, Techs) .. id)
+        end
+    end
+    table.sort(keyed)
+    local groups = {}
+    local last = false
+    for _, key in keyed do
+        local group = tonumber(string.sub(key, 1, 1))
+        if group ~= last then
+            last = group
+            table.insert(groups, { Name = KindNames[group], Ids = {} })
+        end
+        table.insert(groups[table.getn(groups)].Ids, string.sub(key, 3))
+    end
+    return groups
+end
+
+local function Describe(id)
+    local bp = __blueprints[id]
+    local name = bp and (bp.Description or (bp.General and bp.General.UnitName)) or ''
+    return id .. '  ' .. LOC(name)
+end
+
+-- The game's own interface (economy, score, orders, map), shown or hidden
+-- with the function its cinematics use. The viewer's window isn't one of
+-- its panels and stays.
+local function ShowInterface(on)
+    import('/lua/ui/game/gamemain.lua').HideGameUI(on and 'off' or 'on')
+end
+
+-- The menu bar at the top of the screen slides in on its own a few
+-- seconds into a session, after the interface was hidden: put away again.
+local function HideMenuBar()
+    local ok, tabs = pcall(import, '/lua/ui/game/tabs.lua')
+    if ok and tabs.Contract then
+        pcall(tabs.Contract)
+    end
+end
+
+-- How far out the camera sits for a unit: its box (the larger of its
+-- collision box, selection box and footprint, each way) filling about a
+-- third of the view, whatever its size. The zoom is the width of ground
+-- across the view.
+local function ZoomFor(id)
+    local bp = __blueprints[id] or {}
+    local foot = bp.Footprint or {}
+    local x = math.max(bp.SizeX or 1, math.max((bp.SelectionSizeX or 0) * 2, foot.SizeX or 0))
+    local z = math.max(bp.SizeZ or 1, math.max((bp.SelectionSizeZ or 0) * 2, foot.SizeZ or 0))
+    local y = bp.SizeY or 1
+    local diagonal = math.sqrt(x * x + y * y + z * z)
+    return math.max(diagonal * 3, 3)
+end
+
+local function Follow()
+    if state.Follow and shown and shown.Entity then
+        GetCamera('WorldCamera'):TrackEntities({ shown.Entity }, ZoomFor(shown.Blueprint), 0)
+    end
+end
+
+-- The sim's word that a unit is on show (or none), or where the viewer
+-- stands before one is. The camera goes there at once and follows the
+-- unit; both are asked again for a moment, since the camera takes neither
+-- before the session's first frames are drawn, and drops a unit it can't
+-- see yet.
+local function OnShown(data)
+    shown = data.Entity and data or false
+    local mine = data
+    ForkThread(function()
+        for _, wait in { 0, 0.1, 0.2, 0.3, 0.5, 1 } do
+            if wait > 0 then
+                WaitSeconds(wait)
+            end
+            -- (Not once another unit is on show, or the camera was let go.)
+            if (shown or mine) ~= mine or not state.Follow then
+                return
+            end
+            if mine.Position then
+                GetCamera('WorldCamera'):SnapTo(mine.Position, nil, shown and ZoomFor(shown.Blueprint) or 30)
+            end
+            Follow()
+        end
+    end)
+end
+
+local function Show(id, build)
+    picked = id
+    state.Move, state.Fire, state.Shield, state.BuildPaused = false, false, true, false
+    Send(build and 'ViewerBuild' or 'ViewerSpawn', { Blueprint = id, Terrain = terrain })
+    if panel then
+        panel.Refresh()
+        if panel.Picked then
+            panel.Picked()
+        end
+    end
+end
+
+-- A text button whose label a function gives (toggles show their state).
+local function Button(parent, label, onClick)
+    local button = UIUtil.CreateButtonStd(parent, '/widgets02/small', '', 11)
+    button.Relabel = function()
+        button.label:SetText(type(label) == 'function' and label() or label)
+    end
+    button.OnClick = function(self)
+        onClick()
+        parent.Refresh()
+    end
+    button.Relabel()
+    table.insert(parent.buttons, button)
+    return button
+end
+
+local function OnOff(name, on)
+    return name .. (on and ': on' or ': off')
+end
+
+local function Dropdown(parent, items, selected, onPick)
+    local combo = Combo(parent, 12, 10, nil, nil, 'UI_Tab_Rollover_01', 'UI_Tab_Click_01')
+    combo.Width:Set(306)
+    local labels = {}
+    for i, item in items do
+        labels[i] = item[1]
+    end
+    combo:AddItems(labels, selected)
+    combo.OnClick = function(self, index, text)
+        onPick(index, items[index][2])
+    end
+    return combo
+end
+
+local function Heading(parent, text)
+    local title = UIUtil.CreateText(parent, text, 14, UIUtil.titleFont)
+    title:SetColor('FFE0E8F0')
+    return title
+end
+
+-- Builds the panel (once), and shows `unit` if one is given.
+function Create(unit)
+    if panel then
+        return panel
+    end
+    local options = import('/lua/user/prefs.lua').GetFromCurrentProfile('options') or {}
+    local parent = GetFrame(0)
+    -- Two of the game's own windows (frame, title bar, drag, their place
+    -- kept in the profile): the units on the left, the controls on the
+    -- right. (Neither closes: the session would have no way to pick a unit.)
+    local function Open(title, pref, place)
+        local window = Window(parent, title, nil, false, false, true, false, pref, place)
+        -- Its place is the profile's once moved; its size is always this
+        -- one (the saved one is from another screen, or another version).
+        local left = math.max(parent.Left(), math.min(window.Left(), parent.Right() - (place.Right - place.Left)))
+        local top = math.max(parent.Top(), math.min(window.Top(), parent.Bottom() - (place.Bottom - place.Top)))
+        window.Left:Set(left)
+        window.Top:Set(top)
+        window.Right:Set(left + place.Right - place.Left)
+        window.Bottom:Set(top + place.Bottom - place.Top)
+        window.Depth:Set(function() return parent.Depth() + 500 end)
+        window.OnClose = function(self) end
+        if window._closeBtn then
+            window._closeBtn:Hide()
+        end
+        return window:GetClientGroup()
+    end
+    local right = parent.Right() - 10
+    -- The units window runs the height of the screen: the rows that fit
+    -- under its title bar, the faction icons and above the name.
+    local rows = math.max(math.floor((parent.Height() - 20 - Foot - 132) / Cell), 3)
+    local units = Open('Units', 'model_viewer_units', { Left = 10, Top = 10, Right = 346, Bottom = 10 + 132 + rows * Cell })
+    panel = Open('Model Viewer', 'model_viewer_controls', { Left = right - 336, Top = 10, Right = right, Bottom = 480 })
+    panel.buttons = {}
+    panel.Refresh = function()
+        for _, button in panel.buttons do
+            button.Relabel()
+        end
+    end
+
+    -- The factions, by their icons (the game's own table, so a mod's
+    -- faction is there too).
+    local factions = {}
+    for _, f in import('/lua/factions.lua').Factions do
+        if f.Category and categories[f.Category] then
+            table.insert(factions, f)
+        end
+    end
+    local grid = Grid(units, Cell, Cell)
+    local name = UIUtil.CreateText(units, '', 12, UIUtil.bodyFont)
+    local faction = factions[1] and factions[1].Category
+    local cells = {}
+    local function Name(id)
+        name:SetText(id and Describe(id) or (picked and Describe(picked) or 'Pick a unit'))
+    end
+    local function Tint()
+        for id, cell in cells do
+            cell:SetSolidColor(id == picked and 'FF5F8FAF' or '40000000')
+        end
+    end
+    -- A faction's units as a grid of their icons: each kind under a row
+    -- with its name.
+    local function Fill()
+        grid:DeleteAndDestroyAll(true)
+        cells = {}
+        local groups = Units(faction)
+        local total = 0
+        for _, group in groups do
+            total = total + 1 + math.ceil(table.getn(group.Ids) / Columns)
+        end
+        grid:AppendCols(Columns, true)
+        grid:AppendRows(math.max(total, 1), true)
+        local at = 0
+        for _, group in groups do
+            at = at + 1
+            local head = Bitmap(grid)
+            head:SetSolidColor('00000000')
+            head.Width:Set(Cell - 2)
+            head.Height:Set(Cell - 2)
+            head:DisableHitTest()
+            local title = UIUtil.CreateText(head, group.Name, 14, UIUtil.titleFont)
+            title:SetColor('FFE0E8F0')
+            LayoutHelpers.AtLeftIn(title, head, 2)
+            LayoutHelpers.AtBottomIn(title, head, 4)
+            title:DisableHitTest()
+            grid:SetItem(head, 1, at, true)
+            for i, id in group.Ids do
+                local unit = id
+                local cell = Bitmap(grid)
+                cell.Width:Set(Cell - 2)
+                cell.Height:Set(Cell - 2)
+                local icon = Bitmap(cell, UnitIcon(unit) or UIUtil.UIFile('/icons/units/default_icon.dds'))
+                icon.Width:Set(Cell - 6)
+                icon.Height:Set(Cell - 6)
+                LayoutHelpers.AtCenterIn(icon, cell)
+                icon:DisableHitTest()
+                cell.HandleEvent = function(self, event)
+                    if event.Type == 'MouseEnter' then
+                        Name(unit)
+                    elseif event.Type == 'MouseExit' then
+                        Name()
+                    elseif event.Type == 'ButtonPress' then
+                        Show(unit)
+                        Tint()
+                        Name()
+                        return true
+                    end
+                end
+                cells[unit] = cell
+                grid:SetItem(cell, math.mod(i - 1, Columns) + 1, at + math.floor((i - 1) / Columns) + 1, true)
+            end
+            at = at + math.ceil(table.getn(group.Ids) / Columns)
+        end
+        grid:EndBatch()
+        Tint()
+    end
+    local row = {}
+    local function Mark()
+        for i, f in factions do
+            row[i].back:SetSolidColor(f.Category == faction and 'FF5F8FAF' or '00000000')
+        end
+    end
+    for i, f in factions do
+        local this = f
+        local back = Bitmap(units)
+        back.Width:Set(44)
+        back.Height:Set(44)
+        if i == 1 then
+            LayoutHelpers.AtLeftTopIn(back, units, 8, 8)
+        else
+            LayoutHelpers.RightOf(back, row[i - 1].back, 4)
+        end
+        -- (The 60-pixel one: the small one is 18.)
+        local icon = Bitmap(back, UIUtil.UIFile(this.LargeIcon or this.Icon or this.SmallIcon))
+        icon.Width:Set(40)
+        icon.Height:Set(40)
+        LayoutHelpers.AtCenterIn(icon, back)
+        icon:DisableHitTest()
+        back.HandleEvent = function(self, event)
+            if event.Type == 'MouseEnter' then
+                name:SetText(LOC(this.DisplayName))
+            elseif event.Type == 'MouseExit' then
+                Name()
+            elseif event.Type == 'ButtonPress' then
+                faction = this.Category
+                Mark()
+                Fill()
+                return true
+            end
+        end
+        row[i] = { back = back }
+    end
+    grid.Width:Set(Columns * Cell)
+    grid.Height:Set(rows * Cell)
+    LayoutHelpers.AtLeftTopIn(grid, units, 8, 60)
+    UIUtil.CreateVertScrollbarFor(grid)
+    LayoutHelpers.Below(name, grid, 4)
+    Mark()
+    Fill()
+    Name()
+    -- (A unit shown from elsewhere: `--viewer-unit`, Respawn, Build.)
+    panel.Picked = function()
+        Tint()
+        Name()
+    end
+
+    -- The ground it stands on.
+    local terrains = { { 'Terrain: land or sea, by unit', 'auto' }, { 'Terrain: land', 'land' }, { 'Terrain: sea', 'sea' } }
+    local ground = Dropdown(panel, terrains, 1, function(index, key)
+        terrain = key
+        if picked then
+            Show(picked)
+        end
+    end)
+    LayoutHelpers.AtLeftTopIn(ground, panel, 8, 8)
+
+    -- Its states.
+    local states = Heading(panel, 'State')
+    LayoutHelpers.Below(states, ground, 8)
+    local move = Button(panel, function() return OnOff('Move', state.Move) end, function()
+        state.Move = not state.Move
+        state.Fire = false
+        Send('ViewerMove', { On = state.Move })
+    end)
+    LayoutHelpers.Below(move, states, 2)
+    local fire = Button(panel, function() return OnOff('Fire', state.Fire) end, function()
+        state.Fire = not state.Fire
+        state.Move = false
+        Send('ViewerFire', { On = state.Fire, Target = Target, SeaTarget = SeaTarget, AirTarget = AirTarget })
+    end)
+    LayoutHelpers.RightOf(fire, move, 2)
+    local shield = Button(panel, function() return OnOff('Shield', state.Shield) end, function()
+        state.Shield = not state.Shield
+        Send('ViewerShield', { On = state.Shield })
+    end)
+    LayoutHelpers.Below(shield, move, 2)
+    local stun = Button(panel, 'Stun', function() Send('ViewerStun') end)
+    LayoutHelpers.RightOf(stun, shield, 2)
+    local kill = Button(panel, 'Kill', function()
+        state.Move, state.Fire = false, false
+        Send('ViewerKill')
+    end)
+    LayoutHelpers.Below(kill, shield, 2)
+    local respawn = Button(panel, 'Respawn', function()
+        if picked then
+            Show(picked)
+        end
+    end)
+    LayoutHelpers.RightOf(respawn, kill, 2)
+    -- Built as in a game, by a factory or an engineer of its faction.
+    local build = Button(panel, 'Build', function()
+        if picked then
+            Show(picked, true)
+        end
+    end)
+    LayoutHelpers.Below(build, kill, 2)
+    local hold = Button(panel, function() return state.BuildPaused and 'Resume build' or 'Pause build' end, function()
+        state.BuildPaused = not state.BuildPaused
+        Send('ViewerBuildPause', { On = state.BuildPaused })
+    end)
+    LayoutHelpers.RightOf(hold, build, 2)
+
+    -- The graphics settings, as the options' console commands.
+    local graphics = Heading(panel, 'Graphics')
+    LayoutHelpers.Below(graphics, build, 8)
+    local looks = { { 'Shading: follow game data', 'auto' }, { 'Shading: original game', 'classic' }, { 'Shading: FAF', 'faf' }, { 'Shading: LOUD', 'loud' } }
+    local lookAt = 1
+    for i, l in looks do
+        if l[2] == options.graphics_look then
+            lookAt = i
+        end
+    end
+    local look = Dropdown(panel, looks, lookAt, function(index, key) Console('eng_GraphicsLook ' .. key) end)
+    LayoutHelpers.Below(look, graphics, 4)
+    local fidelities = { { 'Fidelity: low', 0 }, { 'Fidelity: medium', 1 }, { 'Fidelity: high', 2 } }
+    local fidelity = Dropdown(panel, fidelities, math.min(math.max(tonumber(options.fidelity) or 1, 0), 2) + 1, function(index, key) Console('graphics_Fidelity ' .. key) end)
+    LayoutHelpers.Below(fidelity, look, 4)
+    local shadowLevels = { { 'Shadows: off', 0 }, { 'Shadows: low', 1 }, { 'Shadows: medium', 2 }, { 'Shadows: high', 3 } }
+    local shadows = Dropdown(panel, shadowLevels, math.min(math.max(tonumber(options.shadow_quality) or 1, 0), 3) + 1, function(index, key) Console('shadow_Fidelity ' .. key) end)
+    LayoutHelpers.Below(shadows, fidelity, 4)
+    -- The level of detail every mesh draws at: its own for the camera's
+    -- distance, or one level (a unit's last where it has fewer).
+    local levels = { { 'Detail: by distance', 'auto' }, { 'Detail: LOD 0', 0 }, { 'Detail: LOD 1', 1 }, { 'Detail: LOD 2', 2 }, { 'Detail: LOD 3', 3 } }
+    local detail = Dropdown(panel, levels, 1, function(index, key) Console('eng_ForceLOD ' .. key) end)
+    LayoutHelpers.Below(detail, shadows, 4)
+    state.Bloom = (tonumber(options.bloom_render) or 0) > 0
+    local bloom = Button(panel, function() return OnOff('Bloom', state.Bloom) end, function()
+        state.Bloom = not state.Bloom
+        Console('ren_bloom ' .. (state.Bloom and 1 or 0))
+    end)
+    LayoutHelpers.Below(bloom, detail, 4)
+
+    -- The camera and the clock.
+    local follow = Button(panel, function() return OnOff('Follow', state.Follow) end, function()
+        state.Follow = not state.Follow
+        Follow()
+    end)
+    LayoutHelpers.RightOf(follow, bloom, 2)
+    local pause = Button(panel, function() return state.Paused and 'Resume' or 'Pause' end, function()
+        state.Paused = not state.Paused
+        if state.Paused then
+            SessionRequestPause()
+        else
+            SessionResume()
+        end
+    end)
+    LayoutHelpers.Below(pause, bloom, 2)
+    local interface = Button(panel, function() return OnOff('Interface', state.Interface) end, function()
+        state.Interface = not state.Interface
+        ShowInterface(state.Interface)
+    end)
+    LayoutHelpers.RightOf(interface, pause, 2)
+    -- Back to the main menu, as the game's own menu's exit.
+    local exit = Button(panel, 'Exit', function() ExitGame() end)
+    LayoutHelpers.Below(exit, pause, 2)
+    -- The camera stays on the unit while what it fired flies (a launcher's
+    -- camera otherwise goes with its missile).
+    Console('eng_CameraFollowsProjectiles false')
+
+    -- The viewer starts with the game's interface out of the way, and
+    -- keeps its menu bar away through the session's opening seconds.
+    ShowInterface(false)
+    ForkThread(function()
+        for i = 1, 24 do
+            WaitSeconds(0.5)
+            if not state.Interface then
+                HideMenuBar()
+            end
+        end
+    end)
+
+    -- The sim reports the unit on show.
+    if rawget(_G, 'AddOnSyncHashedCallback') then
+        AddOnSyncHashedCallback(OnShown, 'ModelViewer', 'modelviewer')
+    else
+        local base = rawget(_G, 'OnSync')
+        rawset(_G, 'OnSync', function()
+            base()
+            if Sync.ModelViewer then
+                OnShown(Sync.ModelViewer)
+            end
+        end)
+    end
+
+    if unit then
+        Show(string.lower(unit))
+    else
+        Send('ViewerHello')
+    end
+    return panel
+end
