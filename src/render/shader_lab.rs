@@ -340,12 +340,18 @@ fn drawn_by(ps: Ps) -> Option<(Look, u8, Shading)> {
 const TILE: u32 = 64;
 const ACROSS: u32 = 8;
 
-/// The lab's own tolerance: one sphere, smooth textures, no engine. The
-/// Mac's GPU and lavapipe round a little differently, put a silhouette
-/// pixel on either side and filter the wreckage shaders' tenfold-tiled
-/// noise apart (measured: mean 0.12, 0.34% of pixels off by more than 6);
-/// a changed constant moves whole tiles.
-const SHEET: golden::Tolerance = golden::Tolerance { mean: 0.25, off_by: 6, off_fraction: 0.007 };
+/// How far a shader's pair of tiles may be from the golden's. Each shader
+/// is judged on its own: over the whole sheet, one shader drawing 4%
+/// darker is a rounding error.
+///
+/// `SHIFT`: the tiles' average colour, per channel (`golden::shift`). GPUs
+/// round both ways, so between the Mac's and lavapipe this stays near
+/// zero, while a changed constant moves a tile one way.
+/// `NOISE`: the mean channel difference, for a change that moves pixels
+/// both ways (a pattern shifted, a mask inverted). GPUs differ here on
+/// silhouette pixels and on the wreckage shaders' tenfold-tiled noise.
+const SHIFT: f64 = 0.35;
+const NOISE: f64 = 1.5;
 
 /// Every pixel shader of the unit pass on the lab's sphere, against the
 /// golden sheet. Tiles run in `Ps::ALL`'s order, eight shaders to a row.
@@ -406,23 +412,31 @@ fn unit_shaders_match_their_sheet() {
     }
 
     let dir = std::path::Path::new("tests/golden/shader_lab");
-    let recorded = (!golden::recording()).then(|| std::fs::read(dir.join("unit_shaders.png")).ok()).flatten();
-    if let Err(e) = golden::check(dir, "unit_shaders", &sheet, w, h, SHEET) {
-        // Which shaders: each one's two tiles against the golden's.
-        let (want, ..) = golden::decode(&recorded.expect("the golden that was compared"));
-        let tiles = |image: &[u8], index: u32| -> Vec<u8> {
-            let (left, top) = (index % ACROSS * 2 * TILE, index / ACROSS * TILE);
-            (top..top + TILE).flat_map(|y| image[((y * w + left) * 4) as usize..((y * w + left + 2 * TILE) * 4) as usize].to_vec()).collect()
-        };
-        let differing: Vec<String> = Ps::ALL
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (_, name))| {
-                let found = golden::difference(&tiles(&sheet, index as u32), &tiles(&want, index as u32), SHEET.off_by);
-                (found.max > SHEET.off_by).then(|| format!("{name} (largest difference {}, mean {:.2})", found.max, found.mean))
-            })
-            .collect();
-        panic!("{e}\nshaders that differ: {differing:#?}");
+    let path = dir.join("unit_shaders.png");
+    if golden::recording() || !path.exists() {
+        golden::check(dir, "unit_shaders", &sheet, w, h, golden::Tolerance::SCENE).expect("the sheet is written");
+        return;
+    }
+    let (want, gw, gh) = golden::decode(&std::fs::read(&path).expect("read golden"));
+    assert_eq!((gw, gh), (w, h), "the sheet's size changed (a shader added?): re-record with UPDATE_GOLDEN=1");
+    // Each shader's two tiles against the golden's.
+    let tiles = |image: &[u8], index: u32| -> Vec<u8> {
+        let (left, top) = (index % ACROSS * 2 * TILE, index / ACROSS * TILE);
+        (top..top + TILE).flat_map(|y| image[((y * w + left) * 4) as usize..((y * w + left + 2 * TILE) * 4) as usize].to_vec()).collect()
+    };
+    let (mut differing, mut worst) = (Vec::new(), (0.0f64, 0.0f64));
+    for (index, (_, name)) in Ps::ALL.iter().enumerate() {
+        let (ours, theirs) = (tiles(&sheet, index as u32), tiles(&want, index as u32));
+        let (shift, noise) = (golden::shift(&ours, &theirs), golden::difference(&ours, &theirs, 0).mean);
+        worst = (worst.0.max(shift), worst.1.max(noise));
+        if shift >= SHIFT || noise >= NOISE {
+            differing.push(format!("{name}: average colour off by {shift:.2} (limit {SHIFT}), mean difference {noise:.2} (limit {NOISE})"));
+        }
+    }
+    eprintln!("shader lab: the sheet's worst shader is off by {:.3} in average colour and {:.3} in mean difference", worst.0, worst.1);
+    if !differing.is_empty() {
+        let (actual, diff) = golden::save_failure(dir, "unit_shaders", &sheet, &want, w, h);
+        panic!("unit shaders differ from their golden sheet; see {} and {}, re-record with UPDATE_GOLDEN=1 if intended:\n{}", actual.display(), diff.display(), differing.join("\n"));
     }
 }
 
