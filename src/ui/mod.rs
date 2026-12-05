@@ -1489,6 +1489,15 @@ impl UserVm {
         Ok(request.map(std::path::PathBuf::from))
     }
 
+    /// The main menu asked for the model viewer (`LaunchModelViewer`),
+    /// taken once.
+    pub fn take_viewer_request(&self) -> LuaResult<bool> {
+        let g = self.lua.globals();
+        let request: Option<bool> = g.raw_get("__engine_launch_viewer")?;
+        g.raw_set("__engine_launch_viewer", LuaNil)?;
+        Ok(request.unwrap_or(false))
+    }
+
     /// The current profile's name (FAF's `Prefs.GetCurrentProfile().Name`),
     /// if there is one.
     pub fn profile_name(&self) -> LuaResult<Option<String>> {

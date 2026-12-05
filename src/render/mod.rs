@@ -165,6 +165,9 @@ pub struct Options {
     pub ui_scale: Option<f32>,
     /// `--hold-shift`: Shift counts as held.
     pub hold_shift: bool,
+    /// Lua run in the game's interface as soon as it exists (the model
+    /// viewer's windows).
+    pub startup_lua: Option<String>,
     /// `--cursor`: where the cursor starts, window pixels.
     pub cursor: Option<(f64, f64)>,
     /// Interface Lua to run once it is up (`--ui-lua`).

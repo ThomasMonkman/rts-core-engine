@@ -32,6 +32,9 @@ pub struct SessionConfig {
     /// FAF's `PrebuiltUnits` lobby option: each army starts with a basic
     /// base (factory, generators, extractors).
     pub prebuilt: bool,
+    /// The model viewer's session (`--model-viewer`): its sim half
+    /// (`/lua/sim/modelviewer.lua`) starts after `BeginSession`.
+    pub model_viewer: bool,
     /// A lobby's launch (`CLobby:LaunchGame`): `{Config = gameConfig, LocalID
     /// = peer id}`. The scenario, options and armies are then the lobby's
     /// (`scenario`, `ai_armies`, `ai`, `teams` and `prebuilt` are unused) and
@@ -175,6 +178,7 @@ impl Default for SessionConfig {
             script: None,
             human_army: None,
             prebuilt: false,
+            model_viewer: false,
             launch: None,
             auto_teams: None,
             net_bot: false,
@@ -281,6 +285,9 @@ pub fn setup(lua: &Lua, cfg: &SessionConfig) -> LuaResult<()> {
         // so one probe body gives the same here and in the real game.
         lua.load(crate::engine::lua_translation::translate(&code)).set_name(format!("@{path}")).exec()?;
         info!(path, "session script complete");
+    }
+    if cfg.model_viewer {
+        lua.load("import('/lua/sim/modelviewer.lua').Start()").set_name("=[engine model viewer]").exec()?;
     }
     Ok(())
 }
@@ -426,6 +433,9 @@ pub enum Launch {
     Game { config: crate::engine::sim::lua_data::LuaData, profile: Option<String> },
     /// A recorded game (`LaunchReplaySession`): its file.
     Replay(std::path::PathBuf),
+    /// The model viewer (`LaunchModelViewer`, the main menu's Extras): a
+    /// session with no AI and no commanders ([`SessionConfig::model_viewer`]).
+    Viewer,
     /// The last session again, from its start (`RestartSession`): the same
     /// game, or the same recording.
     Restart,
