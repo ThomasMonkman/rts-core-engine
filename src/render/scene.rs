@@ -755,6 +755,9 @@ impl Stage {
                 // drawn: the icon stands alone, and a unit without one draws
                 // nothing (moho shows nothing there); props aren't
                 // drawn either.
+                // (A timed mesh ages whether or not it's drawn: moho times it
+                // from when the entity took the mesh.)
+                p.timed = e.mesh != u32::MAX && models.ready(e.mesh).is_some_and(|m| m.shading.timed());
                 if lod.is_none() {
                     p.what = if has_icon { What::Icon } else { What::Skip };
                     return p;
@@ -798,7 +801,7 @@ impl Stage {
                         p.mesh = mesh;
                         p.bones = if e.pose_len == 0 || m.skeleton.is_empty() { 0 } else { m.skeleton.len() as u32 };
                         p.effect = record_all_bones || effect_entities.binary_search(&e.id).is_ok();
-                        p.timed = m.shading.timed();
+                        p.timed |= m.shading.timed();
                     }
                     // Not drawn until its model loads (moho shows no
                     // stand-in); mesh-less entities (FAF's script helpers:
@@ -900,11 +903,12 @@ impl Stage {
                 // No army (props, effects): no team colour (rgb < 0 = off).
                 let [r, g, b] = if e.army == 0 { [-1.0; 3] } else { [r, g, b] };
                 // Effect techniques read their mesh's age in ticks (moho's
-                // `time - material.x`): from the frame the entity first
-                // drew with this mesh (a new or changed entry: 0).
+                // `time - material.x`): from the frame the entity was first
+                // seen with this mesh, drawn or not (a new or changed
+                // entry: 0).
                 let age = if p.timed {
                     match effect_ages.get(&e.id) {
-                        Some(&(seen, since, _)) if seen == p.mesh => (now - since).max(0.0),
+                        Some(&(seen, since, _)) if seen == e.mesh => (now - since).max(0.0),
                         _ => 0.0,
                     }
                 } else {
@@ -1009,10 +1013,13 @@ impl Stage {
         // Timed effect techniques: their age entries, after the reads.
         let generation = self.age_generation;
         for (p, e) in self.plans.iter().zip(&self.frame_entities) {
-            if p.what == What::Instance && p.timed {
-                let entry = self.effect_ages.entry(e.id).or_insert((p.mesh, now, generation));
-                if entry.0 != p.mesh {
-                    *entry = (p.mesh, now, generation);
+            // By the entity's mesh, not the level of detail drawn, and
+            // off screen too: a shield's pulse doesn't start again when the
+            // camera comes back or zooms.
+            if p.timed {
+                let entry = self.effect_ages.entry(e.id).or_insert((e.mesh, now, generation));
+                if entry.0 != e.mesh {
+                    *entry = (e.mesh, now, generation);
                 }
                 entry.2 = generation;
             }
