@@ -166,8 +166,16 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
     // stops following. One following a launcher follows what it fires with
     // `CameraFollowsProjectile`, holds where that ended, then goes back.
     let mut tracks = std::mem::take(&mut s.tracks);
+    // A followed camera looks at its entities' height, not the ground
+    // under them: moho's `TrackEntities` (SupremeCommander.exe 0x7afd55)
+    // takes the entity's whole position (+0x84..+0x8c) as the camera's
+    // focus (+0x380..+0x388), so a cinematic following a gunship has it in
+    // the middle of the view.
+    let mut track_heights: Vec<(String, f32)> = Vec::new();
     let mut follows = std::mem::take(&mut s.projectile_follows);
-    start_follows(&mut tracks, &mut follows, &std::mem::take(&mut s.world.camera_follows));
+    // (`eng_CameraFollowsProjectiles` off: the launches are dropped.)
+    let launches = std::mem::take(&mut s.world.camera_follows);
+    start_follows(&mut tracks, &mut follows, if s.settings.follow_projectiles { &launches } else { &[] });
     tracks.retain_mut(|(name, ids)| {
         if owner(s, name) != head {
             return true;
@@ -184,7 +192,8 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
                 }
             }
         }
-        let Some([x, z]) = middle(s.world.entities(), ids) else { return false };
+        let Some([x, y, z]) = middle(|id| s.world.drawn_position(id), ids) else { return false };
+        track_heights.push((name.clone(), y));
         match s.camera_moves.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
             Some((_, m)) => m.retarget(x, z),
             None => {
@@ -235,10 +244,16 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
         s.world.cameras.insert(&name, cam);
     }
     // Every camera stays over the map (nearer its middle the further out
-    // it is), its look-at height easing toward the ground under it.
+    // it is), its look-at height easing toward the ground under it (a
+    // followed one's toward its entities).
     let free = s.cam_free;
     let mine: Vec<bool> = s.world.cameras.iter().map(|(name, _)| owner(s, name) == head).collect();
-    let heights: Vec<f32> = s.world.cameras.iter().map(|(_, c)| s.world.height_at(c.target.x, c.target.z)).collect();
+    let heights: Vec<f32> = s
+        .world
+        .cameras
+        .iter()
+        .map(|(name, c)| track_heights.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map_or_else(|| s.world.height_at(c.target.x, c.target.z), |(_, y)| *y))
+        .collect();
     for (((_, cam), h), mine) in s.world.cameras.iter_mut().zip(heights).zip(mine) {
         if mine {
             cam.step_revert(dt);
@@ -388,21 +403,22 @@ fn start_follows(tracks: &mut [(String, Vec<u32>)], follows: &mut Vec<Projectile
     }
 }
 
-/// The middle (x, z) of the entities `ids` still in this frame's
-/// `entities` (sorted by id), dropping the ones gone; `None` once none
-/// are left.
-fn middle(entities: &[rts_core_engine::engine::snapshot::EntityView], ids: &mut Vec<u32>) -> Option<[f32; 2]> {
-    let mut sum = [0.0f32; 2];
-    ids.retain(|id| match entities.binary_search_by_key(id, |e| e.id) {
-        Ok(i) => {
-            sum[0] += entities[i].position[0];
-            sum[1] += entities[i].position[2];
+/// The middle of the entities `ids` that `at` still places (where each
+/// is drawn this frame: `World::drawn_position`), dropping the ones gone;
+/// `None` once none are left.
+fn middle(at: impl Fn(u32) -> Option<[f32; 3]>, ids: &mut Vec<u32>) -> Option<[f32; 3]> {
+    let mut sum = [0.0f32; 3];
+    ids.retain(|&id| match at(id) {
+        Some(position) => {
+            for (s, p) in sum.iter_mut().zip(position) {
+                *s += p;
+            }
             true
         }
-        Err(_) => false,
+        None => false,
     });
     let n = ids.len() as f32;
-    (n > 0.0).then(|| [sum[0] / n, sum[1] / n])
+    (n > 0.0).then(|| sum.map(|s| s / n))
 }
 
 /// The head whose frames step camera `name`: the second head for a camera
@@ -758,6 +774,8 @@ fn launch_game(s: &mut RenderState, launched: rts_core_engine::engine::session::
 /// way to the front end the player's army too.
 fn close_session(s: &mut RenderState, end: crate::render::player::SessionEnd) {
     s.control.close();
+    s.settings.force_lod = None;
+    s.settings.follow_projectiles = true;
     s.world.begin_session();
     s.player.end_session(end);
     s.pending_orders.clear();
@@ -1046,7 +1064,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             let name = r.camera.unwrap_or_else(|| MAIN.to_owned());
             // `TrackEntities`: heads for the entities' middle and follows
             // them; another place to look at ends the following.
-            let follow = r.track.and_then(|mut ids| middle(s.world.entities(), &mut ids).map(|at| (ids, at)));
+            let follow = r.track.and_then(|mut ids| middle(|id| s.world.drawn_position(id), &mut ids).map(|at| (ids, at)));
             let Some(cam) = s.world.cameras.get_mut(&name) else { continue };
             // Where the request leaves the camera (a timed move starts
             // from where the camera is now).
@@ -1074,7 +1092,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             if let Some(asked) = r.zoom {
                 zoom = asked.clamp(cam.min_zoom, cam.max_zoom);
             }
-            if let Some((_, [mx, mz])) = follow {
+            if let Some((_, [mx, _, mz])) = follow {
                 (x, z) = (mx, mz);
             }
             if r.reset || r.focus.is_some() || r.zoom.is_some() || follow.is_some() || r.rotation.is_some() {
@@ -2344,18 +2362,20 @@ fn take_present_out(s: &mut RenderState, mut out: crate::render::present::Presen
 
 #[cfg(test)]
 mod follow_middle_tests {
-    /// A followed group's middle counts the entities still there and
-    /// forgets the rest; none left, nothing to follow.
+    /// A followed group's middle (its height too: moho's camera looks at
+    /// a tracked entity's whole position) counts the entities still there
+    /// and forgets the rest; none left, nothing to follow.
     #[test]
     fn middle_follows_the_entities_left() {
         use rts_core_engine::engine::snapshot::{EntityView, Sighting, ViewKind};
-        let at = |id, x, z| EntityView { id, kind: ViewKind::Unit, army: 1, position: [x, 0.0, z], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let at = |id, x, z| EntityView { id, kind: ViewKind::Unit, army: 1, position: [x, z / 4.0, z], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
         let entities = [at(2, 10.0, 20.0), at(5, 30.0, 40.0)];
         let mut ids = vec![2, 4, 5];
-        assert_eq!(super::middle(&entities, &mut ids), Some([20.0, 30.0]));
+        let place = |id: u32| entities.iter().find(|e| e.id == id).map(|e| e.position);
+        assert_eq!(super::middle(place, &mut ids), Some([20.0, 7.5, 30.0]));
         assert_eq!(ids, [2, 5]);
         let mut gone = vec![1, 3];
-        assert_eq!(super::middle(&entities, &mut gone), None);
+        assert_eq!(super::middle(place, &mut gone), None);
         assert!(gone.is_empty());
     }
 

@@ -252,6 +252,8 @@ pub struct Scene {
     /// (`--enable-disk-watch`: `engine::disk_watch`).
     disk_watch_cursor: usize,
     vfs: Option<Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>,
+    /// The look of the files in `vfs` (FAF's until a snapshot brings them).
+    data_look: super::look::Look,
     /// The map's own terrain, decals and water, once its textures load.
     pub map: super::terrain::TerrainRenderer,
     /// Particle effects, beams and trails.
@@ -1218,6 +1220,11 @@ impl Scene {
         self.vfs.as_ref()
     }
 
+    /// The look drawn: the setting's, else the mounted data's.
+    pub fn look(&self) -> super::look::Look {
+        self.input.settings.look.unwrap_or(self.data_look)
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, w: u32, h: u32) -> Self {
         // The scene renders into the gamma-space frame; the bloom writes
         // the surface (`format`).
@@ -1389,6 +1396,7 @@ impl Scene {
             stage: Lent::new(Stage::new(models, particles)),
             disk_watch_cursor: rts_core_engine::engine::disk_watch::change_count(),
             vfs: None,
+            data_look: super::look::Look::Faf,
             model_instances,
             model_capacity,
             model_draws: Vec::new(),
@@ -1480,7 +1488,15 @@ impl Scene {
         {
             let _s = rts_core_engine::prof_span!("snapshot: new meshes");
             self.stage.models.receive(delta.vfs, delta.clips, delta.meshes);
-            self.vfs = self.stage.models.vfs().cloned();
+            let vfs = self.stage.models.vfs().cloned();
+            // New files (a session's first snapshot): their look.
+            if let Some(new) = vfs.as_ref().filter(|new| !self.vfs.as_ref().is_some_and(|old| Arc::ptr_eq(old, new)))
+                && let Ok(files) = new.read()
+            {
+                self.data_look = super::look::Look::detect(&files);
+                tracing::info!(look = self.data_look.name(), "the mounted data's look");
+            }
+            self.vfs = vfs;
         }
         {
             let _s = rts_core_engine::prof_span!("snapshot: new effect assets");
@@ -1628,6 +1644,7 @@ impl Scene {
             stage.army_rgb.clone_from(&*self.input.army_rgb);
             stage.record_all_bones = self.record_all_bones;
             stage.always_icons = self.input.settings.always_icons;
+            stage.models.force_lod = self.input.settings.force_lod;
             stage.terrain_view = self.terrain_view.clone();
         }
         Some(self.stage.take())
@@ -2009,7 +2026,8 @@ impl Scene {
                     None => [0.0, 1.0, 1.0, 0.0],
                 },
                 shadow_reach: [cascades.ends[cascades.count - 1], 0.0, 0.0, 0.0],
-                graphics: [self.input.settings.fidelity as f32, 0.0, 0.0, 0.0],
+                graphics: [self.input.settings.fidelity as f32, self.look() as u8 as f32, super::techniques::tier(self.look(), self.input.settings.fidelity) as f32, 0.0],
+                mesh_ps: super::techniques::table(self.look(), self.input.settings.fidelity),
                 vision: self.vision.globals().0,
                 vision_dims: self.vision.globals().1,
             };

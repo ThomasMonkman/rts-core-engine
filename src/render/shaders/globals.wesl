@@ -21,12 +21,17 @@ struct Globals {
     terrain: vec4<f32>,
     // x: view depth where sun shadows end.
     shadow_reach: vec4<f32>,
-    // x: FAF's Fidelity (0 low, 1 medium, 2 high).
+    // x: the Fidelity (0 low, 1 medium, 2 high). y: the look (0 classic,
+    // 1 FAF, 2 LOUD; `render/look.rs`). z: the tier of mesh techniques
+    // they give (`techniques::tier`).
     graphics: vec4<f32>,
     // Fog of war's vision circles' grid: origin (world xz), cell size,
     // circles (0: none); cells across and down.
     vision: vec4<f32>,
     vision_dims: vec4<u32>,
+    // The unit pass's pixel shader per mesh technique (`Shading`), four to
+    // a vector (`techniques::table`).
+    mesh_ps: array<vec4<u32>, 16>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 // The terrain's heights, every sample ((width + 1) x (height + 1)).

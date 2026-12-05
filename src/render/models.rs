@@ -247,6 +247,9 @@ pub struct Models {
     interface_slots: Vec<Slot>,
     interface_index: std::collections::HashMap<(String, String, u8), u32>,
     vfs: Option<Arc<RwLock<Vfs>>>,
+    /// `eng_ForceLOD`: every mesh drawn at this level of detail (its last
+    /// where it has fewer), whatever the camera's distance.
+    pub force_lod: Option<u8>,
     /// Bounding boxes (mesh space, rest pose: min xyz, max xyz) of the sim's
     /// meshes loaded since last taken ([`Models::take_new_bounds`]): the
     /// main thread's picking and drag selection test them.
@@ -664,6 +667,7 @@ impl Models {
             interface_slots: Vec::new(),
             interface_index: Default::default(),
             vfs: None,
+            force_lod: None,
             new_bounds: Vec::new(),
             bounds: Vec::new(),
             gpu: (device.clone(), queue.clone()),
@@ -783,6 +787,9 @@ impl Models {
         let Some(a) = self.asset(index) else { return Some(index) };
         if a.lods.is_empty() {
             return Some(index);
+        }
+        if let Some(level) = self.force_lod {
+            return Some(a.lods[(level as usize).min(a.lods.len() - 1)].1);
         }
         a.lods.iter().find(|(cutoff, _)| distance <= *cutoff).map(|&(_, m)| m)
     }
