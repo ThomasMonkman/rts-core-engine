@@ -2564,19 +2564,9 @@ impl Scene {
                 let mut bound = self.stage.models.begin(&mut pass, &self.model_instances);
                 let mut current = None;
                 for (mesh, range) in &self.model_draws {
-                    use crate::engine::api::mesh::BuildShader;
                     let Some(m) = self.stage.models.ready(*mesh) else { continue };
-                    if let Some(style) = m.build {
-                        // Moho's build techniques: pass 0, then the overlay
-                        // (UEF, Cybran, Aeon); the cube writes no depth.
-                        current = None;
-                        pass.set_pipeline(if style == BuildShader::UefBuildCube { &self.stage.models.build_cube_pipeline } else { &self.stage.models.build_pipeline });
-                        self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
-                        if !matches!(style, BuildShader::Seraphim | BuildShader::UefBuildCube) {
-                            pass.set_pipeline(&self.stage.models.build_overlay_pipeline);
-                            self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
-                        }
-                        continue;
+                    if m.build.is_some() {
+                        continue; // after the other models, below
                     }
                     if m.shading.is_shield() || m.shading == crate::engine::api::mesh::Shading::ShieldFill || m.shading.effect_only() {
                         continue; // after the water
@@ -2591,6 +2581,29 @@ impl Scene {
                         current = Some(kind);
                     }
                     self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
+                }
+                // Moho's build techniques, after the other models: the UEF
+                // build cubes first (no depth written), then each unit's
+                // pass 0 and its overlay (UEF, Cybran, Aeon). In the real
+                // game the half-built structure draws over its cube (a
+                // probe drawing the cube opaque showed the structure over
+                // it); the other way round the cube's haze and its bloom lay
+                // over the structure.
+                use crate::engine::api::mesh::BuildShader;
+                for cubes in [true, false] {
+                    for (mesh, range) in &self.model_draws {
+                        let Some(style) = self.stage.models.ready(*mesh).and_then(|m| m.build) else { continue };
+                        if cubes != (style == BuildShader::UefBuildCube) {
+                            continue;
+                        }
+                        pass.set_pipeline(if cubes { &self.stage.models.build_cube_pipeline } else { &self.stage.models.build_pipeline });
+                        self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
+                        if !cubes && style != BuildShader::Seraphim {
+                            let glows = matches!(style, BuildShader::Uef | BuildShader::Cybran);
+                            pass.set_pipeline(if glows { &self.stage.models.build_overlay_glow_pipeline } else { &self.stage.models.build_overlay_pipeline });
+                            self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
+                        }
+                    }
                 }
                 pass.timed_pop();
             }
