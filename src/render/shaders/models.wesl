@@ -864,6 +864,11 @@ struct SceneOut {
 fn scene_out(color: vec4<f32>, glow: f32) -> SceneOut {
     var o: SceneOut;
     o.color = color;
+    // The water's reflection pass (`mesh.fx`'s `mirrored ? 0.5 : ...`): the
+    // alpha is the water's mask of what it reflects.
+    if (g.water.z > 0.5) {
+        o.color.a = 0.5;
+    }
     o.glow = vec4<f32>(glow, 0.0, 0.0, glow);
     return o;
 }
@@ -930,6 +935,11 @@ const MOD_TECHNIQUES: u32 = 64u;
 
 @fragment fn fs_mesh(i: MeshOut) -> SceneOut {
     let albedo = textureSample(albedo_tex, smp, i.uv);
+    // The water's reflection pass shows what's above the surface only
+    // (`if ( 1 == mirrored ) clip(vertex.depth)`).
+    if (g.water.z > 0.5 && i.world.y < g.water.x) {
+        discard;
+    }
     let shading = u32(i.shading.x + 0.5);
     // A mod's own technique: its `shade` gives the colour (gamma space,
     // as the rest) and the glow.

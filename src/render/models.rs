@@ -315,6 +315,11 @@ pub struct Models {
     /// Closed meshes (back faces culled) and alpha-tested two-sided ones.
     pub pipeline: wgpu::RenderPipeline,
     pub cutout_pipeline: wgpu::RenderPipeline,
+    /// The same two for the water's reflection pass: the scene mirrored in
+    /// the water's surface (so front faces wind the other way), written
+    /// whole, alpha included (the water's mask of what is reflected).
+    pub mirror_pipeline: wgpu::RenderPipeline,
+    pub mirror_cutout_pipeline: wgpu::RenderPipeline,
     /// Effect overlays: two-sided, blended, no depth writes.
     pub effect_pipeline: wgpu::RenderPipeline,
     /// The build placement ghost (FAF's `UnitPlace` technique).
@@ -341,6 +346,8 @@ pub struct Models {
 struct Pipelines {
     pipeline: wgpu::RenderPipeline,
     cutout_pipeline: wgpu::RenderPipeline,
+    mirror_pipeline: wgpu::RenderPipeline,
+    mirror_cutout_pipeline: wgpu::RenderPipeline,
     effect_pipeline: wgpu::RenderPipeline,
     place_pipeline: wgpu::RenderPipeline,
     build_pipeline: wgpu::RenderPipeline,
@@ -492,6 +499,8 @@ fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout,
     // keep what's behind (`Write_RGB`).
     pipeline: pipeline("models: opaque", Some(wgpu::Face::Back), true, GlowWrite::Replace, MESH),
     cutout_pipeline: pipeline("models: cutout", None, true, GlowWrite::Keep, MESH),
+    mirror_pipeline: blended_pipeline("models: opaque, mirrored in the water", &pipeline_layout, Some(wgpu::Face::Front), true, wgpu::CompareFunction::Less, wgpu::BlendState::REPLACE, GlowWrite::Keep, MESH),
+    mirror_cutout_pipeline: blended_pipeline("models: cutout, mirrored in the water", &pipeline_layout, None, true, wgpu::CompareFunction::Less, wgpu::BlendState::REPLACE, GlowWrite::Keep, MESH),
     effect_pipeline: pipeline("models: effect (no technique)", None, false, GlowWrite::Keep, MESH),
     // `UnitPlace_LowFidelity`: blended, back faces culled, depth
     // tested and written (`Depth_Enable_Less`), so the ghost shows
@@ -748,6 +757,8 @@ impl Models {
             sampler,
             pipeline: p.pipeline,
             cutout_pipeline: p.cutout_pipeline,
+            mirror_pipeline: p.mirror_pipeline,
+            mirror_cutout_pipeline: p.mirror_cutout_pipeline,
             effect_pipeline: p.effect_pipeline,
             place_pipeline: p.place_pipeline,
             secondary_layout,
@@ -773,6 +784,8 @@ impl Models {
         let p = pipelines(device, mods.wgsl.as_deref().unwrap_or(SHADER), &self.globals_layout, &self.layout, &self.palette_layout, &self.secondary_layout, self.formats.0, self.formats.1);
         self.pipeline = p.pipeline;
         self.cutout_pipeline = p.cutout_pipeline;
+        self.mirror_pipeline = p.mirror_pipeline;
+        self.mirror_cutout_pipeline = p.mirror_cutout_pipeline;
         self.effect_pipeline = p.effect_pipeline;
         self.place_pipeline = p.place_pipeline;
         self.build_pipeline = p.build_pipeline;

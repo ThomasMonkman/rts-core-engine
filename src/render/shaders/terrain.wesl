@@ -762,6 +762,9 @@ struct WaterOut {
 // (`water2.fx`'s `RefractionSampler`).
 @group(2) @binding(2) var water_behind: texture_2d<f32>;
 @group(2) @binding(3) var water_behind_depth: texture_depth_2d;
+// The meshes above the surface, drawn mirrored in it (`ReflectionSampler`):
+// alpha 0.5 where there is one.
+@group(2) @binding(4) var water_reflection: texture_2d<f32>;
 
 // `water2.fx`'s constants (no map sets them).
 const WAVE_CREST_THRESHOLD: f32 = 1.0;
@@ -842,12 +845,17 @@ fn water_sun(r: vec3<f32>, v: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     var sky_amount = p.water_fresnel.z;
     if (sky_amount == 1.5) { sky_amount = 1.0; }
     let f = saturate(fresnel * sky_amount);
-    let sun = water_sun(r, v, n) * wt.r;
+    // What stands in the water is reflected in it, read at the refracted
+    // spot (the game can't tell where the reflected ray lands either), and
+    // hides the sun's glint.
+    let unit = textureSampleLevel(water_reflection, clamp_smp, at, 0.0);
+    let reflections = mix(sky, unit.rgb, saturate(unit.a));
+    let sun = water_sun(r, v, n) * wt.r * (1.0 - saturate(unit.a * 4.0));
     let k = (1.0 - wt.a) * (1.0 - wt.b) * crest;
 
     // What's behind is already fogged and overlaid: only the water's own
     // light is here.
-    let own = (p.water_color.rgb * factor * (1.0 - f) + sky * f + sun) * (1.0 - k) + WAVE_CREST_COLOR * k;
+    let own = (p.water_color.rgb * factor * (1.0 - f) + reflections * f + sun) * (1.0 - k) + WAVE_CREST_COLOR * k;
     let through = (1.0 - factor) * (1.0 - f) * (1.0 - k);
     return vec4<f32>(to_target(refracted * through + overlay(i.world.xz, own)), 1.0);
 }
