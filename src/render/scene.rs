@@ -1536,13 +1536,15 @@ impl Scene {
                 tracing::info!(look = self.data_look.name(), "the mounted data's look");
                 // And the mesh techniques its mods bring.
                 self.stage.models.set_mod_shaders(device, super::mod_shaders::load(&files));
+                // And whether its particles take army colours (Nomads).
+                self.stage.particles.set_army_tint(super::look::army_tinted_particles(&files));
             }
             self.vfs = vfs;
         }
         {
             let _s = rts_core_engine::prof_span!("snapshot: new effect assets");
             let mut assets = delta.effect_assets;
-            self.stage.particles.receive(&mut assets, self.vfs.as_ref());
+            self.stage.particles.receive(&mut assets, delta.effect_sources, self.vfs.as_ref());
         }
         let changed = rts_core_engine::engine::disk_watch::changes_since(&mut self.disk_watch_cursor);
         if !changed.is_empty() {

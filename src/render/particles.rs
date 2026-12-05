@@ -138,6 +138,9 @@ struct Vertex {
     uv: [f32; 2],
     ramp: [f32; 2],
     color: [f32; 4],
+    /// Nomads' army recolouring (`army_tint`): hue sector, saturation,
+    /// 2 for a beam (0: none).
+    tint: [f32; 3],
 }
 
 /// Camera axes and the clock (`ParticleUniforms`).
@@ -145,7 +148,8 @@ struct Vertex {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     /// x: the clock (sim ticks). The billboards face the drawing view's
-    /// camera from the scene's globals.
+    /// camera from the scene's globals. y: 1 when the mounted `particle.fx`
+    /// recolours by army.
     time: [f32; 4],
 }
 
@@ -263,7 +267,12 @@ struct Placed {
 }
 
 pub struct Particles {
+    /// The mounted `particle.fx` recolours effects by army (Nomads').
+    army_tint: bool,
     assets: Vec<Option<String>>,
+    /// The blueprint text of assets with no file behind them (blueprints a
+    /// mod stored from script), by asset index.
+    sources: BTreeMap<u32, Arc<str>>,
     /// By asset index.
     blueprints: Vec<Option<Slot<Arc<EffectBp>>>>,
     /// The batch an asset's emitter / trail blueprint draws in, by asset
@@ -513,7 +522,7 @@ fn blend_order(blend: u32) -> u8 {
 /// A camera-facing ribbon through `points` of `width` (full); `at(k, d)`
 /// gives (uv at point `k`, distance `d` along it, ramp uv, colour); u runs
 /// across, v along via `at`.
-fn strip(points: &[Vec3], width: f32, eye: Vec3, at: impl Fn(usize, f32) -> ([f32; 2], [f32; 2], [f32; 4])) -> Vec<Vertex> {
+fn strip(points: &[Vec3], width: f32, eye: Vec3, tint: [f32; 3], at: impl Fn(usize, f32) -> ([f32; 2], [f32; 2], [f32; 4])) -> Vec<Vertex> {
     let mut out = Vec::with_capacity((points.len() - 1) * 6);
     let mut d = 0.0;
     let side = |k: usize| {
@@ -525,7 +534,7 @@ fn strip(points: &[Vec3], width: f32, eye: Vec3, at: impl Fn(usize, f32) -> ([f3
         let (a, b) = (side(k), side(k + 1));
         let (ua, ra, ca) = at(k, d);
         let (ub, rb, cb) = at(k + 1, d + seg);
-        let v = |p: Vec3, uv: [f32; 2], ramp: [f32; 2], color: [f32; 4]| Vertex { position: p.to_array(), uv, ramp, color };
+        let v = |p: Vec3, uv: [f32; 2], ramp: [f32; 2], color: [f32; 4]| Vertex { position: p.to_array(), uv, ramp, color, tint };
         // Texture u across the ribbon, v along (FA's beams: u across, v along).
         let l0 = v(points[k] - a, [0.0, ua[1] + ua[0]], ra, ca);
         let r0 = v(points[k] + a, [1.0, ua[1] + ua[0]], ra, ca);
@@ -603,7 +612,7 @@ impl Particles {
         let ribbon_layout = [wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x2, 3 => Float32x4],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x2, 3 => Float32x4, 4 => Float32x3],
         }];
         let pipeline = |label: &str, vs: &str, buffers: &[wgpu::VertexBufferLayout], fs: &str, blend: wgpu::BlendState, glow: super::globals::GlowWrite, depth_test: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -643,7 +652,9 @@ impl Particles {
         let frame_group = frame_group(device, &frame_layout, &white, &background_sampler, &uniforms, &records, &indices);
         let vertex_capacity = 4096;
         Self {
+            army_tint: false,
             assets: Vec::new(),
+            sources: BTreeMap::new(),
             blueprints: Vec::new(),
             asset_batch: Vec::new(),
             textures: BTreeMap::new(),
@@ -729,11 +740,18 @@ impl Particles {
         }
     }
 
+    /// Whether the mounted `particle.fx` recolours effects by army
+    /// (`look::army_tinted_particles`).
+    pub fn set_army_tint(&mut self, on: bool) {
+        self.army_tint = on;
+    }
+
     /// Takes newly named effect assets (and the VFS, once).
-    pub fn receive(&mut self, assets: &mut Vec<(u32, String)>, vfs: Option<&Arc<RwLock<Vfs>>>) {
+    pub fn receive(&mut self, assets: &mut Vec<(u32, String)>, sources: Vec<(u32, String)>, vfs: Option<&Arc<RwLock<Vfs>>>) {
         if self.vfs.is_none() {
             self.vfs = vfs.cloned();
         }
+        self.sources.extend(sources.into_iter().map(|(i, s)| (i, s.into())));
         for (i, path) in assets.drain(..) {
             let i = i as usize;
             if self.assets.len() <= i {
@@ -833,9 +851,14 @@ impl Particles {
         let (Some(vfs), Some(Some(path))) = (self.vfs.clone(), self.assets.get(i as usize).cloned()) else { return None };
         self.blueprints[i as usize] = Some(Slot::Loading);
         let tx = self.done_tx.clone();
+        let source = self.sources.get(&i).cloned();
         rayon::spawn(move || {
             let _s = rts_core_engine::prof_span!("load effect blueprint");
-            let bp = vfs.read().ok().and_then(|v| v.read(&path).ok()).and_then(|b| {
+            let bytes = match source {
+                Some(s) => Some(s.as_bytes().to_vec()),
+                None => vfs.read().ok().and_then(|v| v.read(&path).ok()),
+            };
+            let bp = bytes.and_then(|b| {
                 EffectBp::parse(&String::from_utf8_lossy(&b)).inspect_err(|e| tracing::warn!(path = %path, "effect blueprint doesn't parse (not drawn): {e}")).ok()
             });
             let _ = tx.send(Done::Blueprint(i, bp));
@@ -1333,7 +1356,7 @@ impl Particles {
         }
         let _ = effects_span;
         // The clock for the shader.
-        queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&Uniforms { time: [self.time, 0.0, 0.0, 0.0] }));
+        queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&Uniforms { time: [self.time, self.army_tint as u8 as f32, 0.0, 0.0] }));
         self.emit_waves(now, eye, forward, zoom);
         self.retire_and_upload(device, queue, now);
         self.build_ribbons(device, queue, ribbons);
@@ -1439,7 +1462,7 @@ impl Particles {
     #[allow(clippy::too_many_arguments)]
     fn beam(&mut self, e: &EffectView, position: Vec3, rotation: Quat, end: Vec3, now: f32, ribbons: &mut Vec<(u32, Vec<Vertex>)>) {
         let path = self.assets.get(e.asset as usize).cloned().flatten().unwrap_or_default();
-        let (texture, blend, thickness, c0, c1, repeat, us, vs, length, cutoff) = if path.ends_with(".bp") {
+        let (texture, blend, thickness, c0, c1, repeat, us, vs, length, cutoff) = if path.ends_with(".bp") || self.sources.contains_key(&e.asset) {
             let Some(bp) = self.blueprint(e.asset) else { return };
             let EffectBp::Beam(b) = bp.as_ref() else { return };
             (b.texture.clone(), b.blend_mode, b.thickness, b.start_color, b.end_color, b.repeat_rate, b.u_shift, b.v_shift, b.length, b.lod_cutoff)
@@ -1458,7 +1481,10 @@ impl Particles {
         }
         let v_len = if repeat > 0.0 { len * repeat } else { 1.0 };
         let pts = [position, end];
-        let verts = strip(&pts, 2.0 * thickness, self.view.first().eye, |_, d| {
+        // Nomads' `BeamVS`: a `UShift` past 360 is an army colour (fully
+        // saturated), not a scroll rate.
+        let (us, tint) = if self.army_tint && us > 360.0 { (0.0, [(us - 361.0) / 60.0, 1.0, 2.0]) } else { (us, [0.0; 3]) };
+        let verts = strip(&pts, 2.0 * thickness, self.view.first().eye, tint, |_, d| {
             let f = d / len;
             let c = [c0[0] + (c1[0] - c0[0]) * f, c0[1] + (c1[1] - c0[1]) * f, c0[2] + (c1[2] - c0[2]) * f, (c0[3] + (c1[3] - c0[3]) * f).max(0.0)];
             // Beam colours carry alpha in w. Additive beams (`One, One`,
@@ -1863,7 +1889,7 @@ fn emit_trail(e: &EffectView, t: &crate::engine::assets::effect_bp::TrailBp, st:
             vel_rate: [b.x, b.y, b.z, tb],
             accel_size: [prev.x, prev.y, prev.z, d0 * rate],
             time: [dir.x, dir.y, dir.z, d1 * rate],
-            tex: [width, length, t.v_shift, 0.0],
+            tex: [width, length, t.v_shift, t.size],
             drag_flags: [0.0; 4],
         };
         out.push((batch, record, tb + length));

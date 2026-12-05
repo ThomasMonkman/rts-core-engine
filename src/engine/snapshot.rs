@@ -972,6 +972,9 @@ pub struct Snapshot {
     /// Effect blueprint / texture paths first used since the last delivered
     /// snapshot, by index.
     pub new_effect_assets: Vec<(u32, String)>,
+    /// The blueprint text of those with no file behind them
+    /// (`Presentation::asset_sources`), by index.
+    pub new_effect_sources: Vec<(u32, String)>,
     /// Animation clips (VFS paths) first played since the last delivered
     /// snapshot, by index.
     pub new_clips: Vec<(u32, String)>,
@@ -3043,6 +3046,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         crate::prof_plot!("snapshot effect curves", curves.len());
         if let Some(p) = presentation.as_deref() {
             snap.new_effect_assets = p.assets.iter().enumerate().skip(sink.sent_effect_assets).map(|(i, a)| (i as u32, a.clone())).collect();
+            snap.new_effect_sources = p.asset_sources.range(sink.sent_effect_assets as u32..).map(|(i, s)| (*i, s.clone())).collect();
         }
         snap.effects = effects;
         snap.effect_curves = curves;
