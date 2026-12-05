@@ -61,6 +61,15 @@ pub enum Ps {
     MapImager = 25,
     /// `ClutterPS`.
     Clutter = 26,
+    /// LOUD's High set, on its own light (`ComputeLight_02`).
+    /// `NormalMappedPS_02`: its UEF units.
+    NormalMappedTeamLoud = 27,
+    /// `NormalMappedInsectPS_02`: its Cybran units.
+    InsectLoud = 28,
+    /// `AeonPS_02`: its Aeon units.
+    AeonLoud = 29,
+    /// `UnitFalloffPS_02`: its Seraphim units.
+    UnitFalloffLoud = 30,
 }
 
 #[cfg(test)]
@@ -94,6 +103,10 @@ impl Ps {
         (Ps::AeonBuildPuddle, "PS_AEON_BUILD_PUDDLE"),
         (Ps::MapImager, "PS_MAP_IMAGER"),
         (Ps::Clutter, "PS_CLUTTER"),
+        (Ps::NormalMappedTeamLoud, "PS_NORMAL_MAPPED_TEAM_LOUD"),
+        (Ps::InsectLoud, "PS_INSECT_LOUD"),
+        (Ps::AeonLoud, "PS_AEON_LOUD"),
+        (Ps::UnitFalloffLoud, "PS_UNIT_FALLOFF_LOUD"),
     ];
 }
 
@@ -133,9 +146,10 @@ pub const SLOTS: usize = 64;
 
 /// The tier of `mesh.fx` techniques the look draws at a Fidelity (0 low,
 /// 1 medium, 2 high), which the build-in shaders also read
-/// (`Globals::graphics.z`). Only FAF has a High of its own: the base
-/// game's High binds the pixel shaders FAF kept as its Medium, and LOUD's
-/// `_02` High set isn't ported, so both draw High as tier 1.
+/// (`Globals::graphics.z`). Only FAF has a High tier of its own: the base
+/// game's High binds the pixel shaders FAF kept as its Medium, and so does
+/// LOUD's but for its four unit techniques (`pixel_shader` names their
+/// `_02` shaders), so both draw High as tier 1.
 pub fn tier(look: Look, fidelity: u8) -> u8 {
     match look {
         Look::Faf => fidelity.min(2),
@@ -147,8 +161,21 @@ pub fn tier(look: Look, fidelity: u8) -> u8 {
 /// look and Fidelity.
 pub fn pixel_shader(look: Look, fidelity: u8, technique: Shading) -> Ps {
     use Shading as S;
+    // LOUD's High: its own shaders for the four unit techniques alone (its
+    // stunned and phase shield blocks keep the base game's).
+    if look == Look::Loud && fidelity >= 2 {
+        match technique {
+            S::Uef => return Ps::NormalMappedTeamLoud,
+            S::Cybran => return Ps::InsectLoud,
+            S::Aeon => return Ps::AeonLoud,
+            S::Seraphim => return Ps::UnitFalloffLoud,
+            _ => {}
+        }
+    }
     // The two-pass techniques' first pass is their faction's unit shader.
     let technique = match technique {
+        // (LOUD's Aeon and Cybran phase shields: the UEF one.)
+        S::PhaseShieldAeon | S::PhaseShieldCybran if look == Look::Loud => S::Uef,
         S::PhaseShieldUef | S::StunnedUef => S::Uef,
         S::PhaseShieldCybran | S::StunnedCybran => S::Cybran,
         S::PhaseShieldAeon | S::StunnedAeon => S::Aeon,
@@ -192,7 +219,7 @@ pub fn pixel_shader(look: Look, fidelity: u8, technique: Shading) -> Ps {
 }
 
 /// Every [`Shading`], at its own value's index.
-const TECHNIQUES: [Shading; 48] = {
+const TECHNIQUES: [Shading; 51] = {
     use Shading as S;
     [
         S::Basic,
@@ -243,6 +270,9 @@ const TECHNIQUES: [Shading; 48] = {
         S::MapImager,
         S::Clutter,
         S::CommandFeedback3,
+        S::LoudCloak,
+        S::ShieldTdf,
+        S::ShieldPhasing,
     ]
 };
 
@@ -301,6 +331,23 @@ mod tests {
         assert_eq!(pixel_shader(Look::Classic, 2, Shading::Uef), Ps::NormalMappedTeam);
         assert_eq!(pixel_shader(Look::Faf, 2, Shading::StunnedCybran), Ps::PbrCybran);
         assert_eq!(pixel_shader(Look::Faf, 0, Shading::MapImager), Ps::MapImager);
+    }
+
+    /// LOUD is the base game but for its four unit techniques at High (and
+    /// two phase shields, which draw as the UEF one).
+    #[test]
+    fn loud_differs_from_classic_in_its_unit_techniques() {
+        let own = [(Shading::Uef, Ps::NormalMappedTeamLoud), (Shading::Cybran, Ps::InsectLoud), (Shading::Aeon, Ps::AeonLoud), (Shading::Seraphim, Ps::UnitFalloffLoud)];
+        for technique in TECHNIQUES {
+            for fidelity in 0..3 {
+                let loud = pixel_shader(Look::Loud, fidelity, technique);
+                match own.iter().find(|(t, _)| *t == technique && fidelity == 2) {
+                    Some((_, ps)) => assert_eq!(loud, *ps, "{technique:?}"),
+                    None if matches!(technique, Shading::PhaseShieldAeon | Shading::PhaseShieldCybran) => assert_eq!(loud, pixel_shader(Look::Classic, fidelity, Shading::Uef), "{technique:?} at {fidelity}"),
+                    None => assert_eq!(loud, pixel_shader(Look::Classic, fidelity, technique), "{technique:?} at {fidelity}"),
+                }
+            }
+        }
     }
 
     /// One technique block of a `mesh.fx`: the technique it implements
@@ -388,6 +435,10 @@ mod tests {
             "NormalMappedPS" if arg(0) => Ps::NormalMappedTeam,
             "NormalMappedPS" if arg(1) => Ps::NormalMappedGlow,
             "NormalMappedPS" => Ps::NormalMapped,
+            "NormalMappedPS_02" if arg(0) => Ps::NormalMappedTeamLoud,
+            "NormalMappedInsectPS_02" => Ps::InsectLoud,
+            "AeonPS_02" => Ps::AeonLoud,
+            "UnitFalloffPS_02" => Ps::UnitFalloffLoud,
             "NormalMappedInsectPS" => Ps::Insect,
             "AeonPS" => Ps::Aeon,
             "UnitFalloffPS" => Ps::UnitFalloff,
@@ -454,19 +505,27 @@ mod tests {
     const NOT_PORTED: &[(Look, &str, u8, &str)] = &[
         // The base game's CZAR at High: drawn with its Medium's `AeonPS`.
         (Look::Classic, "AeonCZAR", 2, "AeonCZARPS"),
+        (Look::Loud, "AeonCZAR", 2, "AeonCZARPS"),
     ];
 
     /// Every block of the games' own `mesh.fx` for a technique the unit
-    /// pass draws names the pixel shader the table gives. (LOUD's High
-    /// `_02` shaders aren't ported; its file isn't checked yet.)
+    /// pass draws names the pixel shader the table gives.
     #[test]
     fn matches_the_mounted_mesh_fx() {
-        let files = [(Look::Faf, "../fa/effects/mesh.fx"), (Look::Classic, "../original supreme commander unpacked/gamedata/effects/mesh.fx")];
+        let files = [
+            (Look::Faf, "../fa/effects/mesh.fx"),
+            (Look::Classic, "../original supreme commander unpacked/gamedata/effects/mesh.fx"),
+            (Look::Loud, "../Supreme Commander Forged Alliance/Git-LOUD/gamedata/effects/effects/mesh.fx"),
+        ];
         if !rts_core_engine::test_data::require("the games' mesh.fx", &[files[0].1, files[1].1]) {
             return;
         }
         let mut wrong = Vec::new();
         for (look, path) in files {
+            // (LOUD's is checked where it's on disk.)
+            if look == Look::Loud && !std::path::Path::new(path).exists() {
+                continue;
+            }
             let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
             assert_eq!(Look::of_mesh_fx(&bytes), look, "{path}");
             let source = String::from_utf8_lossy(&bytes);
