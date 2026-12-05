@@ -108,6 +108,7 @@ pub mod headless_ui;
 pub mod gpu_prof;
 pub mod look;
 pub mod memory;
+pub mod mod_shaders;
 pub mod models;
 pub mod overlays;
 pub mod selection_box;

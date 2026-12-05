@@ -111,6 +111,11 @@ pub struct RenderAsset {
     pub normals: String,
     /// FAF's `mesh.fx` shading family, by `ShaderName`.
     pub shading: Shading,
+    /// The LOD's `ShaderName` (lowercased) when it is no technique of the
+    /// games' `mesh.fx`: a mod's own, drawn by the mod's shader where the
+    /// mounted files bring one (`render/mod_shaders.rs`), else as `shading`
+    /// (moho's fallback, `Unit`).
+    pub technique: Option<String>,
     /// The LOD scrolls its tread bands (`Scrolling`: "requires texture
     /// scrolling in the shader"). Per entry, like the rest of the LOD: an
     /// entry that doesn't set it doesn't scroll (the Fatboy's LOD1 names
@@ -341,8 +346,15 @@ pub fn technique_name(name: &str) -> &str {
 }
 
 impl Shading {
+    /// The technique `name` draws with; `Unit`'s for one the games'
+    /// `mesh.fx` doesn't have, as moho falls back.
     pub fn from_shader(name: &str) -> Self {
-        match name {
+        Self::known(name).unwrap_or(Self::Uef)
+    }
+
+    /// The technique of the games' `mesh.fx` called `name`.
+    pub fn known(name: &str) -> Option<Self> {
+        Some(match name {
             "Unit" | "UEFNavy" => Self::Uef,
             "Insect" | "CybranNavy" => Self::Cybran,
             "Aeon" | "AeonNavy" => Self::Aeon,
@@ -397,9 +409,8 @@ impl Shading {
             "Clutter" | "UnderwaterClutter" | "UndulatingClutter" | "UnderwaterUndulatingClutter" => Self::Clutter,
             // The build-in techniques (drawn by `BuildShader`).
             "UEFBuild" | "CybranBuild" | "AeonBuild" | "AeonBuildNoAnimation" | "SeraphimBuild" | "UEFBuildCube" => Self::Basic,
-            // Moho falls back to `Unit` for a technique it doesn't have.
-            _ => Self::Uef,
-        }
+            _ => return None,
+        })
     }
 
     pub fn is_shield(self) -> bool {
@@ -561,6 +572,7 @@ fn lod_material(lod: Option<&LuaTable>, mesh_id: &str, mesh: String, texture: &d
         },
         secondary: secondary.map(|n| n.to_lowercase()),
         shading: shader.as_deref().map_or(Shading::Basic, Shading::from_shader),
+        technique: shader.as_deref().filter(|s| Shading::known(s).is_none()).map(str::to_lowercase),
         scrolling: match lod {
             Some(l) => l.get::<Option<bool>>("Scrolling")?.unwrap_or(false),
             None => false,

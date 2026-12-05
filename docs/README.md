@@ -14,6 +14,7 @@ New here? Read [CONTRIBUTING.md](../CONTRIBUTING.md) first, then [the architectu
 | [audits.md](guides/audits.md) | The scripts that find missing APIs, callbacks, blueprint fields and weapon failures, and how to re-run them |
 | [debugging-lua.md](guides/debugging-lua.md) | Debugging the game's Lua in VS Code: breakpoints, stepping, the stack and variables (`--lua-debug`) |
 | [probing.md](guides/probing.md) | Running the same script in the real game and ours to compare behaviour (needs Windows and FAF) |
+| [mod-shaders.md](guides/mod-shaders.md) | Mods' own mesh shaders: a WESL file per technique, what it can import, the limits, the example mod |
 
 ## Architecture: how it works
 
