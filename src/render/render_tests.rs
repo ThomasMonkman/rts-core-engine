@@ -1552,6 +1552,71 @@ fn frame_cost_16k() {
     }
 }
 
+/// The water's cost with a fleet on it (`dev/scenes/stress/naval.lua`: up to
+/// 2,000 ships on Seton's Clutch) at High Fidelity, 1920x1080: CPU prepare
+/// and draw + GPU wait, best of the runs, with the water's unit reflection
+/// pass on and off, zoomed out over the water and in over the fleet.
+/// Measurement:
+/// `cargo test --release --bin rts-core-engine frame_cost_water -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn frame_cost_water() {
+    let Some(mut h) = Harness::new(Some("dev/scenes/stress/naval.lua"), false, None) else { return };
+    h.ticks(30);
+    h.settle();
+    h.ticks(2);
+    let target = h.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("offscreen"),
+        size: wgpu::Extent3d { width: 1920, height: 1080, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    h.resize(1920, 1080);
+    h.scene.record_all_bones = false;
+    let ships = h.scene.frame_entities.iter().filter(|e| e.kind == crate::engine::snapshot::ViewKind::Unit).count();
+    assert!(ships > 500, "only {ships} ships placed");
+    let iters: u32 = std::env::var("FRAME_COST_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    for (name, at, dist) in [("whole water", Vec3::new(600.0, 0.0, 710.0), 650.0f32), ("over the fleet", Vec3::new(560.0, 0.0, 700.0), 160.0f32)] {
+        if let Some(c) = h.world.camera_mut() {
+            c.target = at;
+            c.zoom = dist.clamp(c.min_zoom, c.max_zoom);
+        }
+        // Warm up, then on and off every other frame (the frame times drift
+        // over a run), the best of each.
+        for _ in 0..20 {
+            h.frame();
+            h.queue.submit(h.scene.draw(&h.device, &view, None, None).into_iter().map(|e| e.finish()));
+            let _ = h.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let mut best = [[f64::MAX; 2]; 2];
+        for i in 0..iters * 2 {
+            let on = i % 2 == 0;
+            h.scene.water_reflections = on;
+            let t = Instant::now();
+            h.frame();
+            let prep = t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            h.queue.submit(h.scene.draw(&h.device, &view, None, None).into_iter().map(|e| e.finish()));
+            let _ = h.device.poll(wgpu::PollType::wait_indefinitely());
+            let draw = t.elapsed().as_secs_f64() * 1000.0;
+            let b = &mut best[on as usize];
+            b[0] = b[0].min(prep);
+            b[1] = b[1].min(draw);
+        }
+        h.scene.water_reflections = true;
+        let drawn = h.scene.frame_entities.len() - h.scene.stage.culled;
+        eprintln!(
+            "frame_cost_water {name}: {ships} ships, {drawn} entities in view; reflections on: prepare {:.2} ms, draw + GPU {:.2} ms; off: prepare {:.2} ms, draw + GPU {:.2} ms",
+            best[1][0], best[1][1], best[0][0], best[0][1]
+        );
+    }
+}
+
 /// Draws the scene offscreen at `w` x `h` and reads it back as RGBA8.
 fn render_rgba(h: &mut Harness, w: u32, ht: u32) -> Vec<u8> {
     render_views_rgba(h, w, ht, Vec::new())
