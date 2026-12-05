@@ -20,8 +20,9 @@ pub enum Look {
     /// FAF's: physically based at High, the base game's High shaders at
     /// Medium.
     Faf = 1,
-    /// LOUD's. Drawn as [`Look::Classic`] until its own High shaders (the
-    /// `_02` variants) are ported.
+    /// LOUD's: the base game's, with its own High shaders for the four
+    /// factions' units (the `_02` variants) and its cloak, phasing and
+    /// time dilation techniques.
     Loud = 2,
 }
 
