@@ -66,6 +66,9 @@ pub struct RenderSettings {
     /// `eng_GraphicsLook`: whose unit shading is drawn; `None` follows the
     /// mounted data (`Look::detect`).
     pub look: Option<super::look::Look>,
+    /// `eng_ForceLOD`: every mesh at this level of detail, not the one for
+    /// its distance (the model viewer's LOD); off again when a session ends.
+    pub force_lod: Option<u8>,
     /// `ren_Skydome`.
     pub sky: bool,
     /// `ren_MipSkipLevels` (FAF's Texture Detail).
@@ -95,6 +98,7 @@ impl Default for RenderSettings {
             shadow_size: super::shadows::SIZE,
             fidelity: 2,
             look: None,
+            force_lod: None,
             sky: true,
             mip_skip: 0,
             always_icons: false,

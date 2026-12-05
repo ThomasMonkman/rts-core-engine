@@ -1644,6 +1644,7 @@ impl Scene {
             stage.army_rgb.clone_from(&*self.input.army_rgb);
             stage.record_all_bones = self.record_all_bones;
             stage.always_icons = self.input.settings.always_icons;
+            stage.models.force_lod = self.input.settings.force_lod;
             stage.terrain_view = self.terrain_view.clone();
         }
         Some(self.stage.take())
