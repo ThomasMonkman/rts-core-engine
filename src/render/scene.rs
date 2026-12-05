@@ -144,7 +144,8 @@ pub const MAX_VIEWS: usize = 4;
 /// A value lent to the prepare worker for part of the frame: taken out of
 /// the scene before the worker starts and put back when it joins, so the
 /// interface, which runs meanwhile on the main thread, keeps the scene.
-/// Dereferencing it while it is out panics; no interface path does.
+/// Dereferencing it while it is out panics; no interface path does, and
+/// `Scene::set_input`, which runs while it is out, asks first.
 pub struct Lent<T>(Option<T>);
 
 impl<T> Lent<T> {
@@ -154,6 +155,11 @@ impl<T> Lent<T> {
 
     fn take(&mut self) -> T {
         self.0.take().expect("lent to the prepare worker")
+    }
+
+    /// Whether it is out with the worker.
+    fn is_lent(&self) -> bool {
+        self.0.is_none()
     }
 
     fn put(&mut self, v: T) {
@@ -1461,11 +1467,18 @@ impl Scene {
         if self.applied.is_none_or(|a| a.shadow_size != s.shadow_size) {
             self.set_shadow_size(device, s.shadow_size);
         }
-        if self.applied.is_some_and(|a| a.mip_skip != s.mip_skip) || (self.applied.is_none() && s.mip_skip != 0) {
+        // The texture detail goes to the models, which are with the prepare
+        // worker during the frame's second half (`Present::late` hands over
+        // the interface's input before it takes the stage back): a change
+        // the interface made this frame waits for the next input, when the
+        // stage is home.
+        let mip_applied = self.applied.map_or(0, |a| a.mip_skip);
+        let mip_waits = s.mip_skip != mip_applied && self.stage.is_lent();
+        if s.mip_skip != mip_applied && !mip_waits {
             self.set_mip_skip(device, s.mip_skip);
         }
         (self.bloom.enabled, self.bloom.blur_scale) = (s.bloom, s.bloom_blur);
-        self.applied = Some(s);
+        self.applied = Some(super::world::RenderSettings { mip_skip: if mip_waits { mip_applied } else { s.mip_skip }, ..s });
         if let Some(d) = input.user_decals.as_ref().filter(|d| !self.user_decals.as_ref().is_some_and(|u| Arc::ptr_eq(u, d))) {
             self.map.set_user_decals(d.clone());
             self.user_decals = Some(d.clone());

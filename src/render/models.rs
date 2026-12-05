@@ -797,6 +797,12 @@ impl Models {
         }
     }
 
+    /// The texture detail in use (`set_mip_skip`).
+    #[cfg(test)]
+    pub fn mip_skip(&self) -> u32 {
+        self.skip
+    }
+
     /// `ren_MipSkipLevels`: every texture loads without its `skip` largest
     /// levels, as moho's do, so they never take GPU memory (a 2048 texture
     /// at 1 takes a quarter). A change loads every ready model's textures
