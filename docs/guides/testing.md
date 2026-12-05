@@ -52,8 +52,12 @@ before committing it.
 | `images/*.png` | two rendered scenes: the UEF start area close up, the whole map zoomed out | `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine golden_images`, then look at the new images |
 
 The image comparison tolerates GPU rounding (mean channel difference under 2, under 1% of pixels off
-by more than 32), and a failure saves `<name>.actual.png` beside the golden. The images were recorded
-on Apple silicon (Metal); another GPU may need its own.
+by more than 32). The images were recorded on Apple silicon (Metal); another GPU may need its own.
+
+Golden images are PNGs (`src/render/golden.rs`, 8-bit RGB): lossless, and GitHub, browsers and any
+image viewer show them. A failing comparison writes two more beside the golden (both ignored by git):
+`<name>.actual.png`, the frame, and `<name>.diff.png`, grey where the two agree and red where they
+differ.
 
 ## Render-state tests
 

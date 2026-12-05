@@ -3,7 +3,8 @@ dev/probes/out/
 .DS_Store
 *.tracy
 __pycache__/
-tests/golden/images/*.actual.png
+tests/golden/**/*.actual.png
+tests/golden/**/*.diff.png
 /dist
 .claude
 /replays
