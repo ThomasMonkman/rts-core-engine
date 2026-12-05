@@ -345,6 +345,9 @@ pub struct Scene {
     /// meshes above the surface drawn mirrored in it, with its own glow
     /// (unused) and depth. Made with the frame's buffers ([`Self::remake_behind`]).
     reflection: Option<[wgpu::TextureView; 3]>,
+    /// Whether the water's reflection pass runs (on; `frame_cost_water`
+    /// times the frame without it).
+    pub(super) water_reflections: bool,
     ranges: super::ranges::Ranges,
     /// The frame and glow targets, and the bloom that finishes the frame.
     pub bloom: super::bloom::Bloom,
@@ -1384,6 +1387,7 @@ impl Scene {
             depth_texture: depth.0,
             shield_depth: depth_texture(device, "scene: depth + shield fill", w, h, wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING),
             reflection: None,
+            water_reflections: true,
             ranges: super::ranges::Ranges::new(device, DEPTH_FORMAT, w, h),
             bloom,
             smaa,
@@ -2619,13 +2623,13 @@ impl Scene {
                 drop(pass);
                 // What the water reflects: the opaque meshes, mirrored in
                 // its surface and clipped at it (`mesh.fx`'s `mirrored`).
-                if let Some([color, glow, depth]) = &self.reflection {
+                if let Some([color, glow, depth]) = self.reflection.as_ref().filter(|_| self.water_reflections) {
                     let clear = |view, color| Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(color), store: wgpu::StoreOp::Store } });
                     let mut mirror = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("world (mirrored in the water)"),
                         color_attachments: &[clear(color, wgpu::Color::TRANSPARENT), clear(glow, wgpu::Color::TRANSPARENT)],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
-                        timestamp_writes: None,
+                        timestamp_writes: super::gpu_prof::pass_writes("world (mirrored in the water)"),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
