@@ -1,6 +1,6 @@
 // Models (`render/models.rs`): FAF's `mesh.fx` ports, shields, build-in
 // techniques, effect techniques.
-import package::globals::{Globals, g, overlay_tex, overlay_smp, shadow_map, shadow_cmp, horizon_tex, environment_cube, environment_aeon, environment_seraphim, brdf_lut, env_smp, insect_lut, sun_shadow, terrain_shadow, frame_rgb, fog_factor};
+import package::globals::{Globals, g, overlay_tex, overlay_smp, shadow_map, shadow_cmp, horizon_tex, environment_cube, environment_aeon, environment_seraphim, brdf_lut, env_smp, insect_lut, water_ramp, sun_shadow, terrain_shadow, frame_rgb, fog_factor};
 import package::vertex_motion::{STILL, motion_local, motion_world};
 import package::mod_techniques::mod_shade;
 
@@ -269,6 +269,30 @@ fn pbr(i: MeshOut, albedo: vec3<f32>, metallic: f32, roughness: f32, n: vec3<f32
     return color;
 }
 
+// FAF's `ApplyWaterColor`: what's under the water's surface takes the
+// water's colour with depth, as the terrain under it does (the base game
+// and LOUD have none). `emission` is the light the surface gives off
+// itself: on a map with advanced water it's absorbed on the way out only.
+fn water_color(i: MeshOut, color: vec3<f32>, emission: vec3<f32>) -> vec3<f32> {
+    if (g.graphics.y != 1.0 || g.water.x <= 0.0) {
+        return color + emission;
+    }
+    let depth = i.world.y - g.water.x;
+    let span = max(g.water.x - g.water.y, 1e-4);
+    if (g.water.w > 0.5) {
+        let scaled = clamp(-depth / span, 0.0, 1.0);
+        let one_over_cos = 1.0 / max(view_direction(i.world).y, 0.0001);
+        let into = exp(-scaled * 2.0);
+        let out = exp(-scaled * one_over_cos);
+        let absorption = 1.0 - into * out;
+        let c = (color * into + emission) * out;
+        let ramp = textureSampleLevel(water_ramp, env_smp, vec2<f32>(absorption, 0.5), 0.0);
+        return mix(c, ramp.rgb, absorption);
+    }
+    let ramp = textureSampleLevel(water_ramp, env_smp, vec2<f32>(-depth / span, 0.5), 0.0);
+    return mix(color + emission, ramp.rgb, ramp.a);
+}
+
 fn team_of(i: MeshOut) -> vec3<f32> {
     return max(i.team.rgb, vec3<f32>(0.0));
 }
@@ -292,7 +316,7 @@ fn pbr_uef(i: MeshOut) -> vec3<f32> {
     var roughness = s.g * 0.6 + 0.35 + clamp(pow(s.a * 3.7, 0.6), 0.0, 1.0) * 0.3;
     roughness = clamp(1.0 - (roughness + cockpit - s.b * 3.0), 0.0, 1.0);
     let color = pbr(i, albedo, metallic, roughness, n, 0.04, ao);
-    return color + s.b * 0.8 * albedo;
+    return water_color(i, color, s.b * 0.8 * albedo);
 }
 
 // `PBR_Aeon`.
@@ -322,7 +346,7 @@ fn pbr_aeon(i: MeshOut) -> vec3<f32> {
     var facing = mix(0.08, 0.0, dark);
     facing = mix(facing, 0.04, full_team);
     let color = pbr(i, albedo, metallic, roughness, n, facing, 1.0);
-    return color + vec3<f32>(s.b) + s.a * team_of(i) * 0.5;
+    return water_color(i, color, vec3<f32>(s.b) + s.a * team_of(i) * 0.5);
 }
 
 // `PBR_Cybran`.
@@ -342,7 +366,7 @@ fn pbr_cybran_team(i: MeshOut, team_color_factor: f32) -> vec3<f32> {
     albedo = mix(albedo, team_of(i), team_color_factor * s.a);
     let color = pbr(i, albedo, metallic, roughness, n, 0.04, 1.0);
     let emission = pow(max(s.b - 0.04, 0.0), 0.5);
-    return color + emission * albedo;
+    return water_color(i, color, emission * albedo);
 }
 
 // `PBR_Seraphim` (albedo alpha is the team colour mask).
@@ -364,7 +388,7 @@ fn pbr_seraphim(i: MeshOut) -> vec3<f32> {
     let emission = vec3<f32>(clamp(s.b - 0.1, 0.0, 1.0)) + team * mask + whiteness * 1.5;
     let glow_mask = clamp(clamp(s.b * 2.0, 0.0, 1.0) - mask, 0.0, 1.0);
     color = mix(color, vec3<f32>(s.b * 2.0), glow_mask);
-    return color + emission * rgb;
+    return water_color(i, color, emission * rgb);
 }
 
 // `PBR_AeonCZARPS` (without the secondary scrolling glow).
@@ -392,7 +416,7 @@ fn pbr_czar(i: MeshOut) -> vec3<f32> {
     var facing = mix(0.08, 0.0, dark);
     facing = mix(facing, 0.04, clamp(s.a * 3.0, 0.0, 1.0));
     let color = pbr(i, albedo, metallic, roughness, n, facing, 1.0);
-    return color + (s.b + pow(s.a, 2.0) * 0.13) * albedo;
+    return water_color(i, color, (s.b + pow(s.a, 2.0) * 0.13) * albedo);
 }
 
 // `VertexNormalPS_HighFidelity` (props: vertex colour white).
@@ -705,7 +729,7 @@ fn mesh_colour(i: MeshOut, ps: u32) -> vec3<f32> {
         case PS_PBR_AEON: { return pbr_aeon(i); }
         case PS_PBR_SERAPHIM: { return pbr_seraphim(i); }
         case PS_PBR_AEON_CZAR: { return pbr_czar(i); }
-        case PS_NORMAL_MAPPED_TEAM: { return normal_mapped_team(i); }
+        case PS_NORMAL_MAPPED_TEAM: { return water_color(i, normal_mapped_team(i), vec3<f32>(0.0)); }
         case PS_INSECT: { return insect_medium(i); }
         case PS_AEON: { return aeon_medium(i); }
         case PS_UNIT_FALLOFF: { return unit_falloff(i); }
@@ -717,9 +741,11 @@ fn mesh_colour(i: MeshOut, ps: u32) -> vec3<f32> {
         case PS_AEON_BUILD_PUDDLE_LOW: { return aeon_build_puddle_low(i); }
         case PS_FLAT: { return flat(i); }
         case PS_METAL: { return metal(i); }
-        case PS_VERTEX_NORMAL: { return vertex_normal(i); }
-        case PS_NORMAL_MAPPED, PS_NORMAL_MAPPED_GLOW: { return normal_mapped(i); }
-        case PS_WRECKAGE: { return wreckage(i); }
+        // (FAF's `VertexNormalPS_HighFidelity`, `NormalMappedPS`,
+        // `WreckagePS` and `NormalMappedTerrainPS` end in `ApplyWaterColor`.)
+        case PS_VERTEX_NORMAL: { return water_color(i, vertex_normal(i), vec3<f32>(0.0)); }
+        case PS_NORMAL_MAPPED, PS_NORMAL_MAPPED_GLOW: { return water_color(i, normal_mapped(i), vec3<f32>(0.0)); }
+        case PS_WRECKAGE: { return water_color(i, wreckage(i), vec3<f32>(0.0)); }
         case PS_BLACKENED: { return blackened(i); }
         case PS_AEON_BUILD_PUDDLE_PBR: { return aeon_build_puddle(i); }
         case PS_AEON_BUILD_PUDDLE: { return aeon_build_puddle_classic(i); }
@@ -729,7 +755,7 @@ fn mesh_colour(i: MeshOut, ps: u32) -> vec3<f32> {
         case PS_INSECT_LOUD: { return insect_loud(i); }
         case PS_AEON_LOUD: { return aeon_loud(i); }
         case PS_UNIT_FALLOFF_LOUD: { return unit_falloff_loud(i); }
-        default: { return normal_mapped_terrain(i); }
+        default: { return water_color(i, normal_mapped_terrain(i), vec3<f32>(0.0)); }
     }
 }
 

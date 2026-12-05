@@ -611,6 +611,8 @@ struct Ready {
     faction_environments: [Option<wgpu::TextureView>; 2],
     brdf: Option<wgpu::TextureView>,
     insect: Option<wgpu::TextureView>,
+    water_ramp: Option<wgpu::TextureView>,
+    water_levels: Option<[f32; 2]>,
     lighting: scmap::Lighting,
     /// Shoreline wave generators (drawn as particles, `particles.rs`).
     waves: Arc<Vec<scmap::WaveGenerator>>,
@@ -1169,12 +1171,14 @@ impl TerrainRenderer {
             views,
             decals,
             decal_groups,
-            water: water.map(|w| w.levels.surface),
+            water: water.as_ref().map(|w| w.levels.surface),
             sun: lg.sun_direction,
             environment: l.environment.as_ref().and_then(|f| upload_cube(device, queue, "map: environment cube", f).map(|v| (v, f[0].width))),
             faction_environments: [0, 1].map(|i| l.faction_environments[i].as_ref().and_then(|f| upload_cube(device, queue, ["map: Aeon environment cube", "map: Seraphim environment cube"][i], f))),
             brdf: l.brdf.as_ref().and_then(|t| super::models::upload_texture(device, queue, t, false, "anisotropic lookup /textures/engine/anisotropiclookup.dds")),
             insect: l.insect.as_ref().and_then(|t| super::models::upload_texture(device, queue, t, false, "insect lookup /textures/engine/insectlookup.dds")),
+            water_ramp: l.ramp.as_ref().and_then(|t| super::models::upload_texture(device, queue, t, false, "map: water ramp (meshes)")),
+            water_levels: water.map(|w| [w.levels.surface, w.levels.abyss]),
             lighting: *lg,
             waves: Arc::new(r.wave_generators.clone()),
             sky: self.sky.sky(device, queue, &l.sky.0, &l.sky.1),
@@ -1229,6 +1233,16 @@ impl TerrainRenderer {
 
     pub fn insect(&self) -> Option<&wgpu::TextureView> {
         self.ready.as_ref().and_then(|r| r.insect.as_ref())
+    }
+
+    /// The map's water ramp, once loaded (the mesh shaders' copy).
+    pub fn water_ramp(&self) -> Option<&wgpu::TextureView> {
+        self.ready.as_ref().and_then(|r| r.water_ramp.as_ref())
+    }
+
+    /// The water's surface and abyss elevations, on a map with water.
+    pub fn water_levels(&self) -> Option<[f32; 2]> {
+        self.ready.as_ref().and_then(|r| r.water_levels)
     }
 
     /// The map's lighting, once loaded.
