@@ -14,8 +14,11 @@
 //! projectile,
 //! else the ground (`Terrain`, or `Water` at the water surface), else `Air`
 //! at full length. The beam's far end (where it stopped) is its bone 1:
-//! FAF's `DoDamage` reads `self:GetPosition(1)`. Beams are processed in
-//! entity id order after weapons.
+//! FAF's `DoDamage` reads `self:GetPosition(1)`. A beam that hits a unit
+//! doesn't stop where it enters the unit's collision volume: its length is
+//! the distance from its start to the unit's centre point (bone -1, half the
+//! blueprint `SizeY` above the origin), along the beam ([`unit_stop`]).
+//! Beams are processed in entity id order after weapons.
 //!
 //! Inferred, not verified: 1-unit terrain sampling, and `Air` impacts when
 //! nothing is hit.
@@ -207,6 +210,8 @@ fn trace(lua: &Lua, beam: &Beam) -> (Vec<(&'static str, EntityId, FxVec3)>, (&'s
     near.sort_unstable();
     near.dedup();
     let mut hits: Vec<(Fx, EntityId, &'static str)> = Vec::new();
+    // Where the beam stops on each unit it hits (see `unit_stop`).
+    let mut stops: Vec<(EntityId, FxVec3)> = Vec::new();
     for id in near {
         if id == beam.launcher {
             continue;
@@ -222,6 +227,7 @@ fn trace(lua: &Lua, beam: &Beam) -> (Vec<(&'static str, EntityId, FxVec3)>, (&'s
             _ => "Unit",
         };
         hits.push((t, id, kind));
+        stops.push((id, unit_stop(from, dir, e.collision_centre())));
     }
     // Shield bubbles the beam enters from outside.
     let mut bubbles = Vec::new();
@@ -268,8 +274,35 @@ fn trace(lua: &Lua, beam: &Beam) -> (Vec<(&'static str, EntityId, FxVec3)>, (&'s
         Some((f, kind)) => (f, (kind, from + (to - from) * f)),
         None => (Fx::ONE, ("Air", to)),
     };
-    let entities = hits.into_iter().filter(|(t, _, _)| *t <= stop).map(|(t, id, kind)| (kind, id, from + (to - from) * t)).collect();
+    let entities = hits
+        .into_iter()
+        .filter(|(t, _, _)| *t <= stop)
+        .map(|(t, id, kind)| {
+            let at = match kind {
+                "Unit" | "UnitAir" | "UnitUnderwater" => stops.iter().find(|(unit, _)| *unit == id).map(|&(_, at)| at),
+                _ => None,
+            };
+            (kind, id, at.unwrap_or(from + (to - from) * t))
+        })
+        .collect();
     (entities, end)
+}
+
+/// Where a beam from `from` along `dir` (unit length) stops on a unit it
+/// hits whose centre point (`Entity::collision_centre`, moho's bone -1) is
+/// `centre`: as far along the beam as the centre is from its start, not
+/// where it enters the collision volume. Moho's beam trace sets the
+/// collision distance of a unit hit to |start - the unit's bone -1 world
+/// position| (FA exe 0x6dd98b..0x6dda26, `Unit::GetBoneWorldTransform`
+/// MohoEngine.dll 0x10289c10: bone -1 is (0, SizeY / 2, 0) in the unit's
+/// frame), and the beam's far end is its start plus its forward axis times
+/// that distance. So two units' beams at each other end inside the hulls,
+/// level with the centres, and cross. A shield hit keeps the point where the
+/// beam enters the bubble. Real game (`probe_beamends`, Nomads `xnl0402`
+/// pairs): ends 26.53 and 26.73 along the beams, the centre points 26.53 and
+/// 26.72 from the muzzles, 4 to 5 past where the beams enter the hulls.
+fn unit_stop(from: FxVec3, dir: FxVec3, centre: FxVec3) -> FxVec3 {
+    from + dir * (centre - from).length()
 }
 
 /// The enemy projectiles among `flying` on the segment `from`..`to`, added
