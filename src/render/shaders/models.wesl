@@ -106,8 +106,13 @@ fn crumple(world: vec3<f32>, translation: vec3<f32>) -> vec3<f32> {
 
 const PI: f32 = 3.14159265359;
 
+// A colour sampled from an sRGB texture, back as the texture holds it:
+// sRGB's own encoding, so the value is the stored one. (A plain 2.2 power
+// isn't its inverse: it gave a stored 0.1 back as 0.123 and 0.2 as 0.213,
+// so dark albedos drew too light.)
 fn to_gamma(c: vec3<f32>) -> vec3<f32> {
-    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+    let l = max(c, vec3<f32>(0.0));
+    return select(1.055 * pow(l, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), l * 12.92, l <= vec3<f32>(0.0031308));
 }
 
 // (FAF's results are gamma-space colour, as the frame holds it.)
