@@ -219,7 +219,7 @@ pub fn pixel_shader(look: Look, fidelity: u8, technique: Shading) -> Ps {
 }
 
 /// Every [`Shading`], at its own value's index.
-const TECHNIQUES: [Shading; 51] = {
+const TECHNIQUES: [Shading; 55] = {
     use Shading as S;
     [
         S::Basic,
@@ -273,6 +273,10 @@ const TECHNIQUES: [Shading; 51] = {
         S::LoudCloak,
         S::ShieldTdf,
         S::ShieldPhasing,
+        S::LoudCloakUef,
+        S::LoudCloakAeon,
+        S::LoudCloakSeraphim,
+        S::ShieldPhasingSeraphim,
     ]
 };
 

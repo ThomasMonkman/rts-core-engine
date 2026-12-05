@@ -256,15 +256,23 @@ pub enum Shading {
     CommandFeedback3 = 47,
     // ---- LOUD's own techniques (its `mesh.fx` only; the names draw the
     // same under any look).
-    /// `UEFCloak` / `CybranCloak` / `AeonCloak` / `SeraphimCloak`,
-    /// `Transparent`, `TransparentGlow`, `Invisable`: one pixel shader
-    /// under seven names (`CybranBuildPS`'s body), blended by the
-    /// technique's parameter.
+    /// `CybranCloak`, `Transparent`, `TransparentGlow`, `Invisable` (and the
+    /// other factions' cloaks below High): one pixel shader under seven
+    /// names (`CybranBuildPS`'s body), 40% visible over black.
     LoudCloak = 48,
     /// `TDF` (time dilation field): `ShieldPS` at its own scroll rates.
     ShieldTdf = 49,
-    /// `Phasing`, `PhasingSeraphim`: `PhasePS`, a fainter `ShieldPS`.
+    /// `Phasing`: `PhasePS`, a fainter `ShieldPS`.
     ShieldPhasing = 50,
+    /// `UEFCloak` at High: the cloak shader under `UEFBuildOverlayHiFiPS`.
+    LoudCloakUef = 51,
+    /// `AeonCloak` at High: under `AeonBuildOverlayPS`.
+    LoudCloakAeon = 52,
+    /// `SeraphimCloak` at High: under `SeraphimBuildOverlayPS`.
+    LoudCloakSeraphim = 53,
+    /// `PhasingSeraphim`: the cloak shader drawn as a shield is (blended
+    /// after the water, glow written), at the health fraction.
+    ShieldPhasingSeraphim = 54,
 }
 
 /// How a technique's vertex shader moves the mesh's vertices over moho's
@@ -383,11 +391,14 @@ impl Shading {
             "GlassAlpha" => Self::GlassAlpha,
             "AlphaFade" => Self::AlphaFade,
             "TACloak" => Self::Cloak,
-            "UEFCloak" | "CybranCloak" | "AeonCloak" | "SeraphimCloak" | "Transparent" | "TransparentGlow" | "Invisable" => Self::LoudCloak,
+            // (`TransparentGlow`'s second pass names no shaders: not drawn.)
+            "CybranCloak" | "Transparent" | "TransparentGlow" | "Invisable" => Self::LoudCloak,
+            "UEFCloak" => Self::LoudCloakUef,
+            "AeonCloak" => Self::LoudCloakAeon,
+            "SeraphimCloak" => Self::LoudCloakSeraphim,
             "TDF" => Self::ShieldTdf,
-            // (`PhasingSeraphim` binds a unit pixel shader to the shield
-            // vertex shader, whose inputs don't match: drawn as `Phasing`.)
-            "Phasing" | "PhasingSeraphim" => Self::ShieldPhasing,
+            "Phasing" => Self::ShieldPhasing,
+            "PhasingSeraphim" => Self::ShieldPhasingSeraphim,
             "CommandFeedback" => Self::CommandFeedback,
             "CommandFeedback2" => Self::CommandFeedback2,
             "CommandFeedback3" => Self::CommandFeedback3,
@@ -414,7 +425,7 @@ impl Shading {
     }
 
     pub fn is_shield(self) -> bool {
-        matches!(self, Self::ShieldUef | Self::ShieldCybran | Self::ShieldAeon | Self::ShieldSeraphim | Self::ShieldTdf | Self::ShieldPhasing)
+        matches!(self, Self::ShieldUef | Self::ShieldCybran | Self::ShieldAeon | Self::ShieldSeraphim | Self::ShieldTdf | Self::ShieldPhasing | Self::ShieldPhasingSeraphim)
     }
 
     /// The technique's after-water pass, if it has one (the two-pass ones
@@ -423,7 +434,7 @@ impl Shading {
         use EffectPass as P;
         Some(match self {
             Self::Effect | Self::OuterCloud | Self::NukeEmp | Self::NukeQuantum | Self::GlassAlpha | Self::StunnedUef | Self::StunnedCybran | Self::StunnedAeon | Self::StunnedSeraphim => P::Alpha,
-            Self::Explosion | Self::Cloud | Self::NukeUef | Self::AlphaFade | Self::Cloak | Self::LoudCloak => P::AlphaWrite,
+            Self::Explosion | Self::Cloud | Self::NukeUef | Self::AlphaFade | Self::Cloak | Self::LoudCloak | Self::LoudCloakUef | Self::LoudCloakAeon | Self::LoudCloakSeraphim => P::AlphaWrite,
             Self::UefQuantumGate | Self::CybranShieldImpact => P::AlphaTwoSided,
             Self::ShieldImpact => P::Add,
             Self::PhalanxEffect => P::Premultiplied,
