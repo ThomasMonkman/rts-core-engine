@@ -137,9 +137,12 @@ fn sun_dir() -> vec3<f32> {
     return -g.light_dir.xyz;
 }
 
-// D3D cube faces in our world (the water shader's convention).
+// The environment cubes are read with the world direction unchanged, as
+// `texCUBE` does in the game: wgpu's face selection is D3D's and our world
+// axes are the game's (checked by drawing an Aeon shield's smooth-normal
+// reflection in the real game, `probe_gfx_wsA`).
 fn cube_dir(d: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(d.x, d.y, -d.z);
+    return d;
 }
 
 // Which of the map's environment cubes this mesh reflects (`techniques::Env`:
