@@ -231,16 +231,19 @@ fn colour_at(uv: vec2<f32>) -> vec3<f32> {
     return textureSampleLevel(frame, linear_smp, uv, 0.0).rgb;
 }
 
-// (As the bloom's own add.) The frame's gamma-space colour as the linear value the sRGB surface
-// encodes straight back to it (the exact inverse of sRGB's curve: a 2.2
-// power isn't, and the surface turned a frame value of 10/255 into 2, 26
-// into 19, crushing the darks: wrecks lost their sheen).
+// (As the bloom's own add.) True when the frame goes to an sRGB surface,
+// which encodes what's written with sRGB's curve: the frame's gamma-space
+// colour is first decoded with its exact inverse. On a plain surface the
+// bytes go straight through.
+override SRGB_SURFACE: bool = false;
+
 fn surface_value(c: vec3<f32>) -> vec3<f32> {
     let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (!SRGB_SURFACE) { return v; }
     return select(pow((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), v / 12.92, v <= vec3<f32>(0.04045));
 }
 
-// Gamma-space colour onto the sRGB surface.
+// Gamma-space colour onto the surface.
 fn finish(c: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(surface_value(c), 1.0);
 }

@@ -66,16 +66,21 @@ fn blur(uv: vec2<f32>, step: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(scene + glow, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
-// The frame's gamma-space colour as the linear value the sRGB surface
-// encodes straight back to it (the exact inverse of sRGB's curve: a 2.2
-// power isn't, and the surface turned a frame value of 10/255 into 2, 26
-// into 19, crushing the darks: wrecks lost their sheen).
+// True when the frame goes to an sRGB surface (set per pipeline from the
+// surface's format: only where a plain one isn't offered). The surface encodes what's written with sRGB's
+// curve, so the frame's gamma-space colour is first decoded with its exact
+// inverse (a 2.2 power isn't: it turned a frame value of 10/255 into 2, 26
+// into 19, crushing the darks). On a plain surface (moho's Direct3D 9
+// backbuffer) the bytes go straight through.
+override SRGB_SURFACE: bool = false;
+
 fn surface_value(c: vec3<f32>) -> vec3<f32> {
     let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (!SRGB_SURFACE) { return v; }
     return select(pow((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), v / 12.92, v <= vec3<f32>(0.04045));
 }
 
-// `TFrameAdd` (One, One) in gamma space, then onto the sRGB surface.
+// `TFrameAdd` (One, One) in gamma space, then onto the surface.
 @fragment fn fs_add(i: Out) -> @location(0) vec4<f32> {
     let scene = textureSample(source, smp, i.uv).rgb;
     let glow = textureSample(second, smp, i.uv).rgb;

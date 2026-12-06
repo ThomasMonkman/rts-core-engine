@@ -80,7 +80,7 @@ impl Harness {
             session.scenario = m.to_owned();
         }
         engine.start(&session).expect("session");
-        let mut scene = Scene::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb, 640, 480);
+        let mut scene = Scene::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm, 640, 480);
         scene.fixed_alpha = Some(1.0);
         scene.record_all_bones = true;
         scene.stage.particles.record_anchors = true;
@@ -386,7 +386,7 @@ fn shadow_cost() {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        format: wgpu::TextureFormat::Bgra8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
@@ -1520,7 +1520,7 @@ fn frame_cost_16k() {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        format: wgpu::TextureFormat::Bgra8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
@@ -1571,7 +1571,7 @@ fn frame_cost_water() {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        format: wgpu::TextureFormat::Bgra8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
@@ -1626,7 +1626,7 @@ fn render_rgba(h: &mut Harness, w: u32, ht: u32) -> Vec<u8> {
 /// the frame).
 fn render_views_rgba(h: &mut Harness, w: u32, ht: u32, views: Vec<super::camera::View>) -> Vec<u8> {
     // The scene's pipelines are built for the harness's BGRA target.
-    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let format = wgpu::TextureFormat::Bgra8Unorm;
     let target = h.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("golden"),
         size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
@@ -3026,7 +3026,7 @@ fn strategic_icon_transparent_texels_draw_nothing() {
     let Some(mut h) = Harness::new(None, false, None) else { return };
     h.frame();
     let vfs = h.world.models_vfs().expect("vfs");
-    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let format = wgpu::TextureFormat::Bgra8Unorm;
     let mut ui = super::ui::UiRenderer::new(&h.device, format, &super::ui::target_view_formats(format));
     ui.set_vfs(vfs);
     let (w, ht) = (64u32, 64u32);
