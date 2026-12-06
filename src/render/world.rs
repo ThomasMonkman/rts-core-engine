@@ -1095,6 +1095,10 @@ impl World {
     /// Where the ray through window pixel (px, py) of the camera of the
     /// view there meets the terrain (clamped to the map).
     pub fn ground_at(&self, px: f32, py: f32) -> Option<Vec3> {
+        if let Some(m) = self.minimap_under(px, py) {
+            let [x, z] = m.ground(px, py);
+            return Some(Vec3::new(x, self.surface_at(x, z), z));
+        }
         let (view, cam) = self.view_at(px, py)?;
         self.ground_through(view, cam, px, py)
     }
