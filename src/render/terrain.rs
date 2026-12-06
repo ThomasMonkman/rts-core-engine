@@ -1661,6 +1661,19 @@ fn request_texture(script: &mut ScriptDecals, gpu: &(wgpu::Device, wgpu::Queue),
     None
 }
 
+/// The terrain's height at (x, z), bilinear between the samples and clamped
+/// to the map, or the water's surface where that is higher (what moho's map
+/// ray cast meets, 0x57e690: the camera's look-at point rests on it).
+pub fn surface_height(t: &TerrainView, x: f32, z: f32) -> f32 {
+    let ground = height(t, x, z);
+    t.water.map_or(ground, |w| ground.max(w))
+}
+
+/// The highest sample of the map's heights.
+pub fn top_height(t: &TerrainView) -> f32 {
+    t.heights.iter().copied().fold(f32::MIN, f32::max)
+}
+
 fn height(t: &TerrainView, x: f32, z: f32) -> f32 {
     let (x, z) = (x.clamp(0.0, t.width as f32), z.clamp(0.0, t.height as f32));
     let (x0, z0) = (x.floor().min(t.width as f32 - 1.0), z.floor().min(t.height as f32 - 1.0));

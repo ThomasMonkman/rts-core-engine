@@ -207,12 +207,12 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
     // stops following. One following a launcher follows what it fires with
     // `CameraFollowsProjectile`, holds where that ended, then goes back.
     let mut tracks = std::mem::take(&mut s.tracks);
-    // A followed camera looks at its entities' height, not the ground
-    // under them: moho's `TrackEntities` (SupremeCommander.exe 0x7afd55)
-    // takes the entity's whole position (+0x84..+0x8c) as the camera's
-    // focus (+0x380..+0x388), so a cinematic following a gunship has it in
-    // the middle of the view.
-    let mut track_heights: Vec<(String, f32)> = Vec::new();
+    // A followed camera looks at its entities' whole position, not the
+    // ground under them: moho's `TrackEntities` (SupremeCommander.exe
+    // 0x7afd55) takes the entity's position (+0x84..+0x8c) as the camera's
+    // focus (+0x380..+0x388), and resting it on the surface along the view
+    // line keeps it there in the middle of the view, so a cinematic
+    // following a gunship has it in the middle.
     let mut follows = std::mem::take(&mut s.projectile_follows);
     // (`eng_CameraFollowsProjectiles` off: the launches are dropped.)
     let launches = std::mem::take(&mut s.world.camera_follows);
@@ -234,12 +234,11 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
             }
         }
         let Some([x, y, z]) = middle(|id| s.world.drawn_position(id), ids) else { return false };
-        track_heights.push((name.clone(), y));
         match s.camera_moves.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-            Some((_, m)) => m.retarget(x, z),
+            Some((_, m)) => m.retarget(glam::Vec3::new(x, y, z)),
             None => {
                 if let Some(cam) = s.world.cameras.get_mut(name) {
-                    (cam.target.x, cam.target.z) = (x, z);
+                    cam.target = glam::Vec3::new(x, y, z);
                 }
             }
         }
@@ -285,21 +284,19 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
         s.world.cameras.insert(&name, cam);
     }
     // Every camera stays over the map (nearer its middle the further out
-    // it is), its look-at height easing toward the ground under it (a
-    // followed one's toward its entities).
+    // it is), its look-at point resting on the surface along its view line
+    // (moho's camera update: the clamp 0x7b08b0, then 0x7b0a00).
     let free = s.cam_free;
     let mine: Vec<bool> = s.world.cameras.iter().map(|(name, _)| owner(s, name) == head).collect();
-    let heights: Vec<f32> = s
-        .world
-        .cameras
-        .iter()
-        .map(|(name, c)| track_heights.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map_or_else(|| s.world.height_at(c.target.x, c.target.z), |(_, y)| *y))
-        .collect();
-    for (((_, cam), h), mine) in s.world.cameras.iter_mut().zip(heights).zip(mine) {
+    let world = &mut s.world;
+    let (terrain, top) = (world.terrain_view.clone(), world.terrain_top);
+    for ((_, cam), mine) in world.cameras.iter_mut().zip(mine) {
         if mine {
             cam.step_revert(dt);
             cam.clamp_to(map.0, map.1, free);
-            cam.target.y += (h - cam.target.y) * (dt * 5.0).min(1.0);
+            if let Some(t) = &terrain {
+                cam.rest_on(|x, z| crate::render::terrain::surface_height(t, x, z), top);
+            }
         }
     }
 }
@@ -1144,7 +1141,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             let Some(cam) = s.world.cameras.get_mut(&name) else { continue };
             // Where the request leaves the camera (a timed move starts
             // from where the camera is now).
-            let (mut x, mut z, mut zoom) = (cam.target.x, cam.target.z, cam.zoom);
+            let (mut x, mut y, mut z, mut zoom) = (cam.target.x, cam.target.y, cam.target.z, cam.zoom);
             if r.hold_rotation {
                 cam.hold_rotation();
             }
@@ -1162,25 +1159,27 @@ fn update_ui(s: &mut RenderState, dt: f32) {
                     (x, z, zoom) = (fresh.target.x, fresh.target.z, cam.max_zoom);
                 }
             }
+            // The asked point's height too (moho keeps the whole point,
+            // 0x7b02d0, and rests it on the surface along the view line).
             if let Some(f) = r.focus {
-                (x, z) = (f[0], f[2]);
+                (x, y, z) = (f[0], f[1], f[2]);
             }
             if let Some(asked) = r.zoom {
                 zoom = asked.clamp(cam.min_zoom, cam.max_zoom);
             }
-            if let Some((_, [mx, _, mz])) = follow {
-                (x, z) = (mx, mz);
+            if let Some((_, [mx, my, mz])) = follow {
+                (x, y, z) = (mx, my, mz);
             }
             if r.reset || r.focus.is_some() || r.zoom.is_some() || follow.is_some() || r.rotation.is_some() {
                 let timed = (r.seconds > 0.0).then(|| {
-                    let m = crate::render::camera::CameraMove::new(cam, x, z, zoom, r.seconds);
+                    let m = crate::render::camera::CameraMove::new(cam, glam::Vec3::new(x, y, z), zoom, r.seconds);
                     match r.rotation {
                         Some((heading, pitch)) => m.with_rotation(cam, heading, pitch),
                         None => m,
                     }
                 });
                 if timed.is_none() {
-                    (cam.target.x, cam.target.z, cam.zoom) = (x, z, zoom);
+                    (cam.target, cam.zoom) = (glam::Vec3::new(x, y, z), zoom);
                     // `SnapTo`: the orientation at once, held.
                     if let Some((heading, pitch)) = r.rotation {
                         cam.set_rotation(heading, pitch);
@@ -2277,12 +2276,12 @@ pub fn render_frame(s: &mut RenderState) {
         s.second_stash.extend(deltas.iter().cloned());
     }
     let start_up = s.world.tick < CAMERA_OVERRIDE_TICKS;
+    let override_y = s.camera_override.map(|(x, z, _)| s.world.look_at_height(x, z));
     if let Some(cam) = s.world.camera_mut() {
         // Held through start-up, so the interface's opening camera move
         // (FAF restores its saved view) doesn't replace it.
         if let Some((x, z, d)) = s.camera_override.filter(|_| start_up) {
-            cam.target.x = x;
-            cam.target.z = z;
+            cam.target = glam::Vec3::new(x, override_y.unwrap_or(0.0), z);
             cam.zoom = d.clamp(cam.min_zoom, cam.max_zoom);
         }
     }
@@ -2478,8 +2477,9 @@ pub fn render_frame(s: &mut RenderState) {
                 if let Some((px, py)) = to {
                     if let Some([x, z]) = s.world.minimap.as_ref().map(|m| m.ground(px as f32, py as f32)) {
                         forget(s, crate::render::camera::MAIN);
+                        let y = s.world.look_at_height(x, z);
                         if let Some(cam) = s.world.camera_mut() {
-                            (cam.target.x, cam.target.z) = (x, z);
+                            cam.target = glam::Vec3::new(x, y, z);
                         }
                     }
                     if !matches!(ev, E::Move(..)) {
@@ -2537,9 +2537,11 @@ pub fn render_frame(s: &mut RenderState) {
                 }
             }
         }
-        if let (Some((x, z)), Some(cam)) = (s.player.focus.take(), s.world.camera_mut()) {
-            cam.target.x = x;
-            cam.target.z = z;
+        if let Some((x, z)) = s.player.focus.take() {
+            let y = s.world.look_at_height(x, z);
+            if let Some(cam) = s.world.camera_mut() {
+                cam.target = glam::Vec3::new(x, y, z);
+            }
         }
         if let Ok(mut r) = s.request.lock()
             && r.selection != s.player.selection {
