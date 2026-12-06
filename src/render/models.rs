@@ -116,6 +116,13 @@ impl GpuModel {
     pub fn technique_value(&self) -> f32 {
         self.mod_technique.map_or(self.shading as u8 as f32, |id| (super::mod_shaders::FIRST + id) as f32)
     }
+
+    /// Its shader reads the mesh's age in ticks (moho's `time -
+    /// material.x`): the effect techniques, and the UEF build cube, whose
+    /// texture scrolls by it.
+    pub fn timed(&self) -> bool {
+        self.shading.timed() || self.build == Some(BuildShader::UefBuildCube)
+    }
 }
 
 /// Every mesh's vertices and indices in a few big buffers, appended as the
@@ -333,6 +340,10 @@ pub struct Models {
     /// `AlphaBlend_SrcAlpha_InvSrcAlpha_Write_RGBA`).
     pub build_overlay_glow_pipeline: wgpu::RenderPipeline,
     pub build_cube_pipeline: wgpu::RenderPipeline,
+    /// The cube at Low Fidelity (`UEFBuildCube_LowFidelity`): its block sets
+    /// no depth state, so the depth stays written (the structure inside it
+    /// fails the depth test: the real game's Low cube hides it).
+    pub build_cube_low_pipeline: wgpu::RenderPipeline,
     /// Shield bubbles (`fs_shield`): blended, the Cybran second pass, and
     /// the additive Seraphim one.
     pub shield_pipeline: wgpu::RenderPipeline,
@@ -357,6 +368,7 @@ struct Pipelines {
     build_overlay_pipeline: wgpu::RenderPipeline,
     build_overlay_glow_pipeline: wgpu::RenderPipeline,
     build_cube_pipeline: wgpu::RenderPipeline,
+    build_cube_low_pipeline: wgpu::RenderPipeline,
     shield_pipeline: wgpu::RenderPipeline,
     shield_fill_pipeline: wgpu::RenderPipeline,
     shield_offset_pipeline: wgpu::RenderPipeline,
@@ -411,6 +423,7 @@ fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout,
     let build_overlay_pipeline = pipeline_with("models: build overlay", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build_overlay"));
     let build_overlay_glow_pipeline = pipeline_with("models: build overlay (glow)", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_build", "fs_build_overlay"));
     let build_cube_pipeline = pipeline_with("models: UEF build cube", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build"));
+    let build_cube_low_pipeline = pipeline_with("models: UEF build cube (Low)", &build_layout, Some(wgpu::Face::Back), true, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build"));
     // Shields (moho's scheme, `mesh.fx` ~7501-7713): each bubble's
     // second, depth-only mesh (`MeshZ`, technique `ShieldFill`,
     // `SortOrder` 999) writes its front faces into the depth first;
@@ -515,6 +528,7 @@ fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout,
     build_overlay_pipeline,
     build_overlay_glow_pipeline,
     build_cube_pipeline,
+    build_cube_low_pipeline,
     shield_pipeline,
     shield_fill_pipeline,
     shield_offset_pipeline,
@@ -774,6 +788,7 @@ impl Models {
             build_overlay_pipeline: p.build_overlay_pipeline,
             build_overlay_glow_pipeline: p.build_overlay_glow_pipeline,
             build_cube_pipeline: p.build_cube_pipeline,
+            build_cube_low_pipeline: p.build_cube_low_pipeline,
             shield_pipeline: p.shield_pipeline,
             shield_fill_pipeline: p.shield_fill_pipeline,
             shield_offset_pipeline: p.shield_offset_pipeline,
@@ -801,6 +816,7 @@ impl Models {
         self.build_overlay_pipeline = p.build_overlay_pipeline;
         self.build_overlay_glow_pipeline = p.build_overlay_glow_pipeline;
         self.build_cube_pipeline = p.build_cube_pipeline;
+        self.build_cube_low_pipeline = p.build_cube_low_pipeline;
         self.shield_pipeline = p.shield_pipeline;
         self.shield_fill_pipeline = p.shield_fill_pipeline;
         self.shield_offset_pipeline = p.shield_offset_pipeline;

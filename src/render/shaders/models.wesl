@@ -1503,12 +1503,23 @@ fn aeon_build(i: MeshOut) -> vec4<f32> {
 // its fraction complete is 1, so it shows its own texture alone, at the
 // texture's alpha (the real game's cube is dark grey with a lilac lid and
 // never pulses blue; with a fraction of 0 ours was a see-through blue box).
+// The texture scrolls by the cube's age in ticks (`material.x`, which the
+// vertex shader makes `time - material.x`; `shading.w`), the pulse by
+// game time.
 fn uef_build_cube(i: MeshOut) -> vec4<f32> {
     let f = 1.0;
     let t = fa_time();
-    let uv = i.uv + t * vec2<f32>(0.012, 0.062);
+    let age = i.shading.w;
+    if (mesh_tier() == 0u) {
+        // `UEFBuildCubeLoFiPS` (`EffectVertexNormalLoFiVS(0.025, 50,
+        // 0.0012, 0.0062, ...)`: scaled, then scrolled): at a fraction of 1
+        // the albedo alone.
+        let albedo = albedo_at(i.uv * 0.025 + age * vec2<f32>(0.0012, 0.0062));
+        return vec4<f32>(albedo.rgb, max(f, 0.5) * albedo.a);
+    }
+    let uv = i.uv + age * vec2<f32>(0.012, 0.062);
     let albedo = albedo_at(uv * 0.025);
-    let secondary = secondary_at((uv + vec2<f32>(0.0, t * 0.062)) * 50.0);
+    let secondary = secondary_at((uv + vec2<f32>(0.0, age * 0.062)) * 50.0);
     let current = mix(albedo.rgb + secondary.rgb, vec3<f32>(0.0, 0.0, 1.0), max(fract(0.05 * t), 0.35));
     return vec4<f32>(mix(current, albedo.rgb, f), max(f, 0.5) * albedo.a);
 }

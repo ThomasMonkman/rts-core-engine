@@ -778,7 +778,7 @@ impl Stage {
                 // drawn either.
                 // (A timed mesh ages whether or not it's drawn: moho times it
                 // from when the entity took the mesh.)
-                p.timed = e.mesh != u32::MAX && models.ready(e.mesh).is_some_and(|m| m.shading.timed());
+                p.timed = e.mesh != u32::MAX && models.ready(e.mesh).is_some_and(|m| m.timed());
                 if lod.is_none() {
                     p.what = if has_icon { What::Icon } else { What::Skip };
                     return p;
@@ -822,7 +822,7 @@ impl Stage {
                         p.mesh = mesh;
                         p.bones = if e.pose_len == 0 || m.skeleton.is_empty() { 0 } else { m.skeleton.len() as u32 };
                         p.effect = record_all_bones || effect_entities.binary_search(&e.id).is_ok();
-                        p.timed |= m.shading.timed();
+                        p.timed |= m.timed();
                     }
                     // Not drawn until its model loads (moho shows no
                     // stand-in); mesh-less entities (FAF's script helpers:
@@ -937,11 +937,11 @@ impl Stage {
                 };
                 let instance = match m.build {
                     // Build-in techniques read the fraction complete from
-                    // `team.a` (projectiles, the UEF cube: none, 0) and the
-                    // technique from `params.x`.
+                    // `team.a` (projectiles, the UEF cube: none, 0), the
+                    // technique from `params.x` and (the cube) the age.
                     Some(style) => {
                         let fraction = if e.kind == ViewKind::Projectile { 0.0 } else { e.build };
-                        super::models::MeshInstance { model: model.to_cols_array_2d(), team: [r, g, b, fraction], params: [style as u8 as f32, 0.0, 0.0, 0.0], bones: [bones, 0, 0, 0], shading: [m.shading as u8 as f32, 0.0, 0.0, 0.0] }
+                        super::models::MeshInstance { model: model.to_cols_array_2d(), team: [r, g, b, fraction], params: [style as u8 as f32, 0.0, 0.0, 0.0], bones: [bones, 0, 0, 0], shading: [m.shading as u8 as f32, 0.0, 0.0, age] }
                     }
                     // Shields: `team.a` carries the health fraction.
                     None if m.shading.is_shield() => super::models::MeshInstance {
@@ -2587,20 +2587,22 @@ impl Scene {
                     self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
                 }
                 // Moho's build techniques, after the other models: the UEF
-                // build cubes first (no depth written), then each unit's
+                // build cubes first (no depth written; at Low written, as
+                // its block leaves the depth state), then each unit's
                 // pass 0 and its overlay (UEF, Cybran, Aeon). In the real
                 // game the half-built structure draws over its cube (a
                 // probe drawing the cube opaque showed the structure over
                 // it); the other way round the cube's haze and its bloom lay
                 // over the structure.
                 use crate::engine::api::mesh::BuildShader;
+                let cube_pipeline = if self.input.settings.fidelity == 0 { &self.stage.models.build_cube_low_pipeline } else { &self.stage.models.build_cube_pipeline };
                 for cubes in [true, false] {
                     for (mesh, range) in &self.model_draws {
                         let Some(style) = self.stage.models.ready(*mesh).and_then(|m| m.build) else { continue };
                         if cubes != (style == BuildShader::UefBuildCube) {
                             continue;
                         }
-                        pass.set_pipeline(if cubes { &self.stage.models.build_cube_pipeline } else { &self.stage.models.build_pipeline });
+                        pass.set_pipeline(if cubes { cube_pipeline } else { &self.stage.models.build_pipeline });
                         self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
                         if !cubes && style != BuildShader::Seraphim {
                             let glows = matches!(style, BuildShader::Uef | BuildShader::Cybran);
