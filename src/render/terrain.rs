@@ -20,7 +20,9 @@
 //!   height-based splatting (heights and roughness from the 2x2 atlas in the
 //!   upper slot, even strata rotated); `B` = 0 full mask range, 5 half;
 //!   `C` = lower albedo blended on top as a macro texture (1 lerp, 2
-//!   multiply).
+//!   multiply); a trailing `B` (PBR families only) projects strata 2 and 3
+//!   from the sides (biplanar, for cliffs) and reads the water depth from
+//!   the info texture's red.
 //!
 //! FA's lighting maths runs in gamma space (D3D9, no sRGB), so textures
 //! sample as UNORM and the result is converted for the sRGB target.
@@ -70,11 +72,16 @@ pub struct ShaderKind {
     /// the upper albedo the utility texture (water depth, shadow), every
     /// other stratum turned a fixed 30 degrees, the earlier splat maths.
     pub old: bool,
+    /// FAF's `B` variants (`Terrain1xxB`, `Terrain2xxB`): strata 2 and 3
+    /// projected from the sides (onto the x-height and z-height planes,
+    /// weighed by the terrain normal texture), so cliffs aren't smeared;
+    /// the water depth from the terrain info texture's red.
+    pub biplanar: bool,
 }
 
 impl ShaderKind {
     pub fn parse(name: &str) -> Self {
-        let xp = Self { strata: 8, albedo_half: true, normal_half: false, info: false, pbr: false, height_splat: false, tterrain_spec: false, upper_macro: true, lower_macro: 0, old: false };
+        let xp = Self { strata: 8, albedo_half: true, normal_half: false, info: false, pbr: false, height_splat: false, tterrain_spec: false, upper_macro: true, lower_macro: 0, old: false, biplanar: false };
         match name {
             "Terrain301" => Self { strata: 7, normal_half: true, pbr: true, height_splat: true, upper_macro: false, old: true, ..xp },
             "TTerrain" => Self { strata: 4, tterrain_spec: true, ..xp },
@@ -94,6 +101,8 @@ impl ShaderKind {
                         upper_macro: *a == 0,
                         lower_macro: *c,
                         old: false,
+                        // (FAF has no `Terrain0xxB`.)
+                        biplanar: *a >= 1 && n.len() == "Terrain".len() + 4 && n.ends_with('B'),
                     },
                     _ => xp,
                 }
@@ -110,6 +119,7 @@ impl ShaderKind {
             | (self.tterrain_spec as u32) << 5
             | (self.upper_macro as u32) << 6
             | (self.old as u32) << 7
+            | (self.biplanar as u32) << 8
     }
 }
 
@@ -1825,7 +1835,8 @@ mod tests {
         let a = ShaderKind::parse("Terrain200");
         assert_eq!((a.strata, a.albedo_half, a.pbr, a.height_splat, a.info, a.upper_macro), (7, false, true, true, true, false));
         let b = ShaderKind::parse("Terrain152B");
-        assert_eq!((b.albedo_half, b.normal_half, b.pbr, b.height_splat, b.lower_macro), (true, true, true, false, 2));
+        assert_eq!((b.albedo_half, b.normal_half, b.pbr, b.height_splat, b.lower_macro, b.biplanar), (true, true, true, false, 2, true));
+        assert!(!a.biplanar && ShaderKind::parse("Terrain250B").biplanar);
         // FAF's `Terrain301AlbedoPS(true)`: half-range masks, no info
         // texture, no macro texture on top.
         let o = ShaderKind::parse("Terrain301");

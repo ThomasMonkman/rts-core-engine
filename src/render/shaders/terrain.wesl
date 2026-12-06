@@ -129,6 +129,43 @@ fn splat_normal(a: vec3<f32>, b: vec3<f32>, h: f32, opacity: f32) -> vec3<f32> {
     return normalize(vec3<f32>(a.xy * (1.0 - f) + b.xy * f, a.z));
 }
 
+// FAF's `B` variants (bit 256) project strata 2 and 3 from the sides:
+// `position = TerrainScale.xxx * mTexWT` with `mTexWT = world.xzy`, so
+// `position.yz` is (z, height) and `position.xz` (x, height), over the map's
+// width. `calculateBlendWeights`: the terrain normal texture's x (alpha)
+// and z (green), cubed and made to sum to 1; x weighs the (z, height)
+// plane, z the (x, height) one. There is no top-down projection: on flat
+// ground these strata smear along whichever axis wins.
+fn biplanar() -> bool { return has(256u); }
+fn bi_weights(uv: vec2<f32>) -> vec2<f32> {
+    let t = textureSample(n7, clamp_smp, uv).ag * 2.0 - 1.0;
+    let w = pow(abs(t), vec2<f32>(3.0));
+    return w / max(w.x + w.y, 1e-12);
+}
+fn bi_planes(world: vec3<f32>) -> array<vec2<f32>, 2> {
+    return array<vec2<f32>, 2>(vec2<f32>(world.z, world.y) * p.size.x, vec2<f32>(world.x, world.y) * p.size.x);
+}
+// `blendHeight`: the height splat's height, each plane's near and far
+// averaged, weighed.
+fn bi_height(planes: array<vec2<f32>, 2>, w: vec2<f32>, near: f32, far: f32, offset: vec2<f32>, first: bool) -> f32 {
+    return height_at(planes[0], near, far, offset, first) * w.x + height_at(planes[1], near, far, offset, first) * w.y;
+}
+// A stratum's normal, each plane's normalised, weighed (not renormalised).
+fn bi_normal(t: texture_2d<f32>, planes: array<vec2<f32>, 2>, w: vec2<f32>, tile: f32) -> vec3<f32> {
+    let yz = normalize(textureSample(t, wrap, planes[0] * tile).rgb * 2.0 - 1.0);
+    let xz = normalize(textureSample(t, wrap, planes[1] * tile).rgb * 2.0 - 1.0);
+    return yz * w.x + xz * w.y;
+}
+// A stratum's albedo (roughness in alpha from the atlas, as
+// `sampleAlbedo`), weighed.
+fn bi_albedo(t: texture_2d<f32>, planes: array<vec2<f32>, 2>, w: vec2<f32>, tile: f32, offset: vec2<f32>, first: bool) -> vec4<f32> {
+    var yz = textureSample(t, wrap, planes[0] * tile);
+    var xz = textureSample(t, wrap, planes[1] * tile);
+    yz.a = roughness_at(planes[0] * tile, offset, first);
+    xz.a = roughness_at(planes[1] * tile, offset, first);
+    return yz * w.x + xz * w.y;
+}
+
 // `@invariant`: decals reuse the terrain's vertices and must land on its
 // exact depth (`LessEqual`, no bias).
 struct TerrainOut {
@@ -197,7 +234,17 @@ struct NormalsOut {
             n = normalize(mix(n, t, m));
         }
     }
-    if (2u < strata) {
+    if (2u < strata && biplanar()) {
+        let w = bi_weights(uv);
+        let planes = bi_planes(i.world);
+        let t = bi_normal(n2, planes, w, select(tile_n(2u + 1u), tile_a(2u + 1u), splat));
+        let m = mask_n(m0.z);
+        if (splat) {
+            n = splat_normal(n, t, bi_height(planes, w, tile_a(2u + 1u), tile_n(2u + 1u), vec2<f32>(0.5, 0.5), true), m);
+        } else {
+            n = normalize(mix(n, t, m));
+        }
+    } else if (2u < strata) {
         let rot = splat && true;
         let q = select(uv, rotate_uv(uv), rot);
         var t = normalize(textureSample(n2, wrap, q * select(tile_n(2u + 1u), tile_a(2u + 1u), splat)).rgb * 2.0 - 1.0);
@@ -209,7 +256,17 @@ struct NormalsOut {
             n = normalize(mix(n, t, m));
         }
     }
-    if (3u < strata) {
+    if (3u < strata && biplanar()) {
+        let w = bi_weights(uv);
+        let planes = bi_planes(i.world);
+        let t = bi_normal(n3, planes, w, select(tile_n(3u + 1u), tile_a(3u + 1u), splat));
+        let m = mask_n(m0.w);
+        if (splat) {
+            n = splat_normal(n, t, bi_height(planes, w, tile_a(3u + 1u), tile_n(3u + 1u), vec2<f32>(0.0, 0.0), false), m);
+        } else {
+            n = normalize(mix(n, t, m));
+        }
+    } else if (3u < strata) {
         let rot = splat && false;
         let q = select(uv, rotate_uv(uv), rot);
         var t = normalize(textureSample(n3, wrap, q * select(tile_n(3u + 1u), tile_a(3u + 1u), splat)).rgb * 2.0 - 1.0);
@@ -369,6 +426,9 @@ fn light_at(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
         let info = textureSample(a7, clamp_smp, uv);
         shadow *= info.a;
         ao = info.g;
+        // The `B` variants read the water depth from the info texture's
+        // red, not the engine's water map (they have no sampler left).
+        if (biplanar()) { depth = info.r; }
     } else {
         shadow *= terrain_shadow(world.xz);
     }
@@ -462,7 +522,17 @@ fn to_target(c: vec3<f32>) -> vec3<f32> {
             a = mix(a, c, m);
         }
     }
-    if (2u < strata) {
+    if (2u < strata && biplanar()) {
+        let w = bi_weights(uv);
+        let planes = bi_planes(i.world);
+        let c = bi_albedo(a2, planes, w, tile_a(2u + 1u), vec2<f32>(0.5, 0.5), true);
+        let m = mask_a(m0.z);
+        if (splat) {
+            a = splat_lerp(a, c, bi_height(planes, w, tile_a(2u + 1u), tile_n(2u + 1u), vec2<f32>(0.5, 0.5), true), m);
+        } else {
+            a = mix(a, c, m);
+        }
+    } else if (2u < strata) {
         let rot = splat && true;
         let q = select(uv, rotate_uv(uv), rot);
         var c = textureSample(a2, wrap, q * tile_a(2u + 1u));
@@ -474,7 +544,17 @@ fn to_target(c: vec3<f32>) -> vec3<f32> {
             a = mix(a, c, m);
         }
     }
-    if (3u < strata) {
+    if (3u < strata && biplanar()) {
+        let w = bi_weights(uv);
+        let planes = bi_planes(i.world);
+        let c = bi_albedo(a3, planes, w, tile_a(3u + 1u), vec2<f32>(0.0, 0.0), false);
+        let m = mask_a(m0.w);
+        if (splat) {
+            a = splat_lerp(a, c, bi_height(planes, w, tile_a(3u + 1u), tile_n(3u + 1u), vec2<f32>(0.0, 0.0), false), m);
+        } else {
+            a = mix(a, c, m);
+        }
+    } else if (3u < strata) {
         let rot = splat && false;
         let q = select(uv, rotate_uv(uv), rot);
         var c = textureSample(a3, wrap, q * tile_a(3u + 1u));
