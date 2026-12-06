@@ -3637,7 +3637,7 @@ fn shield_bubble_draws_whole_over_its_fill() {
 /// interface set the option during a frame crashed now and then.
 #[test]
 fn texture_detail_set_while_the_stage_is_lent_waits_a_frame() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     h.frame();
     assert_eq!(h.scene.stage.models.mip_skip(), 0);
     let stage = h.scene.prepare_begin(&h.device, &h.queue).expect("a stage to lend");
