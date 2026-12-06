@@ -1967,10 +1967,11 @@ impl Scene {
                 for (mesh, inst) in &self.stage.model_list {
                     let Some(m) = self.stage.models.ready(*mesh) else { continue };
                     // Shield bubbles are see-through: no shadow (moho's
-                    // shield techniques have no shadow pass).
+                    // shield techniques have no shadow pass); nor the effect
+                    // techniques but the cloaks.
                     use crate::engine::api::mesh::Shading;
                     // (Nor does the border round the map.)
-                    if m.effect || matches!(m.shading, Shading::NormalMappedGlow | Shading::MapImager | Shading::ShieldFill) || m.shading.effect_only() || m.shading.is_shield() {
+                    if m.effect || matches!(m.shading, Shading::NormalMappedGlow | Shading::MapImager | Shading::ShieldFill) || (m.shading.effect_only() && !m.shading.effect_casts_shadow()) || m.shading.is_shield() {
                         continue;
                     }
                     let model = Mat4::from_cols_array_2d(&inst.model);
