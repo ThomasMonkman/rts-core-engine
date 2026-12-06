@@ -525,7 +525,7 @@ fn to_physical(item: rts_core_engine::ui::controls::DrawItem, scale: f32) -> rts
     let r = |r: [f32; 4]| r.map(|v| (v * scale).round());
     match item {
         D::Quad { rect, texture, uv, color, tiled } => D::Quad { rect: r(rect), texture, uv, color, tiled },
-        D::Minimap { rect, cartographic } => D::Minimap { rect: r(rect), cartographic },
+        D::Minimap { rect, cartographic, resources } => D::Minimap { rect: r(rect), cartographic, resources },
         D::World { rect, camera, shapes } => D::World { rect: r(rect), camera, shapes },
         D::Text { rect, text, family, size, color, shadow, vertical } => D::Text { rect: r(rect), text, family, size: size * scale, color, shadow, vertical },
         D::Movie { rect, movie, frame, color } => D::Movie { rect: r(rect), movie, frame, color },
@@ -1630,10 +1630,10 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     let mut views = Vec::new();
     for item in ui {
         match to_physical(item, ui_scale) {
-            rts_core_engine::ui::controls::DrawItem::Minimap { rect, cartographic } => {
+            rts_core_engine::ui::controls::DrawItem::Minimap { rect, cartographic, resources } => {
                 s.minimap_rect = Some(rect);
                 let _m = rts_core_engine::prof_span!("minimap items");
-                items.extend(minimap_items(s, rect, cartographic));
+                items.extend(minimap_items(s, rect, cartographic, resources));
             }
             rts_core_engine::ui::controls::DrawItem::World { rect, camera, shapes } => views.push(crate::render::camera::View { camera, rect, shapes }),
             other => items.push(other),
@@ -1767,6 +1767,8 @@ pub struct MinimapPreview {
     /// A middle drag that started on the minimap: the pixel it was pressed
     /// at (it pans the minimap's camera).
     pub pan: Option<[f32; 2]>,
+    /// The deposit icons' texture sizes, by deposit type.
+    resource_sizes: std::collections::BTreeMap<u8, (u32, u32)>,
 }
 
 impl MinimapPreview {
@@ -1863,7 +1865,7 @@ fn minimap_pick_view(s: &RenderState, ui_scale: f32) -> Option<rts_core_engine::
 /// tints and contour lines (or the map's preview image with cartographic
 /// off), each unit and structure as its strategic icon in its army's
 /// colour, and the ground the main camera sees outlined in yellow.
-fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool) -> Vec<rts_core_engine::ui::controls::DrawItem> {
+fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resources: bool) -> Vec<rts_core_engine::ui::controls::DrawItem> {
     use rts_core_engine::ui::controls::DrawItem;
     let mut out = Vec::new();
     let Some((mw, mh)) = s.world.map_size else { return out };
@@ -1938,6 +1940,26 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool) -> Vec
     }
     let to_mini = |x: f32, z: f32| cam.to_screen(rect, [x, z]);
     let mut icon_rects = Vec::new();
+    // `EnableResourceRendering`: each deposit as the zoomed-out view's
+    // icon (`mass_strategic` / `hydrocarbon_strategic` at half the
+    // texture's size, centred on a whole pixel), under the units (FAF probe
+    // `probe_gfx_minimap` `mm_res`; their glow is not drawn).
+    if resources && let Some(deposits) = s.world.deposits.clone() {
+        let vfs = s.world.models_vfs();
+        let scale = s.ui_scale();
+        for &(kind, x, z, _) in deposits.iter() {
+            let Some(path) = crate::render::resource_icons::TEXTURES.get((kind as usize).wrapping_sub(1)) else { continue };
+            let (iw, ih) = *s.minimap.resource_sizes.entry(kind).or_insert_with(|| crate::render::overlays::dds_size(vfs.as_ref(), path).unwrap_or((0, 0)));
+            if iw == 0 {
+                continue;
+            }
+            let [px, py] = to_mini(x as f32, z as f32);
+            let (hw, hh) = ((iw / 2) as f32 * 0.5 * scale, (ih / 2) as f32 * 0.5 * scale);
+            if let Some((r, uv)) = crate::render::overlays::clip_quad(crate::render::overlays::pixel_rect(px, py, hw, hh), map) {
+                out.push(quad(r, Some((*path).to_owned()), uv, [1.0; 4]));
+            }
+        }
+    }
     // The units as their strategic icons (the main view's: the texture at its
     // own size, its grey fill in the army's colour, `_selected` when selected;
     // contacts as their grey generic shape), drawn in the icon layers' order.
