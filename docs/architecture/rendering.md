@@ -418,8 +418,16 @@ doesn't fill the control has black bars; a resize keeps the zoom's share of the 
 - The main camera's view as a one-pixel yellow outline: its corners' rays met with the level plane
   through its focus (the real game's top and bottom edges are level).
 
-Not yet: selected units' range rings on it (`ren_MinimapRanges`; the rings are built on the render
-thread, `Scene::range_groups`), the deposit icons' glow, meshes (`cam_DefaultMiniLOD` above 0),
+- Range rings (`ren_MinimapRanges`, FAF's binary patch, on by default): the rings a main view draws
+  (`scene::range_groups`: filters' rings, the selection's and the hovered unit's, the placement
+  ghost's; line widths by the minimap camera's zoom over its largest) drawn on the CPU into an image
+  of the minimap's pixels (`minimap::range_image`, the main views' outline rule: inside a ring but
+  inside no ring less its line, or on a minimum range's line; at least a pixel wide), under the
+  icons, redrawn when the rings or the camera change (FAF probe `probe_gfx_minimap` `mm_select`:
+  rings at the real radii and about 3 px wide; the real ones also have a dark pixel each side, and
+  one of the real selection's yellow rings is about three times the radius of ours).
+
+Not yet: the deposit icons' glow, meshes (`cam_DefaultMiniLOD` above 0),
 cartographic off (moho renders the world top-down into the control: ours would need a world view
 rendered to a texture, since world views draw under the whole interface and the minimap sits over its
 window's middle), perspective (the real camera is a perspective one: high ground sits a little off),

@@ -83,6 +83,8 @@ pub struct RenderSettings {
     /// `range_RenderSelected` / `range_RenderHighlighted`.
     pub range_selected: bool,
     pub range_highlighted: bool,
+    /// `ren_MinimapRanges` (FAF's binary patch): range rings on the minimap.
+    pub minimap_ranges: bool,
     /// `ren_Bloom` and its blur scale.
     pub bloom: bool,
     pub bloom_blur: f32,
@@ -110,6 +112,7 @@ impl Default for RenderSettings {
             always_icons: false,
             range_selected: true,
             range_highlighted: true,
+            minimap_ranges: true,
             bloom: true,
             bloom_blur: super::bloom::BLUR_SCALE,
             render_bars: true,
