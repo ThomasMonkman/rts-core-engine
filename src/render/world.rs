@@ -249,6 +249,8 @@ pub struct World {
     /// Fog of war is on for the view (the last `Snapshot::fog` was a grid):
     /// the minimap darkens what the vision circles don't reach.
     pub fog_on: bool,
+    /// The minimap drawn last frame (head 0), for picks and orders over it.
+    pub minimap: Option<super::minimap::MinimapPointer>,
     pub map_size: Option<(f32, f32)>,
     /// The map's heights, for picking and the interface.
     pub terrain_view: Option<Arc<TerrainView>>,
@@ -346,6 +348,7 @@ impl World {
             latest: None,
             previous: None,
             fog_on: false,
+            minimap: None,
             map_size: None,
             terrain_view: None,
             vfs: None,
@@ -565,6 +568,11 @@ impl World {
         let views = self.views();
         let v = views.iter().rev().filter(|v| v.contains(x, y)).find(shown).or_else(|| views.iter().find(shown))?;
         Some((v, self.cameras.get(&v.camera)?))
+    }
+
+    /// The minimap, when window pixel (x, y) of the cursor's head is on it.
+    pub fn minimap_under(&self, x: f32, y: f32) -> Option<&super::minimap::MinimapPointer> {
+        self.minimap.as_ref().filter(|m| self.active == 0 && m.contains(x, y))
     }
 
     /// Whether world point `p` shows in a world view (on any head).
@@ -958,6 +966,10 @@ impl World {
     pub fn pick(&self, px: f32, py: f32) -> Option<u32> {
         // A strategic icon covers its unit: the topmost under the point.
         let selectable = |id: u32| self.entities().binary_search_by_key(&id, |e| e.id).is_ok_and(|i| !self.unselectable(&self.entities()[i]));
+        // Over the minimap: its icon under the point, never the world under it.
+        if let Some(m) = self.minimap_under(px, py) {
+            return m.icons.iter().rev().find(|&&(id, r)| px >= r[0] && px < r[2] && py >= r[1] && py < r[3] && selectable(id)).map(|&(id, _)| id);
+        }
         if let Some(&(id, _)) = self.heads[self.active].icon_rects.iter().rev().find(|&&(id, r)| px >= r[0] && px < r[2] && py >= r[1] && py < r[3] && selectable(id)) {
             return Some(id);
         }

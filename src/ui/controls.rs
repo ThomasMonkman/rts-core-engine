@@ -1154,10 +1154,9 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     lua_method!(lua, moho::UIWorldView,
         IsInputLocked = |lua, (this, _camera): (Obj<moho::UIWorldView>, Loose<Option<Obj<moho::CameraImpl>>>)| Ok(with_view(lua, &this, |v| v.input_locks > 0)?.unwrap_or(false)))?;
     lua_method!(lua, moho::UIWorldView,
-        /// Every camera object drives the renderer's one camera, and the minimap
-        /// always shows the whole map: only a main view resets.
+        /// Resets the view's camera (`Reset`): a world view's to the default view, the minimap's to the whole map.
         CameraReset = |lua, this: Obj<moho::UIWorldView>| {
-            let Some(Some(name)) = with_view(lua, &this, |v| v.camera.clone().filter(|_| !v.mini))? else { return Ok(()) };
+            let Some(Some(name)) = with_view(lua, &this, |v| v.camera.clone())? else { return Ok(()) };
             let cameras: LuaTable = lua.named_registry_value("user.cameras")?;
             match cameras.raw_get::<Option<LuaTable>>(name)? {
                 Some(cam) => cam.call_method("Reset", ()),

@@ -15,18 +15,50 @@ pub fn run(s: &mut RenderState, line: &str) {
         "ui_selectbycategory" => select_by_category(s, rest),
         "ui_expandcurrentselection" => expand_selection(s),
         // Ours, for scripted runs (`--ui-lua`): the mouse moved to a window
-        // point (physical pixels, as `--cursor`), or left-clicked there.
-        "dev_mouse" | "dev_click" => {
+        // point (physical pixels, as `--cursor`), a button pressed, released
+        // or clicked there, or the wheel turned there (`dev_wheel x y
+        // notches`, positive away from the user). Probes run the same
+        // script in the real game through the runner's `PROBE mouse` lines.
+        "dev_mouse" | "dev_move" | "dev_click" | "dev_lclick" | "dev_rclick" | "dev_ldown" | "dev_lup" | "dev_rdown" | "dev_rup" | "dev_mdown" | "dev_mup" | "dev_wheel" => {
             let at: Vec<f64> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
-            if let [x, y] = at[..] {
-                use crate::render::player::Event;
-                s.input.cursor = Some((x, y));
-                s.input.events.push((Event::Move(x, y), s.input.mods));
-                if cmd.eq_ignore_ascii_case("dev_click") {
-                    s.input.events.push((Event::LeftDown(x, y), s.input.mods));
-                    s.input.events.push((Event::LeftUp(x, y), s.input.mods));
-                }
+            let [x, y, ..] = at[..] else { return };
+            use crate::render::player::Event;
+            if let (Some((cx, cy)), true) = (s.input.cursor, s.input.middle_down) {
+                s.input.drag.0 += x - cx;
+                s.input.drag.1 += y - cy;
             }
+            s.input.cursor = Some((x, y));
+            let mods = s.input.mods;
+            s.input.events.push((Event::Move(x, y), mods));
+            let mut events = Vec::new();
+            let mut push = |e: Event| events.push((e, mods));
+            match cmd.to_ascii_lowercase().as_str() {
+                "dev_click" | "dev_lclick" => {
+                    push(Event::LeftDown(x, y));
+                    push(Event::LeftUp(x, y));
+                }
+                "dev_rclick" => {
+                    push(Event::RightDown(x, y));
+                    push(Event::RightUp(x, y));
+                }
+                "dev_ldown" => push(Event::LeftDown(x, y)),
+                "dev_lup" => push(Event::LeftUp(x, y)),
+                "dev_rdown" => push(Event::RightDown(x, y)),
+                "dev_rup" => push(Event::RightUp(x, y)),
+                "dev_mdown" => s.input.middle_down = true,
+                "dev_mup" => s.input.middle_down = false,
+                "dev_wheel" => {
+                    let notches = at.get(2).copied().unwrap_or(1.0) as f32;
+                    // As the window's wheel: over a panel the interface's.
+                    let (ux, uy) = s.ui_point(x, y);
+                    match s.ui.as_ref().is_some_and(|vm| vm.hit_interface(ux, uy).unwrap_or(false)) {
+                        true => push(Event::Wheel(x, y, notches)),
+                        false => s.input.wheel += notches,
+                    }
+                }
+                _ => {}
+            }
+            s.input.events.extend(events);
         }
         // Ctrl-F (FAF's `cap_frame`): moho's `dump_Frame [folder]`, "Dump a
         // single video frame" (ForgedAlliance.exe's help text). Moho wrote a
