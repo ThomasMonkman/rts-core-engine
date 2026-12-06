@@ -1952,7 +1952,8 @@ impl Scene {
             // Units are lit from the map's sun once it is known.
             let light = self.map.sun_direction().map_or(Vec3::new(-0.4, -1.0, -0.3), |s| -Vec3::from_array(s)).normalize();
             // Sun shadow cascades around what the camera sees.
-            let cascades = super::shadows::fit(c, -light, self.height_range, self.shadows.size, self.input.settings.shadow_lod / c.lod_factor().max(1e-3), self.shadow_cascades());
+            let ground = super::shadows::ground_under_view(c, self.height_range, |x, z| self.height_at(x, z));
+            let cascades = super::shadows::fit(c, -light, ground, self.shadows.size, self.input.settings.shadow_lod / c.lod_factor().max(1e-3), self.shadow_cascades());
             v.lights.write(queue, &cascades, self.frame_game_seconds / TICK_SECONDS);
             v.cascades = Some(cascades);
             // Casters per cascade: only those in its column along the sun.
