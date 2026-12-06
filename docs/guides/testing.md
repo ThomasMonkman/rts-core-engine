@@ -69,11 +69,38 @@ not on pixels, so results don't depend on the GPU. They check, for example:
 They skip without a GPU adapter and fail without the game data.
 
 Each test loads the game's textures onto a device of its own, so with every core running one, a GPU
-with little memory (4 GB) runs out and those tests fail, naming wgpu's error. A test that can't get a
-device at all fails too once another test in the run has had one; before that, it skips as without a
-GPU. Run them fewer at a time there: `cargo test --bin rts-core-engine -- --test-threads=4`. A wgpu
-error on one of the loaders' rayon workers fails the test whose device it was at its next frame,
-because a panic there would abort the whole test binary.
+with little memory (4 GB) would run out; the cap below keeps them within the GPU's memory. If a test
+still runs out, it fails naming wgpu's error. A test that can't get a device at all fails too once
+another test in the run has had one; before that, it skips as without a GPU. A wgpu error on one of
+the loaders' rayon workers fails the test whose device it was at its next frame, because a panic
+there would abort the whole test binary.
+
+### GPU memory cap
+
+Each render test builds its own device and loads its own map, models and render targets, and libtest
+runs one test per core, so a many-core machine with a small GPU would run out of GPU memory. Each
+harness takes a share of a process-wide GPU memory budget before it creates its device, and holds it
+until it's dropped (`src/render/gpu_budget.rs`); CPU tests don't queue. A harness costs 600 MB and
+`stock_game_assets_all_load` 2400 MB; a share bigger than the whole budget waits and runs alone.
+
+The budget is the adapter's memory: Metal's `recommendedMaxWorkingSetSize`, Vulkan's largest
+device-local heap (half of it on a software adapter such as lavapipe, whose memory is system RAM),
+else 2400 MB. The first harness prints the choice to stderr (`GPU test budget: ...`). Override it
+with `RTS_TEST_GPU_BUDGET_MB=<MB>` or `RTS_TEST_GPU_SLOTS=<harnesses>`.
+
+Peak GPU memory, measured on Metal with each test alone:
+
+| Test | Peak |
+|---|---|
+| `stock_game_assets_all_load` | 2.15 GB |
+| shield, build and vault map texture tests | 430-500 MB |
+| most others | 220-360 MB (median 294 MB) |
+| `minimap_shows_each_sessions_map` | 69 MB |
+| The biggest 4 / 8 / 16 at once (no cap) | 3.5 / 5.3 / 8.1 GB |
+
+Lowering texture detail barely helps (the median falls to about 270 MB): most of a harness is the
+map's terrain textures, the render targets, mesh buffers and the 48 MB of shadow maps. On a Mac with
+64 GB the cap doesn't bind; forced down to 2 slots, the render tests take about 30 s instead of 15.
 
 ## Scenario tests
 
