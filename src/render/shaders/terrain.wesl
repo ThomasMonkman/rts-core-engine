@@ -1,7 +1,7 @@
 // Map terrain, decals and water (`render/terrain.rs`): FA's `terrain.fx`
 // families and `water2.fx`. Strata 0-7 are written out (albedo bindings
 // 1-8, normals 11-18).
-import package::globals::{Globals, g, overlay_tex, overlay_smp, overlay_value, shadow_map, shadow_cmp, horizon_tex, environment_cube, brdf_lut, env_smp, sun_shadow, terrain_shadow, frame_rgb, fog_factor, heights, terrain_vertex, terrain_cell_corner};
+import package::globals::{Globals, g, overlay_tex, overlay_smp, overlay_value, shadow_map, shadow_cmp, horizon_tex, environment_cube, brdf_lut, env_smp, sun_shadow_ground, terrain_shadow, frame_rgb, fog_factor, heights, terrain_vertex, terrain_cell_corner};
 
 struct Params {
     albedo_tile: array<vec4<f32>, 3>,
@@ -353,7 +353,7 @@ fn light_at(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     let uv = world.xz * p.size.xy;
     // Other casters' shadows (the shadow map); the terrain's own from the
     // map's baked info texture (FAF shaders) or the horizon map.
-    var shadow = sun_shadow(world, n);
+    var shadow = sun_shadow_ground(world);
     var ao = 1.0;
     var depth = textureSample(water_map, clamp_smp, uv).g;
     if (has(128u)) {
