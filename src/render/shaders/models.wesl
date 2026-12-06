@@ -1257,9 +1257,11 @@ fn place_linear(i: MeshOut) -> vec4<f32> {
 @group(3) @binding(0) var secondary_tex: texture_2d<f32>;
 @group(3) @binding(1) var secondary_smp: sampler;
 
-// Moho's shader `time`, taken as ticks; render-only (our wall clock).
+// Moho's `mesh.fx` `time`: the game tick plus the frame's fraction of the
+// next, frozen while paused and running with the game speed (real FAF
+// probe_gfx_time); render-only, from the snapshots the frame shows.
 fn fa_time() -> f32 {
-    return g.params.y * 10.0;
+    return g.params.z * 10.0;
 }
 
 // Team colour fades in over the last 10% (`teamColorFactor`).

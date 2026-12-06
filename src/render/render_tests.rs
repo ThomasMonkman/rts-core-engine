@@ -3772,8 +3772,13 @@ fn shield_bubble_surface_holds_still() {
     }
     let (w, ht) = (480, 360);
     let mut frames = Vec::new();
-    for t in [0.0, 0.5, 1.0] {
-        h.scene.frozen_time = Some(t);
+    // The shield's shader clock is the game's (`fa_time`): half a second
+    // is five ticks.
+    h.scene.frozen_time = Some(0.0);
+    for i in 0..3 {
+        if i > 0 {
+            h.ticks(5);
+        }
         h.frame();
         frames.push(render_rgba(&mut h, w, ht));
     }

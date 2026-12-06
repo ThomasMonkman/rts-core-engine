@@ -1022,7 +1022,11 @@ fn water_base(i: WaterOut, sum: vec4<f32>, crest: f32) -> vec4<f32> {
 // white wave crests where the waves' alphas pile up, away from the shore
 // (blue, alpha).
 fn water_frame(i: WaterOut) -> vec4<f32> {
-    let time = g.params.y;
+    // moho's water `Time` is the game tick plus the frame's fraction of the
+    // next (frozen while paused; real FAF probe_gfx_time drew 61.2 / 91.4 /
+    // 97.4 at ticks 60 / 90 / 95 and held 100.4 while paused): the waves
+    // scroll `normalXMovement` world units per tick.
+    let time = g.params.z * 10.0;
     let sum = wave(waves0, 0u, i.world.xz, time) + wave(waves1, 1u, i.world.xz, time) + wave(waves2, 2u, i.world.xz, time) + wave(waves3, 3u, i.world.xz, time);
     let crest = saturate(sum.a - WAVE_CREST_THRESHOLD);
     if (g.graphics.x < 1.5) {
