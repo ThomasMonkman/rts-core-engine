@@ -116,6 +116,11 @@ impl Drop for GpuErrors {
     }
 }
 
+/// The render tests' Texture Detail (`ren_MipSkipLevels`): the lowest, 4
+/// mips left out of every model and map texture, so a harness takes a
+/// fraction of the GPU memory ([`Harness::full_detail`] for whole ones).
+const TEST_MIP_SKIP: u32 = 4;
+
 struct Harness {
     engine: engine::Engine,
     scene: Scene,
@@ -177,8 +182,20 @@ impl Harness {
         scene.fixed_alpha = Some(1.0);
         scene.record_all_bones = true;
         scene.stage.particles.record_anchors = true;
+        // Textures at the lowest detail: a test drawing pixels from them
+        // asks for them whole (`full_detail`).
+        scene.set_mip_skip(TEST_MIP_SKIP);
         let world = super::world::World::new(640, 480);
-        Some(Self { engine, scene, world, input: Default::default(), settings: Default::default(), rx, request, device, queue, gpu_errors, _gpu: gpu })
+        let settings = super::world::RenderSettings { mip_skip: TEST_MIP_SKIP, ..Default::default() };
+        Some(Self { engine, scene, world, input: Default::default(), settings, rx, request, device, queue, gpu_errors, _gpu: gpu })
+    }
+
+    /// Textures loaded whole (Texture Detail High), for a test whose
+    /// pixels or texture levels need them; before the first frame.
+    fn full_detail(mut self) -> Self {
+        self.scene.set_mip_skip(0);
+        self.settings.mip_skip = 0;
+        self
     }
 
     fn frame(&mut self) {
@@ -1677,7 +1694,7 @@ fn golden_image(name: &str, rgba: &[u8], w: u32, h: u32) {
 /// `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine golden_images`.
 #[test]
 fn golden_images() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     h.engine
         .sim_lua()
         .load(
@@ -1719,7 +1736,7 @@ fn golden_images() {
 /// projects into the frame and the ground picked under it is the tank's.
 #[test]
 fn spun_camera_image() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     h.engine
         .sim_lua()
         .load(
@@ -1763,7 +1780,7 @@ fn spun_camera_image() {
 /// ground) and further out, against their goldens.
 #[test]
 fn spread_orders_command_graph_images() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     let ids: mlua::Table = h
         .engine
         .sim_lua()
@@ -1815,7 +1832,7 @@ fn spread_orders_command_graph_images() {
 /// further out; and the same with every grid cell's list overflowed.
 #[test]
 fn selected_range_ring_images() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     let ids: mlua::Table = h
         .engine
         .sim_lua()
@@ -3161,6 +3178,57 @@ fn skipped_mips_are_the_full_textures_smaller_levels() {
     assert_eq!(super::texture_load::skip_for(dds::Format::Bc3, [(8, 8)].into_iter(), 3), 0);
 }
 
+/// `ren_MipSkipLevels` on the map: a change loads the map's textures again
+/// (the old ones drawing meanwhile), and then each stratum (albedo and
+/// normals) and wave normal on the GPU is the full upload without its
+/// largest levels, as many as the skip (fewer where a BC texture's next
+/// level isn't whole blocks, never past its smallest); the strata masks
+/// and the water map stay whole, as moho's do.
+#[test]
+fn terrain_textures_load_without_skipped_mips() {
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
+    h.ticks(1);
+    h.settle();
+    assert!(h.scene.map.is_ready(), "map textures not uploaded");
+    // Albedo 0..10, normals 10..19, masks 19 and 20, water map 21, ramp 22,
+    // waves 23..27; the water cube (27, whole) and a missing texture's 1x1
+    // fallback are left out.
+    let read = |v: &wgpu::TextureView| v.texture().width() > 1 && v.texture().dimension() == wgpu::TextureDimension::D2 && v.texture().depth_or_array_layers() == 1;
+    let full: Vec<(wgpu::TextureView, Vec<Vec<u8>>)> = h.scene.map.texture_views().expect("views").iter().map(|v| (v.clone(), if read(v) { texture_levels(&h, v) } else { Vec::new() })).collect();
+    let skip = 2u32;
+    h.settings.mip_skip = skip;
+    h.frame();
+    assert!(h.scene.map.loading(), "a skip change starts loading the map's textures again");
+    assert!(h.scene.map.is_ready(), "the old textures draw until the new are in");
+    h.settle();
+    let views = h.scene.map.texture_views().expect("views").to_vec();
+    assert_eq!(views.len(), full.len());
+    let mut skipped = 0;
+    for (i, (view, (old, whole))) in views.iter().zip(&full).enumerate() {
+        let (new, old) = (view.texture(), old.texture());
+        if !read(view) {
+            continue;
+        }
+        let k = (old.mip_level_count() - new.mip_level_count()) as usize;
+        let expected = if matches!(i, 19..=21) { 0 } else { super::texture_load::skip_for(dds_format(old.format()), (0..old.mip_level_count()).map(|l| ((old.width() >> l).max(1), (old.height() >> l).max(1))), skip) };
+        assert_eq!(k, expected, "texture {i} ({}x{}, {} levels): {k} levels skipped", old.width(), old.height(), old.mip_level_count());
+        assert_eq!((new.width(), new.height()), ((old.width() >> k).max(1), (old.height() >> k).max(1)), "texture {i}");
+        assert!(texture_levels(&h, view) == whole[k..], "texture {i}: levels differ from the full upload's");
+        skipped += usize::from(k == skip as usize);
+    }
+    assert!(skipped >= 4, "only {skipped} map textures lost {skip} levels");
+}
+
+/// The `dds` format whose block rules `format` (an uploaded texture's) has.
+fn dds_format(format: wgpu::TextureFormat) -> rts_core_engine::engine::assets::dds::Format {
+    use rts_core_engine::engine::assets::dds::Format;
+    match format {
+        wgpu::TextureFormat::Bc1RgbaUnorm | wgpu::TextureFormat::Bc1RgbaUnormSrgb => Format::Bc1,
+        f if f.is_compressed() => Format::Bc3,
+        _ => Format::Rgba8,
+    }
+}
+
 /// A texture stored without mips gets its levels generated, and a second
 /// load streams them from the mip cache: the same levels on the GPU, with
 /// nothing generated again.
@@ -3569,7 +3637,7 @@ fn shield_bubble_draws_whole_over_its_fill() {
 /// interface set the option during a frame crashed now and then.
 #[test]
 fn texture_detail_set_while_the_stage_is_lent_waits_a_frame() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     h.frame();
     assert_eq!(h.scene.stage.models.mip_skip(), 0);
     let stage = h.scene.prepare_begin(&h.device, &h.queue).expect("a stage to lend");

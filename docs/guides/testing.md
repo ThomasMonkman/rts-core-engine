@@ -80,26 +80,30 @@ there would abort the whole test binary.
 Each render test builds its own device and loads its own map, models and render targets, and libtest
 runs one test per core, so a many-core machine with a small GPU would run out of GPU memory. Each
 harness takes a share of a process-wide GPU memory budget before it creates its device, and holds it
-until it's dropped (`src/render/gpu_budget.rs`); CPU tests don't queue. A harness costs 600 MB and
-`stock_game_assets_all_load` 2400 MB; a share bigger than the whole budget waits and runs alone.
+until it's dropped (`src/render/gpu_budget.rs`); CPU tests don't queue. A harness costs 480 MB and
+`stock_game_assets_all_load` 1200 MB; a share bigger than the whole budget waits and runs alone.
 
 The budget is the adapter's memory: Metal's `recommendedMaxWorkingSetSize`, Vulkan's largest
 device-local heap (half of it on a software adapter such as lavapipe, whose memory is system RAM),
 else 2400 MB. The first harness prints the choice to stderr (`GPU test budget: ...`). Override it
 with `RTS_TEST_GPU_BUDGET_MB=<MB>` or `RTS_TEST_GPU_SLOTS=<harnesses>`.
 
-Peak GPU memory, measured on Metal with each test alone:
+The harness runs at the lowest Texture Detail (`TEST_MIP_SKIP`, `ren_MipSkipLevels 4`: four mips left
+out of every model and map texture); a test whose pixels or texture levels need whole textures (the
+golden images, the texture-level tests) asks for them with `Harness::full_detail()`. Peak GPU memory,
+measured on Metal with each test alone (a sampler reading `currentAllocatedSize` every 5 ms):
 
-| Test | Peak |
-|---|---|
-| `stock_game_assets_all_load` | 2.15 GB |
-| shield, build and vault map texture tests | 430-500 MB |
-| most others | 220-360 MB (median 294 MB) |
-| `minimap_shows_each_sessions_map` | 69 MB |
-| The biggest 4 / 8 / 16 at once (no cap) | 3.5 / 5.3 / 8.1 GB |
+| Test | Full detail | Lowest |
+|---|---|---|
+| `stock_game_assets_all_load` | 2.14 GB | 1.03 GB |
+| shield and build tests | 380-456 MB | 342-394 MB |
+| tests kept at full detail (golden images, terrain mip levels) | 260-290 MB | 260-290 MB |
+| median | 261 MB | 206 MB |
+| `minimap_shows_each_sessions_map` | 68 MB | 68 MB |
+| The biggest 4 / 8 / 16 at once (no cap) | 3.5 / 5.1 / 7.7 GB | 2.2 / 3.6 / 5.8 GB |
 
-Lowering texture detail barely helps (the median falls to about 270 MB): most of a harness is the
-map's terrain textures, the render targets, mesh buffers and the 48 MB of shadow maps. On a Mac with
+What's left of a harness is mostly the render targets, mesh buffers, the 48 MB of shadow maps and the
+masks and water map (kept whole, as moho's are). On a Mac with
 64 GB the cap doesn't bind; forced down to 2 slots, the render tests take about 30 s instead of 15.
 
 ## Scenario tests

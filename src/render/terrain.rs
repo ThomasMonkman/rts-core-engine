@@ -138,25 +138,27 @@ struct TerrainParams {
     sky: [f32; 4],
 }
 
-/// Decoded map assets (read on the global pool).
+/// The map's assets, read, decoded and uploaded on the global pool (so a
+/// reload at a new Texture Detail costs the render thread only its bind
+/// groups). `None`: missing or unreadable.
 struct Loaded {
     render: MapRender,
-    albedo: Vec<Option<dds::Texture>>,
-    normals: Vec<Option<dds::Texture>>,
-    masks: [Option<dds::Texture>; 2],
-    water_map: Option<dds::Texture>,
-    ramp: Option<dds::Texture>,
-    waves: [Option<dds::Texture>; 4],
+    albedo: Vec<Option<wgpu::TextureView>>,
+    normals: Vec<Option<wgpu::TextureView>>,
+    masks: [Option<wgpu::TextureView>; 2],
+    water_map: Option<wgpu::TextureView>,
+    ramp: Option<wgpu::TextureView>,
+    waves: [Option<wgpu::TextureView>; 4],
     /// Sky reflection cube map (water).
-    cube: Option<[dds::Texture; 6]>,
-    /// Units' environment cube (reflections, ambient) and FAF's BRDF lookup
-    /// (`/textures/engine/anisotropiclookup.dds`, mesh.fx's
-    /// `anisotropicTexture`).
-    environment: Option<[dds::Texture; 6]>,
-    brdf: Option<dds::Texture>,
+    cube: Option<wgpu::TextureView>,
+    /// Units' environment cube (reflections, ambient) and its face size,
+    /// and FAF's BRDF lookup (`/textures/engine/anisotropiclookup.dds`,
+    /// mesh.fx's `anisotropicTexture`).
+    environment: Option<(wgpu::TextureView, u32)>,
+    brdf: Option<wgpu::TextureView>,
     /// mesh.fx's `insectTexture` (`/textures/engine/insectlookup.dds`).
-    insect: Option<dds::Texture>,
-    decals: BTreeMap<String, Option<dds::Texture>>,
+    insect: Option<wgpu::TextureView>,
+    decals: BTreeMap<String, Option<wgpu::TextureView>>,
     failures: Vec<String>,
     horizon: Horizon,
     /// The map's sky (moho's defaults without one) and its textures.
@@ -223,7 +225,15 @@ pub fn horizon_map(hm: &scmap::Heightmap, sun: Vec3) -> Horizon {
     Horizon { size: (tw, th), texels }
 }
 
-fn load(vfs: &RwLock<Vfs>, path: &str, bc: bool) -> std::io::Result<Loaded> {
+/// Reads the map at `path` and its textures and uploads them (any thread).
+/// `skip` (`ren_MipSkipLevels`): the levels the strata, decals, water ramp
+/// and wave normals are uploaded without, as moho loads every texture
+/// file (`RD3DTextureResource::CreateTexture` takes the skip from the
+/// device resources); the strata masks and water map stay whole, as
+/// moho's are (`CWldTerrainRes::Finalize` copies them into full-size
+/// dynamic sheets), and so do the cube maps and lookups.
+fn load(gpu: &(wgpu::Device, wgpu::Queue), vfs: &RwLock<Vfs>, path: &str, bc: bool, skip: u32) -> std::io::Result<Loaded> {
+    let (device, queue) = (&gpu.0, &gpu.1);
     let _s = rts_core_engine::prof_span!("load map textures");
     let bytes = vfs.read().ok().and_then(|v| v.read(path).ok()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, path.to_owned()))?;
     let (terrain, render) = scmap::read_render(&bytes)?;
@@ -267,10 +277,21 @@ fn load(vfs: &RwLock<Vfs>, path: &str, bc: bool) -> std::io::Result<Loaded> {
         super::texture_load::fill_mips(&mut t, false, bc, what, slot);
         Some(t)
     };
-    // Every texture is independent: decode in parallel (order kept by index).
+    // Uploads `t` without its `skip` largest levels.
+    let up = |t: Option<dds::Texture>, skip: u32, label: &str| {
+        let mut t = t?;
+        super::texture_load::skip_levels(&mut t, skip);
+        let v = super::models::upload_texture(device, queue, &t, false, label);
+        if v.is_none() {
+            tracing::warn!("{label}: {}x{} {:?} can't be uploaded", t.width, t.height, t.format);
+        }
+        v
+    };
+    // Every texture is independent: decode and upload in parallel (order
+    // kept by index).
     use rayon::prelude::*;
-    let albedo: Vec<_> = render.albedo.par_iter().map(|s| file(&s.path)).collect();
-    let normals: Vec<_> = render.normals.par_iter().map(|s| file(&s.path)).collect();
+    let albedo: Vec<_> = render.albedo.par_iter().enumerate().map(|(i, s)| up(file(&s.path), skip, &format!("map: stratum {i} albedo {}", s.path))).collect();
+    let normals: Vec<_> = render.normals.par_iter().enumerate().map(|(i, s)| up(file(&s.path), skip, &format!("map: stratum {i} normals {}", s.path))).collect();
     let mut decal_paths: Vec<&str> = render
         .decals
         .iter()
@@ -280,30 +301,34 @@ fn load(vfs: &RwLock<Vfs>, path: &str, bc: bool) -> std::io::Result<Loaded> {
         .collect();
     decal_paths.sort_unstable();
     decal_paths.dedup();
-    let decals: BTreeMap<String, Option<dds::Texture>> = decal_paths.par_iter().map(|p| (p.to_string(), file(p))).collect::<Vec<_>>().into_iter().collect();
+    let decals: BTreeMap<String, Option<wgpu::TextureView>> = decal_paths.par_iter().map(|p| (p.to_string(), up(file(p), skip, &format!("map decal {p}")))).collect::<Vec<_>>().into_iter().collect();
     let water = render.water.clone().unwrap_or_default();
     let sky = render.sky.clone().unwrap_or_else(|| super::sky::default_sky((terrain.header.width, terrain.header.height)));
     let sky_textures = super::sky::SkyTextures::read(&sky, file);
     Ok(Loaded {
         sky: (sky, sky_textures),
-        masks: [blob(&render.mask_low, "map: strata mask (low)"), blob(&render.mask_high, "map: strata mask (high)")],
-        water_map: blob(&render.water_map, "map: water map"),
-        ramp: file(&water.ramp),
-        waves: [file(&water.waves[0].2), file(&water.waves[1].2), file(&water.waves[2].2), file(&water.waves[3].2)],
-        cube: [water.cube_map.as_str(), render.sky_cube.as_str()].iter().find_map(|p| {
-            let b = vfs.read().ok()?.read(p).ok()?;
-            dds::read_cube(&b, bc).ok().flatten()
-        }),
+        masks: [up(blob(&render.mask_low, "map: strata mask (low)"), 0, "map: stratum mask (low)"), up(blob(&render.mask_high, "map: strata mask (high)"), 0, "map: stratum mask (high)")],
+        water_map: up(blob(&render.water_map, "map: water map"), 0, "map: water map"),
+        ramp: up(file(&water.ramp), skip, "map: water ramp"),
+        waves: std::array::from_fn(|i| up(file(&water.waves[i].2), skip, &format!("map: water waves {i}"))),
+        cube: [water.cube_map.as_str(), render.sky_cube.as_str()]
+            .iter()
+            .find_map(|p| {
+                let b = vfs.read().ok()?.read(p).ok()?;
+                dds::read_cube(&b, bc).ok().flatten()
+            })
+            .and_then(|faces| upload_cube(device, queue, "map: water reflection cube", &faces)),
         environment: {
             let named = render.environment_cubes.iter().find(|(n, _)| n == "<default>").or(render.environment_cubes.first()).map(|(_, p)| p.as_str());
             [named.unwrap_or(""), "/textures/environment/defaultenvcube.dds"].iter().filter(|p| !p.is_empty()).find_map(|p| {
                 let b = vfs.read().ok()?.read(&p.to_lowercase()).ok()?;
                 dds::read_cube(&b, bc).ok().flatten()
             })
+            .and_then(|f| upload_cube(device, queue, "map: environment cube", &f).map(|v| (v, f[0].width)))
         },
         // (Uncompressed: the lookup must stay exact.)
-        brdf: vfs.read().ok().and_then(|v| v.read("/textures/engine/anisotropiclookup.dds").ok()).and_then(|b| dds::read(&b, false).ok()),
-        insect: vfs.read().ok().and_then(|v| v.read("/textures/engine/insectlookup.dds").ok()).and_then(|b| dds::read(&b, false).ok()),
+        brdf: up(vfs.read().ok().and_then(|v| v.read("/textures/engine/anisotropiclookup.dds").ok()).and_then(|b| dds::read(&b, false).ok()), 0, "anisotropic lookup /textures/engine/anisotropiclookup.dds"),
+        insect: up(vfs.read().ok().and_then(|v| v.read("/textures/engine/insectlookup.dds").ok()).and_then(|b| dds::read(&b, false).ok()), 0, "insect lookup /textures/engine/insectlookup.dds"),
         albedo,
         normals,
         decals,
@@ -576,10 +601,9 @@ fn decal_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, texture: &
 
 /// GPU state once the map's textures are in.
 struct Ready {
-    params: wgpu::Buffer,
     textures: wgpu::BindGroup,
-    /// The textures' views in binding order, kept to rebind them with a
-    /// new sampler (Texture Detail).
+    /// The textures' views in binding order (read back by tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     views: Vec<wgpu::TextureView>,
     decals: DecalLayer,
     /// Per (texture, spec map) pair: its bind group.
@@ -598,9 +622,9 @@ struct Ready {
     waves: Arc<Vec<scmap::WaveGenerator>>,
 }
 
-/// The strata's sampler (tiled): `mip_skip` finest levels never sampled
-/// (`ren_MipSkipLevels`, FAF's Texture Detail).
-fn wrap_sampler(device: &wgpu::Device, mip_skip: u32) -> wgpu::Sampler {
+/// The strata's sampler (tiled). (Texture Detail leaves levels out at load
+/// instead: see [`load`].)
+fn wrap_sampler(device: &wgpu::Device) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("terrain: wrap sampler"),
         address_mode_u: wgpu::AddressMode::Repeat,
@@ -608,14 +632,17 @@ fn wrap_sampler(device: &wgpu::Device, mip_skip: u32) -> wgpu::Sampler {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
-        lod_min_clamp: mip_skip as f32,
         anisotropy_clamp: 8,
         ..Default::default()
     })
 }
 
 pub struct TerrainRenderer {
-    pending: Option<Receiver<std::io::Result<Loaded>>>,
+    /// The map's textures loading, and whether it's a reload (a new
+    /// Texture Detail: the old textures draw until it's in).
+    pending: Option<(Receiver<std::io::Result<Loaded>>, bool)>,
+    /// `ren_MipSkipLevels`: the levels the map's textures load without.
+    mip_skip: u32,
     ready: Option<Ready>,
     requested: Option<String>,
     texture_layout: wgpu::BindGroupLayout,
@@ -774,7 +801,7 @@ impl TerrainRenderer {
             decal_albedo_pipeline: pipeline("decals: albedo", &decal_albedo_layout, "vs_decal", "fs_decal_albedo", &[decal_vertex], format, blend, depth_state(false, C::LessEqual, 0)),
             splat_pipeline: pipeline("splats", &decal_albedo_layout, "vs_splat", "fs_splat", &[splat_vertex], format, blend, depth_state(false, C::LessEqual, 0)),
             water_pipeline: pipeline("water: map", &normals_layout, "vs_water", "fs_water", &[water_vertex], format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), depth_state(false, C::Less, 0)),
-            wrap: wrap_sampler(device, 0),
+            wrap: wrap_sampler(device),
             sky: super::sky::SkyRenderer::new(device, globals, format, depth),
             clamp: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("terrain: clamp sampler"),
@@ -803,6 +830,7 @@ impl TerrainRenderer {
                 .create_view(&wgpu::TextureViewDescriptor { label: Some("decals: no spec map"), ..Default::default() }),
             normal_layout,
             pending: None,
+            mip_skip: 0,
             ready: None,
             requested: None,
             bc: device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
@@ -831,12 +859,18 @@ impl TerrainRenderer {
             return;
         }
         self.requested = Some(map.clone());
+        self.start_load(vfs.clone(), map, false);
+    }
+
+    /// Reads and uploads `map`'s textures on the global pool at the current
+    /// Texture Detail (replacing a load under way).
+    fn start_load(&mut self, vfs: Arc<RwLock<Vfs>>, map: String, reload: bool) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let (vfs, bc) = (vfs.clone(), self.bc);
+        let (gpu, bc, skip) = (self.gpu.clone(), self.bc, self.mip_skip);
         rayon::spawn(move || {
-            let _ = tx.send(load(&vfs, &map, bc));
+            let _ = tx.send(load(&gpu, &vfs, &map, bc, skip));
         });
-        self.pending = Some(rx);
+        self.pending = Some((rx, reload));
     }
 
     pub fn is_ready(&self) -> bool {
@@ -892,11 +926,14 @@ impl TerrainRenderer {
 
     /// Uploads the map textures once loaded; writes this frame's params.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if let Some(rx) = &self.pending {
+        if let Some((rx, reload)) = &self.pending {
+            let reload = *reload;
             match rx.try_recv() {
                 Ok(Ok(mut l)) => {
-                    let _s = rts_core_engine::prof_span!("upload map textures");
-                    self.failures.append(&mut l.failures);
+                    let _s = rts_core_engine::prof_span!("map textures: bind groups");
+                    if !reload {
+                        self.failures.append(&mut l.failures);
+                    }
                     self.ready = self.upload(device, queue, l);
                     self.pending = None;
                 }
@@ -1037,16 +1074,25 @@ impl TerrainRenderer {
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("terrain: map textures"), layout: &self.texture_layout, entries: &entries })
     }
 
-    /// `ren_MipSkipLevels`: the tiled strata are sampled from `skip` mips
-    /// down (rebound, not reloaded).
-    pub fn set_mip_skip(&mut self, device: &wgpu::Device, skip: u32) {
-        self.wrap = wrap_sampler(device, skip);
-        if let Some(r) = &self.ready {
-            let textures = self.texture_group(device, &r.views, &r.params);
-            if let Some(r) = &mut self.ready {
-                r.textures = textures;
-            }
+    /// `ren_MipSkipLevels`: the map's textures load again without their
+    /// `skip` largest levels (see [`load`]), off the render thread; the old
+    /// ones draw until the new are in.
+    pub fn set_mip_skip(&mut self, skip: u32) {
+        if skip == self.mip_skip {
+            return;
         }
+        self.mip_skip = skip;
+        if let (Some(map), Some(vfs)) = (self.requested.clone(), self.vfs.clone()) {
+            let reload = self.ready.is_some();
+            self.start_load(vfs, map, reload);
+        }
+    }
+
+    /// The map's textures in binding order (albedo strata, normal strata,
+    /// masks, water map, ramp, waves, cube), once loaded.
+    #[cfg(test)]
+    pub fn texture_views(&self) -> Option<&[wgpu::TextureView]> {
+        self.ready.as_ref().map(|r| r.views.as_slice())
     }
 
     fn upload(&self, device: &wgpu::Device, queue: &wgpu::Queue, l: Loaded) -> Option<Ready> {
@@ -1055,29 +1101,11 @@ impl TerrainRenderer {
         let view = self.view.as_ref()?;
         let r = &l.render;
         let kind = ShaderKind::parse(&r.shader);
-        let up = |t: &Option<dds::Texture>, label: &str| {
-            t.as_ref().and_then(|t| {
-                let v = super::models::upload_texture(device, queue, t, false, label);
-                if v.is_none() {
-                    tracing::warn!("{label}: {}x{} {:?} can't be uploaded", t.width, t.height, t.format);
-                }
-                v
-            })
-        };
         let grey = super::models::solid(device, queue, "terrain: grey (missing)", [128, 128, 128, 255], wgpu::TextureFormat::Rgba8Unorm);
         let flat = super::models::solid(device, queue, "terrain: flat normals (missing)", [128, 128, 255, 255], wgpu::TextureFormat::Rgba8Unorm);
         let black = super::models::solid(device, queue, "terrain: black (missing)", [0, 0, 0, 0], wgpu::TextureFormat::Rgba8Unorm);
         let white = super::models::solid(device, queue, "terrain: white (missing)", [255, 255, 255, 255], wgpu::TextureFormat::Rgba8Unorm);
-        fn path(s: Option<&scmap::Stratum>) -> &str {
-            s.map_or("", |s| s.path.as_str())
-        }
-        let albedo: Vec<Option<wgpu::TextureView>> = l.albedo.iter().enumerate().map(|(i, t)| up(t, &format!("map: stratum {i} albedo {}", path(r.albedo.get(i))))).collect();
-        let normals: Vec<Option<wgpu::TextureView>> = l.normals.iter().enumerate().map(|(i, t)| up(t, &format!("map: stratum {i} normals {}", path(r.normals.get(i))))).collect();
-        let masks = [up(&l.masks[0], "map: stratum mask (low)"), up(&l.masks[1], "map: stratum mask (high)")];
-        let water_map = up(&l.water_map, "map: water map");
-        let ramp = up(&l.ramp, "map: water ramp");
-        let waves: Vec<Option<wgpu::TextureView>> = l.waves.iter().enumerate().map(|(i, t)| up(t, &format!("map: water waves {i}"))).collect();
-        let cube = l.cube.as_ref().and_then(|faces| upload_cube(device, queue, "map: water reflection cube", faces));
+        let (albedo, normals, masks, water_map, ramp, waves, cube) = (&l.albedo, &l.normals, &l.masks, &l.water_map, &l.ramp, &l.waves, &l.cube);
         let grey_cube = upload_cube(device, queue, "map: grey cube (missing)", &std::array::from_fn(|_| dds::Texture { width: 1, height: 1, format: dds::Format::Rgba8, levels: vec![vec![110, 125, 140, 255]] })).expect("1x1 cube");
         let mut views: Vec<&wgpu::TextureView> = Vec::with_capacity(25);
         for (i, a) in albedo.iter().enumerate() {
@@ -1085,7 +1113,7 @@ impl TerrainRenderer {
             let fallback = if kind.info && i == 8 { &white } else if i == ALBEDO_SLOTS - 1 { &black } else { &grey };
             views.push(a.as_ref().unwrap_or(fallback));
         }
-        for n in &normals {
+        for n in normals {
             views.push(n.as_ref().unwrap_or(&flat));
         }
         views.extend([masks[0].as_ref().unwrap_or(&black), masks[1].as_ref().unwrap_or(&black), water_map.as_ref().unwrap_or(&black), ramp.as_ref().unwrap_or(&black)]);
@@ -1129,7 +1157,7 @@ impl TerrainRenderer {
         // Decals: the terrain's cells under each, in file order; a bind
         // group per (texture, spec map) pair. A decal whose texture failed
         // is skipped; a spec map that failed is left out.
-        let decal_views: BTreeMap<&str, wgpu::TextureView> = l.decals.iter().filter_map(|(path, t)| Some((path.as_str(), up(t, &format!("map decal {path}"))?))).collect();
+        let decal_views: BTreeMap<&str, wgpu::TextureView> = l.decals.iter().filter_map(|(path, t)| Some((path.as_str(), t.clone()?))).collect();
         let mut group_of: BTreeMap<(&str, &str), usize> = BTreeMap::new();
         let mut decal_groups = Vec::new();
         let built = std::time::Instant::now();
@@ -1144,16 +1172,15 @@ impl TerrainRenderer {
         });
         tracing::info!(shader = r.shader, decals = r.decals.len(), decal_pieces = decals.pieces.len(), decal_groups = decal_groups.len(), decal_spec_maps = r.decals.iter().filter(|d| spec_path(d).is_some()).count(), decal_instances = decals.records.len(), decal_build_ms = built.elapsed().as_secs_f32() * 1e3, "map textures uploaded");
         Some(Ready {
-            params,
             textures,
             views,
             decals,
             decal_groups,
             water: water.map(|w| w.levels.surface),
             sun: lg.sun_direction,
-            environment: l.environment.as_ref().and_then(|f| upload_cube(device, queue, "map: environment cube", f).map(|v| (v, f[0].width))),
-            brdf: l.brdf.as_ref().and_then(|t| super::models::upload_texture(device, queue, t, false, "anisotropic lookup /textures/engine/anisotropiclookup.dds")),
-            insect: l.insect.as_ref().and_then(|t| super::models::upload_texture(device, queue, t, false, "insect lookup /textures/engine/insectlookup.dds")),
+            environment: l.environment.clone(),
+            brdf: l.brdf.clone(),
+            insect: l.insect.clone(),
             lighting: *lg,
             waves: Arc::new(r.wave_generators.clone()),
             sky: self.sky.sky(device, queue, &l.sky.0, &l.sky.1),
