@@ -814,6 +814,14 @@ struct DecalGlowOut {
     return DecalGlowOut(vec4<f32>(to_target(overlay(i.world.xz, c)), 1.0), vec4<f32>(0.01, 0.0, 0.0, 0.0));
 }
 
+// `TDecalsGlow` (`DecalsPSGlow`): the texture's alpha x 0.25 (x its fade)
+// added to the glow (`One, One`, alpha only); the colour is left alone.
+@fragment fn fs_decal_glow(i: DecalOut) -> DecalGlowOut {
+    let glow = decal_sample(i.uv).a * 0.25 * i.fade * inside(i.uv);
+    if (glow <= 0.0) { discard; }
+    return DecalGlowOut(vec4<f32>(0.0), vec4<f32>(glow, 0.0, 0.0, 0.0));
+}
+
 // Splats (timed: tread marks, footprints, CreateSplat): lit like albedo decals. Moho
 // keeps a splat opaque and eases it out (`CWldTerrainDecal::AdjustAlpha`;
 // here the last quarter of its life, in game seconds `g.params.z`), and

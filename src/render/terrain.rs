@@ -506,6 +506,9 @@ enum DecalPass {
     /// alpha reaches 0.9, and its glow set to the minimum (it masks the
     /// terrain's).
     GlowMask,
+    /// `TDecalsGlow` (Seraphim crystal speckles, X1MP_009): adds its
+    /// texture's alpha / 4 to the glow, colour untouched.
+    Glow,
 }
 
 impl DecalPass {
@@ -516,6 +519,7 @@ impl DecalPass {
             decal_kind::NORMALS | decal_kind::NORMALS_ALPHA => Some(Self::Normals),
             decal_kind::ALBEDO => Some(Self::Albedo),
             decal_kind::GLOW_MASK => Some(Self::GlowMask),
+            decal_kind::GLOW => Some(Self::Glow),
             _ => None,
         }
     }
@@ -525,7 +529,7 @@ impl DecalPass {
     fn stage(self) -> u8 {
         match self {
             Self::Normals => 0,
-            Self::Albedo | Self::GlowMask => 1,
+            Self::Albedo | Self::GlowMask | Self::Glow => 1,
         }
     }
 }
@@ -732,6 +736,7 @@ pub struct TerrainRenderer {
     decal_normals_pipeline: wgpu::RenderPipeline,
     decal_albedo_pipeline: wgpu::RenderPipeline,
     decal_glow_mask_pipeline: wgpu::RenderPipeline,
+    decal_glow_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     behind_layout: wgpu::BindGroupLayout,
     /// The frame behind the water and its depth ([`Self::set_behind`]).
@@ -877,7 +882,11 @@ impl TerrainRenderer {
         // leaves alone (but `TTerrainGlow`'s writes) and the water clears
         // (`fs_water`).
         let pipeline = |label: &str, layout: &wgpu::PipelineLayout, vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout], target: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, depth: wgpu::DepthStencilState| {
-            let targets = if target == NORMAL_FORMAT {
+            let targets = if fs == "fs_decal_glow" {
+                // `AlphaBlend_One_One_Write_A`: the glow alone, added.
+                let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+                vec![Some(wgpu::ColorTargetState { format: target, blend: None, write_mask: wgpu::ColorWrites::empty() }), Some(wgpu::ColorTargetState { format: super::globals::GLOW_FORMAT, blend: Some(wgpu::BlendState { color: add, alpha: add }), write_mask: wgpu::ColorWrites::RED })]
+            } else if target == NORMAL_FORMAT {
                 let light = if blend.is_none() { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() };
                 vec![Some(wgpu::ColorTargetState { format: target, blend, write_mask: wgpu::ColorWrites::ALL }), Some(wgpu::ColorTargetState { format: LIGHT_FORMAT, blend: None, write_mask: light })]
             } else {
@@ -917,7 +926,8 @@ impl TerrainRenderer {
             // Decals lie on the terrain's own vertices: equal depth passes.
             decal_normals_pipeline: pipeline("decals: normals", &decal_normals_layout, "vs_decal", "fs_decal_normals", std::slice::from_ref(&decal_vertex), NORMAL_FORMAT, blend, depth_state(false, C::LessEqual, 0)),
             decal_albedo_pipeline: pipeline("decals: albedo", &decal_albedo_layout, "vs_decal", "fs_decal_albedo", std::slice::from_ref(&decal_vertex), format, blend, depth_state(false, C::LessEqual, 0)),
-            decal_glow_mask_pipeline: pipeline("decals: glow mask", &decal_albedo_layout, "vs_decal", "fs_decal_glow_mask", &[decal_vertex], format, None, depth_state(false, C::LessEqual, 0)),
+            decal_glow_mask_pipeline: pipeline("decals: glow mask", &decal_albedo_layout, "vs_decal", "fs_decal_glow_mask", std::slice::from_ref(&decal_vertex), format, None, depth_state(false, C::LessEqual, 0)),
+            decal_glow_pipeline: pipeline("decals: glow", &decal_albedo_layout, "vs_decal", "fs_decal_glow", &[decal_vertex], format, None, depth_state(false, C::LessEqual, 0)),
             splat_pipeline: pipeline("splats", &decal_albedo_layout, "vs_splat", "fs_splat", &[splat_vertex], format, blend, depth_state(false, C::LessEqual, 0)),
             water_pipeline: pipeline("water: map", &water_layout, "vs_water", "fs_water", &[water_vertex], format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), depth_state(false, C::Less, 0)),
             behind_layout,
@@ -1449,6 +1459,7 @@ impl TerrainRenderer {
                         DecalPass::Normals => &self.decal_normals_pipeline,
                         DecalPass::Albedo => &self.decal_albedo_pipeline,
                         DecalPass::GlowMask => &self.decal_glow_mask_pipeline,
+                        DecalPass::Glow => &self.decal_glow_pipeline,
                     });
                     current = Some(d.pass);
                 }
