@@ -3297,6 +3297,37 @@ fn select_by_category_takes_construction_sites_not_cargo() {
     assert_eq!(ids, "3,5");
 }
 
+/// Selecting from the interface takes only the focus army's units, as the
+/// real game does (`probe_selcat_focus`): `UISelectionByCategory('LAND')`
+/// leaves out the enemy's tank and land factory, `SelectUnits` handed them
+/// drops them, and an observer (focus -1) gets nothing by category but can
+/// still be handed any army's units.
+#[test]
+fn selecting_takes_only_the_focus_army() {
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    vm.set_focus_army(1).unwrap();
+    vm.start_hud().expect("game interface");
+    vm.frame(1.0 / 60.0).unwrap();
+    let unit = |id, blueprint: &str, army| UnitInfo { id, blueprint: blueprint.into(), army, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None };
+    let units = [unit(3, "uel0201", 1), unit(5, "ueb0101", 1), unit(7, "uel0201", 2), unit(9, "ueb0101", 2)];
+    vm.update_units(&units).unwrap();
+    vm.set_world(units.to_vec());
+    let selected = |code: &str| -> String {
+        vm.lua()
+            .load(format!("SelectUnits(nil) {code} local out = {{}} for _, u in GetSelectedUnits() or {{}} do table.insert(out, u:GetEntityId()) end return table.concat(out, ',')"))
+            .eval()
+            .unwrap()
+    };
+    let all = "SelectUnits({ GetUnitById(3), GetUnitById(5), GetUnitById(7), GetUnitById(9) })";
+    assert_eq!(selected("UISelectionByCategory('LAND', false, false, false, false)"), "3,5", "the land factory is LAND; the enemy's units aren't selected");
+    assert_eq!(selected(all), "3,5", "SelectUnits drops the enemy's units");
+    assert_eq!(selected(&format!("{all} AddSelectUnits({{ GetUnitById(9) }})")), "3,5");
+    vm.set_focus_army(-1).unwrap();
+    assert_eq!(selected("UISelectionByCategory('LAND', false, false, false, false)"), "", "an observer selects nothing by category");
+    assert_eq!(selected(all), "3,5,7,9", "an observer can be handed any army's units");
+}
+
 /// `UserUnit:GetFocus()` is the unit a builder works on although the
 /// interface has no data for it yet (a structure still being built), and an
 /// upgrading structure's rollover has `focusUpgrade` (`probe_ui_units` A,

@@ -497,23 +497,24 @@ fn dump_frame(s: &mut RenderState, folder: &str) {
     s.screenshot_request = Some(crate::render::present::Capture::Dump { dir, name, done: s.screenshot_tx.clone() });
 }
 
-/// The player's units (any army's when observing), with their blueprints.
-/// As the real game's `UISelectionByCategory('ALLUNITS')` (`probe_ui_units`):
+/// Army `army`'s units (`None`: any army's), with their blueprints. As the
+/// real game's `UISelectionByCategory('ALLUNITS')` (`probe_ui_units`):
 /// structures still being built count, cargo in a transport, units still
 /// inside their factory and upgrades' unfinished structures don't.
-fn own_units(s: &RenderState) -> Vec<(u32, String, [f32; 3])> {
+fn own_units(s: &RenderState, army: Option<u32>) -> Vec<(u32, String, [f32; 3])> {
     let Some(blueprints) = s.world.blueprints.as_ref() else { return Vec::new() };
     s.world
         .entities()
         .iter()
         .filter(|e| matches!(e.kind, ViewKind::Unit | ViewKind::Structure) && !e.attached && !e.in_builder)
-        .filter(|e| s.player.player.is_none_or(|a| a == e.army))
+        .filter(|e| army.is_none_or(|a| a == e.army))
         .filter_map(|e| Some((e.id, blueprints.get(e.blueprint as usize)?.clone(), e.position)))
         .collect()
 }
 
 /// `UI_SelectByCategory [+add] [+inview] [+idle] [+nearest]
-/// [+excludeengineers] [+goto] NAMES...`: the player's units in all the
+/// [+excludeengineers] [+goto] NAMES...`: the focus army's units (an
+/// observer's: none, as `UISelectionByCategory`'s) in all the
 /// named categories, on screen / idle / the one nearest the cursor / without
 /// engineers; `+add` adds them to the selection; `+goto` centres the camera
 /// on the result. (FAF's `UISelectionByCategory` comes here too.)
@@ -521,7 +522,8 @@ fn select_by_category(s: &mut RenderState, args: &str) {
     let (flags, names): (Vec<&str>, Vec<&str>) = args.split_whitespace().partition(|w| w.starts_with('+'));
     let has = |f: &str| flags.iter().any(|g| g.eq_ignore_ascii_case(f));
     let Some(vm) = &s.ui else { return };
-    let units = own_units(s);
+    let Some(focus) = vm.focus_army() else { return };
+    let units = own_units(s, Some(focus));
     let pairs: Vec<(u32, &str)> = units.iter().map(|(id, bp, _)| (*id, bp.as_str())).collect();
     let mut ids = vm.filter_category(&pairs, &names.join(" ")).unwrap_or_default();
     if has("+excludeengineers") {
@@ -568,7 +570,7 @@ fn select_by_category(s: &mut RenderState, args: &str) {
 /// `UI_ExpandCurrentSelection`: every unit of the player's of the
 /// selected units' blueprints (on screen or not).
 fn expand_selection(s: &mut RenderState) {
-    let units = own_units(s);
+    let units = own_units(s, s.player.player);
     let kinds: Vec<&str> = units.iter().filter(|u| s.player.selection.binary_search(&u.0).is_ok()).map(|u| u.1.as_str()).collect();
     if kinds.is_empty() {
         return;

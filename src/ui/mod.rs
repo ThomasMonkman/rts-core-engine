@@ -576,8 +576,8 @@ impl UserVm {
         lua_fn!(&lua, global_raw,
             /// `UISelectionByCategory`'s units (user_api.rs), worked out at once
             /// as moho does, so `GetSelectedUnits()` on the next line sees them:
-            /// the focus army's units (any army's with none) in the category
-            /// expression, idle / on screen / the one nearest the cursor when
+            /// the focus army's units in the category expression (an observer,
+            /// focus -1, gets none, as in the real game: `probe_selcat_focus`), idle / on screen / the one nearest the cursor when
             /// asked, plus the selection when adding. Structures still being
             /// built count; cargo, units inside their factory and upgrades'
             /// unfinished structures don't (as the real game's
@@ -587,15 +587,15 @@ impl UserVm {
             __engine_select_by_category = |lua, (expr, add, in_view, nearest, idle): (String, bool, bool, bool, bool)| {
                 let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
                 let units: Vec<(u32, std::sync::Arc<str>, [f32; 3])> = match lua.app_data_ref::<UiWorld>() {
-                    Some(w) => {
+                    Some(w) if focus >= 1 => {
                         let skip = lua.app_data_ref::<UiUnselectable>();
                         w.0.iter()
-                            .filter(|u| focus < 1 || i64::from(u.army) == focus)
+                            .filter(|u| i64::from(u.army) == focus)
                             .filter(|u| skip.as_ref().is_none_or(|s| s.0.binary_search(&u.id).is_err()))
                             .map(|u| (u.id, u.blueprint.clone(), u.position))
                             .collect()
                     }
-                    None => Vec::new(),
+                    _ => Vec::new(),
                 };
                 let list = lua.create_table_with_capacity(units.len() * 2, 0)?;
                 for (id, bp, _) in &units {
