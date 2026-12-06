@@ -169,11 +169,16 @@ fn environment(d: vec3<f32>, lod: f32) -> vec3<f32> {
 }
 
 // `ComputeNormal`: x from green, y from alpha, onto (binormal, tangent, normal).
+// z is `sqrt(1 - x^2 - y^2)` as the game's compiled shaders take it: `rsq`
+// then `rcp`, and D3D9's `rsq` reads the absolute value, so past the unit
+// circle z grows again rather than stopping at 0. (The UEF shield's
+// secondary texture lies past it everywhere: measured in the real game,
+// its colour pass came out 0.2 brighter than with z clamped to 0.)
 fn compute_normal(i: MeshOut) -> vec3<f32> {
     let t = textureSample(normals_tex, smp, i.uv1);
     let x = 2.0 * t.g - 1.0;
     let y = 2.0 * t.a - 1.0;
-    let z = sqrt(max(1.0 - x * x - y * y, 0.0));
+    let z = sqrt(abs(1.0 - x * x - y * y));
     return normalize(x * i.binormal + y * i.tangent + z * i.normal);
 }
 
@@ -1058,10 +1063,11 @@ fn swing(rate: f32, turn: f32) -> f32 {
     return sin(fract(rate * fa_time()) * turn);
 }
 
+// (z as in `compute_normal`: the absolute value under the root.)
 fn normal_from(t: vec4<f32>) -> vec3<f32> {
     let x = 2.0 * t.g - 1.0;
     let y = 2.0 * t.a - 1.0;
-    return vec3<f32>(x, y, sqrt(max(1.0 - x * x - y * y, 0.0)));
+    return vec3<f32>(x, y, sqrt(abs(1.0 - x * x - y * y)));
 }
 
 // `ShieldPS` (UEF).
@@ -1533,7 +1539,7 @@ fn build_overlay(i: MeshOut) -> vec4<f32> {
     nt = mix(nt, secondary_at(i.uv * 7.0).baa, 0.5);
     nt = mix(nt, liquid, 0.5);
     nt = 2.0 * nt - 1.0;
-    nt.z = sqrt(max(1.0 - nt.x * nt.x - nt.y * nt.y, 0.0));
+    nt.z = sqrt(abs(1.0 - nt.x * nt.x - nt.y * nt.y));
     let n = normalize(nt.x * i.binormal + nt.y * i.tangent + nt.z * i.normal);
     var color: vec3<f32>;
     if (mesh_tier() == 2u) {
@@ -1786,7 +1792,7 @@ fn loud_cloak(i: MeshOut, kind: u32) -> vec4<f32> {
         let t = textureSample(normals_tex, smp, i.uv1);
         var m = mix(mix(vec3<f32>(t.g, t.a, t.a), vec3<f32>(0.0, 1.0, 1.0), 0.5), vec3<f32>(liquid), 0.5);
         m = 2.0 * m - 1.0;
-        m.z = sqrt(max(1.0 - m.x * m.x - m.y * m.y, 0.0));
+        m.z = sqrt(abs(1.0 - m.x * m.x - m.y * m.y));
         let n = normalize(m.x * i.binormal + m.y * i.tangent + m.z * i.normal);
         let ndl = clamp(dot(sun_dir(), n), 0.0, 1.0);
         let reflection = normalize(2.0 * ndl * n - sun_dir());
