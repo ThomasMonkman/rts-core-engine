@@ -375,6 +375,34 @@ filters into which blueprints each covers and which kinds it takes in (a
 kind's `OVERLAY<kind>` category wholly inside the filter, so anti-air
 doesn't draw a destroyer's guns; `UserVm::take_overlay_filters`).
 
+## Minimap (`render/minimap.rs`, `frame::minimap_items`)
+
+The minimap control (`WorldView` with `isMiniMap`) is a `DrawItem::Minimap` the frame expands into
+interface quads, in moho's under-world pass: under every unmarked control (FAF's pause overlay
+darkens it), over its window's middle (`controls::under_world`). Inside the control:
+- The map fitted with black bars beside it (`minimap::map_rect`): the real game's minimap camera
+  shows 1029 world units of a 1024 map across the control's shorter side (FAF probe
+  `probe_gfx_minimap`, two sizes).
+- With `SetCartographic(true)` (FAF's and the base game's `minimap.lua`) the cartographic view, as
+  the exe builds it (FAF exe 0x7d24f0; details in the module's `//!`): the map's minimap settings
+  (`scmap::read_minimap`: contour count, deep-water, shore, land start and land end colours; the
+  contour colour is never used) make 256-texel elevation tints and contour bands over a half-size
+  elevation grid, and `cartographic.fx`'s two passes become one CPU image at the map's pixel size
+  (`#minimap`, redrawn when that size changes). FAF's tints for maps without colours when the
+  mounted shader has them. Against the real game at 868 px: 96% of pixels within 2 levels.
+  Cartographic off: the map's preview image (moho draws the world from above; not done).
+- Fog of war: black at alpha 0.33 outside the view army's side's vision circles, a hard edge
+  (`minimap::fog_image`, `#minimap-fog`, redrawn each snapshot).
+- Units and structures as their strategic icons (the main view's textures, sizes, fill colour,
+  `_selected` state and layer order; contacts as their grey generic shape).
+- The main camera's view as a one-pixel yellow outline: its corners' rays met with the level plane
+  through its focus (the real game's top and bottom edges are level).
+
+Not yet: the minimap camera (zoom and pan on the minimap, `GetCamera('MiniMap')`), resource icons
+(`EnableResourceRendering`), selected units' range rings and weapon fire (yellow) on it, meshes
+(`cam_DefaultMiniLOD` above 0), the terrain image following terrain changes, perspective (the real
+camera is a perspective one: high ground sits a little off), the second head.
+
 ## Movies in the interface (`render/ui.rs`, `shaders/ui.wesl` `fs_movie`)
 The interface pass has a second pipeline for movies (same vertex shader and
 vertices, its own bind group layout: screen, sampler, three R8 planes). Each
@@ -515,7 +543,7 @@ over the sim's intel grids) to what that army's side knows:
   experimentals too), a square for structures, a half-dome for ships and
   subs; aircraft keep their own generic air shape (a flying aircraft's
   real contact is unconfirmed). Filled with `UnidentifiedColor`'s (128, 128, 128) grey
-  (`overlays::UNIDENTIFIED`; FAF probes `probe_intel_icons`, `probe_re6_icons`); minimap dots grey;
+  (`overlays::UNIDENTIFIED`; FAF probes `probe_intel_icons`, `probe_re6_icons`); the minimap draws the same shapes;
 - enemy units seen before and on radar / sonar now, out of sight
   (`Sighting::Identified`): their full strategic icon in their army's
   colour at any zoom, no mesh (a structure keeps its remembered mesh, its
@@ -529,7 +557,7 @@ over the sim's intel grids) to what that army's side knows:
   the sink until the view has eyes on the spot again (moho's
   `UserEntity::OrphanUpdate` 0x1047b500 drops an orphaned entity once its
   position is visible) — then it draws live — or the sim forgets the
-  sighting (`FlushIntelInRect`); minimap dots grey too;
+  sighting (`FlushIntelInRect`);
 - other enemy or army-less entities (projectiles, shield bubbles), effects
   and tread marks only where the side has eyes; jammer fakes the side
   believes in (`Snapshot::fake_blips`: on its radar, not known fakes) as
@@ -558,7 +586,7 @@ games, the grid sampled bilinearly; inferred from moho's unused gray fog
 texture path 0x10472ca0, which gives unexplored cells full intensity). So
 ground can show clear before a unit standing on it is seen: the grid's
 discs move only once a source has gone a third of its radius (as moho's).
-See docs/research/verifying-against-the-binary.md for the pass. Not yet: the minimap image
-isn't fogged (in `'unexplored'` games the minimap still shows the whole
-map); scorch-mark decals (`CreateDecal`) aren't culled; moho's cylinders are
+See docs/research/verifying-against-the-binary.md for the pass. The minimap
+darkens outside the same circles (see [Minimap](#minimap)). Not yet: on the
+minimap, never-explored ground isn't black in `'unexplored'` games; scorch-mark decals (`CreateDecal`) aren't culled; moho's cylinders are
 45-gons spanning y -256..256 (ours round, any height).

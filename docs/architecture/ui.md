@@ -163,6 +163,10 @@ applies (`UserVm::take_camera_requests`). Timed moves ease from the current view
 ends a move or a track. The camera's own maths follows the retail exe
 ([verifying-against-the-binary.md](../research/verifying-against-the-binary.md#confirmed)).
 
+The minimap (`isMiniMap`) has no camera of its own yet: it always shows the whole map, a left click
+or drag on it moves the main camera to that point of the map (inside its black bars), and
+`GetCamera('MiniMap')` reads the main camera. What it draws: [rendering.md](rendering.md#minimap).
+
 Picture-in-picture popups: [pip.md](pip.md). The replay timeline: [replays.md](replays.md#the-timeline).
 
 ## Preferences
