@@ -116,6 +116,11 @@ impl Drop for GpuErrors {
     }
 }
 
+/// The render tests' Texture Detail (`ren_MipSkipLevels`): the lowest, 4
+/// mips left out of every model and map texture, so a harness takes a
+/// fraction of the GPU memory ([`Harness::full_detail`] for whole ones).
+const TEST_MIP_SKIP: u32 = 4;
+
 struct Harness {
     engine: engine::Engine,
     scene: Scene,
@@ -177,8 +182,20 @@ impl Harness {
         scene.fixed_alpha = Some(1.0);
         scene.record_all_bones = true;
         scene.stage.particles.record_anchors = true;
+        // Textures at the lowest detail: a test drawing pixels from them
+        // asks for them whole (`full_detail`).
+        scene.set_mip_skip(TEST_MIP_SKIP);
         let world = super::world::World::new(640, 480);
-        Some(Self { engine, scene, world, input: Default::default(), settings: Default::default(), rx, request, device, queue, gpu_errors, _gpu: gpu })
+        let settings = super::world::RenderSettings { mip_skip: TEST_MIP_SKIP, ..Default::default() };
+        Some(Self { engine, scene, world, input: Default::default(), settings, rx, request, device, queue, gpu_errors, _gpu: gpu })
+    }
+
+    /// Textures loaded whole (Texture Detail High), for a test whose
+    /// pixels or texture levels need them; before the first frame.
+    fn full_detail(mut self) -> Self {
+        self.scene.set_mip_skip(0);
+        self.settings.mip_skip = 0;
+        self
     }
 
     fn frame(&mut self) {
@@ -1677,7 +1694,7 @@ fn golden_image(name: &str, rgba: &[u8], w: u32, h: u32) {
 /// `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine golden_images`.
 #[test]
 fn golden_images() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     h.engine
         .sim_lua()
         .load(
@@ -1719,7 +1736,7 @@ fn golden_images() {
 /// projects into the frame and the ground picked under it is the tank's.
 #[test]
 fn spun_camera_image() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     h.engine
         .sim_lua()
         .load(
@@ -1763,7 +1780,7 @@ fn spun_camera_image() {
 /// ground) and further out, against their goldens.
 #[test]
 fn spread_orders_command_graph_images() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     let ids: mlua::Table = h
         .engine
         .sim_lua()
@@ -1815,7 +1832,7 @@ fn spread_orders_command_graph_images() {
 /// further out; and the same with every grid cell's list overflowed.
 #[test]
 fn selected_range_ring_images() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     let ids: mlua::Table = h
         .engine
         .sim_lua()
@@ -3169,7 +3186,7 @@ fn skipped_mips_are_the_full_textures_smaller_levels() {
 /// and the water map stay whole, as moho's do.
 #[test]
 fn terrain_textures_load_without_skipped_mips() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     h.ticks(1);
     h.settle();
     assert!(h.scene.map.is_ready(), "map textures not uploaded");
