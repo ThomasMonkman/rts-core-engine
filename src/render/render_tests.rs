@@ -1837,6 +1837,71 @@ fn golden_images() {
     }
 }
 
+/// Every look at every Fidelity, against its golden (`look_<look>_<fidelity>`):
+/// ships of the four factions off Seton's Clutch's beach, close and nearly
+/// level, so their hulls fill much of the frame (a look's unit shaders
+/// change 3-4% of the pixels by more than the tolerance at High, 1.3% at
+/// Medium) with their reflections, the water (refraction, crests; Low and
+/// Medium's flat tints), the beach and the sky behind. (Tanks on the beach
+/// and a submerged submarine are spawned too, mostly out of frame.) On
+/// FAF's data, with the look forced: the classic and LOUD images pin our
+/// ports of their shaders, not those games' own data. Low is the same in
+/// every look, and LOUD's Medium is the classic one.
+#[test]
+fn looks_and_fidelities() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local function depth(x, z) return GetSurfaceHeight(x, z) - GetTerrainHeight(x, z) end
+            local function find(x0, z0, ok)
+                for r = 0, 60, 2 do
+                    for a = 0, 15 do
+                        local x, z = x0 + r * math.cos(a * 0.39), z0 + r * math.sin(a * 0.39)
+                        if ok(depth(x, z)) then return x, z end
+                    end
+                end
+                return x0, z0
+            end
+            for i, id in { 'uel0201', 'url0107', 'ual0201', 'xsl0201' } do
+                local x, z = find(392 + i * 5, 872, function(d) return d <= -0.3 end)
+                CreateUnitHPR(id, 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 2.5, 0):SetFireState(1)
+            end
+            for i, id in { 'ues0201', 'urs0201', 'uas0201', 'xss0201' } do
+                local x, z = find(405 + i * 9, 852, function(d) return d >= 3 end)
+                CreateUnitHPR(id, 'ARMY_2', x, GetSurfaceHeight(x, z), z, 0, 1.2, 0):SetFireState(1)
+            end
+            local x, z = find(430, 846, function(d) return d >= 4 end)
+            IssueDive({ CreateUnitHPR('ues0203', 'ARMY_2', x, GetSurfaceHeight(x, z), z, 0, 0.4, 0) })
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(40);
+    h.settle();
+    h.ticks(1);
+    h.scene.record_all_bones = false;
+    h.scene.frozen_time = Some(0.0);
+    let (w, ht) = (480, 270);
+    if let Some(c) = h.world.camera_mut() {
+        c.target = Vec3::new(426.0, 17.5, 852.0);
+        c.zoom = 13.0;
+        // Tilted toward level, so the hulls' reflections lie on the water.
+        c.spin(0.0, -50.0, w as f32);
+    }
+    for (look, name) in [(super::look::Look::Classic, "classic"), (super::look::Look::Faf, "faf"), (super::look::Look::Loud, "loud")] {
+        for fidelity in 0..3u8 {
+            h.settings.look = Some(look);
+            h.settings.fidelity = fidelity;
+            h.frame();
+            h.settle();
+            let rgba = render_rgba(&mut h, w, ht);
+            golden_image(&format!("look_{name}_{fidelity}"), &rgba, w, ht);
+        }
+    }
+}
+
 /// A camera turned and tilted by Space and the mouse (moho's spin): the
 /// start area seen from the east, nearly level, against its golden; a tank
 /// projects into the frame and the ground picked under it is the tank's.

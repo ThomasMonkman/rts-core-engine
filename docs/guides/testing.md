@@ -51,6 +51,7 @@ before committing it.
 | `fight.txt` | `dev/scenes/fight.lua`'s per-tick sim checksum | `UPDATE_GOLDEN=1 cargo test --test golden_fight` |
 | `weapon_audit.txt` | every weapon's audit row ([audits.md](audits.md#weapon-audit)) | `UPDATE_GOLDEN=1 cargo test --test weapon_audit` |
 | `images/*.png` | two rendered scenes: the UEF start area close up, the whole map zoomed out | `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine golden_images`, then look at the new images |
+| `images/look_<look>_<fidelity>.png` | every look (classic, FAF, LOUD) at every Fidelity (0 Low to 2 High): ships of the four factions off Seton's Clutch's beach, close and nearly level, with their reflections, the water and the sky. On FAF's data with the look forced, so the classic and LOUD images pin our ports of their shaders. Low is the same in every look and LOUD's Medium is the classic one | `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine looks_and_fidelities`, then look at the new images |
 
 The image comparison tolerates GPU rounding (mean channel difference under 2, under 1% of pixels off
 by more than 32). The images were recorded on Apple silicon (Metal); another GPU may need its own.
