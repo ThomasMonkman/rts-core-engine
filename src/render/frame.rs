@@ -537,11 +537,12 @@ fn to_physical(item: rts_core_engine::ui::controls::DrawItem, scale: f32) -> rts
 /// the interface pass. Failures are logged and leave the UI off.
 /// Ghost colours: a spot the sim allows, and one it doesn't. FAF's
 /// `UnitPlace` lights the instance colour the engine gives it: moho's
-/// placement ghost gets `SetColor(0xD800D800)` (ARGB: green 216;
-/// MohoEngine.dll 0x10418889). The engine has no red for a refused spot;
-/// ours is a guess (docs/research/verifying-against-the-binary.md).
+/// placement ghost gets ARGB `0xD800D800` (green 216; MohoEngine.dll
+/// 0x10418889), and `0xD8D80000` (red 216) where the placement check
+/// (0x10482e10) refuses the spot (0x104194d7, 0x1041955e; real FAF
+/// `probe_gfx_ghost`: red over water and over a standing structure).
 const GHOST_OK: [f32; 3] = [0.0, 216.0 / 255.0, 0.0];
-const GHOST_BLOCKED: [f32; 3] = [1.0, 0.15, 0.15];
+const GHOST_BLOCKED: [f32; 3] = [216.0 / 255.0, 0.0, 0.0];
 
 /// How near the cursor a deposit pulls an extractor onto it (world units).
 const DEPOSIT_SNAP: f32 = 3.0;

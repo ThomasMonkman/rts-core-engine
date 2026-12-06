@@ -185,6 +185,11 @@ none on these lines. A mobile build's site is outlined at its structure's
 build skirt (`Physics.SkirtOffset/SkirtSize`, `OrderMarker::site`), 2 px
 wide: green while a selected unit is on it (its current order), blue while
 queued (both colours sampled from the base game).
+While placing a structure, the placement ghost (FAF's `UnitPlace`: the instance colour times `ComputeLight`,
+alpha 0.2, blended into the frame and its glow, no shadow) is green (ARGB `0xD800D800`) where the sim allows
+it and red (`0xD8D80000`) where not, and its skirt and the skirts of the standing structures near it are
+outlined 0.1 world units wide in those colours at alpha 216/255 (MohoEngine.dll 0x104194d7, 0x103f144a; real
+FAF `probe_gfx_ghost`: bloom adds the same to the ghost in both, +37/+50/+22 against ours +40/+52/+24).
 
 Lines are straight and turn tightly at each waypoint on a chain (the first
 unit's chain, for a shared line): the corner is rounded (a quadratic through

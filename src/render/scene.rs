@@ -310,6 +310,9 @@ pub struct Scene {
     frame_game_seconds: f32,
     /// Its mesh and instance slot (after the models') once prepared.
     ghost_draw: Option<(u32, u32)>,
+    /// Where the ghosts start in this frame's model list (none casts a
+    /// shadow).
+    ghosts_from: usize,
     /// Queued builds' ghosts (mesh, instance slots): the army's build
     /// orders whose structure isn't started (`DebugData::queued_builds`).
     queued_ghost_draws: Vec<(u32, std::ops::Range<u32>)>,
@@ -1367,6 +1370,7 @@ impl Scene {
             pending_splats: Vec::new(),
             frame_game_seconds: 0.0,
             ghost_draw: None,
+            ghosts_from: 0,
             queued_ghost_draws: Vec::new(),
             queued_ghost_models: Vec::new(),
             template_ghost_draws: Vec::new(),
@@ -1703,7 +1707,9 @@ impl Scene {
         }
         // Queued builds' ghosts: every build order of the army's (selected
         // or not) whose structure isn't started, as the base game draws them;
-        // one draw per mesh.
+        // one draw per mesh. (Every ghost from here on: `UnitPlace` has no
+        // depth technique, so they cast no shadow.)
+        self.ghosts_from = self.stage.model_list.len();
         self.queued_ghost_draws.clear();
         self.queued_ghost_models.clear();
         if let (Some(latest), Some(meshes)) = (&self.latest, self.input.blueprint_meshes.as_deref()) {
@@ -1935,7 +1941,7 @@ impl Scene {
                 })
                 .collect();
             // Every placement ghost's skirt (a drag's or a template's too).
-            let ghost_sites: Vec<[f32; 4]> = self.input.ghost.iter().chain(&self.input.template_ghosts).filter_map(|g| g.site).collect();
+            let ghost_sites: Vec<([f32; 4], [f32; 3])> = self.input.ghost.iter().chain(&self.input.template_ghosts).filter_map(|g| Some((g.site?, g.color))).collect();
             let nearby = self.nearby_skirts();
             self.command_graph.update(device, queue, orders, &brackets, &ghost_sites, &nearby, &self.frame_entities, &view, &mut v.graph);
             // Deposits stand on the ground (moho's `GetElevation`), under
@@ -1971,7 +1977,7 @@ impl Scene {
                 if !on || c >= cascades.count {
                     continue;
                 }
-                for (mesh, inst) in &self.stage.model_list {
+                for (mesh, inst) in &self.stage.model_list[..self.ghosts_from.min(self.stage.model_list.len())] {
                     let Some(m) = self.stage.models.ready(*mesh) else { continue };
                     // Shield bubbles are see-through: no shadow (moho's
                     // shield techniques have no shadow pass); nor the effect

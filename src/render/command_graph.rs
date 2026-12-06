@@ -83,9 +83,16 @@ const CURVE_SMOOTHNESS: f32 = 35.0;
 const SITE_PX: f32 = 2.0;
 const SITE_QUEUED: [f32; 4] = [0.2, 0.52, 0.85, 1.0];
 const SITE_ACTIVE: [f32; 4] = [0.25, 0.78, 0.25, 1.0];
-/// Standing structures' skirts while placing another: green, a little
-/// see-through so the ghost's own (blue) reads over them.
-const SITE_NEARBY: [f32; 4] = [0.3, 0.9, 0.35, 0.75];
+/// While placing a structure: the ghost's skirt in the ghost's colour
+/// (green where it may go, red where not) and the standing structures'
+/// skirts near it in the green, wider than queued sites. Moho draws both
+/// with the ghost's ARGB `0xD800D800` / `0xD8D80000` (MohoEngine.dll
+/// 0x103f144a), 0.1 world units wide: the real game's lines are ~6.5 px at
+/// zoom 45 and 3 px at zoom 90 on a 2-unit skirt (`probe_gfx_ghost`:
+/// (204, 19, 15) red, (20, 202, 15) green over grass).
+const PLACE_SITE_WIDTH: f32 = 0.1;
+const PLACE_SITE_ALPHA: f32 = 216.0 / 255.0;
+const SITE_NEARBY: [f32; 4] = [0.0, 216.0 / 255.0, 0.0, PLACE_SITE_ALPHA];
 /// Draws in the plain colour (a white texel).
 const SOLID: &str = "";
 /// Above the ground, so the terrain between height samples doesn't cover it.
@@ -639,11 +646,11 @@ impl CommandGraph {
 
     /// Builds this frame's graph from the selected units' orders
     /// (`DebugData::orders`) and the units' interpolated positions.
-    /// `ghost_sites`: the build placement ghosts' skirts, outlined as queued
-    /// builds'.
+    /// `ghost_sites`: the build placement ghosts' skirts and the ghosts'
+    /// colours (green or red), outlined wide in that colour.
     /// `nearby_sites`: standing structures' skirts near the ghosts (green).
     #[allow(clippy::too_many_arguments)]
-    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, orders: &[(u32, Vec<OrderMarker>)], brackets: &[Bracket], ghost_sites: &[[f32; 4]], nearby_sites: &[[f32; 4]], entities: &[EntityView], view: &View, out: &mut GraphFrame) {
+    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, orders: &[(u32, Vec<OrderMarker>)], brackets: &[Bracket], ghost_sites: &[([f32; 4], [f32; 3])], nearby_sites: &[[f32; 4]], entities: &[EntityView], view: &View, out: &mut GraphFrame) {
         let line_textures: std::collections::BTreeSet<String> = match &self.styles {
             Slot::Ready(s) => s.values().map(|s| s.line_texture.clone()).collect(),
             _ => Default::default(),
@@ -771,13 +778,19 @@ impl CommandGraph {
         out.brackets = brackets.len();
         // Build sites: the skirt's outline, ground-following, a few pixels
         // wide, under the lines.
-        let sites: Vec<([f32; 4], bool)> = sites.values().copied().chain(ghost_sites.iter().map(|&s| (s, false))).collect();
+        let sites: Vec<([f32; 4], bool)> = sites.values().copied().collect();
         out.sites.extend(sites.iter().copied());
+        out.sites.extend(ghost_sites.iter().map(|&(s, _)| (s, false)));
         out.nearby_sites.clear();
         out.nearby_sites.extend_from_slice(nearby_sites);
         // Standing structures' skirts first, so builds' outlines draw over them.
-        let outlines = nearby_sites.iter().map(|&s| (s, SITE_NEARBY)).chain(sites.iter().map(|&(s, active)| (s, if active { SITE_ACTIVE } else { SITE_QUEUED })));
-        for ([x0, z0, x1, z1], color) in outlines {
+        let outlines = nearby_sites
+            .iter()
+            .map(|&s| (s, SITE_NEARBY, None))
+            .chain(sites.iter().map(|&(s, active)| (s, if active { SITE_ACTIVE } else { SITE_QUEUED }, Some(SITE_PX))))
+            .chain(ghost_sites.iter().map(|&(s, [r, g, b])| (s, [r, g, b, PLACE_SITE_ALPHA], None)));
+        // (Width: pixels, or `None` for the placement skirts' world width.)
+        for ([x0, z0, x1, z1], color, px) in outlines {
             let verts = batch(&mut out.batches, LAYER_SITES, SOLID);
             let corners = [Vec3::new(x0, 0.0, z0), Vec3::new(x1, 0.0, z0), Vec3::new(x1, 0.0, z1), Vec3::new(x0, 0.0, z1)];
             for k in 0..4 {
@@ -785,7 +798,10 @@ impl CommandGraph {
                 let len = (b - a).length();
                 let dir = (b - a) / len.max(1e-6);
                 let side = Vec3::new(-dir.z, 0.0, dir.x);
-                let half = |p: Vec3| 0.5 * SITE_PX * view.px_per_distance * (Vec3::new(p.x, ground(p.x, p.z), p.z) - view.eye).length().max(1e-3);
+                let half = |p: Vec3| match px {
+                    Some(px) => 0.5 * px * view.px_per_distance * (Vec3::new(p.x, ground(p.x, p.z), p.z) - view.eye).length().max(1e-3),
+                    None => 0.5 * PLACE_SITE_WIDTH,
+                };
                 let pieces = ((len / PIECE).ceil() as usize).clamp(1, MAX_PIECES);
                 let point = |t: f32, s: f32| {
                     // Past the corners by a half width, so corners close.

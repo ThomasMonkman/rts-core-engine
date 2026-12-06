@@ -523,8 +523,8 @@ fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout,
     effect_pipeline: pipeline("models: effect (no technique)", None, false, GlowWrite::Keep, MESH),
     // `UnitPlace_LowFidelity`: blended, back faces culled, depth
     // tested and written (`Depth_Enable_Less`), so the ghost shows
-    // its outer surface only.
-    place_pipeline: pipeline("models: placement ghost", Some(wgpu::Face::Back), true, GlowWrite::Keep, ("vs_place", "fs_place")),
+    // its outer surface only; the alpha blended too (`Write_RGBA`).
+    place_pipeline: pipeline("models: placement ghost", Some(wgpu::Face::Back), true, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_place", "fs_place")),
     build_pipeline,
     build_overlay_pipeline,
     build_overlay_glow_pipeline,
