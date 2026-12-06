@@ -168,9 +168,23 @@ fn fog_brightness(v: f32) -> f32 {
     return 0.0;
 }
 
-// Sun shadow from the cascaded shadow map at `world` (1 lit, 0 shadowed):
-// the cascade by view depth, a normal offset against acne, 3x3 PCF.
+// Sun shadow from the cascaded shadow map on a model at `world` (1 lit, 0
+// shadowed): a normal offset and a depth bias against acne (a model casts
+// into the map it reads).
 fn sun_shadow(world: vec3<f32>, normal: vec3<f32>) -> f32 {
+    return shadow_lookup(world, normal, 0.04, 0.0008);
+}
+
+// The same on the ground, unbiased: the terrain casts nothing into the map,
+// so it can't shadow itself, and the biases only hid what stands low on it
+// (a wreck's shadow, a unit's lowest parts).
+fn sun_shadow_ground(world: vec3<f32>) -> f32 {
+    return shadow_lookup(world, vec3<f32>(0.0), 0.0, 0.0);
+}
+
+// The cascade by view depth, `world` moved `offset` per cascade along
+// `normal`, the depth less `bias`, 3x3 PCF.
+fn shadow_lookup(world: vec3<f32>, normal: vec3<f32>, offset: f32, bias: f32) -> f32 {
     let count = i32(g.shadow.z);
     if (count == 0) { return 1.0; }
     let depth = dot(world - g.camera.xyz, g.forward.xyz);
@@ -179,11 +193,11 @@ fn sun_shadow(world: vec3<f32>, normal: vec3<f32>) -> f32 {
     if (depth > g.shadow.y) { c = 2; }
     if (depth > g.shadow_reach.x) { return 1.0; }
     if (c >= count) { return 1.0; }
-    let p = world + normal * (0.04 * f32(c + 1));
+    let p = world + normal * (offset * f32(c + 1));
     let l = g.light_vp[c] * vec4<f32>(p, 1.0);
     let uv = vec2<f32>(l.x * 0.5 + 0.5, 0.5 - l.y * 0.5);
     if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || l.z >= 1.0) { return 1.0; }
-    let d = l.z - 0.0008;
+    let d = l.z - bias;
     let t = g.shadow.w;
     var sum = 0.0;
     for (var y = -1; y <= 1; y++) {

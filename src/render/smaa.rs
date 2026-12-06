@@ -4,7 +4,7 @@
 //! work out how much each pixel along an edge blends with its neighbour
 //! (from the edge's length and the crossing edges at its ends, through the
 //! precomputed area and search tables in `smaa/`), and write the blended
-//! frame onto the sRGB surface. Presentation only (FA offered MSAA).
+//! frame onto the surface. Presentation only (FA offered MSAA).
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -71,6 +71,7 @@ impl Smaa {
             layout("SMAA: blend", &[entry(0, uniform), entry(1, texture), entry(3, texture), entry(6, filtering)]),
         ];
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("SMAA: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let srgb = [("SRGB_SURFACE", f64::from(u8::from(format.is_srgb())))];
         let pipeline = |i: usize, vs: &str, fs: &str, target: wgpu::TextureFormat| {
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(PASSES[i]), bind_group_layouts: &[Some(&layouts[i])], immediate_size: 0 });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -81,7 +82,7 @@ impl Smaa {
                     module: &shader,
                     entry_point: Some(fs),
                     targets: &[Some(wgpu::ColorTargetState { format: target, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions { constants: &srgb, ..Default::default() },
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,

@@ -1,7 +1,7 @@
 // Map terrain, decals and water (`render/terrain.rs`): FA's `terrain.fx`
 // families and `water2.fx`. Strata 0-7 are written out (albedo bindings
 // 1-8, normals 11-18).
-import package::globals::{Globals, g, overlay_tex, overlay_smp, overlay_value, shadow_map, shadow_cmp, horizon_tex, environment_cube, brdf_lut, env_smp, sun_shadow, terrain_shadow, frame_rgb, fog_factor, heights, terrain_vertex, terrain_cell_corner};
+import package::globals::{Globals, g, overlay_tex, overlay_smp, overlay_value, shadow_map, shadow_cmp, horizon_tex, environment_cube, brdf_lut, env_smp, sun_shadow_ground, terrain_shadow, frame_rgb, fog_factor, heights, terrain_vertex, terrain_cell_corner};
 
 struct Params {
     albedo_tile: array<vec4<f32>, 3>,
@@ -353,7 +353,7 @@ fn light_at(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     let uv = world.xz * p.size.xy;
     // Other casters' shadows (the shadow map); the terrain's own from the
     // map's baked info texture (FAF shaders) or the horizon map.
-    var shadow = sun_shadow(world, n);
+    var shadow = sun_shadow_ground(world);
     var ao = 1.0;
     var depth = textureSample(water_map, clamp_smp, uv).g;
     if (has(128u)) {
@@ -804,13 +804,17 @@ fn water_sun(r: vec3<f32>, v: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let crest = saturate(sum.a - WAVE_CREST_THRESHOLD);
     if (g.graphics.x < 1.5) {
         // `Water_MedFidelity` / `Water_LowFidelity`: a flat colour over
-        // what's behind, more of it with depth (Medium a pale blue up to
-        // 30%, Low a strong blue from 10% up to all of it), then the wave
-        // crests. Two blended passes in the game; one here.
+        // what's behind, more of it with depth, then the wave crests. Two
+        // blended passes in the game; one here. FAF's Medium is the base
+        // game's Low (a pale blue up to 30%); FAF's Low is its own (a strong
+        // blue from 10% up to all of it). The base game's `water2.fx` (LOUD
+        // ships none, so uses it too) has no Medium water: its Medium falls
+        // back to Low, the pale one (the real base game logs "creating low
+        // fidelity water" at Medium, `probe_gfx_watermed`).
         let d = textureSample(water_map, clamp_smp, i.world.xz * p.size.xy).g;
         var flat = vec3<f32>(0.7647, 0.8784, 0.9647);
         var a0 = clamp(d, 0.0, 0.3);
-        if (g.graphics.x < 0.5) {
+        if (g.graphics.x < 0.5 && g.graphics.y == 1.0) {
             flat = vec3<f32>(0.1, 0.5, 1.0);
             a0 = clamp(d, 0.1, 1.0);
         }
