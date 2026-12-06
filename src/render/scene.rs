@@ -2669,6 +2669,7 @@ impl Scene {
                     pass.set_vertex_buffer(0, vb.slice(..));
                     pass.draw(0..6, 0..1);
                 }
+                self.map.draw_water_decals(&mut pass, &v.decals);
                 pass.timed_pop();
             }
             // Shield bubbles and effect techniques, after the water (FA's

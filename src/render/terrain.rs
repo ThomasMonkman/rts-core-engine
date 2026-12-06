@@ -509,6 +509,10 @@ enum DecalPass {
     /// `TDecalsGlow` (Seraphim crystal speckles, X1MP_009): adds its
     /// texture's alpha / 4 to the glow, colour untouched.
     Glow,
+    /// `TDecalsWaterAlbedo` (scum and flotsam, SCMP_002 / SCMP_011): laid
+    /// on the water's surface where the ground is under it, unlit, drawn
+    /// right after the water.
+    WaterAlbedo,
 }
 
 impl DecalPass {
@@ -520,16 +524,18 @@ impl DecalPass {
             decal_kind::ALBEDO => Some(Self::Albedo),
             decal_kind::GLOW_MASK => Some(Self::GlowMask),
             decal_kind::GLOW => Some(Self::Glow),
+            decal_kind::WATER_ALBEDO => Some(Self::WaterAlbedo),
             _ => None,
         }
     }
 
-    /// Which of the terrain's stages draws it: the normals pass (0) or
-    /// the scene pass after the terrain (1).
+    /// Which of the terrain's stages draws it: the normals pass (0), the
+    /// scene pass after the terrain (1) or after the water (2).
     fn stage(self) -> u8 {
         match self {
             Self::Normals => 0,
             Self::Albedo | Self::GlowMask | Self::Glow => 1,
+            Self::WaterAlbedo => 2,
         }
     }
 }
@@ -737,6 +743,7 @@ pub struct TerrainRenderer {
     decal_albedo_pipeline: wgpu::RenderPipeline,
     decal_glow_mask_pipeline: wgpu::RenderPipeline,
     decal_glow_pipeline: wgpu::RenderPipeline,
+    decal_water_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     behind_layout: wgpu::BindGroupLayout,
     /// The frame behind the water and its depth ([`Self::set_behind`]).
@@ -927,7 +934,8 @@ impl TerrainRenderer {
             decal_normals_pipeline: pipeline("decals: normals", &decal_normals_layout, "vs_decal", "fs_decal_normals", std::slice::from_ref(&decal_vertex), NORMAL_FORMAT, blend, depth_state(false, C::LessEqual, 0)),
             decal_albedo_pipeline: pipeline("decals: albedo", &decal_albedo_layout, "vs_decal", "fs_decal_albedo", std::slice::from_ref(&decal_vertex), format, blend, depth_state(false, C::LessEqual, 0)),
             decal_glow_mask_pipeline: pipeline("decals: glow mask", &decal_albedo_layout, "vs_decal", "fs_decal_glow_mask", std::slice::from_ref(&decal_vertex), format, None, depth_state(false, C::LessEqual, 0)),
-            decal_glow_pipeline: pipeline("decals: glow", &decal_albedo_layout, "vs_decal", "fs_decal_glow", &[decal_vertex], format, None, depth_state(false, C::LessEqual, 0)),
+            decal_glow_pipeline: pipeline("decals: glow", &decal_albedo_layout, "vs_decal", "fs_decal_glow", std::slice::from_ref(&decal_vertex), format, None, depth_state(false, C::LessEqual, 0)),
+            decal_water_pipeline: pipeline("decals: on the water", &decal_albedo_layout, "vs_decal_water", "fs_decal_water", &[decal_vertex], format, blend, depth_state(false, C::LessEqual, 0)),
             splat_pipeline: pipeline("splats", &decal_albedo_layout, "vs_splat", "fs_splat", &[splat_vertex], format, blend, depth_state(false, C::LessEqual, 0)),
             water_pipeline: pipeline("water: map", &water_layout, "vs_water", "fs_water", &[water_vertex], format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), depth_state(false, C::Less, 0)),
             behind_layout,
@@ -1460,6 +1468,7 @@ impl TerrainRenderer {
                         DecalPass::Albedo => &self.decal_albedo_pipeline,
                         DecalPass::GlowMask => &self.decal_glow_mask_pipeline,
                         DecalPass::Glow => &self.decal_glow_pipeline,
+                        DecalPass::WaterAlbedo => &self.decal_water_pipeline,
                     });
                     current = Some(d.pass);
                 }
@@ -1528,6 +1537,18 @@ impl TerrainRenderer {
             layout: &self.behind_layout,
             entries: &[wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(color) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(depth) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(reflection) }],
         }));
+    }
+
+    /// Decals on the water's surface (`TDecalsWaterAlbedo`), right after
+    /// the water as moho draws them (its water pass ends with them).
+    pub fn draw_water_decals<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, decals: &DecalDraws) {
+        let Some(r) = &self.ready else { return };
+        if decals.layers.iter().all(|l| l.iter().all(|d| d.pass.stage() != 2)) {
+            return;
+        }
+        pass.set_bind_group(1, &r.textures, &[]);
+        pass.set_bind_group(3, &self.normal_target.group, &[]);
+        self.draw_decals(pass, r, 2, decals);
     }
 
     pub fn draw_water<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, quad: &'a wgpu::Buffer) -> bool {

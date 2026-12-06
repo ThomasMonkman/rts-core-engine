@@ -703,6 +703,16 @@ fn cell_off(u: vec4<f32>, v: vec4<f32>) -> bool {
 // (moho's `DecalMatrix`). Vertices past its own grid (a merged run draws
 // the largest one) and cells wholly off the texture collapse.
 @vertex fn vs_decal(@builtin(vertex_index) vi: u32, @location(0) origin_cutoff: vec4<f32>, @location(1) row_u: vec4<f32>, @location(2) row_v: vec4<f32>, @location(3) bounds: vec4<u32>, @location(4) heading: vec4<f32>) -> DecalOut {
+    return decal_vertex(vi, origin_cutoff, row_u, row_v, bounds, heading, false);
+}
+
+// `DecalsVSWaterAlbedo`: the same cells, but a vertex under the water's
+// surface is lifted to 0.01 above it, so the decal lies on the water.
+@vertex fn vs_decal_water(@builtin(vertex_index) vi: u32, @location(0) origin_cutoff: vec4<f32>, @location(1) row_u: vec4<f32>, @location(2) row_v: vec4<f32>, @location(3) bounds: vec4<u32>, @location(4) heading: vec4<f32>) -> DecalOut {
+    return decal_vertex(vi, origin_cutoff, row_u, row_v, bounds, heading, true);
+}
+
+fn decal_vertex(vi: u32, origin_cutoff: vec4<f32>, row_u: vec4<f32>, row_v: vec4<f32>, bounds: vec4<u32>, heading: vec4<f32>, on_water: bool) -> DecalOut {
     var o: DecalOut;
     o.clip = NOWHERE;
     let step = u32(g.terrain.x);
@@ -726,7 +736,8 @@ fn cell_off(u: vec4<f32>, v: vec4<f32>) -> bool {
         if (cell_off((row_u.x * x + row_u.z * z) * row_u.w, (row_v.x * x + row_v.z * z) * row_v.w)) { return o; }
     }
     let at = terrain_cell_corner(ci, cj, vi % 6u);
-    let pos = terrain_vertex(at.x, at.y);
+    var pos = terrain_vertex(at.x, at.y);
+    if (on_water && p.water.w > 0.5 && pos.y < p.water.x) { pos.y = p.water.x + 0.01; }
     o.clip = g.view_proj * vec4<f32>(pos, 1.0);
     let p = pos - origin;
     o.uv = vec2<f32>(dot(row_u.xyz, p) * row_u.w, dot(row_v.xyz, p) * row_v.w);
@@ -812,6 +823,15 @@ struct DecalGlowOut {
     light.x = 1.0;
     let c = shade(i.world, n, vec4<f32>(albedo.rgb, spec_alpha(spec)), 0.5, light);
     return DecalGlowOut(vec4<f32>(to_target(overlay(i.world.xz, c)), 1.0), vec4<f32>(0.01, 0.0, 0.0, 0.0));
+}
+
+// `TDecalsWaterAlbedo` (`DecalsPSWaterAlbedo`): the texture times the
+// lighting multiplier, unlit, blended by its alpha (x its fade).
+@fragment fn fs_decal_water(i: DecalOut) -> @location(0) vec4<f32> {
+    let albedo = decal_sample(i.uv);
+    let alpha = albedo.a * i.fade * inside(i.uv);
+    if (alpha <= 0.0) { discard; }
+    return vec4<f32>(to_target(overlay(i.world.xz, p.sun_dir.w * albedo.rgb)), alpha);
 }
 
 // `TDecalsGlow` (`DecalsPSGlow`): the texture's alpha x 0.25 (x its fade)
