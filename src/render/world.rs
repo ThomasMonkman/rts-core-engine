@@ -246,6 +246,9 @@ pub struct World {
     /// Latest and previous snapshot.
     pub latest: Option<Arc<Snapshot>>,
     pub previous: Option<Arc<Snapshot>>,
+    /// Fog of war is on for the view (the last `Snapshot::fog` was a grid):
+    /// the minimap darkens what the vision circles don't reach.
+    pub fog_on: bool,
     pub map_size: Option<(f32, f32)>,
     /// The map's heights, for picking and the interface.
     pub terrain_view: Option<Arc<TerrainView>>,
@@ -342,6 +345,7 @@ impl World {
             default_lod: super::camera::DEFAULT_LOD,
             latest: None,
             previous: None,
+            fog_on: false,
             map_size: None,
             terrain_view: None,
             vfs: None,
@@ -794,6 +798,11 @@ impl World {
             }
             self.entity_counts = counts;
             drop(_s);
+            match &snap.fog {
+                Some(crate::engine::snapshot::FogUpdate::Off) => self.fog_on = false,
+                Some(crate::engine::snapshot::FogUpdate::Grid { .. }) => self.fog_on = true,
+                None => {}
+            }
             let delta = SceneDelta {
                 arrived,
                 vfs: snap.vfs.take(),

@@ -168,6 +168,30 @@ pub fn map_rect(rect: [f32; 4], map: (f32, f32)) -> [f32; 4] {
     [(cx - hw).round(), (cy - hh).round(), (cx + hw).round(), (cy + hh).round()]
 }
 
+/// The minimap's fog: black at alpha 0.33 (moho's vision pass) on every
+/// pixel of the `w` x `h` image of world [0, `size.0`] x [0, `size.1`] whose
+/// centre no circle (`[x, z, radius]`) holds, clear inside them. Into `out`
+/// (RGBA, reused).
+pub fn fog_image(out: &mut Vec<u8>, size: (f32, f32), w: u32, h: u32, circles: &[[f32; 3]]) {
+    let (w, h) = (w as usize, h as usize);
+    out.clear();
+    out.extend(std::iter::repeat_n([0u8, 0, 0, (0.33f32 * 255.0).round() as u8], w * h).flatten());
+    let (sx, sz) = (w as f32 / size.0, h as f32 / size.1);
+    for &[cx, cz, r] in circles {
+        let (y0, y1) = (((cz - r) * sz - 0.5).floor().max(0.0) as usize, (((cz + r) * sz - 0.5).ceil().max(0.0) as usize).min(h.saturating_sub(1)));
+        let (x0, x1) = (((cx - r) * sx - 0.5).floor().max(0.0) as usize, (((cx + r) * sx - 0.5).ceil().max(0.0) as usize).min(w.saturating_sub(1)));
+        for y in y0..=y1 {
+            let dz = (y as f32 + 0.5) / sz - cz;
+            for x in x0..=x1 {
+                let dx = (x as f32 + 0.5) / sx - cx;
+                if dx * dx + dz * dz <= r * r {
+                    out[(y * w + x) * 4 + 3] = 0;
+                }
+            }
+        }
+    }
+}
+
 /// The pixels of a one-pixel line from `a` to `b` (inclusive), as
 /// `[x, y]` integer positions: the camera outline's slanted sides.
 pub fn line_pixels(a: [f32; 2], b: [f32; 2]) -> Vec<[i32; 2]> {
@@ -232,6 +256,18 @@ mod tests {
         assert!(red[1] >= 110 && red[13] > 180 && red.contains(&0), "FAF fallback tints: {red:?}");
         let base = Cartographic::new(16, 4, &heights, None, &none, false).image((16.0, 4.0), 16, 4);
         assert!(base.chunks(4).all(|p| p[..3] == [0, 0, 0]), "the base game's shader leaves them black");
+    }
+
+    /// Fogged outside the circles, clear inside, a hard edge.
+    #[test]
+    fn fog_clears_inside_the_vision_circles() {
+        let mut img = Vec::new();
+        fog_image(&mut img, (100.0, 100.0), 100, 100, &[[50.0, 50.0, 10.0]]);
+        let a = |x: usize, y: usize| img[(y * 100 + x) * 4 + 3];
+        assert_eq!(a(50, 50), 0);
+        assert_eq!(a(58, 50), 0);
+        assert_eq!(a(61, 50), 84);
+        assert_eq!(a(5, 5), 84);
     }
 
     /// The real game's fit at two control sizes (FAF probe `probe_gfx_minimap`).

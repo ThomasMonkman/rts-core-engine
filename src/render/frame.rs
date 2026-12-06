@@ -1677,6 +1677,10 @@ pub struct MinimapPreview {
     pub drawn: Option<(u32, u32)>,
     /// Strategic icons' textures and sizes.
     pub icons: std::collections::HashMap<String, crate::render::overlays::IconInfo>,
+    /// The fog image's pixels, and the snapshot tick and size it was drawn
+    /// for.
+    fog: Vec<u8>,
+    fog_drawn: Option<(u64, u32, u32)>,
 }
 
 impl MinimapPreview {
@@ -1756,6 +1760,23 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool) -> Vec
             out.push(quad(map, Some("#minimap".into()), [1.0; 4]));
         }
         _ => out.push(quad(map, Some("#minimap-preview".into()), [1.0; 4])),
+    }
+    // Fog of war: moho's vision pass darkens what no vision circle of the
+    // view army's side reaches (black at alpha 0.33, a hard edge per pixel),
+    // on the minimap as on the main view (FAF probe `probe_gfx_minimapfog`:
+    // 0.67 of the lit colour outside, a destroyer's 32 radius exact).
+    if s.world.fog_on {
+        let tick = s.world.latest.as_ref().map_or(0, |l| l.tick);
+        if s.minimap.fog_drawn != Some((tick, w, h)) {
+            let _f = rts_core_engine::prof_span!("minimap fog image");
+            let vision = s.world.latest.as_ref().map(|l| l.vision.clone()).unwrap_or_default();
+            let circles: Vec<[f32; 3]> = vision.iter().map(|v| [v.position[0], v.position[1], v.radius]).collect();
+            crate::render::minimap::fog_image(&mut s.minimap.fog, (mw, mh), w, h, &circles);
+            s.presenter.command(crate::render::present::Command::Image { name: "#minimap-fog".into(), w, h, rgba: s.minimap.fog.clone(), replace: false });
+            s.ui_images.insert("#minimap-fog".into());
+            s.minimap.fog_drawn = Some((tick, w, h));
+        }
+        out.push(quad(map, Some("#minimap-fog".into()), [1.0; 4]));
     }
     let (rw, rh) = (map[2] - map[0], map[3] - map[1]);
     let to_mini = |x: f32, z: f32| [map[0] + x / mw * rw, map[1] + z / mh * rh];
