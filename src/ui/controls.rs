@@ -277,8 +277,9 @@ const DOUBLE_CLICK_DISTANCE: f32 = 2.0;
 pub enum DrawItem {
     /// A textured (or, with `texture: None`, flat) rectangle.
     Quad { rect: [f32; 4], texture: Option<String>, uv: [f32; 4], color: [f32; 4], tiled: bool },
-    /// The minimap: the map seen from above, filling `rect`.
-    Minimap { rect: [f32; 4] },
+    /// The minimap: the map seen from above, filling `rect`; `cartographic`
+    /// (`SetCartographic`): drawn in elevation tints and contour lines.
+    Minimap { rect: [f32; 4], cartographic: bool },
     /// A main world view: camera `camera`'s view of the world fills `rect`
     /// (drawn under the interface, not by it).
     World { rect: [f32; 4], camera: String, shapes: Option<std::sync::Arc<crate::engine::api::debug_draw::DebugDraw>> },
@@ -1856,7 +1857,7 @@ pub fn draw_list(lua: &Lua, head: usize) -> LuaResult<Vec<DrawItem>> {
         };
         let item = match kind {
             Kind::Other("movie") => movie.map(|frame| DrawItem::Movie { rect: [l, t, l + w, t + h], movie: id, frame, color: [1.0, 1.0, 1.0, alpha] }),
-            Kind::WorldView(WorldView { mini: true, .. }) => (w > 1.0 && h > 1.0).then_some(DrawItem::Minimap { rect: [l, t, l + w, t + h] }),
+            Kind::WorldView(WorldView { mini: true, cartographic, .. }) => (w > 1.0 && h > 1.0).then_some(DrawItem::Minimap { rect: [l, t, l + w, t + h], cartographic }),
             Kind::WorldView(WorldView { camera: Some(camera), custom_render, .. }) => {
                 if w < 1.0 || h < 1.0 {
                     None
@@ -2015,7 +2016,7 @@ fn under_world(items: Vec<(bool, DrawItem)>) -> Vec<DrawItem> {
     let mut out: Vec<DrawItem> = Vec::with_capacity(items.len());
     for (under, item) in items.into_iter().rev() {
         match &item {
-            DrawItem::World { rect, .. } | DrawItem::Minimap { rect } => above.push(*rect),
+            DrawItem::World { rect, .. } | DrawItem::Minimap { rect, .. } => above.push(*rect),
             _ if under && !above.is_empty() => {
                 let mut pieces = vec![item];
                 for hole in &above {
@@ -2927,4 +2928,5 @@ mod tests {
         // Covered completely: gone.
         assert!(rects(&under_world(vec![(true, quad([20.0, 30.0, 40.0, 50.0])), (false, view([10.0, 20.0, 90.0, 80.0]))])).is_empty());
     }
+
 }

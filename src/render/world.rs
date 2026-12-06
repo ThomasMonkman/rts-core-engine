@@ -1063,6 +1063,14 @@ impl World {
         (near, (far - near).normalize())
     }
 
+    /// Where the ray through window pixel (px, py) of `view` meets the level
+    /// plane at height `y` (none if it points away from it).
+    pub fn plane_through(view: &View, cam: &Camera, px: f32, py: f32, y: f32) -> Option<Vec3> {
+        let (o, d) = Self::ray(view, cam, px, py);
+        let t = (y - o.y) / d.y;
+        (d.y.abs() > 1e-6 && t > 0.0).then(|| o + d * t)
+    }
+
     /// Where the ray through window pixel (px, py) of the camera of the
     /// view there meets the terrain (clamped to the map).
     pub fn ground_at(&self, px: f32, py: f32) -> Option<Vec3> {
