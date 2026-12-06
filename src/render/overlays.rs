@@ -564,10 +564,10 @@ pub(crate) fn unidentified_icon(name: &str, air: bool) -> &'static str {
 /// `UI_StrategicProjectileLOD`, 128 by default: MohoEngine.dll .data
 /// 0x10898d8c, compared with `CameraGetZoom` at 0x10427330; its description
 /// says "LODMetric" but the code reads the zoom).
-const STRATEGIC_PROJECTILE_ZOOM: f32 = 128.0;
+pub(crate) const STRATEGIC_PROJECTILE_ZOOM: f32 = 128.0;
 /// Their colour without an icon texture: moho's `UI_forceWeaponsToYellow`
 /// (on by default) draws them `FromSolidColor(0xFFFFFF00)` (0x10427732).
-const PROJECTILE_ICON_YELLOW: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
+pub(crate) const PROJECTILE_ICON_YELLOW: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
 
 /// Projectiles on the strategic view, as moho draws them zoomed out
 /// (MohoEngine.dll 0x104272f0): a yellow square `StrategicIconSize` pixels
