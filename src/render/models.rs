@@ -57,7 +57,8 @@ pub struct MeshInstance {
     /// x = first palette entry ([`NO_BONES`]: unskinned), y =
     /// [`crate::engine::api::mesh::VertexMotion`] (the vertex shader's sway),
     /// z = 1 in the shadow casters' list for a Seraphim build-in mesh (its
-    /// shadow grows with it).
+    /// shadow grows with it), w = the army's band of the Seraphim falloff
+    /// ramp (`u32::MAX`: none; the base game's `colorLookup`).
     pub bones: [u32; 4],
     /// x = [`crate::engine::api::mesh::Shading`] (FAF's pixel shader family).
     pub shading: [f32; 4],

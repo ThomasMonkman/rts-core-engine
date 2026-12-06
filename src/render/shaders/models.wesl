@@ -26,6 +26,10 @@ struct MeshOut {
     @location(6) binormal: vec3<f32>,
     @location(7) uv1: vec2<f32>,
     @location(8) shading: vec4<f32>,
+    // The army's band of the Seraphim falloff ramp plus one (the
+    // instance's `bones.w + 1`: 0 = none, as a vertex shader that doesn't
+    // set it leaves it).
+    @location(9) @interpolate(flat) ramp: u32,
 };
 
 @vertex fn vs_mesh(
@@ -107,6 +111,7 @@ fn mesh_vertex(
     o.uv1 = uv1 + vec2<f32>(shift, 0.0);
     o.team = team;
     o.params = params;
+    o.ramp = bones.w + 1u;
     return o;
 }
 
@@ -529,14 +534,16 @@ fn unit_falloff(i: MeshOut) -> vec3<f32> {
     let v = view_direction(i.world);
     var ndv = pow(1.0 - clamp(dot(v, n), 0.0, 1.0), 0.6);
     // The base game's ramp row is the engine's `colorLookup` for the army
-    // (`UnitFalloffVS`), whose mapping from an army's colour isn't known.
-    // The ramp's first ten bands are colours (red, green, blue, ...) and
-    // the rest one yellow; the real game's blue army shows that yellow
-    // trim, so the last row.
+    // (`UnitFalloffVS`): the band (16 rows of the ramp's 512) of the army's
+    // colour in the lobby's list (`Armies::ramp_band`). The ramp's first
+    // ten bands are colours (red, green, blue, ...) and the rest one
+    // yellow, which an army whose colour isn't in the list shows (the last
+    // row).
     let classic = classic_look();
+    let row = select((f32(i.ramp - 1u) + 0.5) / 32.0, 1.0, i.ramp == 0u);
     // (Inside the edge texels: the sampler wraps, and at the edge would
     // blend the ramp's two ends, and its last row with its first.)
-    let ramp = clamp(vec2<f32>(ndv, select(0.0, 1.0, classic)), vec2<f32>(0.002), vec2<f32>(0.998));
+    let ramp = clamp(vec2<f32>(ndv, select(0.0, row, classic)), vec2<f32>(0.002), vec2<f32>(0.998));
     let falloff = textureSampleLevel(lookup_tex, smp, ramp, 0.0);
     let additive = vec3<f32>(0.5, 0.6, 0.7) * pow(clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0), 9.0) * s.g;
     let env = environment(reflect(-v, n), 0.0) * s.r * falloff.a;
