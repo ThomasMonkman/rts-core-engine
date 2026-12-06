@@ -48,7 +48,11 @@ fn units_by_id(lua: &Lua, ids: impl IntoIterator<Item = LuaValue>) -> LuaResult<
 }
 
 /// Makes `units` the selection: each living unit once, in entity id order.
+/// A player selects only the focus army's units: the real game drops the
+/// others (`probe_selcat_focus`: `SelectUnits` handed army 2's units as army
+/// 1 keeps army 1's); an observer (focus -1) selects any army's.
 fn select(lua: &Lua, units: Vec<LuaValue>) -> LuaResult<()> {
+    let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
     let mut seen = BTreeSet::new();
     let mut list: Vec<(f64, LuaTable)> = Vec::new();
     for unit in units {
@@ -59,6 +63,9 @@ fn select(lua: &Lua, units: Vec<LuaValue>) -> LuaResult<()> {
             _ => continue,
         };
         if seen.contains(&id.to_bits()) || unit.get::<LuaFunction>("IsDead")?.call::<bool>(&unit)? {
+            continue;
+        }
+        if focus >= 1 && unit.get::<LuaFunction>("GetArmy")?.call::<i64>(&unit)? != focus {
             continue;
         }
         seen.insert(id.to_bits());
@@ -167,9 +174,10 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             select(lua, all)
         })?;
     lua_fn!(lua, global,
-        /// Selects the player's units in a category expression (moho's own
-        /// rules: `__engine_select_by_category`), at once like `SelectUnits`.
-        /// None found: the selection is left as it is.
+        /// Selects the focus army's units in a category expression (moho's
+        /// own rules: `__engine_select_by_category`), at once like
+        /// `SelectUnits`. None found (an observer finds none): the selection
+        /// is left as it is.
         UISelectionByCategory = |lua, (expression, add_to_cur_sel, in_view_frustum, nearest_to_mouse, must_be_idle): (String, bool, bool, bool, bool)| {
             let pick: LuaFunction = lua.globals().get("__engine_select_by_category")?;
             let Some(ids) = pick.call::<Option<Vec<u32>>>((expression, add_to_cur_sel, in_view_frustum, nearest_to_mouse, must_be_idle))? else { return Ok(()) };
