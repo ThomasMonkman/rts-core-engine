@@ -278,6 +278,24 @@ function Create(unit)
         end
     end
     local grid = Grid(units, Cell, Cell)
+    -- The wheel scrolls the list a row a notch (a grid doesn't on its own).
+    -- A trackpad sends a gesture as many fractions of a notch: they add up,
+    -- a row each time they make a whole one.
+    local wheel = 0
+    local function Wheel(event)
+        wheel = wheel + (event.WheelRotation or 0) / math.abs(event.WheelDelta or 1)
+        while math.abs(wheel) >= 1 do
+            local up = wheel > 0
+            grid:ScrollLines('Vert', up and -1 or 1)
+            wheel = wheel + (up and -1 or 1)
+        end
+        return true
+    end
+    grid.HandleEvent = function(self, event)
+        if event.Type == 'WheelRotation' then
+            return Wheel(event)
+        end
+    end
     local name = UIUtil.CreateText(units, '', 12, UIUtil.bodyFont)
     local faction = factions[1] and factions[1].Category
     local cells = {}
@@ -330,6 +348,8 @@ function Create(unit)
                         Name(unit)
                     elseif event.Type == 'MouseExit' then
                         Name()
+                    elseif event.Type == 'WheelRotation' then
+                        return Wheel(event)
                     elseif event.Type == 'ButtonPress' then
                         Show(unit)
                         Tint()
