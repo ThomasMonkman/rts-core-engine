@@ -2003,7 +2003,25 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
         let mut selection = s.player.selection.clone();
         selection.sort_unstable();
         let layer_of = |bp: u32| layers.as_deref().and_then(|l| l.get(bp as usize).copied()).unwrap_or(0);
-        let mut laid: Vec<(u32, String, [f32; 3], [f32; 2], bool)> = Vec::new();
+        // Each blueprint's (and each contact shape's) icon is looked up once
+        // a frame: `slot` indexes `infos` (a big battle has tens of thousands
+        // of units and a few dozen icons).
+        const UNSEEN: u32 = u32::MAX;
+        const NONE: u32 = u32::MAX - 1;
+        let mut infos: Vec<crate::render::overlays::IconInfo> = Vec::new();
+        let mut by_blueprint: Vec<u32> = vec![UNSEEN; names.as_deref().map_or(0, |n| n.len())];
+        let mut by_contact = [UNSEEN; 2];
+        let mut slot = |cell: &mut u32, name: &str, icons: &mut std::collections::HashMap<String, crate::render::overlays::IconInfo>| {
+            if *cell == UNSEEN {
+                let info = crate::render::overlays::icon_info_of(icons, vfs.as_ref(), name);
+                *cell = if info.sizes[0].0 == 0 { NONE } else {
+                    infos.push(info.clone());
+                    infos.len() as u32 - 1
+                };
+            }
+            *cell
+        };
+        let mut laid: Vec<(u32, u32, [f32; 3], [f32; 2], bool)> = Vec::new();
         let mut layer = Vec::new();
         if let Some(names) = names.as_deref() {
             for e in s.world.entities() {
@@ -2012,31 +2030,36 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
                     continue;
                 }
                 let Some(name) = names.get(e.blueprint as usize).filter(|n| !n.is_empty()) else { continue };
-                let (name, rgb) = if e.sighting == Sighting::Blip {
-                    (crate::render::overlays::unidentified_icon(name, layer_of(e.blueprint) == crate::render::overlays::AIR_LAYER).to_owned(), crate::render::overlays::UNIDENTIFIED)
+                let (info, rgb) = if e.sighting == Sighting::Blip {
+                    let air = layer_of(e.blueprint) == crate::render::overlays::AIR_LAYER;
+                    (slot(&mut by_contact[air as usize], crate::render::overlays::unidentified_icon(name, air), &mut s.minimap.icons), crate::render::overlays::UNIDENTIFIED)
                 } else {
-                    (name.clone(), crate::render::scene::army_color(&s.world.army_rgb, e.army))
+                    (slot(&mut by_blueprint[e.blueprint as usize], name, &mut s.minimap.icons), crate::render::scene::army_color(&s.world.army_rgb, e.army))
                 };
+                if info == NONE {
+                    continue;
+                }
                 let selected = e.sighting != Sighting::Blip && selection.binary_search(&e.id).is_ok();
                 layer.push(if selected { crate::render::overlays::SELECTED_LAYER } else if e.sighting == Sighting::Blip { 0 } else { layer_of(e.blueprint) });
-                laid.push((e.id, name, rgb, to_mini(e.position[0], e.position[2]), selected));
+                laid.push((e.id, info, rgb, to_mini(e.position[0], e.position[2]), selected));
             }
         }
         let mut order = Vec::new();
         crate::render::overlays::draw_order(&layer, &mut order);
         out.reserve(order.len());
+        icon_rects.reserve(order.len());
         for i in order {
-            let (id, name, [r, g, b], [x, y], selected) = &laid[i as usize];
-            let info = crate::render::overlays::icon_info_of(&mut s.minimap.icons, vfs.as_ref(), name);
-            let state = if *selected { 2 } else { 0 };
+            let &(id, info, [r, g, b], [x, y], selected) = &laid[i as usize];
+            let info = &infos[info as usize];
+            let state = if selected { 2 } else { 0 };
             let (iw, ih) = info.sizes[state];
             if iw == 0 {
                 continue;
             }
             let (hw, hh) = crate::render::overlays::icon_half_size((iw, ih), icon_scale, scale);
-            let Some((rect, uv)) = crate::render::overlays::clip_quad(crate::render::overlays::pixel_rect(*x, *y, hw, hh), rect) else { continue };
-            icon_rects.push((*id, rect));
-            out.push(DrawItem::Icon { rect, texture: info.paths[state].clone(), uv, color: [*r, *g, *b, 1.0] });
+            let Some((rect, uv)) = crate::render::overlays::clip_quad(crate::render::overlays::pixel_rect(x, y, hw, hh), rect) else { continue };
+            icon_rects.push((id, rect));
+            out.push(DrawItem::Icon { rect, texture: info.paths[state].clone(), uv, color: [r, g, b, 1.0] });
         }
     }
     // What the main view sees: its corners' rays met with the level plane

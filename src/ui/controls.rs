@@ -294,7 +294,7 @@ pub enum DrawItem {
     /// texture point sampled, its grey texels (within 0.5 of mid-grey)
     /// replaced by `color`'s RGB, the rest (outline, glyph, tech pip) kept;
     /// `color`'s alpha fades it. `uv` as a quad's.
-    Icon { rect: [f32; 4], texture: String, uv: [f32; 4], color: [f32; 4] },
+    Icon { rect: [f32; 4], texture: std::sync::Arc<str>, uv: [f32; 4], color: [f32; 4] },
 }
 
 /// `"ffRRGGBB"` (ARGB), `"RRGGBB"`, or a moho colour name

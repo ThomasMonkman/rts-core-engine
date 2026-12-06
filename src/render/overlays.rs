@@ -73,9 +73,10 @@ impl Sources<'_> {
 /// over, selected, selected and over: the selected states are 4 texels
 /// bigger each way, a frame around the resting icon; a missing state's is
 /// the resting one's) and the four textures.
+#[derive(Clone)]
 pub struct IconInfo {
     pub sizes: [(u32, u32); 4],
-    pub paths: [String; 4],
+    pub paths: [Arc<str>; 4],
 }
 
 /// The icons' sizes, read once from their texture headers.
@@ -464,7 +465,7 @@ pub fn dds_size(vfs: Option<&Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>, p
 /// header; the textures load into the atlas when first drawn), read once.
 pub fn icon_info_of<'a>(info: &'a mut std::collections::HashMap<String, IconInfo>, vfs: Option<&Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>, name: &str) -> &'a IconInfo {
     if !info.contains_key(name) {
-        let paths = ["rest", "over", "selected", "selectedover"].map(|state| format!("/textures/ui/common/game/strategicicons/{name}_{state}.dds"));
+        let paths = ["rest", "over", "selected", "selectedover"].map(|state| Arc::<str>::from(format!("/textures/ui/common/game/strategicicons/{name}_{state}.dds")));
         let size_of = |path: &str| dds_size(vfs, path);
         let rest = size_of(&paths[0]).unwrap_or((0, 0));
         let sizes = [rest, size_of(&paths[1]).unwrap_or(rest), size_of(&paths[2]).unwrap_or(rest), size_of(&paths[3]).unwrap_or(rest)];
