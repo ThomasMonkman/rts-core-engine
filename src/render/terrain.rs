@@ -12,6 +12,9 @@
 //! The map's terrain shader picks the features ([`ShaderKind::parse`]):
 //! - `TTerrain`: 4 strata, albedo masks use the upper half of the range
 //!   (`saturate(mask * 2 - 1)`), white specular from `1 - albedo.a`;
+//! - `TTerrainGlow` (Varga Pass): `TTerrain` whose stratum 1 glows (alpha
+//!   x mask into the glow) and sways, drawn by a pipeline that writes the
+//!   glow;
 //! - `TTerrainXP`: 8 strata, half-range albedo masks, specular
 //!   `albedo.a * SpecularColor`;
 //! - FAF `TTerrainXPExt` / `TerrainABC[B]`: stratum 7's slots hold the
@@ -77,14 +80,19 @@ pub struct ShaderKind {
     /// weighed by the terrain normal texture), so cliffs aren't smeared;
     /// the water depth from the terrain info texture's red.
     pub biplanar: bool,
+    /// `TTerrainGlow` (one stock map, Varga Pass): TTerrain whose stratum 1
+    /// glows (its alpha, read at a slowly circling offset, times its mask,
+    /// into the glow) and sways (the same offset), with no specular map.
+    pub glow: bool,
 }
 
 impl ShaderKind {
     pub fn parse(name: &str) -> Self {
-        let xp = Self { strata: 8, albedo_half: true, normal_half: false, info: false, pbr: false, height_splat: false, tterrain_spec: false, upper_macro: true, lower_macro: 0, old: false, biplanar: false };
+        let xp = Self { strata: 8, albedo_half: true, normal_half: false, info: false, pbr: false, height_splat: false, tterrain_spec: false, upper_macro: true, lower_macro: 0, old: false, biplanar: false, glow: false };
         match name {
             "Terrain301" => Self { strata: 7, normal_half: true, pbr: true, height_splat: true, upper_macro: false, old: true, ..xp },
             "TTerrain" => Self { strata: 4, tterrain_spec: true, ..xp },
+            "TTerrainGlow" => Self { strata: 4, tterrain_spec: true, glow: true, ..xp },
             "TTerrainXP" => xp,
             "TTerrainXPExt" => Self { strata: 7, info: true, ..xp },
             n => {
@@ -103,6 +111,7 @@ impl ShaderKind {
                         old: false,
                         // (FAF has no `Terrain0xxB`.)
                         biplanar: *a >= 1 && n.len() == "Terrain".len() + 4 && n.ends_with('B'),
+                        glow: false,
                     },
                     _ => xp,
                 }
@@ -120,6 +129,7 @@ impl ShaderKind {
             | (self.upper_macro as u32) << 6
             | (self.old as u32) << 7
             | (self.biplanar as u32) << 8
+            | (self.glow as u32) << 9
     }
 }
 
@@ -317,7 +327,7 @@ fn load(gpu: &(wgpu::Device, wgpu::Queue), vfs: &RwLock<Vfs>, path: &str, bc: bo
     let mut decal_paths: Vec<&str> = render
         .decals
         .iter()
-        .filter(|d| matches!(d.kind, decal_kind::ALBEDO | decal_kind::NORMALS | decal_kind::NORMALS_ALPHA))
+        .filter(|d| DecalPass::of(d.kind).is_some())
         .flat_map(|d| [d.textures.first(), spec_path(d)].into_iter().flatten().map(String::as_str))
         .filter(|p| !p.is_empty())
         .collect();
@@ -467,7 +477,7 @@ struct Splats {
 #[derive(Clone)]
 struct DecalDraw {
     texture: usize,
-    normals: bool,
+    pass: DecalPass,
     instances: std::ops::Range<u32>,
     vertices: u32,
     /// The run's smallest and largest grids (cells).
@@ -477,12 +487,47 @@ struct DecalDraw {
 /// One decal: its instance, with its bounding sphere for the per-frame cull.
 struct DecalPiece {
     texture: usize,
-    normals: bool,
+    pass: DecalPass,
     instance: u32,
     centre: Vec3,
     radius: f32,
     /// Its `LODCutoff` (0: drawn at any distance).
     cutoff: f32,
+}
+
+/// How a decal draws, by its kind (`decal_kind`): terrain.fx's technique.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecalPass {
+    /// `TDecalsNormals` / `TDecalsNormalsAlpha`: into the normal buffer.
+    Normals,
+    /// `TDecals` / `TDecalsXP`: lit, blended over the terrain.
+    Albedo,
+    /// `TDecalGlowMask` (Varga Pass's lava cracks): lit, opaque where its
+    /// alpha reaches 0.9, and its glow set to the minimum (it masks the
+    /// terrain's).
+    GlowMask,
+}
+
+impl DecalPass {
+    /// The pass a decal kind draws in (`None`: not drawn: water masks and
+    /// water normals, which no stock map has).
+    fn of(kind: i32) -> Option<Self> {
+        match kind {
+            decal_kind::NORMALS | decal_kind::NORMALS_ALPHA => Some(Self::Normals),
+            decal_kind::ALBEDO => Some(Self::Albedo),
+            decal_kind::GLOW_MASK => Some(Self::GlowMask),
+            _ => None,
+        }
+    }
+
+    /// Which of the terrain's stages draws it: the normals pass (0) or
+    /// the scene pass after the terrain (1).
+    fn stage(self) -> u8 {
+        match self {
+            Self::Normals => 0,
+            Self::Albedo | Self::GlowMask => 1,
+        }
+    }
 }
 
 /// Decals on the terrain, built once in file order as instances
@@ -511,16 +556,13 @@ impl DecalLayer {
     fn build(device: &wgpu::Device, view: &TerrainView, decals: &[scmap::Decal], mut texture: impl FnMut(&scmap::Decal) -> Option<usize>) -> Self {
         let (mut records, mut pieces) = (Vec::new(), Vec::new());
         for d in decals {
-            let normals = matches!(d.kind, decal_kind::NORMALS | decal_kind::NORMALS_ALPHA);
-            if !(normals || d.kind == decal_kind::ALBEDO) {
-                continue;
-            }
+            let Some(pass) = DecalPass::of(d.kind) else { continue };
             let Some(tex) = texture(d) else { continue };
             let Some((record, _, _)) = decal_instance(view, d) else { continue };
             // Big decals in tiles, each culled on its own (a 400-unit mud
             // decal is 160k cells; most of it is off screen).
             for (record, centre, radius) in decal_tiles(view, record) {
-                pieces.push(DecalPiece { texture: tex, normals, instance: records.len() as u32, centre, radius, cutoff: d.cutoff.max(0.0) });
+                pieces.push(DecalPiece { texture: tex, pass, instance: records.len() as u32, centre, radius, cutoff: d.cutoff.max(0.0) });
                 records.push(record);
             }
         }
@@ -545,13 +587,13 @@ impl DecalLayer {
             if cells == 0 {
                 continue;
             }
-            match draws.iter_mut().rev().find(|r| r.normals == p.normals) {
-                Some(r) if r.texture == p.texture && r.instances.end == p.instance && cells.max(r.cells.1) <= 2 * cells.min(r.cells.0) => {
+            match draws.iter_mut().rev().find(|r| r.pass.stage() == p.pass.stage()) {
+                Some(r) if r.pass == p.pass && r.texture == p.texture && r.instances.end == p.instance && cells.max(r.cells.1) <= 2 * cells.min(r.cells.0) => {
                     r.instances.end += 1;
                     r.cells = (r.cells.0.min(cells), r.cells.1.max(cells));
                     r.vertices = r.cells.1 * 6;
                 }
-                _ => draws.push(DecalDraw { texture: p.texture, normals: p.normals, instances: p.instance..p.instance + 1, vertices: cells * 6, cells: (cells, cells) }),
+                _ => draws.push(DecalDraw { texture: p.texture, pass: p.pass, instances: p.instance..p.instance + 1, vertices: cells * 6, cells: (cells, cells) }),
             }
         }
     }
@@ -615,7 +657,7 @@ enum DecalTexture {
 /// TTerrain lights it from `.r`, XP from `.a`, PBR's roughness is
 /// `0.9 (1 - r)` (FA's `DecalsPS` / `DecalAlbedoXP`).
 fn spec_path(d: &scmap::Decal) -> Option<&String> {
-    (d.kind == decal_kind::ALBEDO).then(|| d.textures.get(1)).flatten().filter(|p| !p.is_empty())
+    matches!(d.kind, decal_kind::ALBEDO | decal_kind::GLOW_MASK).then(|| d.textures.get(1)).flatten().filter(|p| !p.is_empty())
 }
 
 /// A decal bind group: its texture and spec map.
@@ -637,6 +679,8 @@ struct Ready {
     /// Per (texture, spec map) pair: its bind group.
     decal_groups: Vec<wgpu::BindGroup>,
     water: Option<f32>,
+    /// `TTerrainGlow`: the terrain writes the glow ([`ShaderKind::glow`]).
+    glow: bool,
     sun: [f32; 3],
     /// The terrain's own shadow (R8, over the whole map).
     horizon: wgpu::TextureView,
@@ -683,8 +727,11 @@ pub struct TerrainRenderer {
     normal_layout: wgpu::BindGroupLayout,
     normals_pipeline: wgpu::RenderPipeline,
     albedo_pipeline: wgpu::RenderPipeline,
+    /// `TTerrainGlow`'s: the same, writing the glow too.
+    albedo_glow_pipeline: wgpu::RenderPipeline,
     decal_normals_pipeline: wgpu::RenderPipeline,
     decal_albedo_pipeline: wgpu::RenderPipeline,
+    decal_glow_mask_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     behind_layout: wgpu::BindGroupLayout,
     /// The frame behind the water and its depth ([`Self::set_behind`]).
@@ -827,13 +874,16 @@ impl TerrainRenderer {
         // The normals pass has the normal and light targets: the terrain
         // writes both, decals (blended) only blend into the normals. The
         // scene pass's pipelines also carry the glow target, which terrain
-        // leaves alone and the water clears where it's open (`fs_water`).
+        // leaves alone (but `TTerrainGlow`'s writes) and the water clears
+        // (`fs_water`).
         let pipeline = |label: &str, layout: &wgpu::PipelineLayout, vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout], target: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, depth: wgpu::DepthStencilState| {
             let targets = if target == NORMAL_FORMAT {
                 let light = if blend.is_none() { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() };
                 vec![Some(wgpu::ColorTargetState { format: target, blend, write_mask: wgpu::ColorWrites::ALL }), Some(wgpu::ColorTargetState { format: LIGHT_FORMAT, blend: None, write_mask: light })]
             } else {
-                let glow = if fs == "fs_water" {
+                let glow = if fs == "fs_albedo_glow" || fs == "fs_decal_glow_mask" {
+                    super::globals::GlowWrite::Replace
+                } else if fs == "fs_water" {
                     let fade = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
                     super::globals::GlowWrite::Blend(wgpu::BlendState { color: fade, alpha: fade })
                 } else {
@@ -862,10 +912,12 @@ impl TerrainRenderer {
         let blend = Some(wgpu::BlendState::ALPHA_BLENDING);
         Self {
             normals_pipeline: pipeline("terrain: normals + depth", &normals_layout, "vs_terrain", "fs_normals", std::slice::from_ref(&terrain_vertex), NORMAL_FORMAT, None, depth_state(true, C::Less, 0)),
-            albedo_pipeline: pipeline("terrain: lit albedo", &albedo_layout, "vs_terrain", "fs_albedo", &[terrain_vertex], format, None, depth_state(false, C::LessEqual, 0)),
+            albedo_pipeline: pipeline("terrain: lit albedo", &albedo_layout, "vs_terrain", "fs_albedo", std::slice::from_ref(&terrain_vertex), format, None, depth_state(false, C::LessEqual, 0)),
+            albedo_glow_pipeline: pipeline("terrain: lit albedo + glow", &albedo_layout, "vs_terrain", "fs_albedo_glow", &[terrain_vertex], format, None, depth_state(false, C::LessEqual, 0)),
             // Decals lie on the terrain's own vertices: equal depth passes.
             decal_normals_pipeline: pipeline("decals: normals", &decal_normals_layout, "vs_decal", "fs_decal_normals", std::slice::from_ref(&decal_vertex), NORMAL_FORMAT, blend, depth_state(false, C::LessEqual, 0)),
-            decal_albedo_pipeline: pipeline("decals: albedo", &decal_albedo_layout, "vs_decal", "fs_decal_albedo", &[decal_vertex], format, blend, depth_state(false, C::LessEqual, 0)),
+            decal_albedo_pipeline: pipeline("decals: albedo", &decal_albedo_layout, "vs_decal", "fs_decal_albedo", std::slice::from_ref(&decal_vertex), format, blend, depth_state(false, C::LessEqual, 0)),
+            decal_glow_mask_pipeline: pipeline("decals: glow mask", &decal_albedo_layout, "vs_decal", "fs_decal_glow_mask", &[decal_vertex], format, None, depth_state(false, C::LessEqual, 0)),
             splat_pipeline: pipeline("splats", &decal_albedo_layout, "vs_splat", "fs_splat", &[splat_vertex], format, blend, depth_state(false, C::LessEqual, 0)),
             water_pipeline: pipeline("water: map", &water_layout, "vs_water", "fs_water", &[water_vertex], format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), depth_state(false, C::Less, 0)),
             behind_layout,
@@ -1248,6 +1300,7 @@ impl TerrainRenderer {
             decals,
             decal_groups,
             water: water.as_ref().map(|w| w.levels.surface),
+            glow: kind.glow,
             sun: lg.sun_direction,
             environment: l.environment.clone(),
             faction_environments: l.faction_environments.clone(),
@@ -1374,13 +1427,12 @@ impl TerrainRenderer {
             pass.draw_indexed(r.clone(), 0, 0..1);
         }
         pass.timed_pop();
-        self.draw_decals(&mut pass, r, true, decals);
+        self.draw_decals(&mut pass, r, 0, decals);
     }
 
     /// The map's decals, then the sim's on top.
-    fn draw_decals<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, r: &'a Ready, normals: bool, decals: &DecalDraws) {
+    fn draw_decals<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, r: &'a Ready, stage: u8, decals: &DecalDraws) {
         let _s = rts_core_engine::prof_span!("decals");
-        pass.set_pipeline(if normals { &self.decal_normals_pipeline } else { &self.decal_albedo_pipeline });
         let layers = [
             Some(("decals: map", &r.decals, &r.decal_groups)),
             self.script.layer.as_ref().map(|l| ("decals: sim (scorch marks, ...)", l, &self.script.groups)),
@@ -1390,7 +1442,16 @@ impl TerrainRenderer {
             pass.timed_push(name);
             pass.set_vertex_buffer(0, layer.instances.slice(..));
             let mut bound = usize::MAX;
-            for d in draws.iter().filter(|d| d.normals == normals) {
+            let mut current = None;
+            for d in draws.iter().filter(|d| d.pass.stage() == stage) {
+                if current != Some(d.pass) {
+                    pass.set_pipeline(match d.pass {
+                        DecalPass::Normals => &self.decal_normals_pipeline,
+                        DecalPass::Albedo => &self.decal_albedo_pipeline,
+                        DecalPass::GlowMask => &self.decal_glow_mask_pipeline,
+                    });
+                    current = Some(d.pass);
+                }
                 if bound != d.texture {
                     pass.set_bind_group(2, &groups[d.texture], &[]);
                     bound = d.texture;
@@ -1412,7 +1473,7 @@ impl TerrainRenderer {
     pub fn draw_albedo<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, terrain: (&'a wgpu::Buffer, &'a wgpu::Buffer, &[std::ops::Range<u32>]), decals: &DecalDraws) {
         let Some(r) = &self.ready else { return };
         pass.set_bind_group(1, &r.textures, &[]);
-        pass.set_pipeline(&self.albedo_pipeline);
+        pass.set_pipeline(if r.glow { &self.albedo_glow_pipeline } else { &self.albedo_pipeline });
         pass.set_bind_group(2, &self.normal_target.group, &[]);
         pass.set_vertex_buffer(0, terrain.0.slice(..));
         pass.set_index_buffer(terrain.1.slice(..), wgpu::IndexFormat::Uint32);
@@ -1420,7 +1481,7 @@ impl TerrainRenderer {
             pass.draw_indexed(r.clone(), 0, 0..1);
         }
         pass.set_bind_group(3, &self.normal_target.group, &[]);
-        self.draw_decals(pass, r, false, decals);
+        self.draw_decals(pass, r, 1, decals);
         // Splats (tread marks, footprints, ...) over the decals.
         if !self.splats.rings.is_empty() {
             pass.timed_push("splats");
@@ -1842,6 +1903,8 @@ mod tests {
         let o = ShaderKind::parse("Terrain301");
         assert_eq!((o.strata, o.albedo_half, o.normal_half, o.pbr, o.height_splat, o.info, o.upper_macro, o.lower_macro, o.old), (7, true, true, true, true, false, false, 0, true));
         assert!(!a.old);
+        let g = ShaderKind::parse("TTerrainGlow");
+        assert_eq!((g.strata, g.albedo_half, g.tterrain_spec, g.glow, g.info), (4, true, true, true, false));
         let e = ShaderKind::parse("TTerrainXPExt");
         assert_eq!((e.strata, e.info, e.upper_macro, e.albedo_half), (7, true, true, true));
     }

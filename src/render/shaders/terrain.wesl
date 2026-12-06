@@ -473,7 +473,39 @@ fn to_target(c: vec3<f32>) -> vec3<f32> {
 @group(2) @binding(0) var normal_buffer: texture_2d<f32>;
 @group(2) @binding(1) var light_buffer: texture_2d<f32>;
 
+// `TTerrainGlow` (bit 512): `TerrainGlowVS`'s offset, `sincos(Time *
+// 0.125) * 0.01` in stratum 1's texture coordinates. Moho's terrain `Time` is
+// game ticks with the frame's fraction (the exe sets it from an int plus a
+// float; frozen while paused).
+fn glow_offset() -> vec2<f32> {
+    let t = g.params.z * 10.0 * 0.125;
+    return vec2<f32>(sin(t), cos(t)) * 0.01;
+}
+
+// `TerrainGlowPS`'s glow: stratum 1's alpha at the offset swapped (x, y),
+// times its mask (half range), over the minimum (0.01, as everything else
+// leaves it). Nothing glows at Low (`LowFidelityTerrain`).
+fn terrain_glow(i: TerrainOut) -> f32 {
+    if (g.graphics.x < 0.5) { return 0.01; }
+    let uv = i.world.xz * p.size.xy;
+    let m = saturate(textureSample(mask_low, clamp_smp, uv).y * 2.0 - 1.0);
+    return textureSample(a1, wrap, uv * tile_a(2u) + glow_offset().yx).a * m + 0.01;
+}
+
 @fragment fn fs_albedo(i: TerrainOut) -> @location(0) vec4<f32> {
+    return albedo_frame(i);
+}
+
+struct AlbedoGlow {
+    @location(0) frame: vec4<f32>,
+    @location(1) glow: vec4<f32>,
+};
+
+@fragment fn fs_albedo_glow(i: TerrainOut) -> AlbedoGlow {
+    return AlbedoGlow(albedo_frame(i), vec4<f32>(terrain_glow(i), 0.0, 0.0, 0.0));
+}
+
+fn albedo_frame(i: TerrainOut) -> vec4<f32> {
     let uv = i.world.xz * p.size.xy;
     let strata = p.flags.x;
     let splat = has(16u);
@@ -514,6 +546,11 @@ fn to_target(c: vec3<f32>) -> vec3<f32> {
         let rot = splat && false;
         let q = select(uv, rotate_uv(uv), rot);
         var c = textureSample(a1, wrap, q * tile_a(1u + 1u));
+        if (has(512u)) {
+            // `TTerrainGlow`: stratum 1 sways by the offset; its alpha is
+            // the glow, not specular (cleared: full specular there).
+            c = vec4<f32>(textureSample(a1, wrap, q * tile_a(1u + 1u) + glow_offset()).rgb, 0.0);
+        }
         if (pbr) { c.a = roughness_at(q * tile_a(1u + 1u), vec2<f32>(0.0, 0.5), true); }
         let m = mask_a(m0.y);
         if (splat) {
@@ -754,6 +791,27 @@ fn spec_alpha(spec: vec4<f32>) -> f32 {
     let n = normalize(textureLoad(decal_normal_buffer, vec2<i32>(i.clip.xy), 0).xyz * 2.0 - 1.0);
     let c = shade(i.world, n, vec4<f32>(albedo.rgb, spec_alpha(spec)), 0.5, textureLoad(decal_light_buffer, vec2<i32>(i.clip.xy), 0));
     return vec4<f32>(to_target(overlay(i.world.xz, c)), alpha);
+}
+
+// `TDecalGlowMask` (`DecalsGlowMaskPS`, Varga Pass's lava cracks): lit as
+// TTerrain lights (no sun shadow: `DecalsVS(false)`), opaque where the
+// texture's alpha (x its fade) reaches 0.9 and nothing elsewhere (`clip`),
+// writing colour and the glow's minimum, so the terrain's glow under it
+// goes out.
+struct DecalGlowOut {
+    @location(0) frame: vec4<f32>,
+    @location(1) glow: vec4<f32>,
+};
+
+@fragment fn fs_decal_glow_mask(i: DecalOut) -> DecalGlowOut {
+    let albedo = decal_sample(i.uv);
+    if (saturate(albedo.a * i.fade * inside(i.uv)) < 0.9) { discard; }
+    let spec = textureSample(decal_spec, clamp_smp, i.uv);
+    let n = normalize(textureLoad(decal_normal_buffer, vec2<i32>(i.clip.xy), 0).xyz * 2.0 - 1.0);
+    var light = textureLoad(decal_light_buffer, vec2<i32>(i.clip.xy), 0);
+    light.x = 1.0;
+    let c = shade(i.world, n, vec4<f32>(albedo.rgb, spec_alpha(spec)), 0.5, light);
+    return DecalGlowOut(vec4<f32>(to_target(overlay(i.world.xz, c)), 1.0), vec4<f32>(0.01, 0.0, 0.0, 0.0));
 }
 
 // Splats (timed: tread marks, footprints, CreateSplat): lit like albedo decals. Moho
