@@ -314,7 +314,7 @@ FA's emitters, light flashes, poly trails and beams (`effects/particle.fx`; `CEf
 
 ## Frame and bloom (`render/bloom.rs`)
 - The scene pass renders into an offscreen frame (`globals::FRAME_FORMAT`, `Rgba8Unorm`) holding gamma-space colour, as D3D9 FA's framebuffer did, so every blend (additive effects above all) matches FA; shaders that light in linear space convert with `frame_rgb`. A second target (`GLOW_FORMAT`, `R8Unorm`) holds each pixel's glow, which FA kept in the frame's alpha: cleared to `glowMinimum` (0.01, what terrain writes), written by opaque meshes, blended by shields, left alone by everything else (`globals::GlowWrite`).
-- Bloom (moho's `CRenFrame` + `frame.fx`, constants from the exe): copy into a half-size buffer `colour * saturate((glow - 0.02) * 2.0 + map Bloom)` (`TCopyGlowingStuff`; the map's `Bloom` lighting value is the copy's add), blur 7 taps horizontally then vertically twice (`ren_BloomBlurCount` 2), each pass scaled 1.5 (`ren_BloomBlurKernelScale`), and add onto the frame (`TFrameAdd`), which is then written to the sRGB surface. The UI draws on top.
+- Bloom (moho's `CRenFrame` + `frame.fx`, constants from the exe): copy into a half-size buffer `colour * saturate((glow - 0.02) * 2.0 + map Bloom)` (`TCopyGlowingStuff`; the map's `Bloom` lighting value is the copy's add), blur 7 taps horizontally then vertically twice (`ren_BloomBlurCount` 2), each pass scaled 1.5 (`ren_BloomBlurKernelScale`), and add onto the frame (`TFrameAdd`), which is then written to the sRGB surface through the exact inverse of its curve (`surface_value`), so the surface stores the frame's gamma-space values as D3D9's frame did. A 2.2 power is not that inverse: it crushed the darks (10/255 came out 2, 26 came out 19), most visibly on near-black wrecks. The UI draws on top.
 - Visual checks: `dev/scenes/visual/graphics_showcase.lua`, `dev/scenes/visual/all_units.lua`, `dev/scenes/visual/effect_meshes.lua` (commands in `docs/guides/running.md`).
 
 ## Range overlays (`render/ranges.rs`, `shaders/ranges.wesl`)
@@ -440,7 +440,7 @@ and search tables (`render/smaa/area.bin`, `search.bin`, extracted from its
 `AreaTex.h` / `SearchTex.h`), then each pixel blended with the neighbour
 across its edge. The bloom's add writes the gamma-space frame into SMAA's
 input instead of the surface, and the blend writes it onto the sRGB surface
-(the same `pow 2.2` the add did), so edges are found on perceptual luma; the
+(through the same `surface_value` as the add), so edges are found on perceptual luma; the
 interface draws after it, unsmoothed. FA offered MSAA; the Video options'
 Anti-Aliasing keys are FA's sample counts, 0 off and 1 SMAA
 (`GetAntiAliasingOptions` returns `{1}`; a profile's 2 / 4 / 8 from FA reads
