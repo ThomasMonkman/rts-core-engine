@@ -68,9 +68,17 @@ fn mesh_vertex(
         fade = clamp(1.0 - 0.1 * (scale - size), 0.0, 1.0);
         local = pos * (size / max(scale, 1e-6));
     }
-    o.normal = normalize((model * vec4<f32>(normal, 0.0)).xyz);
-    o.tangent = (model * vec4<f32>(tangent, 0.0)).xyz;
-    o.binormal = (model * vec4<f32>(binormal, 0.0)).xyz;
+    // The game's vertex shaders pass the normal, tangent and binormal all
+    // turned by the world matrix, its scale left in, and `ComputeNormal`
+    // normalises only their sum: one scale for all three. The normal is
+    // normalised here, so the tangent and binormal are divided by the same
+    // length (else a unit's draw scale, 0.05 for a T1 tank, a shield's
+    // size for its bubble, weakens or swamps the normal map).
+    let turned = (model * vec4<f32>(normal, 0.0)).xyz;
+    let frame = 1.0 / max(length(turned), 1e-12);
+    o.normal = turned * frame;
+    o.tangent = (model * vec4<f32>(tangent, 0.0)).xyz * frame;
+    o.binormal = (model * vec4<f32>(binormal, 0.0)).xyz * frame;
     o.world = (model * vec4<f32>(local, 1.0)).xyz;
     if (params.x > 0.5) {
         o.world = crumple(o.world, m3.xyz);
@@ -166,7 +174,7 @@ fn compute_normal(i: MeshOut) -> vec3<f32> {
     let x = 2.0 * t.g - 1.0;
     let y = 2.0 * t.a - 1.0;
     let z = sqrt(max(1.0 - x * x - y * y, 0.0));
-    return normalize(x * i.binormal + y * i.tangent + z * normalize(i.normal));
+    return normalize(x * i.binormal + y * i.tangent + z * i.normal);
 }
 
 fn shadow_at(i: MeshOut) -> f32 {
@@ -1138,7 +1146,7 @@ fn shield_cybran(i: MeshOut) -> vec4<f32> {
 
 fn shield_normal(i: MeshOut, uv: vec2<f32>) -> vec3<f32> {
     let t = normal_from(textureSample(normals_tex, smp, uv));
-    return normalize(t.x * i.binormal + t.y * i.tangent + t.z * normalize(i.normal));
+    return normalize(t.x * i.binormal + t.y * i.tangent + t.z * i.normal);
 }
 
 // `ShieldAeonPS`.
@@ -1276,15 +1284,18 @@ fn fade_last(f: f32) -> f32 {
     }
     var o: MeshOut;
     o.clip = g.view_proj * model * vec4<f32>(p, 1.0);
-    o.normal = normalize((model * vec4<f32>(normal, 0.0)).xyz);
+    let turned = (model * vec4<f32>(normal, 0.0)).xyz;
+    let frame = 1.0 / max(length(turned), 1e-12);
+    o.normal = turned * frame;
     o.world = (model * vec4<f32>(p, 1.0)).xyz;
     o.uv = uv;
     o.team = team;
     o.params = params;
     // (The Seraphim technique lights the unit as its own shader does, with
     // the normal map.)
-    o.tangent = (model * vec4<f32>(tangent, 0.0)).xyz;
-    o.binormal = (model * vec4<f32>(binormal, 0.0)).xyz;
+    // (Divided by the normal's length, as in `mesh_vertex`.)
+    o.tangent = (model * vec4<f32>(tangent, 0.0)).xyz * frame;
+    o.binormal = (model * vec4<f32>(binormal, 0.0)).xyz * frame;
     o.uv1 = uv1;
     o.shading = shading;
     return o;
@@ -1523,7 +1534,7 @@ fn build_overlay(i: MeshOut) -> vec4<f32> {
     nt = mix(nt, liquid, 0.5);
     nt = 2.0 * nt - 1.0;
     nt.z = sqrt(max(1.0 - nt.x * nt.x - nt.y * nt.y, 0.0));
-    let n = normalize(nt.x * i.binormal + nt.y * i.tangent + nt.z * normalize(i.normal));
+    let n = normalize(nt.x * i.binormal + nt.y * i.tangent + nt.z * i.normal);
     var color: vec3<f32>;
     if (mesh_tier() == 2u) {
         color = pbr(i, liquid, 1.0, 0.15, n, 0.04, 1.0);
@@ -1776,7 +1787,7 @@ fn loud_cloak(i: MeshOut, kind: u32) -> vec4<f32> {
         var m = mix(mix(vec3<f32>(t.g, t.a, t.a), vec3<f32>(0.0, 1.0, 1.0), 0.5), vec3<f32>(liquid), 0.5);
         m = 2.0 * m - 1.0;
         m.z = sqrt(max(1.0 - m.x * m.x - m.y * m.y, 0.0));
-        let n = normalize(m.x * i.binormal + m.y * i.tangent + m.z * normalize(i.normal));
+        let n = normalize(m.x * i.binormal + m.y * i.tangent + m.z * i.normal);
         let ndl = clamp(dot(sun_dir(), n), 0.0, 1.0);
         let reflection = normalize(2.0 * ndl * n - sun_dir());
         let c = liquid * ndl + pow(clamp(dot(reflection, v), 0.0, 1.0), 128.0);
