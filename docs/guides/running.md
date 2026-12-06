@@ -507,7 +507,12 @@ cargo run -- --model-viewer --fa "<FA>/bin/SupComDataPath.lua" --game-dir "<FA>"
   Fatboy's turrets, a battleship's guns: diagonals, since a turret that takes the primary weapon's
   target can't turn to one dead ahead or astern). Each stands past every such weapon's minimum range
   and within every one's reach, and the unit's army is given sight of it, so the unit fires from
-  where it stands; an aircraft is sent at its target, since it attacks by flying at it. Wrecks
+  where it stands; an aircraft is sent at its target, since it attacks by flying at it. A target
+  stands at most a hundred past the minimum range and on the map (the other way where the edge is
+  nearer), so a Mavor's (reach 4000) is in view; its turret turns at 3 degrees a second, so its
+  first shot comes about half a minute after Fire. A unit that shoots down tactical missiles (a
+  TMD) gets an army 2 tactical missile launcher to its north, kept loaded and firing at the ground
+  just past it, so its missiles fly into the defence's reach. Wrecks
   are cleared when another unit is put on show. Build has the unit built as in a game, in
   about ten seconds, by a factory or an engineer of its faction (found from the blueprints'
   `BuildableCategory`), so the build effects and its look while unfinished are the game's; Pause

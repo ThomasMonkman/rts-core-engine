@@ -128,7 +128,11 @@ local function Centre()
     return at[1], at[2]
 end
 
+-- Bumped by `ClearTargets`: a launcher's thread stops once it has changed.
+local volley = 0
+
 local function ClearTargets()
+    volley = volley + 1
     for _, t in targets do
         if Alive(t) then
             t:Destroy()
@@ -300,6 +304,76 @@ local function WeaponKind(w)
     return 'ground'
 end
 
+-- How far out from (x, z) along `way` a target can stand on the map (8 in
+-- from its edge): `d`, or less where the edge is nearer; nil where that is
+-- nearer than `least`.
+local function Fit(x, z, way, d, least)
+    local size = { ScenarioInfo.size[1], ScenarioInfo.size[2] }
+    local at = { x, z }
+    for axis = 1, 2 do
+        local step = way[axis]
+        if step > 0 then
+            d = math.min(d, (size[axis] - 8 - at[axis]) / step)
+        elseif step < 0 then
+            d = math.min(d, (at[axis] - 8) / -step)
+        end
+    end
+    if d < least then
+        return nil
+    end
+    return d
+end
+
+-- The reach of a weapon that shoots down tactical missiles (a TMD's), nil
+-- for a unit without one.
+local function TacticalDefence(bp)
+    for _, w in bp.Weapon or {} do
+        local only = w.TargetRestrictOnlyAllow
+        if w.RangeCategory == 'UWRC_Countermeasure' and type(only) == 'string' and string.find(string.upper(only), 'TACTICAL', 1, true)
+            and w.MaxRadius and w.MaxRadius > 0 then
+            return w.MaxRadius
+        end
+    end
+end
+
+-- For a unit that shoots down tactical missiles: a launcher of army 2 to
+-- the north (south where the map ends), kept loaded and firing one after
+-- another at the ground just past the unit, so its missiles fly into
+-- the defence's reach.
+local function Missiles(x, z, reach, id)
+    if not __blueprints[id] then
+        WARN('model viewer: no missile launcher ' .. id)
+        return
+    end
+    local way = { 0, -1 }
+    local out = Fit(x, z, way, 80, 40)
+    if not out then
+        way = { 0, 1 }
+        out = Fit(x, z, way, 80, 40) or 80
+    end
+    local lx, lz = x + way[1] * out, z + way[2] * out
+    local t = CreateUnitHPR(id, ArmyBrains[2].Name, lx, GetSurfaceHeight(lx, lz), lz, 0, 0, 0)
+    t:SetCanTakeDamage(false)
+    t:SetCanBeKilled(false)
+    table.insert(targets, t)
+    -- Aimed past the unit, half its reach on: what isn't shot down lands
+    -- clear of it.
+    local ax, az = x - way[1] * reach * 0.5, z - way[2] * reach * 0.5
+    local mine = volley
+    ForkThread(function()
+        while Alive(t) and volley == mine do
+            -- Loaded again once the last one is away (a launch takes a
+            -- few seconds: an order cleared before then is lost).
+            if t:GetTacticalSiloAmmoCount() < 1 then
+                t:GiveTacticalSiloAmmo(1)
+                IssueClearCommands({ t })
+                IssueTactical({ t }, { ax, GetSurfaceHeight(ax, az), az })
+            end
+            WaitSeconds(1)
+        end
+    end)
+end
+
 -- Fires at targets of army 2 that take no damage: one for each kind its
 -- weapons shoot at (ground, air, ships), each further than every such
 -- weapon's minimum range and within every one's reach, so it fires from
@@ -363,10 +437,20 @@ function Viewer.ViewerFire(data)
             if d > s.Max * 0.95 then
                 d = s.Max * 0.8
             end
+            -- A long reach (a Mavor's 4000, a launcher's 256) on the map and
+            -- in view: a hundred past the minimum range.
+            d = math.min(d, s.Min + 100)
             local sides = s.Count >= 3 and 4 or math.min(s.Count, 2)
             for i = 1, sides do
                 local way = sides == 4 and round[i] or ways[kind][i]
-                local out = d
+                -- On the map: nearer where the edge is in the way (no nearer
+                -- than the minimum range), else the other way.
+                local out = Fit(x, z, way, d, s.Min + 4)
+                if not out then
+                    way = { -way[1], -way[2] }
+                    out = Fit(x, z, way, d, s.Min + 4)
+                end
+                out = out or d
                 -- A ship stands on water: nearer, where the shore is in
                 -- the way (no nearer than the minimum range; else none
                 -- that side).
@@ -409,6 +493,10 @@ function Viewer.ViewerFire(data)
     end
     if first and shown:GetCurrentLayer() == 'Air' then
         IssueAttack({ shown }, first)
+    end
+    local reach = TacticalDefence(shown:GetBlueprint())
+    if reach then
+        Missiles(x, z, reach, string.lower(tostring(data.MissileLauncher or 'ueb2108')))
     end
 end
 
