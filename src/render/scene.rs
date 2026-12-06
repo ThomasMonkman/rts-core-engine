@@ -1475,7 +1475,7 @@ impl Scene {
         let mip_applied = self.applied.map_or(0, |a| a.mip_skip);
         let mip_waits = s.mip_skip != mip_applied && self.stage.is_lent();
         if s.mip_skip != mip_applied && !mip_waits {
-            self.set_mip_skip(device, s.mip_skip);
+            self.set_mip_skip(s.mip_skip);
         }
         (self.bloom.enabled, self.bloom.blur_scale) = (s.bloom, s.bloom_blur);
         self.applied = Some(super::world::RenderSettings { mip_skip: if mip_waits { mip_applied } else { s.mip_skip }, ..s });
@@ -2101,11 +2101,12 @@ impl Scene {
     }
 
     /// `ren_MipSkipLevels` (FAF's Texture Detail: 0 high, 1 medium, 2 low):
-    /// models and the terrain's strata sampled from that many mips down.
-    pub fn set_mip_skip(&mut self, device: &wgpu::Device, skip: u32) {
+    /// models' and the map's textures load without that many of their
+    /// largest mip levels.
+    pub fn set_mip_skip(&mut self, skip: u32) {
         tracing::info!(skip, "texture mip skip");
         self.stage.models.set_mip_skip(skip);
-        self.map.set_mip_skip(device, skip);
+        self.map.set_mip_skip(skip);
     }
 
     /// Sun shadows drawn: on (the debug switch) and Shadow Fidelity not Off.
