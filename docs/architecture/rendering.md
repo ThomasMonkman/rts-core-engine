@@ -63,7 +63,7 @@ FAF's dual-head mode: root frame 1 (`GetFrame(1)`, where FAF's `multihead.Create
 - Closing the second head's window closes that head only (`RenderState::close_second_head`; moho exits the game): its present thread, surface and scene go, the interface is told it has one head (root frame 1's controls stay, drawn nowhere), and the main window carries on. It comes back with the next run.
 - Both heads' models load their textures through one cache (`texture_load::Cache`, `Models::share_textures`): each texture is in GPU memory once. The rest is the head's own: the screen-sized targets, shadow maps, the map's textures, mesh buffers, particles.
 - Either window can be hidden without stopping the other. Both heads share one device, and an acquire or present waiting on a hidden window's vblank holds it. A window winit reports covered (`Occluded`: macOS, X11) or minimised (resized to nothing: Windows) isn't asked for drawables (`Command::Hidden`, `RenderState::apply_visibility`); its frames draw offscreen, at 10 Hz, except a hidden main window while head 2 shows: the interface runs in its frames, so they keep head 2's refresh. Wayland reports neither, and Mesa's Fifo present waits for the frame callback a covered window never gets, so on Wayland vsync is Mailbox where offered, paced by the present thread to the monitor's refresh (`state::present_mode`, `Presenter::pace`).
-- Not yet: the minimap and the interface's engine images (`Command::Image`) draw on the main window only.
+- Not yet: the minimap and the interface's engine images (`Command::Image`) draw on the main window only (FAF's second head holds only a world view).
 
 ## GPU captures (Xcode, RenderDoc, Nsight)
 
@@ -379,29 +379,54 @@ doesn't draw a destroyer's guns; `UserVm::take_overlay_filters`).
 
 The minimap control (`WorldView` with `isMiniMap`) is a `DrawItem::Minimap` the frame expands into
 interface quads, in moho's under-world pass: under every unmarked control (FAF's pause overlay
-darkens it), over its window's middle (`controls::under_world`). Inside the control:
-- The map fitted with black bars beside it (`minimap::map_rect`): the real game's minimap camera
-  shows 1029 world units of a 1024 map across the control's shorter side (FAF probe
-  `probe_gfx_minimap`, two sizes).
+darkens it), over its window's middle (`controls::under_world`). It is drawn through its own
+camera, `minimap::MinimapCamera` (`GetCamera('MiniMap')`): straight down on a focus, `zoom` world
+units across the control's longer side. Its reset fits the map with a little room (1029 world units
+of a 1024 map across the shorter side: zoom 1054.96 at 894 x 872, as the real game's), so a map that
+doesn't fill the control has black bars; a resize keeps the zoom's share of the fit. FAF probes
+`probe_gfx_minimap`, `probe_gfx_minimapinput` and `probe_gfx_minimapinput2` (uncommitted) set these.
+- The wheel over the minimap zooms its camera toward the cursor (`cam_ZoomAmount` per notch, eased
+  as the world cameras), and the focus keeps over the map by the world cameras' clamp. A middle drag
+  pans it: each mouse move moves the focus by the cursor's whole offset from the press, the
+  ground's way (the real game's rule; ours once a frame the cursor moved). Neither moves the main
+  camera. `Reset`, `SnapTo` / `MoveTo` (at once) and `SetMaxZoomMult` drive it (FAF's
+  `minimap.lua` resets it and sets 1.0 a frame in).
+- A left click moves the main camera to the ground under it and dragging on keeps moving it (the
+  selection stays). A right click orders at the ground it shows (`World::ground_at` over the
+  minimap), and the cursor over an icon rolls over its unit (`World::pick`). `Project` /
+  `UnProject` on it go through its camera (`MinimapCamera::view_proj`), so FAF's pings land.
 - With `SetCartographic(true)` (FAF's and the base game's `minimap.lua`) the cartographic view, as
   the exe builds it (FAF exe 0x7d24f0; details in the module's `//!`): the map's minimap settings
   (`scmap::read_minimap`: contour count, deep-water, shore, land start and land end colours; the
   contour colour is never used) make 256-texel elevation tints and contour bands over a half-size
-  elevation grid, and `cartographic.fx`'s two passes become one CPU image at the map's pixel size
-  (`#minimap`, redrawn when that size changes). FAF's tints for maps without colours when the
-  mounted shader has them. Against the real game at 868 px: 96% of pixels within 2 levels.
-  Cartographic off: the map's preview image (moho draws the world from above; not done).
+  elevation grid, and `cartographic.fx`'s two passes become one CPU image of the part of the map in
+  view at the minimap's pixels (`#minimap`, redrawn when the size or the view changes; while the
+  wheel eases, the last image stretches and is redrawn once it settles, so lines stay a pixel wide).
+  FAF's tints for maps without colours when the mounted shader has them. Against the real game at
+  868 px: 96% of pixels within 2 levels. Cartographic off: the map's preview image (moho draws the
+  world from above; not done).
 - Fog of war: black at alpha 0.33 outside the view army's side's vision circles, a hard edge
-  (`minimap::fog_image`, `#minimap-fog`, redrawn each snapshot).
+  (`minimap::fog_image`, `#minimap-fog`, redrawn each snapshot). `unexplored` games draw the same
+  (the real game doesn't black out never-explored ground on the minimap: `probe_gfx_minimapunexp`).
+- `EnableResourceRendering`: each deposit as the zoomed-out view's icon (`mass_strategic` /
+  `hydrocarbon_strategic`, half the texture's size), unexplored ground too, as the real game.
+- Weapon fire: projectiles with a strategic icon as the zoomed-out view draws them
+  (`UI_forceWeaponsToYellow`: a yellow square `StrategicIconSize` across, or the icon's texture).
 - Units and structures as their strategic icons (the main view's textures, sizes, fill colour,
-  `_selected` state and layer order; contacts as their grey generic shape).
+  `_selected` state and layer order; contacts as their grey generic shape). Each blueprint's icon is
+  looked up once a frame: about 1.8 ms of the main thread for 55k icons (63-army land stress).
 - The main camera's view as a one-pixel yellow outline: its corners' rays met with the level plane
   through its focus (the real game's top and bottom edges are level).
 
-Not yet: the minimap camera (zoom and pan on the minimap, `GetCamera('MiniMap')`), resource icons
-(`EnableResourceRendering`), selected units' range rings and weapon fire (yellow) on it, meshes
-(`cam_DefaultMiniLOD` above 0), the terrain image following terrain changes, perspective (the real
-camera is a perspective one: high ground sits a little off), the second head.
+Not yet: selected units' range rings on it (`ren_MinimapRanges`; the rings are built on the render
+thread, `Scene::range_groups`), the deposit icons' glow, meshes (`cam_DefaultMiniLOD` above 0),
+cartographic off (moho renders the world top-down into the control: ours would need a world view
+rendered to a texture, since world views draw under the whole interface and the minimap sits over its
+window's middle), perspective (the real camera is a perspective one: high ground sits a little off),
+a minimap on the second head (FAF puts only a world view there). The first wheel notch over the
+real game's minimap does nothing (both probes); ours zooms at once. The terrain image is made once a
+session; moho's `ren_ForceUpdateMinimapTerrain` ("Update the terrain tesselation/decals if it's a
+minimap") suggests moho doesn't follow terrain changes either unless forced (not probed).
 
 ## Movies in the interface (`render/ui.rs`, `shaders/ui.wesl` `fs_movie`)
 The interface pass has a second pipeline for movies (same vertex shader and
