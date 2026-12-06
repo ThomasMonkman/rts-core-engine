@@ -76,7 +76,7 @@ struct KeptError {
 
 /// What a failure adds when it ran out of GPU memory.
 fn memory_hint(out_of_memory: bool) -> &'static str {
-    if out_of_memory { "\nthe GPU ran out of memory: fewer tests at once leave each more (`cargo test --bin rts-core-engine -- --test-threads=4`, docs/guides/testing.md)" } else { "" }
+    if out_of_memory { "\nthe GPU ran out of memory: a smaller GPU test budget runs fewer at once (`RTS_TEST_GPU_SLOTS=2 cargo test --bin rts-core-engine`, docs/guides/testing.md \"GPU memory cap\")" } else { "" }
 }
 
 impl GpuErrors {
@@ -129,8 +129,11 @@ struct Harness {
     request: crate::engine::snapshot::SharedDebugRequest,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// Last, so it checks after the rest have dropped.
+    /// After the rest, so it checks once they have dropped.
     gpu_errors: GpuErrors,
+    /// This harness's share of the GPU test memory budget; last, so it's
+    /// given back after everything on the device is gone.
+    _gpu: super::gpu_budget::Permit<'static>,
 }
 
 impl Harness {
@@ -141,13 +144,26 @@ impl Harness {
         Self::new_in(script, ai, map, std::path::Path::new("../faf-vault"))
     }
 
+    /// [`Harness::new`] for a test whose GPU memory peaks at several
+    /// harnesses' worth ([`super::gpu_budget::HEAVY_HARNESS_MB`]).
+    fn heavy(script: Option<&str>, ai: bool, map: Option<&str>) -> Option<Self> {
+        Self::new_costed(script, ai, map, std::path::Path::new("../faf-vault"), super::gpu_budget::HEAVY_HARNESS_MB)
+    }
+
     /// [`Harness::new`] mounting maps from `vault` (e.g. `dev/vault`, the
     /// stress maps).
     fn new_in(script: Option<&str>, ai: bool, map: Option<&str>, vault: &std::path::Path) -> Option<Self> {
+        Self::new_costed(script, ai, map, vault, super::gpu_budget::HARNESS_MB)
+    }
+
+    /// [`Harness::new_in`] charged `gpu_mb` of the GPU test budget, waited
+    /// for before the device is made (`gpu_budget.rs`).
+    fn new_costed(script: Option<&str>, ai: bool, map: Option<&str>, vault: &std::path::Path, gpu_mb: u64) -> Option<Self> {
         // Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips).
         if !rts_core_engine::test_data::require_game("render tests") {
             return None;
         }
+        let gpu = super::gpu_budget::acquire(gpu_mb);
         let (device, queue, gpu_errors) = device()?;
         let mut engine = engine::Engine::new_with_vault(crate::INIT_LUA_PATH, crate::FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), vault.exists().then_some(vault)).expect("engine");
         let (sink, rx, request) = crate::engine::snapshot::channel();
@@ -162,7 +178,7 @@ impl Harness {
         scene.record_all_bones = true;
         scene.stage.particles.record_anchors = true;
         let world = super::world::World::new(640, 480);
-        Some(Self { engine, scene, world, input: Default::default(), settings: Default::default(), rx, request, device, queue, gpu_errors })
+        Some(Self { engine, scene, world, input: Default::default(), settings: Default::default(), rx, request, device, queue, gpu_errors, _gpu: gpu })
     }
 
     fn frame(&mut self) {
@@ -341,7 +357,7 @@ fn attached_effects_sit_on_posed_bones() {
 /// still a box and no model, map or effect asset failed to load.
 #[test]
 fn stock_game_assets_all_load() {
-    let Some(mut h) = Harness::new(None, true, None) else { return };
+    let Some(mut h) = Harness::heavy(None, true, None) else { return };
     h.ticks(400);
     h.settle();
     h.ticks(1);

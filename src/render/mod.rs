@@ -104,6 +104,8 @@ pub mod console;
 pub mod debug_lines;
 pub mod frame;
 pub mod globals;
+#[cfg(test)]
+mod gpu_budget;
 pub mod headless_ui;
 pub mod gpu_prof;
 pub mod memory;
