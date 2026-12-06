@@ -721,9 +721,12 @@ fn camera_api_drives_the_camera() {
     vm.frame(1.0 / 60.0).unwrap();
     vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 60f32.to_radians(), heading: std::f32::consts::PI }]).unwrap();
     // FAF's world view asks for its zoom-out room (gamemain.defaultZoom);
-    // the minimap's own 1.0 doesn't reach the main camera.
+    // the minimap's requests are its own camera's (it registers with 1.4
+    // too, then sets 1.0 a frame in), never the main camera's.
     let start = vm.take_camera_requests().unwrap();
-    assert_eq!(start.iter().filter_map(|r| r.max_zoom_mult).collect::<Vec<_>>(), [1.4]);
+    let mults = |camera: &str| start.iter().filter(|r| r.camera.as_deref().unwrap_or("WorldCamera") == camera).filter_map(|r| r.max_zoom_mult).collect::<Vec<_>>();
+    assert_eq!(mults("WorldCamera"), [1.4]);
+    assert!(mults("MiniMap").iter().all(|&m| m == 1.4 || m == 1.0), "{:?}", mults("MiniMap"));
     let zoom: f64 = vm.lua().load("return GetCamera('WorldCamera'):GetZoom()").eval().unwrap();
     assert_eq!(zoom, 200.0);
     // A live camera (FAF's reclaim labels only update while it is).
