@@ -282,6 +282,21 @@ impl MinimapCamera {
         [(rect[0] + rect[2]) * 0.5 + (p[0] - self.focus[0]) * s, (rect[1] + rect[3]) * 0.5 + (p[1] - self.focus[1]) * s]
     }
 
+    /// How high its eye sits for [`Self::view_proj`].
+    pub const EYE_HEIGHT: f32 = 2000.0;
+
+    /// A straight-down orthographic view-projection for a control of
+    /// `size`: world (x, z) to the control's clip space as
+    /// [`Self::to_screen`] places it (north up), for the interface's
+    /// `Project` and picks on the minimap.
+    pub fn view_proj(self, size: [f32; 2]) -> glam::Mat4 {
+        let k = self.scale(size);
+        let (hw, hh) = (size[0] * 0.5 / k, size[1] * 0.5 / k);
+        let [fx, fz] = self.focus;
+        let view = glam::camera::rh::view::look_at_mat4(glam::Vec3::new(fx, Self::EYE_HEIGHT, fz), glam::Vec3::new(fx, 0.0, fz), glam::Vec3::NEG_Z);
+        glam::camera::rh::proj::directx::orthographic(-hw, hw, -hh, hh, 1.0, Self::EYE_HEIGHT * 2.0) * view
+    }
+
     /// Window pixel in control `rect` -> world (x, z).
     pub fn to_world(self, rect: [f32; 4], p: [f32; 2]) -> [f32; 2] {
         let s = self.scale([rect[2] - rect[0], rect[3] - rect[1]]);
@@ -492,6 +507,22 @@ mod tests {
         // (The real game's map is 161 high here: a pixel's rounding.)
         let r = c.map_rect(small, map).unwrap();
         assert!((161.0..=162.0).contains(&(r[3] - r[1])), "{r:?}");
+    }
+
+    /// The interface's projection on the minimap lands where its icons do.
+    #[test]
+    fn the_minimaps_view_projection_matches_its_mapping() {
+        let (map, rect) = ((1024.0, 512.0), [100.0, 50.0, 400.0, 250.0]);
+        let mut c = MinimapCamera::default();
+        c.fit([300.0, 200.0], map);
+        c.snap(Some([300.0, 200.0]), Some(600.0), [300.0, 200.0], map);
+        let m = c.view_proj([300.0, 200.0]);
+        for p in [[300.0, 200.0], [100.0, 400.0], [700.0, 50.0]] {
+            let clip = m * glam::Vec4::new(p[0], 30.0, p[1], 1.0);
+            let (x, y) = ((clip.x / clip.w + 1.0) * 150.0 + rect[0], (1.0 - clip.y / clip.w) * 100.0 + rect[1]);
+            let want = c.to_screen(rect, p);
+            assert!((x - want[0]).abs() < 0.01 && (y - want[1]).abs() < 0.01, "{p:?}: {x} {y} vs {want:?}");
+        }
     }
 
     /// Two wheel notches over (600, 300) on the reset minimap (FAF probe
