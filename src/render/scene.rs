@@ -2512,8 +2512,8 @@ impl Scene {
                         depth_slice: None,
                         ops: wgpu::Operations { load: clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                     }),
-                    // Glow starts at FA's terrain value (`glowMinimum`), which
-                    // terrain and water keep.
+                    // Glow starts at FA's terrain value (`TerrainPS`'s alpha,
+                    // 0.01), which the terrain keeps.
                     Some(wgpu::RenderPassColorAttachment {
                         view: &self.bloom.glow,
                         resolve_target: None,

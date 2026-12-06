@@ -2,7 +2,8 @@
 //! scene renders into [`Bloom::scene`] with each pixel's glow beside it in
 //! [`Bloom::glow`] (FA's frame alpha); the glowing part is copied into a
 //! half-size buffer (`TCopyGlowingStuff`: colour times
-//! `saturate((glow - 0.02) * ren_BloomGlowCopyScale + map bloom)`), blurred
+//! `saturate((glow - 0.02) * ren_BloomGlowCopyScale + map bloom)`, the glow
+//! as the game's 8-bit frame alpha holds it: `bloom.wesl` `frame_alpha`), blurred
 //! `ren_BloomBlurCount` times horizontally then vertically (7 taps, each
 //! pass scaled by `ren_BloomBlurKernelScale`) and added back over the frame
 //! (`TFrameAdd`). Like D3D9 FA, the copy, blur and add work on gamma-space
