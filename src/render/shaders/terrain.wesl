@@ -792,6 +792,59 @@ fn water_sun(r: vec3<f32>, v: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     return reflected * p.water_sun.rgb * ndl;
 }
 
+// The base game's `FresnelLookup`: a 128 x 128 table the engine fills on the
+// CPU (FA exe 0x816a90) from the map's `FresnelBias` and `FresnelPower`, read
+// at (water depth, N.V) with linear filtering and clamped edges. Texel (x, y)
+// holds Schlick's form with the bias scaled by depth, b = bias * x / 127:
+// b + (1 - b) (1 - y / 127)^power, clamped to 0..1. Its green channel (from
+// two other water values) is never read by the shader.
+fn fresnel_lookup(depth: f32, ndv: f32) -> f32 {
+    let t = saturate((vec2<f32>(depth, ndv) * 128.0 - 0.5) / 127.0);
+    let b = t.x * p.water_fresnel.x;
+    return saturate(b + (1.0 - b) * pow(1.0 - t.y, p.water_fresnel.y));
+}
+
+// The base game's `water2.fx` `HighFidelityPS` (classic and LOUD: LOUD ships
+// no `water2.fx`). Unlike FAF's: the waves calm toward the shore (the water
+// texture's red flattens the normal toward up, unnormalised), the
+// refraction offset doesn't shrink with depth, Fresnel is the lookup above,
+// the sky's share fades out in the last tenth of depth, the meshes'
+// reflection is scaled by the map's `UnitReflection`, the sun's glint is
+// the old one times that Fresnel (nothing hides it), and the crests ignore
+// the shore mask (blue). The reflection vector is the same as FAF's (FAF
+// flipped both its view vector and the `reflect` call).
+fn water_base(i: WaterOut, sum: vec4<f32>, crest: f32) -> vec4<f32> {
+    let wt = textureSample(water_map, clamp_smp, i.world.xz * p.size.xy);
+    let depth = wt.g;
+    let nt = 2.0 * sum.xyz - 4.0;
+    let n = mix(vec3<f32>(0.0, 1.0, 0.0), normalize(vec3<f32>(nt.x, nt.z, nt.y)), wt.r);
+    let v = normalize(g.camera.xyz - i.world);
+    let r = reflect(-v, n);
+
+    let size = vec2<f32>(textureDimensions(water_behind));
+    let screen = i.clip.xy / size;
+    let behind = textureSampleLevel(water_behind, clamp_smp, screen, 0.0).rgb;
+    let at = screen - p.water_fresnel.w * n.xz * i.clip.w;
+    var refracted = textureSampleLevel(water_behind, clamp_smp, at, 0.0).rgb;
+    let texel = vec2<i32>(clamp(at, vec2<f32>(0.0), vec2<f32>(1.0)) * (size - vec2<f32>(1.0)));
+    if (textureLoad(water_behind_depth, texel, 0) < i.clip.z) {
+        refracted = behind;
+    }
+    let factor = clamp(depth, p.water_lerp.x, p.water_lerp.y);
+
+    let sky = textureSample(sky_cube, wrap, vec3<f32>(r.x, r.y, -r.z)).rgb;
+    let fresnel = fresnel_lookup(depth, saturate(dot(v, n)));
+    let f = saturate(p.water_fresnel.z * saturate(depth * 10.0) * fresnel);
+    let unit = textureSampleLevel(water_reflection, clamp_smp, at, 0.0);
+    let reflections = mix(sky, unit.rgb, saturate(p.water_lerp.z * unit.a));
+    let sun = pow(saturate(dot(-r, normalize(p.water_sun_dir.xyz))), max(p.water_color.w, 1.0)) * p.water_sun.rgb * fresnel;
+    let k = (1.0 - wt.a) * crest;
+
+    let own = (p.water_color.rgb * factor * (1.0 - f) + reflections * f + sun) * (1.0 - k) + WAVE_CREST_COLOR * k;
+    let through = (1.0 - factor) * (1.0 - f) * (1.0 - k);
+    return vec4<f32>(to_target(refracted * through + overlay(i.world.xz, own)), 1.0);
+}
+
 // `water2.fx`'s `HighFidelityPS` (FAF's): the frame behind, read a little
 // off along the waves' normal (more in deep water) and turned toward the
 // water's colour by the clamped depth; the sky cube's reflection by
@@ -820,6 +873,9 @@ fn water_sun(r: vec3<f32>, v: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         }
         let rgb = flat * a0 * (1.0 - crest) + WAVE_CREST_COLOR * crest;
         return vec4<f32>(to_target(overlay(i.world.xz, rgb)), 1.0 - (1.0 - a0) * (1.0 - crest));
+    }
+    if (g.graphics.y != 1.0) {
+        return water_base(i, sum, crest);
     }
     let nt = 2.0 * sum.xyz - 4.0;
     let n = normalize(vec3<f32>(nt.x, nt.z, nt.y));
