@@ -1098,6 +1098,14 @@ fn site_clearing() {
     scenario("site_clearing", 1000);
 }
 
+/// `GetReclaimablesInRect(Rect(360, 590, 420, 620))` on Seton's Clutch lists
+/// the 20 tree groups the real game does (dev/probes probe_reclaimrect):
+/// boxes turned by their props' orientation, the rect's ends truncated.
+#[test]
+fn reclaimables_in_rect() {
+    scenario("reclaimables_in_rect", 10);
+}
+
 /// A unit standing where a structure is ordered is moved clear first, and
 /// the build waits until the site is free.
 #[test]
