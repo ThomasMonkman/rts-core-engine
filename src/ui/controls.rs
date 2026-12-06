@@ -2008,29 +2008,40 @@ const UIRP_POST_GLOW: i32 = 8;
 /// Moho's under-world pass: world views and the controls marked
 /// `UIRP_UnderWorld` draw together by depth, the rest of the interface over
 /// all of them. The renderer draws every world view first, so a marked item
-/// (a `Window`'s middle, as the minimap's) gives way to each world view
-/// above it: it's cut out of their rectangles. Over the views below it (the
-/// main one), it draws as any item.
+/// (a `Window`'s middle, as a picture-in-picture's) gives way to each world
+/// view above it: it's cut out of their rectangles. Over the views below it
+/// (the main one), it draws as any item. The minimap draws in this pass too,
+/// ahead of every unmarked control whatever its depth (FAF's pause overlay, a
+/// full-screen fill at depth 0, darkens the real game's minimap to 187/255),
+/// and over every marked one: FAF gives it its window's depth, under its
+/// window's middle (`mini-map_brd_m`, black at 112/255), yet the real game's
+/// minimap isn't darkened by that (FAF probe `probe_gfx_minimap`).
 fn under_world(items: Vec<(bool, DrawItem)>) -> Vec<DrawItem> {
-    let mut above: Vec<[f32; 4]> = Vec::new();
-    let mut out: Vec<DrawItem> = Vec::with_capacity(items.len());
+    let mut above: Vec<[f32; 4]> = items.iter().filter_map(|(_, i)| if let DrawItem::Minimap { rect, .. } = i { Some(*rect) } else { None }).collect();
+    // (In the under-world pass, item.)
+    let mut out: Vec<(bool, DrawItem)> = Vec::with_capacity(items.len());
     for (under, item) in items.into_iter().rev() {
         match &item {
-            DrawItem::World { rect, .. } | DrawItem::Minimap { rect, .. } => above.push(*rect),
+            DrawItem::World { rect, .. } => above.push(*rect),
+            DrawItem::Minimap { .. } => {
+                out.push((true, item));
+                continue;
+            }
             _ if under && !above.is_empty() => {
                 let mut pieces = vec![item];
                 for hole in &above {
                     pieces = pieces.into_iter().flat_map(|p| cut(p, *hole)).collect();
                 }
-                out.extend(pieces.into_iter().rev());
+                out.extend(pieces.into_iter().rev().map(|p| (true, p)));
                 continue;
             }
             _ => {}
         }
-        out.push(item);
+        out.push((under, item));
     }
     out.reverse();
-    out
+    let (pass, rest): (Vec<_>, Vec<_>) = out.into_iter().partition(|(first, _)| *first);
+    pass.into_iter().chain(rest).map(|(_, i)| i).collect()
 }
 
 /// `item` without the part inside `hole`: a quad as up to four quads (its
@@ -2929,4 +2940,19 @@ mod tests {
         assert!(rects(&under_world(vec![(true, quad([20.0, 30.0, 40.0, 50.0])), (false, view([10.0, 20.0, 90.0, 80.0]))])).is_empty());
     }
 
+    /// The minimap's window middle (marked, above the minimap by depth, as
+    /// FAF lays it out) still gives way to the minimap, and the unmarked
+    /// interface is over it whatever the depths: the real game's minimap is
+    /// darkened by FAF's pause overlay, not by its window's middle.
+    #[test]
+    fn the_minimap_is_over_its_window_middle() {
+        let quad = |rect: [f32; 4]| DrawItem::Quad { rect, texture: Some("m.dds".into()), uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4], tiled: false };
+        let mini = DrawItem::Minimap { rect: [10.0, 20.0, 90.0, 80.0], cartographic: true };
+        let out = under_world(vec![(false, mini), (true, quad([0.0, 0.0, 100.0, 100.0]))]);
+        let area: f32 = out.iter().filter_map(|i| match i { DrawItem::Quad { rect, .. } => Some((rect[2] - rect[0]) * (rect[3] - rect[1])), _ => None }).sum();
+        assert_eq!(area, 100.0 * 100.0 - 80.0 * 60.0);
+        // An unmarked control is over it, even one below it by depth.
+        let out = under_world(vec![(false, quad([0.0, 0.0, 100.0, 100.0])), (false, DrawItem::Minimap { rect: [10.0, 20.0, 90.0, 80.0], cartographic: true })]);
+        assert!(matches!(out[..], [DrawItem::Minimap { .. }, DrawItem::Quad { .. }]), "{out:?}");
+    }
 }
