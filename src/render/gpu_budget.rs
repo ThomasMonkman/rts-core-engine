@@ -15,19 +15,19 @@
 use std::sync::{Condvar, Mutex, OnceLock};
 
 /// What one render-test harness is charged (MB). Measured on Metal, each test
-/// alone: most harnesses peak at 220-360 MB (median ~294), the heaviest
-/// (shield / build / vault map textures) at 430-500. 600 covers the heaviest
-/// with room left for the driver's own allocations and the desktop.
-pub const HARNESS_MB: u64 = 600;
+/// alone, at the tests' lowest Texture Detail: most harnesses peak at
+/// 190-280 MB (median ~206), the heaviest (shield / build tests) at 340-394,
+/// and those kept at full detail (goldens) under 300. 480 covers the
+/// heaviest with room left for the driver's own allocations and the desktop.
+pub const HARNESS_MB: u64 = 480;
 
-/// What `stock_game_assets_all_load` is charged (MB): it peaks at 2.15 GB
-/// (a 400-tick AI game, then every level of detail of every mesh), so four
-/// harnesses' worth.
-pub const HEAVY_HARNESS_MB: u64 = 4 * HARNESS_MB;
+/// What `stock_game_assets_all_load` is charged (MB): it peaks at 1.03 GB
+/// (a 400-tick AI game, then every level of detail of every mesh), so 1200.
+pub const HEAVY_HARNESS_MB: u64 = 1200;
 
-/// The budget when the adapter's memory can't be read (MB): four harnesses,
+/// The budget when the adapter's memory can't be read (MB): five harnesses,
 /// safe on a 4 GB GPU.
-pub const FALLBACK_MB: u64 = 4 * HARNESS_MB;
+pub const FALLBACK_MB: u64 = 2400;
 
 /// A counting semaphore over MB, granted in arrival order (so a heavy test
 /// isn't starved by a stream of light ones). A request over the whole budget
