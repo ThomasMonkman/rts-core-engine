@@ -139,9 +139,9 @@ tracy-client-sys = { version = "=0.28.0", optional = true }
 # wgpu's own scopes (command processing at submit, passes) in the same trace.
 profiling = { version = "1.0", optional = true }
 pollster = "0.4"
-zip = "8"
+zip = "9.9"
 # `.zst` files in folder mounts (the audit map in tests/vault); zip already uses it
-zstd = { version = "0.13", features = ["zstdmt"] }
+zstd = { version = "0.14", features = ["zstdmt"] }
 rayon = "1.12"
 memmap2 = "0.9.10"
 miette = { version = "7.6.0", features = ["fancy"] }
