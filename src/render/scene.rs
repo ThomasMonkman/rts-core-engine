@@ -778,7 +778,7 @@ impl Stage {
                 // drawn either.
                 // (A timed mesh ages whether or not it's drawn: moho times it
                 // from when the entity took the mesh.)
-                p.timed = e.mesh != u32::MAX && models.ready(e.mesh).is_some_and(|m| m.shading.timed());
+                p.timed = e.mesh != u32::MAX && models.ready(e.mesh).is_some_and(|m| m.timed());
                 if lod.is_none() {
                     p.what = if has_icon { What::Icon } else { What::Skip };
                     return p;
@@ -822,7 +822,7 @@ impl Stage {
                         p.mesh = mesh;
                         p.bones = if e.pose_len == 0 || m.skeleton.is_empty() { 0 } else { m.skeleton.len() as u32 };
                         p.effect = record_all_bones || effect_entities.binary_search(&e.id).is_ok();
-                        p.timed |= m.shading.timed();
+                        p.timed |= m.timed();
                     }
                     // Not drawn until its model loads (moho shows no
                     // stand-in); mesh-less entities (FAF's script helpers:
@@ -937,11 +937,11 @@ impl Stage {
                 };
                 let instance = match m.build {
                     // Build-in techniques read the fraction complete from
-                    // `team.a` (projectiles, the UEF cube: none, 0) and the
-                    // technique from `params.x`.
+                    // `team.a` (projectiles, the UEF cube: none, 0), the
+                    // technique from `params.x` and (the cube) the age.
                     Some(style) => {
                         let fraction = if e.kind == ViewKind::Projectile { 0.0 } else { e.build };
-                        super::models::MeshInstance { model: model.to_cols_array_2d(), team: [r, g, b, fraction], params: [style as u8 as f32, 0.0, 0.0, 0.0], bones: [bones, 0, 0, 0], shading: [m.shading as u8 as f32, 0.0, 0.0, 0.0] }
+                        super::models::MeshInstance { model: model.to_cols_array_2d(), team: [r, g, b, fraction], params: [style as u8 as f32, 0.0, 0.0, 0.0], bones: [bones, 0, 0, 0], shading: [m.shading as u8 as f32, 0.0, 0.0, age] }
                     }
                     // Shields: `team.a` carries the health fraction.
                     None if m.shading.is_shield() => super::models::MeshInstance {
@@ -1967,10 +1967,11 @@ impl Scene {
                 for (mesh, inst) in &self.stage.model_list {
                     let Some(m) = self.stage.models.ready(*mesh) else { continue };
                     // Shield bubbles are see-through: no shadow (moho's
-                    // shield techniques have no shadow pass).
+                    // shield techniques have no shadow pass); nor the effect
+                    // techniques but the cloaks.
                     use crate::engine::api::mesh::Shading;
                     // (Nor does the border round the map.)
-                    if m.effect || matches!(m.shading, Shading::NormalMappedGlow | Shading::MapImager | Shading::ShieldFill) || m.shading.effect_only() || m.shading.is_shield() {
+                    if m.effect || matches!(m.shading, Shading::NormalMappedGlow | Shading::MapImager | Shading::ShieldFill) || (m.shading.effect_only() && !m.shading.effect_casts_shadow()) || m.shading.is_shield() {
                         continue;
                     }
                     let model = Mat4::from_cols_array_2d(&inst.model);
@@ -2587,20 +2588,22 @@ impl Scene {
                     self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
                 }
                 // Moho's build techniques, after the other models: the UEF
-                // build cubes first (no depth written), then each unit's
+                // build cubes first (no depth written; at Low written, as
+                // its block leaves the depth state), then each unit's
                 // pass 0 and its overlay (UEF, Cybran, Aeon). In the real
                 // game the half-built structure draws over its cube (a
                 // probe drawing the cube opaque showed the structure over
                 // it); the other way round the cube's haze and its bloom lay
                 // over the structure.
                 use crate::engine::api::mesh::BuildShader;
+                let cube_pipeline = if self.input.settings.fidelity == 0 { &self.stage.models.build_cube_low_pipeline } else { &self.stage.models.build_cube_pipeline };
                 for cubes in [true, false] {
                     for (mesh, range) in &self.model_draws {
                         let Some(style) = self.stage.models.ready(*mesh).and_then(|m| m.build) else { continue };
                         if cubes != (style == BuildShader::UefBuildCube) {
                             continue;
                         }
-                        pass.set_pipeline(if cubes { &self.stage.models.build_cube_pipeline } else { &self.stage.models.build_pipeline });
+                        pass.set_pipeline(if cubes { cube_pipeline } else { &self.stage.models.build_pipeline });
                         self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
                         if !cubes && style != BuildShader::Seraphim {
                             let glows = matches!(style, BuildShader::Uef | BuildShader::Cybran);
@@ -2817,107 +2820,11 @@ impl Scene {
     }
 
     pub(super) fn range_groups(&self, c: &Camera) -> Vec<super::ranges::Group> {
-        use super::ranges::{Group, Ring};
-        let Some(ranges) = &self.input.blueprint_ranges else { return Vec::new() };
-        // The placement ghost's ranges, and its assist ring (moho's ghost
-        // rings, MohoEngine.dll 0x103b7e50: `GuardScanRadius` when
-        // `ShowAssistRangeOnSelect`), drawn in the misc overlay's colour (ours).
-        let assist = self.input.ghost.as_ref().and_then(|g| self.input.blueprint_assist_range.as_ref()?.get(g.blueprint as usize).copied()).filter(|&r| r > 0.0);
-        let ghost = self.input.ghost.as_ref().and_then(|g| Some((g.position, ranges.get(g.blueprint as usize).filter(|r| !r.is_empty() || assist.is_some())?)));
-        let hovered = self.input.hovered;
-        let own = (self.input.settings.range_selected && !self.input.selection.is_empty()) || (self.input.settings.range_highlighted && hovered.is_some());
-        if self.input.range_filters.is_empty() && ghost.is_none() && !own {
-            return Vec::new();
-        }
-        // A ring's line width (FA exe 0x7ef67e): from the filter's zoomed-in
-        // width to its zoomed-out one scaled by the map's larger side x
-        // `range_Inner/OuterThicknessCoeff` (1/1024), by zoom / max zoom
-        // (camera vtable +0x4c / +0x50). So a ring is as wide on screen
-        // zoomed out on any map size: 4 units on a 20 km map, 1 on a 5 km one.
-        const THICKNESS_COEFF: f32 = 1.0 / 1024.0;
-        let size = self.map_size.map_or(1024.0, |(w, h)| w.max(h));
-        let zoom = (c.zoom / c.max_zoom.max(1e-3)).clamp(0.0, 1.0);
-        let lerp = |t: [f32; 2]| t[0] + (t[1] * THICKNESS_COEFF * size - t[0]) * zoom;
         let water = self.water.as_ref().map(|w| w.1);
         let low = water.map_or(self.height_range.0, |w| w.min(self.height_range.0)) - 5.0;
         let high = self.height_range.1.max(water.unwrap_or(f32::MIN)) + 1.0;
-        let mut normal = Vec::new();
-        let mut selected = Vec::new();
-        let mut rollover = Vec::new();
-        for f in self.input.range_filters.iter() {
-            let (outer, inner) = (lerp(f.outer), lerp(f.inner));
-            let mut groups = [Vec::new(), Vec::new(), Vec::new()];
-            for e in &self.frame_entities {
-                // A blip's ranges would identify it, a remembered one's
-                // would describe a structure that may be gone; a unit still
-                // being built (an upgrade inside its structure, a factory's
-                // unit) has no weapons or intel working yet.
-                if !matches!(e.kind, ViewKind::Unit | ViewKind::Structure) || e.sighting != crate::engine::snapshot::Sighting::Seen || e.build < 1.0 || !f.members.get(e.blueprint as usize).copied().unwrap_or(false) {
-                    continue;
-                }
-                let Some(list) = ranges.get(e.blueprint as usize) else { continue };
-                let state = if hovered == Some(e.id) {
-                    2
-                } else if self.input.selection.contains(&e.id) {
-                    1
-                } else {
-                    0
-                };
-                for &(kind, min, max) in list {
-                    if f.kinds & (1 << kind) != 0 {
-                        groups[state].push(Ring { center_band: [e.position[0], e.position[2], low, high], radii: [max, outer, min, inner] });
-                    }
-                }
-            }
-            let [n, s, r] = groups;
-            normal.push(Group { color: f.colors[0], rings: n });
-            selected.push(Group { color: f.colors[1], rings: s });
-            rollover.push(Group { color: f.colors[2], rings: r });
-        }
-        // Selected (then hovered) units' own rings: the kinds no active
-        // filter takes them in for, in each kind's selected / rollover
-        // colour. Kinds sharing an overlay (countermeasure and shields) share
-        // a group.
-        let mut own_groups: Vec<Group> = Vec::new();
-        if own {
-            let mut add = |ids: &mut dyn Iterator<Item = u32>, state: usize| {
-                for id in ids {
-                    let Some(e) = self.frame_entities.binary_search_by_key(&id, |e| e.id).ok().map(|i| &self.frame_entities[i]) else { continue };
-                    if !matches!(e.kind, ViewKind::Unit | ViewKind::Structure) || e.sighting != crate::engine::snapshot::Sighting::Seen || e.build < 1.0 {
-                        continue;
-                    }
-                    let Some(list) = ranges.get(e.blueprint as usize) else { continue };
-                    let drawn = self.input.range_filters.iter().filter(|f| f.members.get(e.blueprint as usize).copied().unwrap_or(false)).fold(0u16, |k, f| k | f.kinds);
-                    for &(kind, min, max) in list {
-                        if SELECTION_RANGE_KINDS & (1 << kind) == 0 || drawn & (1 << kind) != 0 {
-                            continue;
-                        }
-                        let Some(style) = self.input.range_styles.get(kind as usize).copied().flatten() else { continue };
-                        let ring = Ring { center_band: [e.position[0], e.position[2], low, high], radii: [max, lerp(style.outer), min, lerp(style.inner)] };
-                        let color = style.colors[state];
-                        match own_groups.iter_mut().find(|g| g.color == color) {
-                            Some(g) => g.rings.push(ring),
-                            None => own_groups.push(Group { color, rings: vec![ring] }),
-                        }
-                    }
-                }
-            };
-            let hover = hovered.filter(|_| self.input.settings.range_highlighted);
-            if self.input.settings.range_selected {
-                add(&mut self.input.selection.iter().copied().filter(|&id| Some(id) != hover), 1);
-            }
-            add(&mut hover.into_iter(), 2);
-        }
-        let mut ghost_groups = Vec::new();
-        if let Some((at, list)) = ghost {
-            let misc = crate::engine::snapshot::RANGE_KINDS.iter().position(|k| *k == "MISC").unwrap_or(0) as u8;
-            for &(kind, min, max) in list.iter().chain(assist.map(|r| (misc, 0.0, r)).as_ref()) {
-                let Some(style) = self.input.range_styles.get(kind as usize).copied().flatten() else { continue };
-                let ring = Ring { center_band: [at.x, at.z, low, high], radii: [max, lerp(style.outer), min, lerp(style.inner)] };
-                ghost_groups.push(Group { color: style.colors[0], rings: vec![ring] });
-            }
-        }
-        normal.into_iter().chain(selected).chain(rollover).chain(own_groups).chain(ghost_groups).collect()
+        let zoom = (c.zoom / c.max_zoom.max(1e-3)).clamp(0.0, 1.0);
+        range_groups(&self.input, &self.frame_entities, self.map_size, zoom, (low, high))
     }
 
     /// The scene pass again, keeping what it drew (frame, glow, depth).
@@ -3151,3 +3058,110 @@ fn terrain_patch(device: &wgpu::Device, old: &TerrainView, new: Arc<TerrainView>
 /// Changed samples in a row this close (in samples) are copied as one span:
 /// a copy each costs more than the few bytes between.
 const SPAN_GAP: u32 = 16;
+
+/// The range rings a view draws (filters' rings by unit state, selected and
+/// hovered units' own, the placement ghost's), in groups by colour: `zoom` is
+/// the view camera's zoom over its largest (the ring lines' width follows
+/// it), `band` the height band the rings' volumes span. The main views' and
+/// the minimap's (`frame.rs`, `ren_MinimapRanges`) rings. `entities` sorted
+/// by id.
+pub(crate) fn range_groups(input: &super::world::FrameInput, entities: &[EntityView], map_size: Option<(f32, f32)>, zoom: f32, band: (f32, f32)) -> Vec<super::ranges::Group> {
+    use super::ranges::{Group, Ring};
+    let Some(ranges) = &input.blueprint_ranges else { return Vec::new() };
+    // The placement ghost's ranges, and its assist ring (moho's ghost
+    // rings, MohoEngine.dll 0x103b7e50: `GuardScanRadius` when
+    // `ShowAssistRangeOnSelect`), drawn in the misc overlay's colour (ours).
+    let assist = input.ghost.as_ref().and_then(|g| input.blueprint_assist_range.as_ref()?.get(g.blueprint as usize).copied()).filter(|&r| r > 0.0);
+    let ghost = input.ghost.as_ref().and_then(|g| Some((g.position, ranges.get(g.blueprint as usize).filter(|r| !r.is_empty() || assist.is_some())?)));
+    let hovered = input.hovered;
+    let own = (input.settings.range_selected && !input.selection.is_empty()) || (input.settings.range_highlighted && hovered.is_some());
+    if input.range_filters.is_empty() && ghost.is_none() && !own {
+        return Vec::new();
+    }
+    // A ring's line width (FA exe 0x7ef67e): from the filter's zoomed-in
+    // width to its zoomed-out one scaled by the map's larger side x
+    // `range_Inner/OuterThicknessCoeff` (1/1024), by zoom / max zoom
+    // (camera vtable +0x4c / +0x50). So a ring is as wide on screen
+    // zoomed out on any map size: 4 units on a 20 km map, 1 on a 5 km one.
+    const THICKNESS_COEFF: f32 = 1.0 / 1024.0;
+    let size = map_size.map_or(1024.0, |(w, h)| w.max(h));
+    let lerp = |t: [f32; 2]| t[0] + (t[1] * THICKNESS_COEFF * size - t[0]) * zoom;
+    let (low, high) = band;
+    let mut normal = Vec::new();
+    let mut selected = Vec::new();
+    let mut rollover = Vec::new();
+    for f in input.range_filters.iter() {
+        let (outer, inner) = (lerp(f.outer), lerp(f.inner));
+        let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+        for e in entities {
+            // A blip's ranges would identify it, a remembered one's
+            // would describe a structure that may be gone; a unit still
+            // being built (an upgrade inside its structure, a factory's
+            // unit) has no weapons or intel working yet.
+            if !matches!(e.kind, ViewKind::Unit | ViewKind::Structure) || e.sighting != crate::engine::snapshot::Sighting::Seen || e.build < 1.0 || !f.members.get(e.blueprint as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(list) = ranges.get(e.blueprint as usize) else { continue };
+            let state = if hovered == Some(e.id) {
+                2
+            } else if input.selection.contains(&e.id) {
+                1
+            } else {
+                0
+            };
+            for &(kind, min, max) in list {
+                if f.kinds & (1 << kind) != 0 {
+                    groups[state].push(Ring { center_band: [e.position[0], e.position[2], low, high], radii: [max, outer, min, inner] });
+                }
+            }
+        }
+        let [n, s, r] = groups;
+        normal.push(Group { color: f.colors[0], rings: n });
+        selected.push(Group { color: f.colors[1], rings: s });
+        rollover.push(Group { color: f.colors[2], rings: r });
+    }
+    // Selected (then hovered) units' own rings: the kinds no active
+    // filter takes them in for, in each kind's selected / rollover
+    // colour. Kinds sharing an overlay (countermeasure and shields) share
+    // a group.
+    let mut own_groups: Vec<Group> = Vec::new();
+    if own {
+        let mut add = |ids: &mut dyn Iterator<Item = u32>, state: usize| {
+            for id in ids {
+                let Some(e) = entities.binary_search_by_key(&id, |e| e.id).ok().map(|i| entities[i]) else { continue };
+                if !matches!(e.kind, ViewKind::Unit | ViewKind::Structure) || e.sighting != crate::engine::snapshot::Sighting::Seen || e.build < 1.0 {
+                    continue;
+                }
+                let Some(list) = ranges.get(e.blueprint as usize) else { continue };
+                let drawn = input.range_filters.iter().filter(|f| f.members.get(e.blueprint as usize).copied().unwrap_or(false)).fold(0u16, |k, f| k | f.kinds);
+                for &(kind, min, max) in list {
+                    if SELECTION_RANGE_KINDS & (1 << kind) == 0 || drawn & (1 << kind) != 0 {
+                        continue;
+                    }
+                    let Some(style) = input.range_styles.get(kind as usize).copied().flatten() else { continue };
+                    let ring = Ring { center_band: [e.position[0], e.position[2], low, high], radii: [max, lerp(style.outer), min, lerp(style.inner)] };
+                    let color = style.colors[state];
+                    match own_groups.iter_mut().find(|g| g.color == color) {
+                        Some(g) => g.rings.push(ring),
+                        None => own_groups.push(Group { color, rings: vec![ring] }),
+                    }
+                }
+            }
+        };
+        let hover = hovered.filter(|_| input.settings.range_highlighted);
+        if input.settings.range_selected {
+            add(&mut input.selection.iter().copied().filter(|&id| Some(id) != hover), 1);
+        }
+        add(&mut hover.into_iter(), 2);
+    }
+    let mut ghost_groups = Vec::new();
+    if let Some((at, list)) = ghost {
+        let misc = crate::engine::snapshot::RANGE_KINDS.iter().position(|k| *k == "MISC").unwrap_or(0) as u8;
+        for &(kind, min, max) in list.iter().chain(assist.map(|r| (misc, 0.0, r)).as_ref()) {
+            let Some(style) = input.range_styles.get(kind as usize).copied().flatten() else { continue };
+            let ring = Ring { center_band: [at.x, at.z, low, high], radii: [max, lerp(style.outer), min, lerp(style.inner)] };
+            ghost_groups.push(Group { color: style.colors[0], rings: vec![ring] });
+        }
+    }
+    normal.into_iter().chain(selected).chain(rollover).chain(own_groups).chain(ghost_groups).collect()
+}

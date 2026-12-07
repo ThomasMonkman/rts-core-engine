@@ -1760,6 +1760,10 @@ pub struct MinimapPreview {
     /// world rectangle it was drawn for.
     fog: Vec<u8>,
     fog_drawn: Option<(u64, [f32; 4], [f32; 4])>,
+    /// The range rings' image, and the rings, pixel rectangle and world
+    /// rectangle it was drawn for.
+    ranges: Vec<u8>,
+    ranges_drawn: Option<(Vec<crate::render::ranges::Group>, [f32; 4], [f32; 4])>,
     /// The minimap's camera (`GetCamera('MiniMap')`).
     pub camera: crate::render::minimap::MinimapCamera,
     /// A left drag that started on the minimap moves the main camera.
@@ -1938,6 +1942,27 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
         }
         if let Some((r, uv)) = s.minimap.fog_drawn.and_then(|(_, _, wd)| placed(wd)) {
             out.push(quad(r, Some("#minimap-fog".into()), uv, [1.0; 4]));
+        }
+    }
+    // Range rings (`ren_MinimapRanges`): what the main view draws (filters'
+    // rings, the selection's and the hovered unit's, the placement ghost's),
+    // through the minimap's camera, under the icons (FAF probe
+    // `probe_gfx_minimap` `mm_select`). The line widths follow the
+    // minimap's zoom as a view's follow its camera's.
+    if s.settings.minimap_ranges {
+        let zoom = (cam.zoom / cam.max_zoom(size, (mw, mh)).max(1e-3)).clamp(0.0, 1.0);
+        let groups = crate::render::scene::range_groups(&s.frame_input, s.world.entities(), Some((mw, mh)), zoom, (f32::MIN, f32::MAX));
+        if groups.iter().any(|g| !g.rings.is_empty()) {
+            if s.minimap.ranges_drawn.as_ref().is_none_or(|(g, px, wd)| *g != groups || *px != map || *wd != world) {
+                let _r = rts_core_engine::prof_span!("minimap range rings");
+                crate::render::minimap::range_image(&mut s.minimap.ranges, world, w, h, &groups);
+                s.presenter.command(crate::render::present::Command::Image { name: "#minimap-ranges".into(), w, h, rgba: s.minimap.ranges.clone(), replace: false });
+                s.ui_images.insert("#minimap-ranges".into());
+                s.minimap.ranges_drawn = Some((groups, map, world));
+            }
+            if let Some((r, uv)) = s.minimap.ranges_drawn.as_ref().and_then(|(_, _, wd)| placed(*wd)) {
+                out.push(quad(r, Some("#minimap-ranges".into()), uv, [1.0; 4]));
+            }
         }
     }
     let to_mini = |x: f32, z: f32| cam.to_screen(rect, [x, z]);

@@ -147,11 +147,14 @@ struct TerrainOut {
 
 // The surface normal under the strata: FAF's terrain normal texture
 // (stratum 7 normal slot, x in alpha, z in green) or the heightfield's.
+// Its y is `sqrt(abs(1 - x^2 - z^2))`: frame.fx's `BasisPS` (ps_2_0) takes
+// the root with `rsq` + `rcp`, and D3D9's `rsq` takes the absolute value
+// (texels past the unit circle tilt up, not flat).
 fn base_normal(uv: vec2<f32>, vertex_normal: vec3<f32>) -> vec3<f32> {
     if (has(4u)) {
         let t = textureSample(n7, clamp_smp, uv);
         let xz = vec2<f32>(t.a, t.g) * 2.0 - 1.0;
-        return normalize(vec3<f32>(xz.x, sqrt(max(1.0 - dot(xz, xz), 0.0)), xz.y));
+        return normalize(vec3<f32>(xz.x, sqrt(abs(1.0 - dot(xz, xz))), xz.y));
     }
     return normalize(vertex_normal);
 }
@@ -633,14 +636,15 @@ fn inside(uv: vec2<f32>) -> f32 {
     return select(0.0, 1.0, all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)));
 }
 
-// FA's DecalsNormalsPS: x in alpha, z in green, blend weight in red.
+// FA's DecalsNormalsPS: x in alpha, z in green, blend weight in red; y the
+// root of the absolute value, as ps_2_0's `rsq` takes it.
 @fragment fn fs_decal_normals(i: DecalOut) -> @location(0) vec4<f32> {
     let raw = decal_sample(i.uv);
     let weight = raw.r * i.fade * inside(i.uv);
     // Nothing to blend: skip the work (a decal is mostly transparent).
     if (weight <= 0.0) { discard; }
     let xz = raw.ag * 2.0 - 1.0;
-    let t = vec3<f32>(xz.x, sqrt(max(1.0 - dot(xz, xz), 0.0)), xz.y);
+    let t = vec3<f32>(xz.x, sqrt(abs(1.0 - dot(xz, xz))), xz.y);
     // The tangent frame turns by the heading alone (moho's `TangentMatrix`,
     // `rotationAxisY`): texture x runs along world (cos, sin), z along
     // (-sin, cos), as the footprint's u and v (`terrain::decal_corner`).

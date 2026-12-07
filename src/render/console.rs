@@ -252,6 +252,12 @@ pub fn run(s: &mut RenderState, line: &str) {
                 s.settings.follow_projectiles = on;
             }
         }
+        // FAF's binary patch's toggle for the minimap's range rings.
+        "ren_minimapranges" => {
+            if let Some(on) = console_bool(rest) {
+                s.settings.minimap_ranges = on;
+            }
+        }
         // FAF's overlay menu (Rollover / Selection): rings of selected and
         // hovered units with no overlay on.
         "range_renderselected" | "range_renderhighlighted" => {

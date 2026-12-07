@@ -489,6 +489,15 @@ impl Shading {
         )
     }
 
+    /// An after-water technique that still casts a shadow: its block's
+    /// `renderStage` has `STAGE_DEPTH` (FAF's `TACloak`, LOUD's cloak and
+    /// transparent techniques; real LOUD's cloaked units shadow the ground,
+    /// `dev/probes/maps/probe_gfx_loudcloak`). The other effect
+    /// techniques' stages leave it out.
+    pub fn effect_casts_shadow(self) -> bool {
+        matches!(self, Self::Cloak | Self::LoudCloak | Self::LoudCloakUef | Self::LoudCloakAeon | Self::LoudCloakSeraphim)
+    }
+
     /// Its shader reads the mesh's age (`time - material.x`).
     pub fn timed(self) -> bool {
         self.effect_pass().is_some()

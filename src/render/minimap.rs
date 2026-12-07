@@ -412,6 +412,73 @@ pub fn fog_image(out: &mut Vec<u8>, world: [f32; 4], w: u32, h: u32, circles: &[
     }
 }
 
+/// Range rings on the minimap (`ren_MinimapRanges`): `groups`
+/// ([`super::scene::range_groups`] through the minimap's camera) drawn into
+/// `out`, an RGBA image of `w` x `h` pixels showing `world` (x0, z0, x1, z1),
+/// clear elsewhere. The main views' rule (`ranges.wesl`): a pixel is drawn
+/// in its group's colour where it is inside some ring's radius but inside no
+/// ring's radius less its line (overlapping rings show one outline), or on a
+/// minimum range's line; later groups over earlier ones. A line is at least
+/// a pixel wide.
+pub fn range_image(out: &mut Vec<u8>, world: [f32; 4], w: u32, h: u32, groups: &[super::ranges::Group]) {
+    let (w, h) = (w as usize, h as usize);
+    out.clear();
+    out.resize(w * h * 4, 0);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let size = (world[2] - world[0], world[3] - world[1]);
+    let (sx, sz) = (w as f32 / size.0, h as f32 / size.1);
+    let pixel = (1.0 / sx).max(1.0 / sz);
+    for g in groups {
+        let rgba = [(g.color[0].clamp(0.0, 1.0) * 255.0).round() as u8, (g.color[1].clamp(0.0, 1.0) * 255.0).round() as u8, (g.color[2].clamp(0.0, 1.0) * 255.0).round() as u8, 255];
+        // Each ring's radius, line, minimum radius and its line (world).
+        let rings: Vec<([f32; 2], [f32; 4])> = g.rings.iter().map(|r| ([r.center_band[0], r.center_band[1]], [r.radii[0], r.radii[1].max(pixel), r.radii[2], r.radii[3].max(pixel)])).collect();
+        let draws = |x: f32, z: f32| {
+            let (mut inside, mut inner, mut min_line) = (false, false, false);
+            for (c, r) in &rings {
+                let d = ((x - c[0]).powi(2) + (z - c[1]).powi(2)).sqrt();
+                inside |= d <= r[0];
+                inner |= d <= r[0] - r[1];
+                min_line |= r[2] > 0.0 && d <= r[2] && d >= r[2] - r[3];
+            }
+            (inside && !inner) || min_line
+        };
+        for (c, r) in &rings {
+            // The pixels each ring's lines could cover: its outer circle's
+            // box, rows skipping what lies inside both its lines.
+            let reach = r[0];
+            let (cx, cz) = (c[0] - world[0], c[1] - world[1]);
+            let y0 = ((cz - reach) * sz - 0.5).floor().max(0.0) as usize;
+            let y1 = ((((cz + reach) * sz - 0.5).ceil()).max(0.0) as usize).min(h - 1);
+            let x0 = ((cx - reach) * sx - 0.5).floor().max(0.0) as usize;
+            let x1 = ((((cx + reach) * sx - 0.5).ceil()).max(0.0) as usize).min(w - 1);
+            if (cz + reach) * sz < 0.0 || (cx + reach) * sx < 0.0 || y0 > y1 || x0 > x1 {
+                continue;
+            }
+            let hole = (r[0] - r[1]).max(0.0).min(if r[2] > 0.0 { r[2] - r[3] } else { f32::MAX });
+            for y in y0..=y1 {
+                let z = (y as f32 + 0.5) / sz + world[1];
+                let dz = z - c[1];
+                for x in x0..=x1 {
+                    let px = (y * w + x) * 4;
+                    if out[px..px + 4] == rgba {
+                        continue;
+                    }
+                    let xw = (x as f32 + 0.5) / sx + world[0];
+                    let d2 = (xw - c[0]).powi(2) + dz * dz;
+                    if d2 > r[0] * r[0] || d2 < hole * hole {
+                        continue;
+                    }
+                    if draws(xw, z) {
+                        out[px..px + 4].copy_from_slice(&rgba);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The pixels of a one-pixel line from `a` to `b` (inclusive), as
 /// `[x, y]` integer positions: the camera outline's slanted sides.
 pub fn line_pixels(a: [f32; 2], b: [f32; 2]) -> Vec<[i32; 2]> {
@@ -479,6 +546,32 @@ mod tests {
     }
 
     /// Fogged outside the circles, clear inside, a hard edge.
+    /// Range rings: the outline of two overlapping rings (one line where
+    /// they overlap, none inside either), a minimum range's line, the
+    /// group's colour, and nothing elsewhere; a thinner line than a pixel
+    /// still shows.
+    #[test]
+    fn range_image_draws_the_rings_outlines() {
+        use crate::render::ranges::{Group, Ring};
+        let ring = |x: f32, r: f32, line: f32, min: f32| Ring { center_band: [x, 50.0, 0.0, 0.0], radii: [r, line, min, line] };
+        let groups = [Group { color: [1.0, 1.0, 0.0, 1.0], rings: vec![ring(40.0, 20.0, 2.0, 0.0), ring(60.0, 20.0, 2.0, 8.0)] }];
+        let mut out = Vec::new();
+        range_image(&mut out, [0.0, 0.0, 100.0, 100.0], 100, 100, &groups);
+        fn px(out: &[u8], x: usize, y: usize) -> [u8; 4] {
+            out[(y * 100 + x) * 4..(y * 100 + x) * 4 + 4].try_into().unwrap()
+        }
+        let yellow = [255, 255, 0, 255];
+        assert_eq!(px(&out, 20, 50), yellow, "the left ring's far edge");
+        assert_eq!(px(&out, 79, 50), yellow, "the right ring's far edge");
+        assert_eq!(px(&out, 50, 50), [0; 4], "inside both: no line");
+        assert_eq!(px(&out, 59, 50), [0; 4], "the left ring's edge lies inside the right ring");
+        assert_eq!(px(&out, 53, 50), yellow, "the right ring's minimum range line");
+        assert_eq!(px(&out, 5, 5), [0; 4], "clear elsewhere");
+        let thin = [Group { color: [1.0, 0.0, 0.0, 1.0], rings: vec![ring(50.0, 30.0, 0.1, 0.0)] }];
+        range_image(&mut out, [0.0, 0.0, 100.0, 100.0], 100, 100, &thin);
+        assert_eq!(px(&out, 20, 50), [255, 0, 0, 255], "a line under a pixel wide still draws");
+    }
+
     #[test]
     fn fog_clears_inside_the_vision_circles() {
         let mut img = Vec::new();
