@@ -412,6 +412,32 @@ pub fn fog_image(out: &mut Vec<u8>, world: [f32; 4], w: u32, h: u32, circles: &[
     }
 }
 
+/// Tile side, in pixels, of [`range_image`]'s grid.
+const RANGE_TILE: usize = 16;
+/// Ring tests (tile list entries x a tile's pixels) from which
+/// [`range_image`] splits its rows across threads (rayon's wake-up is about
+/// 100 µs; a test is a few ns).
+const RANGE_PARALLEL_MIN: usize = 1 << 18;
+
+/// A ring as [`range_image`] tests it: squared radii in world units.
+#[derive(Clone, Copy)]
+struct RingTest {
+    c: [f32; 2],
+    /// Its radius, and how far it reaches (a minimum range larger than it
+    /// still draws its line).
+    outer2: f32,
+    reach: f32,
+    /// Its radius less its line (-1 when the line is wider than the ring).
+    inner: f32,
+    inner2: f32,
+    /// Its minimum range's line, `lo2..=hi2` (none when `has_min` is off).
+    has_min: bool,
+    min_lo2: f32,
+    min_hi2: f32,
+    /// What its own pixel walk skipped: inside both its lines.
+    hole2: f32,
+}
+
 /// Range rings on the minimap (`ren_MinimapRanges`): `groups`
 /// ([`super::scene::range_groups`] through the minimap's camera) drawn into
 /// `out`, an RGBA image of `w` x `h` pixels showing `world` (x0, z0, x1, z1),
@@ -420,7 +446,16 @@ pub fn fog_image(out: &mut Vec<u8>, world: [f32; 4], w: u32, h: u32, circles: &[
 /// ring's radius less its line (overlapping rings show one outline), or on a
 /// minimum range's line; later groups over earlier ones. A line is at least
 /// a pixel wide.
+///
+/// As the main views' (`ranges.rs`), each group's rings are binned into a
+/// grid of tiles first: a tile wholly inside one ring's radius less its line
+/// is covered (no outline can show there but minimum ranges'), and each
+/// other tile lists the rings whose lines could cross it. So a pixel tests
+/// the few rings near it, not every ring of its group, which made thousands
+/// of units' rings (a selection, an intel filter's scouts) cost seconds a
+/// frame while they moved.
 pub fn range_image(out: &mut Vec<u8>, world: [f32; 4], w: u32, h: u32, groups: &[super::ranges::Group]) {
+    use rayon::prelude::*;
     let (w, h) = (w as usize, h as usize);
     out.clear();
     out.resize(w * h * 4, 0);
@@ -430,25 +465,46 @@ pub fn range_image(out: &mut Vec<u8>, world: [f32; 4], w: u32, h: u32, groups: &
     let size = (world[2] - world[0], world[3] - world[1]);
     let (sx, sz) = (w as f32 / size.0, h as f32 / size.1);
     let pixel = (1.0 / sx).max(1.0 / sz);
+    let (tiles_x, tiles_y) = (w.div_ceil(RANGE_TILE), h.div_ceil(RANGE_TILE));
+    // A pixel's centre in the world.
+    let px_x = |x: usize| (x as f32 + 0.5) / sx + world[0];
+    let px_z = |y: usize| (y as f32 + 0.5) / sz + world[1];
+    // Per tile: covered, then its list (`start[t]..start[t + 1]` of `lists`).
+    let mut covered = vec![false; tiles_x * tiles_y];
+    let mut counts = vec![0u32; tiles_x * tiles_y + 1];
+    let mut lists: Vec<u32> = Vec::new();
+    let mut binned: Vec<(u32, u32)> = Vec::new();
     for g in groups {
         let rgba = [(g.color[0].clamp(0.0, 1.0) * 255.0).round() as u8, (g.color[1].clamp(0.0, 1.0) * 255.0).round() as u8, (g.color[2].clamp(0.0, 1.0) * 255.0).round() as u8, 255];
-        // Each ring's radius, line, minimum radius and its line (world).
-        let rings: Vec<([f32; 2], [f32; 4])> = g.rings.iter().map(|r| ([r.center_band[0], r.center_band[1]], [r.radii[0], r.radii[1].max(pixel), r.radii[2], r.radii[3].max(pixel)])).collect();
-        let draws = |x: f32, z: f32| {
-            let (mut inside, mut inner, mut min_line) = (false, false, false);
-            for (c, r) in &rings {
-                let d = ((x - c[0]).powi(2) + (z - c[1]).powi(2)).sqrt();
-                inside |= d <= r[0];
-                inner |= d <= r[0] - r[1];
-                min_line |= r[2] > 0.0 && d <= r[2] && d >= r[2] - r[3];
-            }
-            (inside && !inner) || min_line
-        };
-        for (c, r) in &rings {
-            // The pixels each ring's lines could cover: its outer circle's
-            // box, rows skipping what lies inside both its lines.
-            let reach = r[0];
-            let (cx, cz) = (c[0] - world[0], c[1] - world[1]);
+        let rings: Vec<RingTest> = g
+            .rings
+            .iter()
+            .map(|r| {
+                let (r0, r1, r2, r3) = (r.radii[0], r.radii[1].max(pixel), r.radii[2], r.radii[3].max(pixel));
+                let has_min = r2 > 0.0;
+                let inner = r0 - r1;
+                let hole = inner.max(0.0).min(if has_min { r2 - r3 } else { f32::MAX });
+                RingTest {
+                    c: [r.center_band[0], r.center_band[1]],
+                    outer2: r0 * r0,
+                    reach: if has_min { r0.max(r2) } else { r0 },
+                    inner: if inner >= 0.0 { inner } else { -1.0 },
+                    inner2: if inner >= 0.0 { inner * inner } else { -1.0 },
+                    has_min,
+                    min_lo2: (r2 - r3).max(0.0).powi(2),
+                    min_hi2: r2 * r2,
+                    hole2: hole * hole,
+                }
+            })
+            .collect();
+        // Bin: each ring into the tiles its lines could cross (pairs of
+        // tile and ring, sorted into lists below), and the tiles it covers.
+        covered.fill(false);
+        binned.clear();
+        for (i, r) in rings.iter().enumerate() {
+            // The pixels its lines could cover: its outer circle's box.
+            let reach = r.reach;
+            let (cx, cz) = (r.c[0] - world[0], r.c[1] - world[1]);
             let y0 = ((cz - reach) * sz - 0.5).floor().max(0.0) as usize;
             let y1 = ((((cz + reach) * sz - 0.5).ceil()).max(0.0) as usize).min(h - 1);
             let x0 = ((cx - reach) * sx - 0.5).floor().max(0.0) as usize;
@@ -456,24 +512,104 @@ pub fn range_image(out: &mut Vec<u8>, world: [f32; 4], w: u32, h: u32, groups: &
             if (cz + reach) * sz < 0.0 || (cx + reach) * sx < 0.0 || y0 > y1 || x0 > x1 {
                 continue;
             }
-            let hole = (r[0] - r[1]).max(0.0).min(if r[2] > 0.0 { r[2] - r[3] } else { f32::MAX });
-            for y in y0..=y1 {
-                let z = (y as f32 + 0.5) / sz + world[1];
-                let dz = z - c[1];
-                for x in x0..=x1 {
-                    let px = (y * w + x) * 4;
-                    if out[px..px + 4] == rgba {
+            for ty in y0 / RANGE_TILE..=y1 / RANGE_TILE {
+                // The tile's pixel centres span this (world).
+                let (za, zb) = (px_z(ty * RANGE_TILE), px_z(((ty + 1) * RANGE_TILE).min(h) - 1));
+                let dz_near = (r.c[1].clamp(za, zb) - r.c[1]).abs();
+                let dz_far = (za - r.c[1]).abs().max((zb - r.c[1]).abs());
+                for tx in x0 / RANGE_TILE..=x1 / RANGE_TILE {
+                    let t = ty * tiles_x + tx;
+                    let (xa, xb) = (px_x(tx * RANGE_TILE), px_x(((tx + 1) * RANGE_TILE).min(w) - 1));
+                    let dx_near = (r.c[0].clamp(xa, xb) - r.c[0]).abs();
+                    // Wholly outside its reach: nothing of it here (a margin
+                    // for the rounding of the pixels' own test).
+                    if dx_near * dx_near + dz_near * dz_near > reach * reach * 1.0001 + 1e-4 {
                         continue;
                     }
-                    let xw = (x as f32 + 0.5) / sx + world[0];
-                    let d2 = (xw - c[0]).powi(2) + dz * dz;
-                    if d2 > r[0] * r[0] || d2 < hole * hole {
-                        continue;
+                    let dx_far = (xa - r.c[0]).abs().max((xb - r.c[0]).abs());
+                    if r.inner > 0.0 && dx_far * dx_far + dz_far * dz_far < r.inner2 * 0.9999 {
+                        // Wholly inside it less its line: covered. Only a
+                        // minimum range's line can still show here.
+                        covered[t] = true;
+                        if !r.has_min {
+                            continue;
+                        }
                     }
-                    if draws(xw, z) {
-                        out[px..px + 4].copy_from_slice(&rgba);
+                    binned.push((t as u32, i as u32));
+                }
+            }
+        }
+        if binned.is_empty() {
+            continue;
+        }
+        // Lists by tile (a counting sort keeps each tile's rings in order).
+        counts.fill(0);
+        for &(t, _) in &binned {
+            counts[t as usize + 1] += 1;
+        }
+        for t in 0..tiles_x * tiles_y {
+            counts[t + 1] += counts[t];
+        }
+        lists.clear();
+        lists.resize(binned.len(), 0);
+        {
+            let mut next: Vec<u32> = counts[..tiles_x * tiles_y].to_vec();
+            for &(t, i) in &binned {
+                lists[next[t as usize] as usize] = i;
+                next[t as usize] += 1;
+            }
+        }
+        let (rings, covered, counts, lists) = (&rings, &covered, &counts, &lists);
+        // One band of tile rows: `band` is its pixels, from row `ty * TILE`.
+        let draw_band = |ty: usize, band: &mut [u8]| {
+            for tx in 0..tiles_x {
+                let t = ty * tiles_x + tx;
+                let list = &lists[counts[t] as usize..counts[t + 1] as usize];
+                if list.is_empty() {
+                    continue;
+                }
+                let is_covered = covered[t];
+                let any_min = list.iter().any(|&i| rings[i as usize].has_min);
+                if is_covered && !any_min {
+                    continue;
+                }
+                for y in ty * RANGE_TILE..((ty + 1) * RANGE_TILE).min(h) {
+                    let z = px_z(y);
+                    for x in tx * RANGE_TILE..((tx + 1) * RANGE_TILE).min(w) {
+                        let px = ((y - ty * RANGE_TILE) * w + x) * 4;
+                        if band[px..px + 4] == rgba {
+                            continue;
+                        }
+                        let xw = px_x(x);
+                        // `gate`: inside some ring's radius and outside
+                        // its hole (the pixels a ring's own walk reaches).
+                        let (mut gate, mut inside, mut inner, mut min_line) = (false, false, is_covered, false);
+                        for &i in list {
+                            let r = &rings[i as usize];
+                            let d2 = (xw - r.c[0]).powi(2) + (z - r.c[1]).powi(2);
+                            if d2 <= r.outer2 {
+                                inside = true;
+                                gate |= d2 >= r.hole2;
+                            }
+                            inner |= d2 <= r.inner2;
+                            min_line |= r.has_min && d2 <= r.min_hi2 && d2 >= r.min_lo2;
+                            if (inner && !any_min) || (gate && min_line) {
+                                break;
+                            }
+                        }
+                        if gate && ((inside && !inner) || min_line) {
+                            band[px..px + 4].copy_from_slice(&rgba);
+                        }
                     }
                 }
+            }
+        };
+        let rows = RANGE_TILE * w * 4;
+        if lists.len() * RANGE_TILE * RANGE_TILE >= RANGE_PARALLEL_MIN {
+            out.par_chunks_mut(rows).enumerate().for_each(|(ty, band)| draw_band(ty, band));
+        } else {
+            for (ty, band) in out.chunks_mut(rows).enumerate() {
+                draw_band(ty, band);
             }
         }
     }
@@ -570,6 +706,115 @@ mod tests {
         let thin = [Group { color: [1.0, 0.0, 0.0, 1.0], rings: vec![ring(50.0, 30.0, 0.1, 0.0)] }];
         range_image(&mut out, [0.0, 0.0, 100.0, 100.0], 100, 100, &thin);
         assert_eq!(px(&out, 20, 50), [255, 0, 0, 255], "a line under a pixel wide still draws");
+    }
+
+    /// The per-ring walk `range_image` replaced (every pixel under a ring's
+    /// lines tested every ring of its group), the reference it must match.
+    fn range_image_by_walk(out: &mut Vec<u8>, world: [f32; 4], w: u32, h: u32, groups: &[crate::render::ranges::Group]) {
+        let (w, h) = (w as usize, h as usize);
+        out.clear();
+        out.resize(w * h * 4, 0);
+        let size = (world[2] - world[0], world[3] - world[1]);
+        let (sx, sz) = (w as f32 / size.0, h as f32 / size.1);
+        let pixel = (1.0 / sx).max(1.0 / sz);
+        for g in groups {
+            let rgba = [(g.color[0].clamp(0.0, 1.0) * 255.0).round() as u8, (g.color[1].clamp(0.0, 1.0) * 255.0).round() as u8, (g.color[2].clamp(0.0, 1.0) * 255.0).round() as u8, 255];
+            let rings: Vec<([f32; 2], [f32; 4])> = g.rings.iter().map(|r| ([r.center_band[0], r.center_band[1]], [r.radii[0], r.radii[1].max(pixel), r.radii[2], r.radii[3].max(pixel)])).collect();
+            let draws = |x: f32, z: f32| {
+                let (mut inside, mut inner, mut min_line) = (false, false, false);
+                for (c, r) in &rings {
+                    let d = ((x - c[0]).powi(2) + (z - c[1]).powi(2)).sqrt();
+                    inside |= d <= r[0];
+                    inner |= d <= r[0] - r[1];
+                    min_line |= r[2] > 0.0 && d <= r[2] && d >= r[2] - r[3];
+                }
+                (inside && !inner) || min_line
+            };
+            for (c, r) in &rings {
+                let reach = r[0];
+                let (cx, cz) = (c[0] - world[0], c[1] - world[1]);
+                let y0 = ((cz - reach) * sz - 0.5).floor().max(0.0) as usize;
+                let y1 = ((((cz + reach) * sz - 0.5).ceil()).max(0.0) as usize).min(h - 1);
+                let x0 = ((cx - reach) * sx - 0.5).floor().max(0.0) as usize;
+                let x1 = ((((cx + reach) * sx - 0.5).ceil()).max(0.0) as usize).min(w - 1);
+                if (cz + reach) * sz < 0.0 || (cx + reach) * sx < 0.0 || y0 > y1 || x0 > x1 {
+                    continue;
+                }
+                let hole = (r[0] - r[1]).max(0.0).min(if r[2] > 0.0 { r[2] - r[3] } else { f32::MAX });
+                for y in y0..=y1 {
+                    let z = (y as f32 + 0.5) / sz + world[1];
+                    for x in x0..=x1 {
+                        let xw = (x as f32 + 0.5) / sx + world[0];
+                        let d2 = (xw - c[0]).powi(2) + (z - c[1]).powi(2);
+                        if d2 > r[0] * r[0] || d2 < hole * hole {
+                            continue;
+                        }
+                        if draws(xw, z) {
+                            out[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&rgba);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Random groups of rings (some with minimum ranges, some reaching off
+    /// the map) at a few minimap sizes: the binned image is the walk's.
+    #[test]
+    fn range_image_matches_the_per_ring_walk() {
+        use crate::render::ranges::{Group, Ring};
+        let mut seed = 0x2545f491u32;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32
+        };
+        for &(w, h, world) in &[(200u32, 200u32, [0.0, 0.0, 512.0, 512.0]), (333, 171, [-40.0, 10.0, 1064.0, 560.0]), (90, 250, [100.0, 100.0, 300.0, 650.0])] {
+            let mut groups = Vec::new();
+            for gi in 0..3 {
+                let rings = (0..300)
+                    .map(|_| {
+                        let r = 5.0 + rand() * 60.0;
+                        let min = if rand() < 0.2 { rand() * r } else { 0.0 };
+                        let line = rand() * 4.0;
+                        Ring { center_band: [world[0] - 50.0 + rand() * (world[2] - world[0] + 100.0), world[1] - 50.0 + rand() * (world[3] - world[1] + 100.0), 0.0, 0.0], radii: [r, line, min, line] }
+                    })
+                    .collect();
+                groups.push(Group { color: [gi as f32 / 2.0, 1.0, 0.5, 1.0], rings });
+            }
+            let (mut binned, mut walked) = (Vec::new(), Vec::new());
+            range_image(&mut binned, world, w, h, &groups);
+            range_image_by_walk(&mut walked, world, w, h, &groups);
+            let differ = binned.chunks(4).zip(walked.chunks(4)).filter(|(a, b)| a != b).count();
+            let drawn = walked.chunks(4).filter(|p| p[3] != 0).count();
+            assert!(drawn > 1000, "{drawn} pixels drawn");
+            assert_eq!(differ, 0, "{w}x{h}: {differ} of {drawn} drawn pixels differ");
+        }
+    }
+
+    /// What the minimap's rings cost: 4000 units' radar rings (Moles, 44)
+    /// packed 3 apart, as an intel filter shows a moving army of scouts.
+    /// `cargo test --release --bin rts-core-engine minimap_range_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn minimap_range_cost() {
+        use crate::render::ranges::{Group, Ring};
+        let cols = 64;
+        let rings: Vec<Ring> = (0..4000).map(|k| Ring { center_band: [512.0 + ((k % cols) as f32 - 32.0) * 3.0, 512.0 + ((k / cols) as f32 - 32.0) * 3.0, 0.0, 0.0], radii: [44.0, 2.0, 0.0, 2.0] }).collect();
+        let groups = [Group { color: [0.0, 1.0, 0.0, 1.0], rings }];
+        let world = [0.0, 0.0, 1024.0, 1024.0];
+        let mut out = Vec::new();
+        let time = |f: &mut dyn FnMut()| {
+            let t = std::time::Instant::now();
+            for _ in 0..5 {
+                f();
+            }
+            t.elapsed().as_secs_f64() * 1000.0 / 5.0
+        };
+        let binned = time(&mut || range_image(&mut out, world, 400, 400, &groups));
+        let walked = time(&mut || range_image_by_walk(&mut out, world, 400, 400, &groups));
+        println!("minimap_range_cost: 4000 rings at 400x400: binned {binned:.2} ms, per-ring walk {walked:.2} ms");
     }
 
     #[test]
