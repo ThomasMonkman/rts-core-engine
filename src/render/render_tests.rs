@@ -1718,41 +1718,13 @@ fn render_views_rgba(h: &mut Harness, w: u32, ht: u32, views: Vec<super::camera:
 }
 
 /// Compares `rgba` with `tests/golden/images/<name>.png` (or writes it with
-/// `UPDATE_GOLDEN=1`). Tolerant of GPU / driver rounding: mean channel
-/// difference under 2, and under 1% of pixels off by more than 32 in any
-/// channel. A failing frame is saved beside it as `<name>.actual.png`.
+/// `UPDATE_GOLDEN=1`), see `render/golden.rs`. Tolerant of GPU / driver
+/// rounding: mean channel difference under 2, and under 1% of pixels off
+/// by more than 32 in any channel. A failing frame is saved beside it as
+/// `<name>.actual.png`, with `<name>.diff.png`.
 fn golden_image(name: &str, rgba: &[u8], w: u32, h: u32) {
-    let dir = std::path::Path::new("tests/golden/images");
-    let path = dir.join(format!("{name}.png"));
-    let write = |p: &std::path::Path| {
-        std::fs::create_dir_all(dir).unwrap();
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap()), w, h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.write_header().unwrap().write_image_data(rgba).unwrap();
-    };
-    if std::env::var("UPDATE_GOLDEN").is_ok() || !path.exists() {
-        write(&path);
-        eprintln!("golden image written: {}", path.display());
-        return;
-    }
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
-    let mut reader = decoder.read_info().unwrap();
-    let mut want = vec![0; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut want).unwrap();
-    assert_eq!((info.width, info.height), (w, h), "{name}: golden size differs");
-    let (mut sum, mut bad) = (0u64, 0usize);
-    for (a, b) in rgba.chunks_exact(4).zip(want.chunks_exact(4)) {
-        let d: Vec<u32> = (0..3).map(|i| (a[i] as i32 - b[i] as i32).unsigned_abs()).collect();
-        sum += d.iter().map(|&x| x as u64).sum::<u64>();
-        bad += d.iter().any(|&x| x > 32) as usize;
-    }
-    let pixels = (w * h) as usize;
-    let mean = sum as f64 / (pixels * 3) as f64;
-    let frac = bad as f64 / pixels as f64;
-    if mean >= 2.0 || frac >= 0.01 {
-        write(&dir.join(format!("{name}.actual.png")));
-        panic!("{name}: frame differs from its golden (mean channel diff {mean:.2}, {:.2}% pixels off by > 32); see {name}.actual.png, re-record with UPDATE_GOLDEN=1 if intended", frac * 100.0);
+    if let Err(e) = super::golden::check(std::path::Path::new("tests/golden/images"), name, rgba, w, h, super::golden::Tolerance::SCENE) {
+        panic!("{e}");
     }
 }
 

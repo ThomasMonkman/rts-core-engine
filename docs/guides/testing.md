@@ -11,6 +11,7 @@ cargo test --test scenarios                   # one suite: tests/scenarios/*.lua
 cargo test --test scenarios transport         # one test in it
 cargo test --test player_orders               # player commands: stream, army check, queueing, replay == record
 cargo test --bin rts-core-engine              # render-state tests and golden images (needs a GPU)
+cargo test --bin rts-core-engine shader_lab   # the unit shaders on a made-up sphere (a GPU, no game data)
 cargo check --workspace --benches             # the benches still compile
 ```
 
@@ -52,8 +53,12 @@ before committing it.
 | `images/*.png` | two rendered scenes: the UEF start area close up, the whole map zoomed out | `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine golden_images`, then look at the new images |
 
 The image comparison tolerates GPU rounding (mean channel difference under 2, under 1% of pixels off
-by more than 32), and a failure saves `<name>.actual.png` beside the golden. The images were recorded
-on Apple silicon (Metal); another GPU may need its own.
+by more than 32). The images were recorded on Apple silicon (Metal); another GPU may need its own.
+
+Golden images are PNGs (`src/render/golden.rs`, 8-bit RGB): lossless, and GitHub, browsers and any
+image viewer show them. A failing comparison writes two more beside the golden (both ignored by git):
+`<name>.actual.png`, the frame, and `<name>.diff.png`, grey where the two agree and red where they
+differ.
 
 ## Render-state tests
 
@@ -113,6 +118,42 @@ on it, the check wgpu makes when a pipeline is created. It needs no GPU and no g
 in CI. `build.rs` alone doesn't catch these: the WESL compiler links modules without type-checking
 them, and a type or binding error otherwise shows only when a machine with a device builds the
 pipeline.
+
+## Shader lab
+
+`src/render/shader_lab.rs` runs the models' real pipelines and shader on a GPU device with no
+engine and no game data, so it runs in CI, on Mesa's software GPU (lavapipe). Two tests:
+
+- `unit_shaders_match_their_sheet` draws a sphere with made-up textures under a fixed sun through
+  every pixel shader of the unit pass, each by a look, Fidelity and technique whose `mesh.fx` block
+  names it, and compares the contact sheet with `tests/golden/shader_lab/unit_shaders.png`. A
+  lighting change in any unit shader fails it, and the message names the shaders whose tiles
+  differ. Tiles run in `techniques::Ps::ALL`'s order, eight shaders to a row; each shader has its
+  colour on the left and its glow (what the bloom picks up) on the right. After an intended
+  change: `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine unit_shaders_match`, then look at the
+  sheet. Each shader's pair of tiles is judged on its own, by two measures: its average colour
+  may move by 0.35 of a level per channel (GPUs round both ways, so the Mac's and lavapipe differ
+  by 0.12 at most; a changed constant moves a tile one way), and its mean channel difference
+  stays under 1.5 (lavapipe: 0.58, on silhouettes and the wreckage shaders' noise). Judged over
+  the whole sheet, one shader drawing 4% darker was lost in the rounding.
+- `lighting_matches_hand_worked_numbers` runs `shaders/lab.wesl`, a fragment shader that calls
+  lighting functions of `models.wesl` with known inputs, one case per pixel of a float target. The
+  test compares what comes back with numbers worked by hand from FAF's `mesh.fx` (the HLSL, with
+  the working in comments): the light helpers, the physically based set's terms, the four Medium
+  unit shaders whole and the glow each shader writes. A port error is a wrong number, not a
+  picture someone must judge. To cover another function, add a case to `lab.wesl` and its number
+  to the test.
+
+What the lab catches was checked by changing constants in `models.wesl` one at a time. The sheet
+alone fails for a light or glow constant changed by 5 to 10% (the shadow fill, LOUD's light, a
+shader's glow, the physically based ambient, the metal shader's reflection); the smallest changes
+(one channel of one highlight coefficient, a 0.05 reflection made 0.06) move a tile by less than
+GPUs differ and only the hand-worked numbers fail. A shader with no hand-worked case has the sheet
+alone.
+
+Both skip without a GPU adapter, unless `RTS_REQUIRE_GPU=1` (CI sets it, so a missing driver fails
+there and doesn't pass by skipping). To run them as CI does on another machine, use a Linux
+container with `mesa-vulkan-drivers` installed.
 
 ## Technique table
 
@@ -175,8 +216,9 @@ tick) and diff the two logs.
 ## Continuous integration
 
 `.github/workflows/ci.yml` builds and tests on Linux for every push to `main` / `develop` and every
-pull request. CI has no game data, so it sets `RTS_SKIP_DATA_TESTS=1`: the data tests skip, the GPU
-tests skip without an adapter, and what's left is the build, the unit tests, the data-free suites,
+pull request. CI has no game data, so it sets `RTS_SKIP_DATA_TESTS=1`: the data tests skip, and
+what's left is the build, the unit tests, the data-free suites, the [shader lab](#shader-lab) on
+Mesa's software GPU (the runner has no graphics card; the workflow installs `mesa-vulkan-drivers`),
 the doctests, `cargo check --benches` and [clippy](#clippy). `--no-fail-fast` reports every failing suite.
 
 The player downloads are built by a separate workflow: [packaging.md](packaging.md#builds-in-ci-and-releases).
