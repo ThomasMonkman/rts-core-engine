@@ -597,7 +597,10 @@ pub(super) fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, t: &dds
 }
 
 /// The models' texture sampler (`ren_MipSkipLevels` leaves levels out at
-/// load instead: [`Models::set_mip_skip`]).
+/// load instead: [`Models::set_mip_skip`]): trilinear, no anisotropy, as
+/// `mesh.fx`'s samplers state (`MinFilter = LINEAR`). (Anisotropic
+/// filtering left the UEF shield's 32-fold tiled noise grainier than the
+/// real game draws it.)
 fn model_sampler(device: &wgpu::Device) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("models: sampler"),
@@ -606,7 +609,6 @@ fn model_sampler(device: &wgpu::Device) -> wgpu::Sampler {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
-        anisotropy_clamp: 4,
         ..Default::default()
     })
 }

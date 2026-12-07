@@ -832,7 +832,7 @@ fn water_base(i: WaterOut, sum: vec4<f32>, crest: f32) -> vec4<f32> {
     }
     let factor = clamp(depth, p.water_lerp.x, p.water_lerp.y);
 
-    let sky = textureSample(sky_cube, wrap, vec3<f32>(r.x, r.y, -r.z)).rgb;
+    let sky = textureSample(sky_cube, wrap, r).rgb;
     let fresnel = fresnel_lookup(depth, saturate(dot(v, n)));
     let f = saturate(p.water_fresnel.z * saturate(depth * 10.0) * fresnel);
     let unit = textureSampleLevel(water_reflection, clamp_smp, at, 0.0);
@@ -899,8 +899,11 @@ fn water_frame(i: WaterOut) -> vec4<f32> {
     }
     let factor = clamp(depth, p.water_lerp.x, p.water_lerp.y);
 
-    // FA's cube maps are left-handed (D3D): flip z for the lookup.
-    let sky = textureSample(sky_cube, wrap, vec3<f32>(r.x, r.y, -r.z)).rgb;
+    // The cube is read with the world direction as it is: wgpu picks the
+    // face and texel as D3D does, and our world axes are the game's. (Drawn
+    // as a flat mirror in the real game with a `water2.fx` override, the
+    // sky lines up with ours only unflipped: `probe_gfx_wsA`.)
+    let sky = textureSample(sky_cube, wrap, r).rgb;
     let fresnel = 0.08 + 0.92 * pow(1.0 - saturate(dot(v, n)), 5.0);
     var sky_amount = p.water_fresnel.z;
     if (sky_amount == 1.5) { sky_amount = 1.0; }
