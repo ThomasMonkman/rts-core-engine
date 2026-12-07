@@ -129,6 +129,43 @@ fn splat_normal(a: vec3<f32>, b: vec3<f32>, h: f32, opacity: f32) -> vec3<f32> {
     return normalize(vec3<f32>(a.xy * (1.0 - f) + b.xy * f, a.z));
 }
 
+// FAF's `B` variants (bit 256) project strata 2 and 3 from the sides:
+// `position = TerrainScale.xxx * mTexWT` with `mTexWT = world.xzy`, so
+// `position.yz` is (z, height) and `position.xz` (x, height), over the map's
+// width. `calculateBlendWeights`: the terrain normal texture's x (alpha)
+// and z (green), cubed and made to sum to 1; x weighs the (z, height)
+// plane, z the (x, height) one. There is no top-down projection: on flat
+// ground these strata smear along whichever axis wins.
+fn biplanar() -> bool { return has(256u); }
+fn bi_weights(uv: vec2<f32>) -> vec2<f32> {
+    let t = textureSample(n7, clamp_smp, uv).ag * 2.0 - 1.0;
+    let w = pow(abs(t), vec2<f32>(3.0));
+    return w / max(w.x + w.y, 1e-12);
+}
+fn bi_planes(world: vec3<f32>) -> array<vec2<f32>, 2> {
+    return array<vec2<f32>, 2>(vec2<f32>(world.z, world.y) * p.size.x, vec2<f32>(world.x, world.y) * p.size.x);
+}
+// `blendHeight`: the height splat's height, each plane's near and far
+// averaged, weighed.
+fn bi_height(planes: array<vec2<f32>, 2>, w: vec2<f32>, near: f32, far: f32, offset: vec2<f32>, first: bool) -> f32 {
+    return height_at(planes[0], near, far, offset, first) * w.x + height_at(planes[1], near, far, offset, first) * w.y;
+}
+// A stratum's normal, each plane's normalised, weighed (not renormalised).
+fn bi_normal(t: texture_2d<f32>, planes: array<vec2<f32>, 2>, w: vec2<f32>, tile: f32) -> vec3<f32> {
+    let yz = normalize(textureSample(t, wrap, planes[0] * tile).rgb * 2.0 - 1.0);
+    let xz = normalize(textureSample(t, wrap, planes[1] * tile).rgb * 2.0 - 1.0);
+    return yz * w.x + xz * w.y;
+}
+// A stratum's albedo (roughness in alpha from the atlas, as
+// `sampleAlbedo`), weighed.
+fn bi_albedo(t: texture_2d<f32>, planes: array<vec2<f32>, 2>, w: vec2<f32>, tile: f32, offset: vec2<f32>, first: bool) -> vec4<f32> {
+    var yz = textureSample(t, wrap, planes[0] * tile);
+    var xz = textureSample(t, wrap, planes[1] * tile);
+    yz.a = roughness_at(planes[0] * tile, offset, first);
+    xz.a = roughness_at(planes[1] * tile, offset, first);
+    return yz * w.x + xz * w.y;
+}
+
 // `@invariant`: decals reuse the terrain's vertices and must land on its
 // exact depth (`LessEqual`, no bias).
 struct TerrainOut {
@@ -197,7 +234,17 @@ struct NormalsOut {
             n = normalize(mix(n, t, m));
         }
     }
-    if (2u < strata) {
+    if (2u < strata && biplanar()) {
+        let w = bi_weights(uv);
+        let planes = bi_planes(i.world);
+        let t = bi_normal(n2, planes, w, select(tile_n(2u + 1u), tile_a(2u + 1u), splat));
+        let m = mask_n(m0.z);
+        if (splat) {
+            n = splat_normal(n, t, bi_height(planes, w, tile_a(2u + 1u), tile_n(2u + 1u), vec2<f32>(0.5, 0.5), true), m);
+        } else {
+            n = normalize(mix(n, t, m));
+        }
+    } else if (2u < strata) {
         let rot = splat && true;
         let q = select(uv, rotate_uv(uv), rot);
         var t = normalize(textureSample(n2, wrap, q * select(tile_n(2u + 1u), tile_a(2u + 1u), splat)).rgb * 2.0 - 1.0);
@@ -209,7 +256,17 @@ struct NormalsOut {
             n = normalize(mix(n, t, m));
         }
     }
-    if (3u < strata) {
+    if (3u < strata && biplanar()) {
+        let w = bi_weights(uv);
+        let planes = bi_planes(i.world);
+        let t = bi_normal(n3, planes, w, select(tile_n(3u + 1u), tile_a(3u + 1u), splat));
+        let m = mask_n(m0.w);
+        if (splat) {
+            n = splat_normal(n, t, bi_height(planes, w, tile_a(3u + 1u), tile_n(3u + 1u), vec2<f32>(0.0, 0.0), false), m);
+        } else {
+            n = normalize(mix(n, t, m));
+        }
+    } else if (3u < strata) {
         let rot = splat && false;
         let q = select(uv, rotate_uv(uv), rot);
         var t = normalize(textureSample(n3, wrap, q * select(tile_n(3u + 1u), tile_a(3u + 1u), splat)).rgb * 2.0 - 1.0);
@@ -369,6 +426,9 @@ fn light_at(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
         let info = textureSample(a7, clamp_smp, uv);
         shadow *= info.a;
         ao = info.g;
+        // The `B` variants read the water depth from the info texture's
+        // red, not the engine's water map (they have no sampler left).
+        if (biplanar()) { depth = info.r; }
     } else {
         shadow *= terrain_shadow(world.xz);
     }
@@ -413,7 +473,39 @@ fn to_target(c: vec3<f32>) -> vec3<f32> {
 @group(2) @binding(0) var normal_buffer: texture_2d<f32>;
 @group(2) @binding(1) var light_buffer: texture_2d<f32>;
 
+// `TTerrainGlow` (bit 512): `TerrainGlowVS`'s offset, `sincos(Time *
+// 0.125) * 0.01` in stratum 1's texture coordinates. Moho's terrain `Time` is
+// game ticks with the frame's fraction (the exe sets it from an int plus a
+// float; frozen while paused).
+fn glow_offset() -> vec2<f32> {
+    let t = g.params.z * 10.0 * 0.125;
+    return vec2<f32>(sin(t), cos(t)) * 0.01;
+}
+
+// `TerrainGlowPS`'s glow: stratum 1's alpha at the offset swapped (x, y),
+// times its mask (half range), over the minimum (0.01, as everything else
+// leaves it). Nothing glows at Low (`LowFidelityTerrain`).
+fn terrain_glow(i: TerrainOut) -> f32 {
+    if (g.graphics.x < 0.5) { return 0.01; }
+    let uv = i.world.xz * p.size.xy;
+    let m = saturate(textureSample(mask_low, clamp_smp, uv).y * 2.0 - 1.0);
+    return textureSample(a1, wrap, uv * tile_a(2u) + glow_offset().yx).a * m + 0.01;
+}
+
 @fragment fn fs_albedo(i: TerrainOut) -> @location(0) vec4<f32> {
+    return albedo_frame(i);
+}
+
+struct AlbedoGlow {
+    @location(0) frame: vec4<f32>,
+    @location(1) glow: vec4<f32>,
+};
+
+@fragment fn fs_albedo_glow(i: TerrainOut) -> AlbedoGlow {
+    return AlbedoGlow(albedo_frame(i), vec4<f32>(terrain_glow(i), 0.0, 0.0, 0.0));
+}
+
+fn albedo_frame(i: TerrainOut) -> vec4<f32> {
     let uv = i.world.xz * p.size.xy;
     let strata = p.flags.x;
     let splat = has(16u);
@@ -454,6 +546,11 @@ fn to_target(c: vec3<f32>) -> vec3<f32> {
         let rot = splat && false;
         let q = select(uv, rotate_uv(uv), rot);
         var c = textureSample(a1, wrap, q * tile_a(1u + 1u));
+        if (has(512u)) {
+            // `TTerrainGlow`: stratum 1 sways by the offset; its alpha is
+            // the glow, not specular (cleared: full specular there).
+            c = vec4<f32>(textureSample(a1, wrap, q * tile_a(1u + 1u) + glow_offset()).rgb, 0.0);
+        }
         if (pbr) { c.a = roughness_at(q * tile_a(1u + 1u), vec2<f32>(0.0, 0.5), true); }
         let m = mask_a(m0.y);
         if (splat) {
@@ -462,7 +559,17 @@ fn to_target(c: vec3<f32>) -> vec3<f32> {
             a = mix(a, c, m);
         }
     }
-    if (2u < strata) {
+    if (2u < strata && biplanar()) {
+        let w = bi_weights(uv);
+        let planes = bi_planes(i.world);
+        let c = bi_albedo(a2, planes, w, tile_a(2u + 1u), vec2<f32>(0.5, 0.5), true);
+        let m = mask_a(m0.z);
+        if (splat) {
+            a = splat_lerp(a, c, bi_height(planes, w, tile_a(2u + 1u), tile_n(2u + 1u), vec2<f32>(0.5, 0.5), true), m);
+        } else {
+            a = mix(a, c, m);
+        }
+    } else if (2u < strata) {
         let rot = splat && true;
         let q = select(uv, rotate_uv(uv), rot);
         var c = textureSample(a2, wrap, q * tile_a(2u + 1u));
@@ -474,7 +581,17 @@ fn to_target(c: vec3<f32>) -> vec3<f32> {
             a = mix(a, c, m);
         }
     }
-    if (3u < strata) {
+    if (3u < strata && biplanar()) {
+        let w = bi_weights(uv);
+        let planes = bi_planes(i.world);
+        let c = bi_albedo(a3, planes, w, tile_a(3u + 1u), vec2<f32>(0.0, 0.0), false);
+        let m = mask_a(m0.w);
+        if (splat) {
+            a = splat_lerp(a, c, bi_height(planes, w, tile_a(3u + 1u), tile_n(3u + 1u), vec2<f32>(0.0, 0.0), false), m);
+        } else {
+            a = mix(a, c, m);
+        }
+    } else if (3u < strata) {
         let rot = splat && false;
         let q = select(uv, rotate_uv(uv), rot);
         var c = textureSample(a3, wrap, q * tile_a(3u + 1u));
@@ -586,6 +703,16 @@ fn cell_off(u: vec4<f32>, v: vec4<f32>) -> bool {
 // (moho's `DecalMatrix`). Vertices past its own grid (a merged run draws
 // the largest one) and cells wholly off the texture collapse.
 @vertex fn vs_decal(@builtin(vertex_index) vi: u32, @location(0) origin_cutoff: vec4<f32>, @location(1) row_u: vec4<f32>, @location(2) row_v: vec4<f32>, @location(3) bounds: vec4<u32>, @location(4) heading: vec4<f32>) -> DecalOut {
+    return decal_vertex(vi, origin_cutoff, row_u, row_v, bounds, heading, false);
+}
+
+// `DecalsVSWaterAlbedo`: the same cells, but a vertex under the water's
+// surface is lifted to 0.01 above it, so the decal lies on the water.
+@vertex fn vs_decal_water(@builtin(vertex_index) vi: u32, @location(0) origin_cutoff: vec4<f32>, @location(1) row_u: vec4<f32>, @location(2) row_v: vec4<f32>, @location(3) bounds: vec4<u32>, @location(4) heading: vec4<f32>) -> DecalOut {
+    return decal_vertex(vi, origin_cutoff, row_u, row_v, bounds, heading, true);
+}
+
+fn decal_vertex(vi: u32, origin_cutoff: vec4<f32>, row_u: vec4<f32>, row_v: vec4<f32>, bounds: vec4<u32>, heading: vec4<f32>, on_water: bool) -> DecalOut {
     var o: DecalOut;
     o.clip = NOWHERE;
     let step = u32(g.terrain.x);
@@ -609,7 +736,8 @@ fn cell_off(u: vec4<f32>, v: vec4<f32>) -> bool {
         if (cell_off((row_u.x * x + row_u.z * z) * row_u.w, (row_v.x * x + row_v.z * z) * row_v.w)) { return o; }
     }
     let at = terrain_cell_corner(ci, cj, vi % 6u);
-    let pos = terrain_vertex(at.x, at.y);
+    var pos = terrain_vertex(at.x, at.y);
+    if (on_water && p.water.w > 0.5 && pos.y < p.water.x) { pos.y = p.water.x + 0.01; }
     o.clip = g.view_proj * vec4<f32>(pos, 1.0);
     let p = pos - origin;
     o.uv = vec2<f32>(dot(row_u.xyz, p) * row_u.w, dot(row_v.xyz, p) * row_v.w);
@@ -674,6 +802,44 @@ fn spec_alpha(spec: vec4<f32>) -> f32 {
     let n = normalize(textureLoad(decal_normal_buffer, vec2<i32>(i.clip.xy), 0).xyz * 2.0 - 1.0);
     let c = shade(i.world, n, vec4<f32>(albedo.rgb, spec_alpha(spec)), 0.5, textureLoad(decal_light_buffer, vec2<i32>(i.clip.xy), 0));
     return vec4<f32>(to_target(overlay(i.world.xz, c)), alpha);
+}
+
+// `TDecalGlowMask` (`DecalsGlowMaskPS`, Varga Pass's lava cracks): lit as
+// TTerrain lights (no sun shadow: `DecalsVS(false)`), opaque where the
+// texture's alpha (x its fade) reaches 0.9 and nothing elsewhere (`clip`),
+// writing colour and the glow's minimum, so the terrain's glow under it
+// goes out.
+struct DecalGlowOut {
+    @location(0) frame: vec4<f32>,
+    @location(1) glow: vec4<f32>,
+};
+
+@fragment fn fs_decal_glow_mask(i: DecalOut) -> DecalGlowOut {
+    let albedo = decal_sample(i.uv);
+    if (saturate(albedo.a * i.fade * inside(i.uv)) < 0.9) { discard; }
+    let spec = textureSample(decal_spec, clamp_smp, i.uv);
+    let n = normalize(textureLoad(decal_normal_buffer, vec2<i32>(i.clip.xy), 0).xyz * 2.0 - 1.0);
+    var light = textureLoad(decal_light_buffer, vec2<i32>(i.clip.xy), 0);
+    light.x = 1.0;
+    let c = shade(i.world, n, vec4<f32>(albedo.rgb, spec_alpha(spec)), 0.5, light);
+    return DecalGlowOut(vec4<f32>(to_target(overlay(i.world.xz, c)), 1.0), vec4<f32>(0.01, 0.0, 0.0, 0.0));
+}
+
+// `TDecalsWaterAlbedo` (`DecalsPSWaterAlbedo`): the texture times the
+// lighting multiplier, unlit, blended by its alpha (x its fade).
+@fragment fn fs_decal_water(i: DecalOut) -> @location(0) vec4<f32> {
+    let albedo = decal_sample(i.uv);
+    let alpha = albedo.a * i.fade * inside(i.uv);
+    if (alpha <= 0.0) { discard; }
+    return vec4<f32>(to_target(overlay(i.world.xz, p.sun_dir.w * albedo.rgb)), alpha);
+}
+
+// `TDecalsGlow` (`DecalsPSGlow`): the texture's alpha x 0.25 (x its fade)
+// added to the glow (`One, One`, alpha only); the colour is left alone.
+@fragment fn fs_decal_glow(i: DecalOut) -> DecalGlowOut {
+    let glow = decal_sample(i.uv).a * 0.25 * i.fade * inside(i.uv);
+    if (glow <= 0.0) { discard; }
+    return DecalGlowOut(vec4<f32>(0.0), vec4<f32>(glow, 0.0, 0.0, 0.0));
 }
 
 // Splats (timed: tread marks, footprints, CreateSplat): lit like albedo decals. Moho
@@ -927,11 +1093,15 @@ fn water_frame(i: WaterOut) -> vec4<f32> {
     return vec4<f32>(to_target(refracted * through + overlay(i.world.xz, own)), 1.0);
 }
 
-// The water's colour and what it does to the glow. The game lays an alpha
-// mask over the water's plane before the water draws (`TWaterLayAlphaMask`:
-// frame alpha 0, tested against the depth, where the water map's shoreline
-// channel, read unfiltered, is exactly 0: all the water but its very edge),
-// and the water writes colour only: nothing seen through the surface
+// The water's colour and what it does to the glow. The game clears the
+// frame's alpha (its glow) over the water's plane before the water draws,
+// tested against the depth, in two passes: `TWaterLayAlphaMask` where the
+// water map's shoreline channel (blue, read unfiltered) is exactly 0, and
+// `TShoreline` over the coast's 2x2-cell blocks (moho's `Shoreline`, built
+// at map load from the blocks whose corners straddle the water's height).
+// Drawn as colours in the real game (`probe_gfx_shore`), the two together
+// cover every pixel under the surface, to the coast, at every zoom; the
+// water then writes colour only. So nothing seen through the surface
 // blooms, neither the sea floor nor the water itself (the real game's bloom
 // adds 0.0 to open water where it adds 1-2 levels to the land). `glow.a` is
 // the share of the glow the blend takes away.
@@ -941,8 +1111,5 @@ struct WaterFrame {
 };
 
 @fragment fn fs_water(i: WaterOut) -> WaterFrame {
-    let size = vec2<f32>(textureDimensions(water_map));
-    let texel = vec2<i32>(clamp(i.world.xz * p.size.xy * size, vec2<f32>(0.0), size - vec2<f32>(1.0)));
-    let open = textureLoad(water_map, texel, 0).b == 0.0;
-    return WaterFrame(water_frame(i), vec4<f32>(0.0, 0.0, 0.0, select(0.0, 1.0, open)));
+    return WaterFrame(water_frame(i), vec4<f32>(0.0, 0.0, 0.0, 1.0));
 }
