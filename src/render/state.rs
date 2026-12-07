@@ -152,6 +152,10 @@ pub struct RenderState {
     pub pending_select: Vec<u32>,
     /// `--ui-lua`: run in the interface with the start-up selection.
     pub pending_ui_lua: Option<String>,
+    /// Lua run in the game's interface as soon as it exists, not after
+    /// its opening seconds as `pending_ui_lua` is (the model viewer's
+    /// windows: `--model-viewer`, `LaunchModelViewer`).
+    pub startup_ui_lua: Option<String>,
     /// Watching a recording (`--replay`).
     pub replay: bool,
     /// The recording's timeline (`Replay.GetEvents`), while watching one.
@@ -569,6 +573,7 @@ impl RenderState {
             minimap_dots_size: (0, 0),
             pending_select: options.select,
             pending_ui_lua: options.ui_lua,
+            startup_ui_lua: options.startup_lua,
             replay: options.replay.is_some(),
             timeline: options.replay.as_deref().and_then(read_timeline),
             seek: None,

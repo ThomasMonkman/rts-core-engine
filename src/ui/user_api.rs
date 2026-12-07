@@ -854,6 +854,16 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         })?;
     lua_fn!(lua, global, LaunchReplaySession = |lua, filename: String| launch_replay_session(lua, &filename))?;
     lua_fn!(lua, global,
+        /// Ours: starts the model viewer's session from the main menu (its
+        /// Extras entry, `engine/model_viewer.rs`); false during a game.
+        LaunchModelViewer = |lua, ()| {
+            if crate::ui::session::state(lua).ui_state != UiState::Frontend {
+                return Ok(false);
+            }
+            lua.globals().raw_set("__engine_launch_viewer", true)?;
+            Ok(true)
+        })?;
+    lua_fn!(lua, global,
         /// A copy of what `SetFrontEndData` kept under `key` (nil if nothing).
         GetFrontEndData = |lua, key: String| match front_end_data().get(&key) {
             Some(data) => data.to_lua(lua),

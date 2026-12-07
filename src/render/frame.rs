@@ -745,7 +745,7 @@ fn launch_game(s: &mut RenderState, launched: rts_core_engine::engine::session::
             true
         }
         Launch::Restart | Launch::Seek(_) => s.replay,
-        Launch::Game { .. } => {
+        Launch::Game { .. } | Launch::Viewer => {
             s.timeline = None;
             s.keyframes = None;
             false
@@ -1167,6 +1167,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         let profile = || vm.profile_name().inspect_err(|e| tracing::warn!("profile name: {e}")).ok().flatten();
         match game {
             Some(config) => Some(rts_core_engine::engine::session::Launch::Game { config, profile: profile() }),
+            None if vm.take_viewer_request().unwrap_or(false) => Some(rts_core_engine::engine::session::Launch::Viewer),
             None => vm.take_replay_request().ok().flatten().map(rts_core_engine::engine::session::Launch::Replay),
         }
     } else {
@@ -1177,6 +1178,10 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         // interface once it is up (as `--ui-lua` does in the front end).
         if let Some(code) = std::env::var("RTS_GAME_UI_LUA").ok().and_then(|p| std::fs::read_to_string(p).ok()) {
             s.pending_ui_lua = Some(code);
+        }
+        // The model viewer's panel, once its game's interface is up.
+        if matches!(launched, rts_core_engine::engine::session::Launch::Viewer) {
+            s.startup_ui_lua = Some("import('/lua/ui/game/modelviewer.lua').Create()".into());
         }
         launch_game(s, launched);
         return;
@@ -1404,6 +1409,12 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     // selection hotkeys, ...).
     if let Ok(Some(ids)) = vm.take_selection_request() {
         s.player.selection = ids;
+    }
+    if !s.front_end
+        && let Some(code) = s.startup_ui_lua.take()
+        && let Err(e) = rts_core_engine::ui::run_source(vm.lua(), &code, "=[engine startup interface lua]")
+    {
+        tracing::warn!(target: "lua", "startup interface Lua failed: {e}");
     }
     if vm.time() > 6.0 {
         if !s.pending_select.is_empty() {

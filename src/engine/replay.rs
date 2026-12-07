@@ -405,6 +405,8 @@ fn decode_session(t: &LuaData) -> Result<SessionConfig, String> {
         None => None,
     };
     Ok(SessionConfig {
+        // (A model viewer session isn't recorded.)
+        model_viewer: false,
         scenario: text("scenario").ok_or("session has no scenario")?,
         ai_armies: int("ai_armies")?.unwrap_or(0) as u32,
         teams: int("teams")?.unwrap_or(0) as u32,
@@ -458,6 +460,7 @@ mod tests {
     fn session_round_trips_through_the_header() {
         let launch = LuaData::Table(vec![(s("Config"), LuaData::Table(vec![(s("ScenarioFile"), s("/maps/SCMP_009/SCMP_009_scenario.lua"))])), (s("LocalID"), s("1"))]);
         let session = SessionConfig {
+            model_viewer: false,
             scenario: "/maps/scmp_009/scmp_009_scenario.lua".into(),
             ai_armies: 3,
             teams: 2,

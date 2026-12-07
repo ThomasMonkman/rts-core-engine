@@ -254,6 +254,7 @@ and a map from a vault needs the same `--vault`. File format and internals:
 | `--script <file.lua>` | a Lua file from disk, run in the sim after `BeginSession` | none |
 | `--player <army>` | the army you play: a human slot with its commander | none (observer) |
 | `--no-ai` | no AI and no starting commanders (a `--script` drives the units) | off |
+| `--model-viewer`, `--viewer-unit <blueprint>` | the [model viewer](#model-viewer): one unit on show, and the unit it starts with | off |
 | `--ai <[N=]KEY>` | the AI the armies get, by lobby key (repeatable): `KEY` for every AI army, `N=KEY` for army N. E.g. `--ai RNGStandard --ai 1=easy --ai 2=adaptive`: slot 1 runs easy, slot 2 adaptive, and every other AI slot RNGStandard. An AI mod's keys need its `--mod`. `--ai list` stops with the keys there are (the game's lobby list plus the session's mods' `CustomAIs_v2`); an unknown key does too. Ignored with a lobby launch; recorded in the replay | FAF: `adaptive`; other game code: its lobby's first |
 | `--faction <[N=]KEY>` | the faction the armies play, by its key in the game's `/lua/factions.lua` (repeatable): `KEY` for every army, `N=KEY` for army N. E.g. `--faction uef --faction 2=cybran`. A faction a mod adds counts too (Nomads: `nomads`). `--faction list` stops with the keys there are; an unknown key does too. Ignored with a lobby launch; recorded in the replay | one of each of the first four in turn |
 | `--prebuilt` | FAF's PrebuiltUnits option: each army starts with a small base | off |
@@ -474,6 +475,60 @@ slot; it's saved with the replay.
 
 LOUD's AI logs a lot when asked: set `ScenarioInfo.EngineerDialog`, `PriorityDialog`,
 `DisplayFactoryBuilds`, `PlatoonDialog` or `InstanceDialog` to `true` in a `--script`.
+
+## Model viewer
+
+The model viewer is a session with no AI and no commanders and two windows (the game's own, in its
+skin): **Units** on the left to pick a unit, and **Model Viewer** on the right to put it through
+its states and switch the graphics settings live. It is a real session, so firing, shields and death-to-wreck are the unit's own
+script. Open it from the main menu (**Extras > Model Viewer**) or with `--model-viewer`; leave it
+as any game, through the game's menu.
+
+```sh
+cargo run -- --model-viewer                       # pick a unit in the panel
+cargo run -- --model-viewer --viewer-unit uel0303 # start with one
+cargo run -- --model-viewer --fa "<FA>/bin/SupComDataPath.lua" --game-dir "<FA>"   # on the base game's data
+```
+
+- **Unit**: a row of faction icons (the game's `factions.lua`, so a mod's faction too), then a
+  scrolling grid of the picked faction's unit icons, each kind under its name (Air, Land, Naval,
+  Structures, Other, and last the units with no icon), by tech level in a kind. FAF's upgrade
+  presets of the support commanders are left out, but for Rambo. Hovering an icon names the unit;
+  clicking one puts it on show, replacing the last.
+- **Terrain**: where the unit stands. By default land or sea by the unit (ships, submarines,
+  structures built only on water and aircraft with anti-navy weapons go to the open water nearest
+  army 1's start; the rest to the start). Or pick Land or Sea.
+- **State**: Move (a patrol loop), Fire, Shield on or off, Stun, Kill (its death, then its wreck),
+  Respawn. Fire gives the unit targets of army 2 that take no damage, for each kind its weapons
+  shoot at: a power generator on the ground (a frigate at sea), a transport kept flying for
+  anti-air, a frigate for anti-navy. One weapon of a kind gets one target (the ground one to the
+  unit's east, the air one to its west), two get one on each side, more get one on each diagonal (a
+  Fatboy's turrets, a battleship's guns: diagonals, since a turret that takes the primary weapon's
+  target can't turn to one dead ahead or astern). Each stands past every such weapon's minimum range
+  and within every one's reach, and the unit's army is given sight of it, so the unit fires from
+  where it stands; an aircraft is sent at its target, since it attacks by flying at it. Wrecks
+  are cleared when another unit is put on show. Build has the unit built as in a game, in
+  about ten seconds, by a factory or an engineer of its faction (found from the blueprints'
+  `BuildableCategory`), so the build effects and its look while unfinished are the game's; Pause
+  build holds it part-built.
+- **Graphics**: the look (`eng_GraphicsLook`), Fidelity, Shadow Fidelity and bloom, as the console
+  commands the options send; and Detail, every mesh at one level of detail whatever the camera's
+  distance (`eng_ForceLOD auto|0|1|...`; a mesh with fewer levels draws its last). It goes back to
+  by-distance when the session ends.
+- **Camera and time**: Follow the unit (the camera goes to it at once, fitted to its box, and looks
+  at the unit's own height: a ship on the water, an aircraft in the air; it stays on the unit while
+  its missiles fly, `eng_CameraFollowsProjectiles false`), Pause.
+- **Interface**: the game's own interface (economy, score, orders, map) is hidden while the viewer
+  is open, with the function its cinematics use (`HideGameUI`); the button brings it back.
+- **Exit**: back to the main menu (`ExitGame`).
+
+The menu entry is written into the main menu's script as it is read (`engine/model_viewer.rs`: its
+menu tables are function locals, out of a hook's reach) and calls the engine's `LaunchModelViewer()`.
+Both halves of the viewer are Lua built into the engine, written against what FAF's, LOUD's and the base game's
+Lua share: the panel `/lua/ui/game/modelviewer.lua` and the sim half `/lua/sim/modelviewer.lua`,
+which answers the panel's `SimCallback`s (`ViewerSpawn`, `ViewerFire`, ...) and reports the unit on
+show in `Sync.ModelViewer`. A `--ui-lua` script can send the callbacks too, or click the panel
+with `dev_click`, for scripted screenshots. A viewer session isn't recorded.
 
 ## Comparing against the real game
 
