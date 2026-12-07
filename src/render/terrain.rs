@@ -155,6 +155,9 @@ struct Loaded {
     /// and FAF's BRDF lookup (`/textures/engine/anisotropiclookup.dds`,
     /// mesh.fx's `anisotropicTexture`).
     environment: Option<(wgpu::TextureView, u32)>,
+    /// The map's `<aeon>` and `<seraphim>` cubes (mesh.fx techniques name
+    /// theirs with `string environment`), where it lists them.
+    faction_environments: [Option<wgpu::TextureView>; 2],
     brdf: Option<wgpu::TextureView>,
     /// mesh.fx's `insectTexture` (`/textures/engine/insectlookup.dds`).
     insect: Option<wgpu::TextureView>,
@@ -326,6 +329,12 @@ fn load(gpu: &(wgpu::Device, wgpu::Queue), vfs: &RwLock<Vfs>, path: &str, bc: bo
             })
             .and_then(|f| upload_cube(device, queue, "map: environment cube", &f).map(|v| (v, f[0].width)))
         },
+        faction_environments: [(0, "<aeon>"), (1, "<seraphim>")].map(|(i, name)| {
+            let path = render.environment_cubes.iter().find(|(n, _)| n == name).map(|(_, p)| p.to_lowercase())?;
+            let b = vfs.read().ok()?.read(&path).ok()?;
+            let faces = dds::read_cube(&b, bc).ok().flatten()?;
+            upload_cube(device, queue, ["map: Aeon environment cube", "map: Seraphim environment cube"][i], &faces)
+        }),
         // (Uncompressed: the lookup must stay exact.)
         brdf: up(vfs.read().ok().and_then(|v| v.read("/textures/engine/anisotropiclookup.dds").ok()).and_then(|b| dds::read(&b, false).ok()), 0, "anisotropic lookup /textures/engine/anisotropiclookup.dds"),
         insect: up(vfs.read().ok().and_then(|v| v.read("/textures/engine/insectlookup.dds").ok()).and_then(|b| dds::read(&b, false).ok()), 0, "insect lookup /textures/engine/insectlookup.dds"),
@@ -615,6 +624,7 @@ struct Ready {
     sky: super::sky::Sky,
     /// Units' environment cube and BRDF lookup (see `Loaded`).
     environment: Option<(wgpu::TextureView, u32)>,
+    faction_environments: [Option<wgpu::TextureView>; 2],
     brdf: Option<wgpu::TextureView>,
     insect: Option<wgpu::TextureView>,
     lighting: scmap::Lighting,
@@ -1179,6 +1189,7 @@ impl TerrainRenderer {
             water: water.map(|w| w.levels.surface),
             sun: lg.sun_direction,
             environment: l.environment.clone(),
+            faction_environments: l.faction_environments.clone(),
             brdf: l.brdf.clone(),
             insect: l.insect.clone(),
             lighting: *lg,
@@ -1215,6 +1226,12 @@ impl TerrainRenderer {
     /// The terrain's baked self-shadow, once loaded.
     pub fn horizon(&self) -> Option<&wgpu::TextureView> {
         self.ready.as_ref().map(|r| &r.horizon)
+    }
+
+    /// The map's `<aeon>` (0) or `<seraphim>` (1) environment cube, where
+    /// it has one.
+    pub fn faction_environment(&self, which: usize) -> Option<&wgpu::TextureView> {
+        self.ready.as_ref().and_then(|r| r.faction_environments[which].as_ref())
     }
 
     /// Units' environment cube (and its face size), once loaded.

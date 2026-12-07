@@ -55,8 +55,9 @@ pub struct Globals {
     pub vision: [f32; 4],
     /// Its cells across and down.
     pub vision_dims: [u32; 4],
-    /// The unit pass's pixel shader (`techniques::Ps`) per mesh technique
-    /// (`Shading`), for this frame's look and Fidelity (`techniques::table`).
+    /// Per mesh technique (`Shading`), for this frame's look and Fidelity
+    /// (`techniques::table`): the unit pass's pixel shader (`techniques::Ps`)
+    /// in the low byte, its environment cube (`techniques::Env`) above it.
     pub mesh_ps: [[u32; 4]; super::techniques::SLOTS / 4],
 }
 

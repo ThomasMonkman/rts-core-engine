@@ -29,8 +29,9 @@ struct Globals {
     // circles (0: none); cells across and down.
     vision: vec4<f32>,
     vision_dims: vec4<u32>,
-    // The unit pass's pixel shader per mesh technique (`Shading`), four to
-    // a vector (`techniques::table`).
+    // Per mesh technique (`Shading`), four to a vector (`techniques::table`):
+    // the unit pass's pixel shader in the low byte, its environment cube
+    // above it.
     mesh_ps: array<vec4<u32>, 16>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -82,6 +83,10 @@ fn overlay_value(xz: vec2<f32>) -> f32 {
 // wrapping linear sampler for them.
 @group(0) @binding(6) var environment_cube: texture_cube<f32>;
 @group(0) @binding(7) var brdf_lut: texture_2d<f32>;
+// The map's `<aeon>` and `<seraphim>` environment cubes (its default one
+// where it lists none): the techniques mesh.fx marks `string environment`.
+@group(0) @binding(15) var environment_aeon: texture_cube<f32>;
+@group(0) @binding(16) var environment_seraphim: texture_cube<f32>;
 @group(0) @binding(8) var env_smp: sampler;
 // The view army's fog of war (`render/scene.rs`): a level per intel cell
 // (`vision::fog_level` x 85: 0 unexplored, 85 explored, 170 radar, 255
