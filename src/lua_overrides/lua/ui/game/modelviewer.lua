@@ -171,8 +171,11 @@ local lastKind = false
 local function OnShown(data)
     shown = data.Entity and data or false
     local mine = data
-    local turnBack = data.Blueprint ~= lastKind
-    lastKind = data.Blueprint or lastKind
+    -- (A build's first word names its builder, and the unit to come as
+    -- `Kind`, whose site the camera goes to: `Site`.)
+    local kind = data.Kind or data.Blueprint
+    local turnBack = kind ~= lastKind
+    lastKind = kind or lastKind
     if shown and shown.Dead then
         state.Move, state.Fire = false, false
     end
@@ -183,8 +186,10 @@ local function OnShown(data)
         panel.Refresh()
     end
     -- The unit a builder has started, in the builder's place: the camera
-    -- is there already, at the zoom the player left it.
-    if data.KeepZoom then
+    -- is there already, at the zoom the player left it. (Unless the
+    -- builder's word never came: a builder starting in the tick it was
+    -- made sends both at once, and only the last reaches here.)
+    if data.KeepZoom and not turnBack then
         Follow(true)
         return
     end
@@ -203,7 +208,7 @@ local function OnShown(data)
             end
             local camera = GetCamera('WorldCamera')
             local f = camera:GetFocusPosition()
-            local zoom = shown and ZoomFor(shown.Blueprint) or 30
+            local zoom = kind and ZoomFor(kind) or 30
             if before then
                 -- (Or at the zoom asked for: a unit a factory builds stands
                 -- where the factory did, and the focus doesn't move.)
@@ -223,9 +228,11 @@ local function OnShown(data)
                 if turnBack then
                     camera:Reset()
                 end
-                camera:SnapTo(mine.Position, nil, zoom)
+                camera:SnapTo(mine.Site or mine.Position, nil, zoom)
             end
-            Follow()
+            if not mine.Site then
+                Follow()
+            end
         end
     end)
 end

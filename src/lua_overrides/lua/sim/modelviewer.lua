@@ -279,9 +279,11 @@ function Viewer.ViewerBuild(data)
         IssueBuildFactory({ builder }, id, 1)
     end
     LOG('model viewer: ' .. by .. ' builds ' .. id)
-    -- The panel follows the builder until its unit is there.
+    -- The panel has the builder until its unit is there; the camera looks
+    -- at the site, framed for the unit to come (`Site`, `Kind`), not at
+    -- an engineer walking up.
     -- (What it can do: the unit being built's, for the panel.)
-    Report({ Entity = builder:GetEntityId(), Blueprint = by, Terrain = terrain, Position = builder:GetPosition(), Can = Can(id), Building = true, Dead = false, KeepZoom = false })
+    Report({ Entity = builder:GetEntityId(), Blueprint = by, Terrain = terrain, Position = builder:GetPosition(), Site = { x, GetSurfaceHeight(x, z), z }, Kind = id, Can = Can(id), Building = true, Dead = false, KeepZoom = false })
     local mine = builder
     ForkThread(function()
         -- Until the builder has its unit (an engineer walks up first).
@@ -292,7 +294,7 @@ function Viewer.ViewerBuild(data)
             shown = mine.UnitBeingBuilt
             -- (At the zoom the camera has: the player may have scrolled
             -- while the builder walked up.)
-            Report({ Entity = shown:GetEntityId(), Blueprint = id, Position = shown:GetPosition(), KeepZoom = true })
+            Report({ Entity = shown:GetEntityId(), Blueprint = id, Position = shown:GetPosition(), Site = false, Kind = false, KeepZoom = true })
             -- Finished: the panel's state buttons are the unit's again.
             local unit = shown
             while Alive(unit) and shown == unit and unit:GetFractionComplete() < 1 do
