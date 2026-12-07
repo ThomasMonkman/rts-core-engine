@@ -196,6 +196,14 @@ local function Clear()
         shown:Destroy()
     end
     shown = false
+    -- And whatever else the unit made: what an egg hatched into (the
+    -- Megalith's), drones, what a factory let out. The viewer's army has
+    -- nothing of its own.
+    for _, u in ArmyBrains[1]:GetListOfUnits(categories.ALLUNITS, false) or {} do
+        if not u:BeenDestroyed() then
+            u:Destroy()
+        end
+    end
 end
 
 local Viewer = {}
