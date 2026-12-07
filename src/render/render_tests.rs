@@ -2079,6 +2079,47 @@ fn selected_range_ring_images() {
     }
 }
 
+/// The bloom adds what the real game's does to plain ground and water
+/// (Seton's Clutch, bloom on against off; the real game: +1 a channel on
+/// mid-tone land, none below 42 / 255, exactly 0 on open water). The
+/// terrain's glow (0.01) is 2 / 255 in the game's frame alpha: as 3 / 255
+/// the grass gained 5-6 levels and the water 9-13.
+#[test]
+fn bloom_gain_on_ground_and_water() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.ticks(3);
+    h.settle();
+    h.ticks(1);
+    h.scene.frozen_time = Some(0.0);
+    let (w, ht) = (480, 270);
+    h.resize(w, ht);
+    // Each channel's gain a pixel, bloom on against off, looking at `at`.
+    let mut gains = |at: Vec3, zoom: f32| {
+        let c = h.world.camera_mut().expect("camera");
+        c.target = at;
+        c.zoom = zoom;
+        h.frame();
+        h.settle();
+        h.settings.bloom = false;
+        let off = render_views_rgba(&mut h, w, ht, Vec::new());
+        h.settings.bloom = true;
+        let on = render_views_rgba(&mut h, w, ht, Vec::new());
+        off.chunks_exact(4).zip(on.chunks_exact(4)).map(|(a, b)| [0, 1, 2].map(|i| (a[i], b[i] as i32 - a[i] as i32))).collect::<Vec<_>>()
+    };
+    // Grass on the south-west plateau: red and green (about 70) gain one
+    // level, blue (about 36) next to none (0.15 in the real game).
+    let grass = gains(Vec3::new(345.0, 19.0, 900.0), 40.0);
+    let share = |i: usize, gain: i32| grass.iter().filter(|p| (48..112).contains(&p[i].0) && p[i].1 == gain).count() as f32 / grass.iter().filter(|p| (48..112).contains(&p[i].0)).count().max(1) as f32;
+    assert!(share(0, 1) > 0.9 && share(1, 1) > 0.9, "mid-tone ground gains one level: red {} green {}", share(0, 1), share(1, 1));
+    let blue = grass.iter().map(|p| p[2].1).sum::<i32>() as f32 / grass.len() as f32;
+    assert!(blue < 0.4, "the grass's dark blue (under 42 / 255) gains next to nothing: {blue}");
+    // Open water in the middle of the map.
+    let water = gains(Vec3::new(512.0, 18.5, 700.0), 120.0);
+    let lit = water.iter().filter(|p| p.iter().any(|c| c.1 != 0)).count();
+    assert!(water.iter().filter(|p| p[2].0 > p[0].0 + 40).count() * 10 > water.len() * 9, "the view is open water");
+    assert!(lit * 50 < water.len(), "open water doesn't bloom: {lit} of {} pixels changed", water.len());
+}
+
 /// FAF's split view: two world views side by side, each drawing its own
 /// camera into its half (`WorldCamera` close on the UEF start area on the
 /// left, `WorldCamera2` over the whole map on the right), matching their

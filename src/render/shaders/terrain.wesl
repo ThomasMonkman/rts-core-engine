@@ -851,7 +851,7 @@ fn water_base(i: WaterOut, sum: vec4<f32>, crest: f32) -> vec4<f32> {
 // Fresnel; the sun's glint where the map's water texture lets it (red);
 // white wave crests where the waves' alphas pile up, away from the shore
 // (blue, alpha).
-@fragment fn fs_water(i: WaterOut) -> @location(0) vec4<f32> {
+fn water_frame(i: WaterOut) -> vec4<f32> {
     let time = g.params.y;
     let sum = wave(waves0, 0u, i.world.xz, time) + wave(waves1, 1u, i.world.xz, time) + wave(waves2, 2u, i.world.xz, time) + wave(waves3, 3u, i.world.xz, time);
     let crest = saturate(sum.a - WAVE_CREST_THRESHOLD);
@@ -918,4 +918,24 @@ fn water_base(i: WaterOut, sum: vec4<f32>, crest: f32) -> vec4<f32> {
     let own = (p.water_color.rgb * factor * (1.0 - f) + reflections * f + sun) * (1.0 - k) + WAVE_CREST_COLOR * k;
     let through = (1.0 - factor) * (1.0 - f) * (1.0 - k);
     return vec4<f32>(to_target(refracted * through + overlay(i.world.xz, own)), 1.0);
+}
+
+// The water's colour and what it does to the glow. The game lays an alpha
+// mask over the water's plane before the water draws (`TWaterLayAlphaMask`:
+// frame alpha 0, tested against the depth, where the water map's shoreline
+// channel, read unfiltered, is exactly 0: all the water but its very edge),
+// and the water writes colour only: nothing seen through the surface
+// blooms, neither the sea floor nor the water itself (the real game's bloom
+// adds 0.0 to open water where it adds 1-2 levels to the land). `glow.a` is
+// the share of the glow the blend takes away.
+struct WaterFrame {
+    @location(0) frame: vec4<f32>,
+    @location(1) glow: vec4<f32>,
+};
+
+@fragment fn fs_water(i: WaterOut) -> WaterFrame {
+    let size = vec2<f32>(textureDimensions(water_map));
+    let texel = vec2<i32>(clamp(i.world.xz * p.size.xy * size, vec2<f32>(0.0), size - vec2<f32>(1.0)));
+    let open = textureLoad(water_map, texel, 0).b == 0.0;
+    return WaterFrame(water_frame(i), vec4<f32>(0.0, 0.0, 0.0, select(0.0, 1.0, open)));
 }

@@ -25,10 +25,22 @@ struct Out {
 // `MinimumGlow`: FA's water marker sits below it.
 const MINIMUM_GLOW: f32 = 0.02;
 
+// A glow value as the game's 8-bit frame alpha holds it. Measured in the
+// real game (a `terrain.fx` that writes set alphas; `GlowCopyScale` 2 and
+// the map's bloom as the add fit every reading): a value rounds up only
+// from about 0.55 of a step, not 0.5, so `glowMinimum` (0.01 = 2.55 / 255),
+// what the terrain and most of every unit write, is 2 / 255. As 3 / 255
+// the copy took 0.0198 of the frame instead of 0.0119, which on mid-tone
+// ground is the difference between a copied 2 and 1, and the blur's gain
+// turns those into +9 and +1.
+fn frame_alpha(glow: f32) -> f32 {
+    return floor(clamp(glow, 0.0, 1.0) * 255.0 + 0.44) / 255.0;
+}
+
 // `CopyGlowingPS` at one point.
 fn glowing(uv: vec2<f32>) -> vec4<f32> {
     let c = textureSample(source, smp, uv).rgb;
-    let a = clamp((textureSample(second, smp, uv).r - MINIMUM_GLOW) * p.copy.x + p.copy.y, 0.0, 1.0);
+    let a = clamp((frame_alpha(textureSample(second, smp, uv).r) - MINIMUM_GLOW) * p.copy.x + p.copy.y, 0.0, 1.0);
     return vec4<f32>(c * a, a * a);
 }
 

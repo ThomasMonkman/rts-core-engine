@@ -817,13 +817,19 @@ impl TerrainRenderer {
         // The normals pass has the normal and light targets: the terrain
         // writes both, decals (blended) only blend into the normals. The
         // scene pass's pipelines also carry the glow target, which terrain
-        // and water leave alone.
+        // leaves alone and the water clears where it's open (`fs_water`).
         let pipeline = |label: &str, layout: &wgpu::PipelineLayout, vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout], target: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, depth: wgpu::DepthStencilState| {
             let targets = if target == NORMAL_FORMAT {
                 let light = if blend.is_none() { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() };
                 vec![Some(wgpu::ColorTargetState { format: target, blend, write_mask: wgpu::ColorWrites::ALL }), Some(wgpu::ColorTargetState { format: LIGHT_FORMAT, blend: None, write_mask: light })]
             } else {
-                super::globals::scene_targets(target, blend, super::globals::GlowWrite::Keep).to_vec()
+                let glow = if fs == "fs_water" {
+                    let fade = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+                    super::globals::GlowWrite::Blend(wgpu::BlendState { color: fade, alpha: fade })
+                } else {
+                    super::globals::GlowWrite::Keep
+                };
+                super::globals::scene_targets(target, blend, glow).to_vec()
             };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),

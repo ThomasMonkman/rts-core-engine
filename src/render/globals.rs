@@ -71,14 +71,18 @@ pub const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// The scene pass's second colour target: each pixel's glow, which the
 /// bloom (`bloom.rs`) blurs and adds back. FA keeps it in the frame's alpha;
-/// a separate target leaves our alpha free for blending.
-pub const GLOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+/// a separate target leaves our alpha free for blending. A float, so each
+/// value arrives whole: the bloom's copy cuts it to the frame alpha's 8 bits
+/// the way the real game's does (`bloom.wesl` `frame_alpha`), which a
+/// `R8Unorm` target's own rounding doesn't match (`glowMinimum`, 0.01, is
+/// 2.55 / 255: 2 in the game, 3 here).
+pub const GLOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 
 /// What a scene pipeline does to the glow target (FA's `Write_RGB` versus
 /// `Write_RGBA` alpha states).
 #[derive(Clone, Copy)]
 pub enum GlowWrite {
-    /// Leaves it (`Write_RGB`): terrain, water, particles, blended meshes.
+    /// Leaves it (`Write_RGB`): terrain, particles, blended meshes.
     Keep,
     /// Writes `@location(1)`'s red.
     Replace,

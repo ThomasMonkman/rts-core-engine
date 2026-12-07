@@ -336,6 +336,25 @@ fn drawn_by(ps: Ps) -> Option<(Look, u8, Shading)> {
     None
 }
 
+/// The glow target's half-floats (`GLOW_FORMAT`) as 0-255 levels, rounded
+/// as an 8-bit target would store them.
+fn glow_levels(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .chunks_exact(2)
+        .map(|b| {
+            let h = u16::from_le_bytes([b[0], b[1]]);
+            let (exp, frac) = ((h >> 10) & 0x1f, (h & 0x3ff) as f32);
+            let v = match exp {
+                0 => frac * 2f32.powi(-24),
+                31 => f32::INFINITY,
+                e => (1.0 + frac / 1024.0) * 2f32.powi(e as i32 - 15),
+            };
+            let v = if h & 0x8000 != 0 { -v } else { v };
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        })
+        .collect()
+}
+
 /// A tile's side, and tiles across the sheet. Each shader has two tiles
 /// side by side: its colour, and its glow (what the bloom picks up).
 const TILE: u32 = 64;
@@ -399,7 +418,7 @@ fn unit_shaders_match_their_sheet() {
             pass.draw_indexed(0..mesh_indices.len() as u32, 0, 0..1);
         }
         lab.queue.submit([enc.finish()]);
-        let (colour, glowing) = (lab.read(&frame, 4), lab.read(&glow, 1));
+        let (colour, glowing) = (lab.read(&frame, 4), glow_levels(&lab.read(&glow, 2)));
         let (left, top) = (index as u32 % ACROSS * 2 * TILE, index as u32 / ACROSS * TILE);
         for y in 0..TILE {
             for x in 0..TILE {
