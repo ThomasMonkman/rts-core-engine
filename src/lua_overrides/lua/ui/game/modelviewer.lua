@@ -321,12 +321,19 @@ function Create(unit)
         if window._closeBtn then
             window._closeBtn:Hide()
         end
-        -- How far out it is: 0 in place, 1 off the screen.
+        -- How far out it is: 0 in place, 1 off the screen. The right one
+        -- keeps its distance from the screen's right edge as the game's
+        -- window is resized.
         local out = 0
+        local margin = parent.Right() - place.Right
         local function Place()
-            local left = side == 'left' and (place.Left - out * (place.Right + 4)) or (place.Left + out * (parent.Right() - place.Left + 4))
-            window.Left:Set(left)
-            window.Right:Set(left + width)
+            local o = out
+            if side == 'left' then
+                window.Left:Set(place.Left - o * (place.Right + 4))
+            else
+                window.Left:Set(function() return parent.Right() - margin - width + o * (width + margin + 4) end)
+            end
+            window.Right:Set(function() return window.Left() + width end)
         end
         Place()
         local dir = side == 'left' and '/game/tab-l-btn/' or '/game/tab-r-btn/'
