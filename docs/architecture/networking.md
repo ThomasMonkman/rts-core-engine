@@ -105,7 +105,11 @@ opens first. So a host and a joiner on different FAF versions are refused before
 
 Mods vary per player, so they aren't part of the build: after `Hello` each side sends `Msg::Mods`,
 its installed sim mods as (uid, hash of the mod's files), hashed on a thread at startup like the
-code. The host can't launch (`TryLaunch`, engine hook) while a player lacks one of the game's sim
+code. A mod's hash is cached between runs (`install::cache_dir()/mod-hashes.txt`, keyed by its uid,
+version and each file's path and `Vfs::fingerprint`: an archive entry's CRC, a loose file's size
+and modified time), so only changed mods are read again; `RTS_NO_MOD_HASH_CACHE=1` skips it. The
+cache only feeds this lobby check: the session's `ModsHash` (in the sim checksum) is always hashed
+from the files. The host can't launch (`TryLaunch`, engine hook) while a player lacks one of the game's sim
 mods, has a different copy, or hasn't sent its list; the lobby chat says who and which mod
 (`NetCore::mod_problems`). Mods aren't transferred: players install them themselves (FAF's client
 downloads them from its vault), as in the base game and FAF.
