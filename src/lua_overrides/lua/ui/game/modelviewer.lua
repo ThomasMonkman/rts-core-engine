@@ -391,7 +391,7 @@ function Create(unit)
         return math.max(math.floor((parent.Height() - 20 - Foot - 132) / Cell), 3)
     end
     local units = Open('Units', 'model_viewer_units', { Left = 10, Top = 10, Right = 346, Bottom = function() return 10 + 132 + Rows() * Cell end }, 'left')
-    panel = Open('Model Viewer', 'model_viewer_controls', { Left = right - 336, Top = 10, Right = right, Bottom = 512 }, 'right')
+    panel = Open('Model Viewer', 'model_viewer_controls', { Left = right - 336, Top = 10, Right = right, Bottom = 534 }, 'right')
     panel.buttons = {}
     panel.Refresh = function()
         for _, button in panel.buttons do
@@ -640,6 +640,10 @@ function Create(unit)
     local shadowLevels = { { 'Shadows: off', 0 }, { 'Shadows: low', 1 }, { 'Shadows: medium', 2 }, { 'Shadows: high', 3 } }
     local shadows = Dropdown(panel, shadowLevels, math.min(math.max(tonumber(options.shadow_quality) or 1, 0), 3) + 1, function(index, key) Console('shadow_Fidelity ' .. key) end)
     LayoutHelpers.Below(shadows, fidelity, 4)
+    -- Texture Detail: the mip levels textures load without (0 high, 2 low).
+    local textureLevels = { { 'Textures: high', 0 }, { 'Textures: medium', 1 }, { 'Textures: low', 2 } }
+    local textures = Dropdown(panel, textureLevels, math.min(math.max(tonumber(options.texture_level) or 1, 0), 2) + 1, function(index, key) Console('ren_MipSkipLevels ' .. key) end)
+    LayoutHelpers.Below(textures, shadows, 4)
     -- The level of detail every mesh draws at: its own for the camera's
     -- distance, or one of the levels the unit on show has (its blueprint's
     -- `Display.Mesh.LODs`; refilled for each unit, a level it lacks becoming
@@ -650,7 +654,7 @@ function Create(unit)
         lod = key
         Console('eng_ForceLOD ' .. key)
     end)
-    LayoutHelpers.Below(detail, shadows, 4)
+    LayoutHelpers.Below(detail, textures, 4)
     panel.Levels = function(id)
         local bp = __blueprints[id] or {}
         local mesh = bp.Display and bp.Display.Mesh
