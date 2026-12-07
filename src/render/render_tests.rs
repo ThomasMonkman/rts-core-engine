@@ -1788,7 +1788,12 @@ fn render_views_rgba(h: &mut Harness, w: u32, ht: u32, views: Vec<super::camera:
 /// by more than 32 in any channel. A failing frame is saved beside it as
 /// `<name>.actual.png`, with `<name>.diff.png`.
 fn golden_image(name: &str, rgba: &[u8], w: u32, h: u32) {
-    if let Err(e) = super::golden::check(std::path::Path::new("tests/golden/images"), name, rgba, w, h, super::golden::Tolerance::SCENE) {
+    golden_image_within(name, rgba, w, h, super::golden::Tolerance::SCENE);
+}
+
+/// `golden_image` with its own tolerance.
+fn golden_image_within(name: &str, rgba: &[u8], w: u32, h: u32, tolerance: super::golden::Tolerance) {
+    if let Err(e) = super::golden::check(std::path::Path::new("tests/golden/images"), name, rgba, w, h, tolerance) {
         panic!("{e}");
     }
 }
@@ -1846,7 +1851,8 @@ fn golden_images() {
 /// and a submerged submarine are spawned too, mostly out of frame.) On
 /// FAF's data, with the look forced: the classic and LOUD images pin our
 /// ports of their shaders, not those games' own data. Low is the same in
-/// every look, and LOUD's Medium is the classic one.
+/// every look, and LOUD's Medium is the classic one. Compared with
+/// `Tolerance::WATER`'s higher mean (the GPUs' wave filtering).
 #[test]
 fn looks_and_fidelities() {
     let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
@@ -1897,7 +1903,8 @@ fn looks_and_fidelities() {
             h.frame();
             h.settle();
             let rgba = render_rgba(&mut h, w, ht);
-            golden_image(&format!("look_{name}_{fidelity}"), &rgba, w, ht);
+            // Mostly water: see `Tolerance::WATER`.
+            golden_image_within(&format!("look_{name}_{fidelity}"), &rgba, w, ht, super::golden::Tolerance::WATER);
         }
     }
 }

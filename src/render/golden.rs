@@ -23,6 +23,15 @@ impl Tolerance {
     /// Scenes on real data, drawn by whatever GPU the machine has: room
     /// for driver rounding and for an edge landing a pixel over.
     pub const SCENE: Self = Self { mean: 2.0, off_by: 32, off_fraction: 0.01 };
+    /// Scenes mostly of High water. The four wave normal maps are filtered
+    /// a little differently by each GPU (Metal vs Vulkan: the mip level and
+    /// the filter weights), and the water's refraction and sky reflection
+    /// spread that over the surface as fine per-pixel noise. The base game's
+    /// water spreads it most (its refraction doesn't shrink with depth):
+    /// a mean of ~2.0 between Mac and Windows, with no shift (the signed
+    /// mean stays under 0.5 and it averages out over 8x8 pixels). The
+    /// pixels-off limit is still the guard.
+    pub const WATER: Self = Self { mean: 2.5, ..Self::SCENE };
 }
 
 /// What a comparison found.
