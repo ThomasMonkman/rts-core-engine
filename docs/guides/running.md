@@ -500,7 +500,8 @@ cargo run -- --model-viewer --fa "<FA>/bin/SupComDataPath.lua" --game-dir "<FA>"
 - **Terrain**: where the unit stands. By default land or sea by the unit (ships, submarines,
   structures built only on water and aircraft with anti-navy weapons go to the open water nearest
   army 1's start; the rest to the start). Or pick Land or Sea.
-- **State**: Move (a patrol loop), Fire, Shield on or off, Stun, Kill (its death, then its wreck),
+- **State**: Move (a patrol loop), Fire, Shield on or off, Depth (on the surface or submerged, for a
+  unit that can dive: a submarine, the Seraphim destroyer), Stun, Kill (its death, then its wreck),
   Respawn. Fire gives the unit targets of army 2 that take no damage, for each kind its weapons
   shoot at: a power generator on the ground (a frigate at sea), a transport kept flying for
   anti-air, a frigate for anti-navy. One weapon of a kind gets one target (the ground one to the
