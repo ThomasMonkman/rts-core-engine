@@ -312,7 +312,10 @@ function Create(unit)
     -- (`pref`: the window's key in the profile, which the game's windows
     -- need; a place saved there is overridden.)
     local function Open(title, pref, place, side)
-        local window = Window(parent, title, nil, false, false, true, true, pref, place)
+        -- (Its first place in plain numbers: the window scales them. Then
+        -- the bottom may follow the screen.)
+        local bottom = type(place.Bottom) == 'function' and place.Bottom() or place.Bottom
+        local window = Window(parent, title, nil, false, false, true, true, pref, { Left = place.Left, Top = place.Top, Right = place.Right, Bottom = bottom })
         local width = place.Right - place.Left
         window.Top:Set(place.Top)
         window.Bottom:Set(place.Bottom)
@@ -381,9 +384,13 @@ function Create(unit)
     end
     local right = parent.Right() - 10
     -- The units window runs the height of the screen: the rows that fit
-    -- under its title bar, the faction icons and above the name.
-    local rows = math.max(math.floor((parent.Height() - 20 - Foot - 132) / Cell), 3)
-    local units = Open('Units', 'model_viewer_units', { Left = 10, Top = 10, Right = 346, Bottom = 10 + 132 + rows * Cell }, 'left')
+    -- under its title bar, the faction icons and above the name, as many
+    -- as the game's window has room for now (the grid shows as many rows
+    -- as its height holds, and lays itself out again when that changes).
+    local function Rows()
+        return math.max(math.floor((parent.Height() - 20 - Foot - 132) / Cell), 3)
+    end
+    local units = Open('Units', 'model_viewer_units', { Left = 10, Top = 10, Right = 346, Bottom = function() return 10 + 132 + Rows() * Cell end }, 'left')
     panel = Open('Model Viewer', 'model_viewer_controls', { Left = right - 336, Top = 10, Right = right, Bottom = 480 }, 'right')
     panel.buttons = {}
     panel.Refresh = function()
@@ -525,7 +532,7 @@ function Create(unit)
         row[i] = { back = back }
     end
     grid.Width:Set(Columns * Cell)
-    grid.Height:Set(rows * Cell)
+    grid.Height:Set(function() return Rows() * Cell end)
     LayoutHelpers.AtLeftTopIn(grid, units, 8, 60)
     UIUtil.CreateVertScrollbarFor(grid)
     LayoutHelpers.Below(name, grid, 4)
