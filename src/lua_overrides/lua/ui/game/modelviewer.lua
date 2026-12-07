@@ -119,18 +119,22 @@ end
 
 -- The game's own interface (economy, score, orders, map), shown or hidden
 -- with the function its cinematics use. The viewer's window isn't one of
--- its panels and stays.
+-- its panels and stays. (Only when it changes: hiding twice would have the
+-- panels remember being hidden, and stay so when shown.)
+local gamemain = import('/lua/ui/game/gamemain.lua')
+local GameHideUI = gamemain.HideGameUI
 local function ShowInterface(on)
-    import('/lua/ui/game/gamemain.lua').HideGameUI(on and 'off' or 'on')
-end
-
--- The menu bar at the top of the screen slides in on its own a few
--- seconds into a session, after the interface was hidden: put away again.
-local function HideMenuBar()
-    local ok, tabs = pcall(import, '/lua/ui/game/tabs.lua')
-    if ok and tabs.Contract then
-        pcall(tabs.Contract)
+    if gamemain.gameUIHidden == on then
+        GameHideUI(on and 'off' or 'on')
     end
+end
+-- The game shows its interface on its own too: as the loading screen
+-- fades, a moment into the session (sooner or later than the viewer hides
+-- it, by how long the session took to load), and after a cinematic. The
+-- viewer's Interface button has the last word.
+gamemain.HideGameUI = function(how)
+    GameHideUI(how)
+    ShowInterface(state.Interface)
 end
 
 -- How far out the camera sits for a unit: its box (the larger of its
@@ -612,17 +616,8 @@ function Create(unit)
     -- camera otherwise goes with its missile).
     Console('eng_CameraFollowsProjectiles false')
 
-    -- The viewer starts with the game's interface out of the way, and
-    -- keeps its menu bar away through the session's opening seconds.
+    -- The viewer starts with the game's interface out of the way.
     ShowInterface(false)
-    ForkThread(function()
-        for i = 1, 24 do
-            WaitSeconds(0.5)
-            if not state.Interface then
-                HideMenuBar()
-            end
-        end
-    end)
 
     -- The sim reports the unit on show.
     if rawget(_G, 'AddOnSyncHashedCallback') then
