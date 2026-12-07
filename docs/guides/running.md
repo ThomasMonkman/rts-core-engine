@@ -523,7 +523,8 @@ cargo run -- --model-viewer --fa "<FA>/bin/SupComDataPath.lua" --game-dir "<FA>"
   by-distance when the session ends.
 - **Camera and time**: Follow the unit (the camera goes to it at once, fitted to its box, and looks
   at the unit's own height: a ship on the water, an aircraft in the air; it stays on the unit while
-  its missiles fly, `eng_CameraFollowsProjectiles false`), Pause.
+  its missiles fly, `eng_CameraFollowsProjectiles false`), Pause. Space and the mouse orbit the
+  camera about the unit at any zoom, and it stays where it's left (`cam_Free on`).
 - **Interface**: the game's own interface (economy, score, orders, map) is hidden while the viewer
   is open, with the function its cinematics use (`HideGameUI`); the button brings it back.
 - **Exit**: back to the main menu (`ExitGame`).

@@ -615,6 +615,10 @@ function Create(unit)
     -- The camera stays on the unit while what it fired flies (a launcher's
     -- camera otherwise goes with its missile).
     Console('eng_CameraFollowsProjectiles false')
+    -- Space and the mouse turn the camera about the unit at any zoom, and
+    -- it stays turned when Space is let go (the game's `cam_Free`, FAF's
+    -- Ctrl-V; a game's options set it again at its start).
+    Console('cam_Free on')
 
     -- The viewer starts with the game's interface out of the way.
     ShowInterface(false)
