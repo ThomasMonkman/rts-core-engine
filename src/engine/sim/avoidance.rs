@@ -274,10 +274,15 @@ fn look_ahead_time() -> Fx {
 /// overlapping it (of two lines merging on the way, the one behind drops
 /// back), except gathering inside the crowd round its goal
 /// ([`crowd_radius`]): the group closes up round the point rather than
-/// queueing for it. The real game's scouts sent with slower tanks sat at
-/// speed 0 behind them, then went round; its units on one move keep ~1-2
-/// apart on the way and gather in a blob round the point (dev/probes
-/// probe_land).
+/// queueing for it. A squad-mate going its way at under half its top speed
+/// (`Squad::top`: stopped to fight, turning, crawling behind another) is
+/// only waited for when there's no way round it; otherwise the unit goes
+/// round at its own speed (it used to keep to that one's crawl while
+/// steering beside it, so it never got past, and a whole column queued
+/// behind a head that had stopped to fight). The real game's scouts sent
+/// with slower tanks sat at speed 0 behind them, then went round; its units
+/// on one move keep ~1-2 apart on the way and gather in a blob round the
+/// point (dev/probes probe_land).
 #[allow(clippy::too_many_arguments)]
 pub fn sidestep(
     world: &EntityWorld,
@@ -307,7 +312,11 @@ pub fn sidestep(
         let (gx, gz) = (pos.x - g.x, pos.z - g.z);
         gx.saturating_mul(gx).saturating_add(gz.saturating_mul(gz)) <= crowd.saturating_mul(crowd)
     });
+    // Squad-mates ahead going its way at a fair pace (followed), and ones
+    // nearly stalled (gone round, if it can; else waited for).
     let mut slowest: Option<Fx> = None;
+    let mut stalled: Option<Fx> = None;
+    let fair = squad.map_or(Fx::ZERO, |sq| sq.top / 2);
     // Nearest body in the corridor: (along, id, lateral, radius, oncoming).
     let mut best: Option<(Fx, EntityId, Fx, Fx, bool, Fx, Fx)> = None;
     index.near(pos.x, pos.z, look + r + index.max_r, |b| {
@@ -324,7 +333,11 @@ pub fn sidestep(
                     if !gathering && along.saturating_mul(along).saturating_add(lateral.saturating_mul(lateral)) < reach.saturating_mul(reach) {
                         v /= 2;
                     }
-                    slowest = Some(slowest.map_or(v, |s| s.min(v)));
+                    if v >= fair {
+                        slowest = Some(slowest.map_or(v, |s| s.min(v)));
+                    } else {
+                        stalled = Some(stalled.map_or(v, |s| s.min(v)));
+                    }
                 }
             }
         }
@@ -366,7 +379,11 @@ pub fn sidestep(
         }
         best = Some((along, b.id, lateral, b.r, oncoming, b.x, b.z));
     });
-    let Some((_, _, lateral, br, oncoming, bx, bz)) = best else { return (None, slowest) };
+    let waited = |slowest: Option<Fx>| match (slowest, stalled) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let Some((_, _, lateral, br, oncoming, bx, bz)) = best else { return (None, waited(slowest)) };
     let clearance = r + br + Fx::from_num(0.25);
     // Right of the way: (uz, -ux).
     let right = (uz, -ux);
@@ -385,7 +402,10 @@ pub fn sidestep(
     } else {
         None
     };
-    (aim, slowest)
+    // Going round: a stalled squad-mate no longer holds it back (it had
+    // kept to that one's crawl while steering beside it, so never got
+    // past: a whole column queued behind its head while it fought).
+    (aim, if aim.is_some() { slowest } else { waited(slowest) })
 }
 
 /// A unit on a squad's travel order, for [`sidestep`]'s stop and go: its
@@ -394,6 +414,9 @@ pub fn sidestep(
 pub struct Squad {
     pub cmd: CommandId,
     pub goal: Option<(FxVec3, u32)>,
+    /// Its top speed: a squad-mate ahead going its way at under a quarter
+    /// of it is gone round rather than followed.
+    pub top: Fx,
 }
 
 /// Takes part in avoidance: a live, finished, unattached surface unit.
@@ -940,6 +963,33 @@ mod tests {
             w.iter().map(|e| e.position()).collect::<Vec<_>>()
         };
         assert_eq!(finals(0), finals(usize::MAX));
+    }
+
+    #[test]
+    fn a_squad_mate_ahead_is_followed_at_pace_and_gone_round_when_stalled() {
+        use crate::engine::sim::command::{CommandKind, CommandTarget};
+        let mut w = EntityWorld::default();
+        // Both face +z (identity), the mate 1.5 ahead of the follower.
+        let (f, mate) = (unit(&mut w, 10.0, 10.0), unit(&mut w, 10.0, 11.5));
+        let mut c = Commands::default();
+        let cmd = c.issue(&[f, mate], CommandKind::Move, CommandTarget::Ground(FxVec3::from_f64(10.0, 0.0, 60.0)), None, 0);
+        let squad = Some(Squad { cmd, goal: None, top: Fx::from_num(3) });
+        let steer = FxVec3::from_f64(10.0, 0.0, 30.0);
+        let mut s = Scratch::default();
+        let mut ahead = |w: &mut EntityWorld, speed: f64| {
+            w.get_mut(f).unwrap().unit.as_mut().unwrap().motion_state.speed = Fx::from_num(2);
+            w.get_mut(mate).unwrap().unit.as_mut().unwrap().motion_state.speed = Fx::from_num(speed);
+            step(w, &c, &[f, mate], &[], usize::MAX, &mut s);
+            let pos = w.get(f).unwrap().position();
+            sidestep(w, Some(s.index()), f, pos, Fx::from_num(2), steer, None, None, squad)
+        };
+        // Going its way at a fair pace: followed at that pace.
+        let (_, pace) = ahead(&mut w, 2.0);
+        assert_eq!(pace, Some(Fx::from_num(2)));
+        // Nearly stalled (under half its top speed): gone round at its own
+        // speed, not crawled behind.
+        let (aim, pace) = ahead(&mut w, 0.5);
+        assert!(aim.is_some() && pace.is_none(), "{aim:?} {pace:?}");
     }
 
     #[test]

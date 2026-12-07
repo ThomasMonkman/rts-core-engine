@@ -2073,7 +2073,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
                 // members, each bound for its own slot.)
                 let squad = cmd.filter(|c| c.issued > 1 && (moving(c.kind) || gathering)).map(|c| {
                     let closes_up = gathering || (completes && matches!(c.kind, CommandKind::Move | CommandKind::AggressiveMove) && c.slot(unit).is_none());
-                    crate::engine::sim::avoidance::Squad { cmd: c.id, goal: (final_leg && closes_up).then_some((g, c.issued)) }
+                    crate::engine::sim::avoidance::Squad { cmd: c.id, goal: (final_leg && closes_up).then_some((g, c.issued)), top: max_speed }
                 });
                 let (steer, squad_pace) = if p.kind == MotionKind::Air {
                     (steer, None)
