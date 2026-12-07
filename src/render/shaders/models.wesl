@@ -2,6 +2,7 @@
 // techniques, effect techniques.
 import package::globals::{Globals, g, overlay_tex, overlay_smp, shadow_map, shadow_cmp, horizon_tex, environment_cube, environment_aeon, environment_seraphim, brdf_lut, env_smp, insect_lut, sun_shadow, terrain_shadow, frame_rgb, fog_factor};
 import package::vertex_motion::{STILL, motion_local, motion_world};
+import package::mod_techniques::mod_shade;
 
 @group(1) @binding(0) var albedo_tex: texture_2d<f32>;
 @group(1) @binding(1) var spec_tex: texture_2d<f32>;
@@ -869,9 +870,19 @@ fn mesh_glow(i: MeshOut, ps: u32) -> f32 {
     }
 }
 
+// Instances of a mod's technique carry `MOD_TECHNIQUES` + its id where
+// the others carry their `Shading` (`mod_shaders::FIRST`).
+const MOD_TECHNIQUES: u32 = 64u;
+
 @fragment fn fs_mesh(i: MeshOut) -> SceneOut {
     let albedo = textureSample(albedo_tex, smp, i.uv);
     let shading = u32(i.shading.x + 0.5);
+    // A mod's own technique: its `shade` gives the colour (gamma space,
+    // as the rest) and the glow.
+    if (shading >= MOD_TECHNIQUES) {
+        let c = mod_shade(i, shading - MOD_TECHNIQUES);
+        return fogged(scene_out(vec4<f32>(to_target_rgb(c.rgb), i.team.a), clamp(c.a, 0.0, 1.0)), i.world.xz);
+    }
     if (i.params.y > 0.5 && albedo.a < 0.5 && shading != 6u && shading != 46u) {
         discard;
     }
