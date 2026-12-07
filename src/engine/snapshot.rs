@@ -1109,6 +1109,9 @@ pub struct ArmyDisplay {
     pub player_color: u32,
     /// The interface's `showScore`.
     pub show_score: bool,
+    /// The Seraphim falloff ramp's band ([`crate::engine::sim::army::Armies::ramp_band`]),
+    /// `None` past the lobby's colours.
+    pub ramp_band: Option<u32>,
 }
 
 /// One army's resources this tick, per tick: `[stored, capacity, income,
@@ -3135,7 +3138,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         }
         sink.sent_focus_army = Some(focus);
         if sink.sent_army_display != Some(armies.display_version()) {
-            snap.army_display = Some(Arc::new(armies.list.iter().map(|a| ArmyDisplay { army: a.index, color: a.color, player_color: a.player_color, show_score: a.show_score }).collect()));
+            snap.army_display = Some(Arc::new(armies.list.iter().map(|a| ArmyDisplay { army: a.index, color: a.color, player_color: a.player_color, show_score: a.show_score, ramp_band: armies.ramp_band(a.color) }).collect()));
             sink.sent_army_display = Some(armies.display_version());
         }
         if sink.sent_alliances != Some(armies.alliance_version()) {

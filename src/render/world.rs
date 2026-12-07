@@ -155,6 +155,9 @@ pub struct FrameInput {
     pub range_styles: Arc<Vec<Option<rts_core_engine::ui::RangeStyle>>>,
     /// The army colours as RGB (index = army - 1).
     pub army_rgb: Arc<Vec<[f32; 3]>>,
+    /// Each army's Seraphim falloff ramp band (`ArmyDisplay::ramp_band`,
+    /// index = army - 1; `u32::MAX`: none).
+    pub army_ramp: Arc<Vec<u32>>,
     /// The sim's blueprint tables (`Snapshot::blueprints` and the rest).
     pub blueprints: Option<Arc<Vec<String>>>,
     pub blueprint_icons: Option<Arc<Vec<String>>>,
@@ -190,6 +193,7 @@ impl Default for FrameInput {
             range_filters: Arc::new(Vec::new()),
             range_styles: Arc::new(Vec::new()),
             army_rgb: Arc::new(Vec::new()),
+            army_ramp: Arc::new(Vec::new()),
             blueprints: None,
             blueprint_icons: None,
             blueprint_icon_zoom: None,
@@ -329,6 +333,7 @@ pub struct World {
     pub army_display: Option<Arc<Vec<crate::engine::snapshot::ArmyDisplay>>>,
     pub team_colors: Option<Vec<u32>>,
     pub army_rgb: Arc<Vec<[f32; 3]>>,
+    pub army_ramp: Arc<Vec<u32>>,
     pub projectile_icons: Arc<Vec<Option<crate::engine::sim::projectile::ProjectileIcon>>>,
     pub alliances: Option<Arc<Vec<(u32, u32, crate::engine::sim::army::Alliance)>>>,
     pub scenario: Option<Arc<crate::engine::sync::SyncValue>>,
@@ -399,6 +404,7 @@ impl World {
             army_display: None,
             team_colors: None,
             army_rgb: Arc::new(Vec::new()),
+            army_ramp: Arc::new(Vec::new()),
             projectile_icons: Arc::new(Vec::new()),
             alliances: None,
             scenario: None,
@@ -844,6 +850,7 @@ impl World {
         input.views.clear();
         input.views.extend_from_slice(self.head_views(head));
         input.army_rgb = self.army_rgb.clone();
+        input.army_ramp = self.army_ramp.clone();
         input.blueprints = self.blueprints.clone();
         input.blueprint_icons = self.blueprint_icons.clone();
         input.blueprint_icon_zoom = self.blueprint_icon_zoom.clone();
@@ -957,6 +964,13 @@ impl World {
             }
         }
         self.army_rgb = Arc::new(out);
+        let mut ramp = vec![u32::MAX; n as usize];
+        for d in display {
+            if let Some(slot) = d.army.checked_sub(1).and_then(|i| ramp.get_mut(i as usize)) {
+                *slot = d.ramp_band.unwrap_or(u32::MAX);
+            }
+        }
+        self.army_ramp = Arc::new(ramp);
     }
 
     /// The unit, structure or prop under window pixel (px, py): the nearest

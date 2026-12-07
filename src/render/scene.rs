@@ -198,6 +198,8 @@ pub struct Stage {
     blueprint_icons: Option<Arc<Vec<String>>>,
     blueprint_icon_zoom: Option<Arc<Vec<f32>>>,
     army_rgb: Vec<[f32; 3]>,
+    /// Each army's Seraphim falloff ramp band (`FrameInput::army_ramp`).
+    army_ramp: Vec<u32>,
     record_all_bones: bool,
     always_icons: bool,
     terrain_view: Option<Arc<TerrainView>>,
@@ -695,6 +697,7 @@ impl Stage {
             blueprint_icons: None,
             blueprint_icon_zoom: None,
             army_rgb: Vec::new(),
+            army_ramp: Vec::new(),
             always_icons: false,
             record_all_bones: false,
             terrain_view: None,
@@ -910,7 +913,7 @@ impl Stage {
                 }
             }
         }
-        let (plans, entities, prev_pose, army_rgb, effect_ages) = (&self.plans, &self.frame_entities, &self.frame_prev_pose, &self.army_rgb, &self.effect_ages);
+        let (plans, entities, prev_pose, army_rgb, army_ramp, effect_ages) = (&self.plans, &self.frame_entities, &self.frame_prev_pose, &self.army_rgb, &self.army_ramp, &self.effect_ages);
         let model_of = |e: &EntityView| Mat4::from_translation(Vec3::from_array(e.position)) * Mat4::from_quat(Quat::from_array(e.rotation).normalize()) * Mat4::from_scale(Vec3::from_array(e.scale));
         // 3. Instances (parallel), each into its slot.
         {
@@ -920,6 +923,8 @@ impl Stage {
                 let bones = if p.bones > 0 { p.offset } else { super::models::NO_BONES };
                 let model = model_of(e);
                 let [r, g, b] = army_color(army_rgb, e.army);
+                // The falloff ramp's band (`MeshInstance::bones` w).
+                let ramp = e.army.checked_sub(1).and_then(|i| army_ramp.get(i as usize)).copied().unwrap_or(u32::MAX);
                 let (wreck, cutout, effect) = (m.wreck, m.cutout, m.effect);
                 // No army (props, effects): no team colour (rgb < 0 = off).
                 let [r, g, b] = if e.army == 0 { [-1.0; 3] } else { [r, g, b] };
@@ -961,7 +966,7 @@ impl Stage {
                         } else {
                             (0.0, 0.0)
                         };
-                        super::models::MeshInstance { model: model.to_cols_array_2d(), team, params: [wreck as u32 as f32, cutout as u32 as f32, 0.0, effect as u32 as f32], bones: [bones, m.vertex_motion as u32, 0, 0], shading: [m.technique_value(), s1, s2, age] }
+                        super::models::MeshInstance { model: model.to_cols_array_2d(), team, params: [wreck as u32 as f32, cutout as u32 as f32, 0.0, effect as u32 as f32], bones: [bones, m.vertex_motion as u32, 0, ramp], shading: [m.technique_value(), s1, s2, age] }
                     }
                 };
                 (p.mesh, instance)
@@ -1638,6 +1643,7 @@ impl Scene {
             stage.blueprint_icons = self.input.blueprint_icons.clone();
             stage.blueprint_icon_zoom = self.input.blueprint_icon_zoom.clone();
             stage.army_rgb.clone_from(&*self.input.army_rgb);
+            stage.army_ramp.clone_from(&*self.input.army_ramp);
             stage.record_all_bones = self.record_all_bones;
             stage.always_icons = self.input.settings.always_icons;
             stage.models.force_lod = self.input.settings.force_lod;
@@ -1952,7 +1958,8 @@ impl Scene {
             // Units are lit from the map's sun once it is known.
             let light = self.map.sun_direction().map_or(Vec3::new(-0.4, -1.0, -0.3), |s| -Vec3::from_array(s)).normalize();
             // Sun shadow cascades around what the camera sees.
-            let cascades = super::shadows::fit(c, -light, self.height_range, self.shadows.size, self.input.settings.shadow_lod / c.lod_factor().max(1e-3), self.shadow_cascades());
+            let ground = super::shadows::ground_under_view(c, self.height_range, |x, z| self.height_at(x, z));
+            let cascades = super::shadows::fit(c, -light, ground, self.shadows.size, self.input.settings.shadow_lod / c.lod_factor().max(1e-3), self.shadow_cascades());
             v.lights.write(queue, &cascades, self.frame_game_seconds / TICK_SECONDS);
             v.cascades = Some(cascades);
             // Casters per cascade: only those in its column along the sun.
