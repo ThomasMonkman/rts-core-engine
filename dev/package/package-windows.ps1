@@ -39,7 +39,7 @@ Copy-Item "$repo\dev\package\THIRD-PARTY-LICENSES.txt" "$out\THIRD-PARTY-LICENSE
 # README. Keep the list in step with stress-tests.sh.
 $stress = "$out\stress-tests"
 New-Item -ItemType Directory "$stress\maps" | Out-Null
-foreach ($s in "air", "land", "air_duel") {
+foreach ($s in "air", "land", "air_duel", "front") {
     Copy-Item "$repo\dev\scenes\stress\$s.lua" "$stress\$s.lua"
 }
 foreach ($m in "dev\vault\maps\stress_63") {

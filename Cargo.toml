@@ -2,7 +2,7 @@ cargo-features = ["codegen-backend"]
 
 [package]
 name = "rts-core-engine"
-version = "0.3.4"
+version = "0.4.0"
 edition = "2024"
 repository = "https://github.com/ThomasMonkman/rts-core-engine"
 # Never published to crates.io (cargo-about then leaves it out of the
@@ -106,6 +106,9 @@ trim-paths = "all"
 tracy = ["dep:tracing-tracy", "dep:tracy-client", "dep:tracy-client-sys", "dep:profiling", "profiling/profile-with-tracy"]
 
 [dependencies]
+# Mods' own mesh shaders (`render/mod_shaders.rs`) are WESL, linked against
+# the built-in ones at run time. (Also a build dependency, below.)
+wesl = "0.6"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 postcard = { version = "1", features = ["alloc"] }
@@ -136,9 +139,9 @@ tracy-client-sys = { version = "=0.28.0", optional = true }
 # wgpu's own scopes (command processing at submit, passes) in the same trace.
 profiling = { version = "1.0", optional = true }
 pollster = "0.4"
-zip = "8"
+zip = "9.9"
 # `.zst` files in folder mounts (the audit map in tests/vault); zip already uses it
-zstd = { version = "0.13", features = ["zstdmt"] }
+zstd = { version = "0.14", features = ["zstdmt"] }
 rayon = "1.12"
 memmap2 = "0.9.10"
 miette = { version = "7.6.0", features = ["fancy"] }
@@ -206,6 +209,9 @@ libc = "0.2"
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # `counters`: wgpu's buffer / texture byte counts (GPU memory in the status bar).
 wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "wgsl", "parking_lot", "counters"] }
+# The adapter's device-local heap size, the GPU tests' memory budget
+# (src/render/gpu_budget.rs); the version wgpu-hal already uses.
+ash = { version = "0.38", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_SystemInformation", "Win32_System_Threading"] }

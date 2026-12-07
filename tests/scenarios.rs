@@ -486,6 +486,13 @@ fn beam_refire() {
     scenario("beam_refire", 400);
 }
 
+/// A beam that hits a unit is as long as the unit's centre point is far, so
+/// it ends inside the hull, not at its near face.
+#[test]
+fn beam_end() {
+    scenario("beam_end", 400);
+}
+
 /// The Novax satellite's beam reaches the ground from its elevation, and the
 /// satellite holds its height on station.
 #[test]
@@ -1000,6 +1007,11 @@ fn factory_rolloff() {
 }
 
 #[test]
+fn factory_rolloff_plain_move() {
+    scenario("factory_rolloff_plain_move", 700);
+}
+
+#[test]
 fn experimental_build() {
     scenario("experimental_build", 400);
 }
@@ -1084,6 +1096,14 @@ fn effect_keepalive() {
 #[test]
 fn site_clearing() {
     scenario("site_clearing", 1000);
+}
+
+/// `GetReclaimablesInRect(Rect(360, 590, 420, 620))` on Seton's Clutch lists
+/// the 20 tree groups the real game does (dev/probes probe_reclaimrect):
+/// boxes turned by their props' orientation, the rect's ends truncated.
+#[test]
+fn reclaimables_in_rect() {
+    scenario("reclaimables_in_rect", 10);
 }
 
 /// A unit standing where a structure is ordered is moved clear first, and
@@ -1354,6 +1374,11 @@ fn build_inside_structure() {
 #[test]
 fn guard_inside_structure() {
     scenario("guard_inside_structure", 300);
+}
+
+#[test]
+fn guard_zero_rate_builder() {
+    scenario("guard_zero_rate_builder", 400);
 }
 
 #[test]

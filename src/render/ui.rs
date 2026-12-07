@@ -635,11 +635,11 @@ impl UiRenderer {
                     quad(out, *rect, tuv, *color, false, 0.0);
                 }
                 DrawItem::Icon { rect, texture, uv, color } => {
-                    let slot = match memo.get(texture.as_str()) {
+                    let slot = match memo.get(&**texture) {
                         Some(&s) => s,
                         None => {
-                            let s = self.slot(device, queue, &Key::Texture(texture.clone()), full);
-                            memo.insert(texture.as_str(), s);
+                            let s = self.slot(device, queue, &Key::Texture(texture.to_string()), full);
+                            memo.insert(&**texture, s);
                             s
                         }
                     };

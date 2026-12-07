@@ -11,7 +11,7 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$repo"
 
 mkdir -p "$out/maps"
-for s in air land air_duel; do
+for s in air land air_duel front; do
     cp "dev/scenes/stress/$s.lua" "$out/$s.lua"
 done
 cp -R dev/vault/maps/stress_63 "$out/maps/"

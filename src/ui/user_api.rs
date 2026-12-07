@@ -711,16 +711,20 @@ fn register_loadstring(lua: &Lua) -> LuaResult<()> {
         })
 }
 
-/// `SetFocusArmy(index)` (the user function and the console command, which
-/// FAF's score board sends): view the game as army `index` (0-based; -1 every
-/// army). As moho's `CWldSession::RequestFocusArmy` (MohoEngine.dll
-/// 0x10458d20): an index outside -1 .. armies - 1 is refused; then
-/// `ValidateFocusArmyRequest` (0x10458da0) allows it when the session is a
-/// replay (no command source), cheats are on, the army is one this client
-/// commands, the game is over, or this client commands no army still in the
-/// game (an observer, or a defeated player; moho also wants the session to
-/// allow observers, which ours always do). So a player in a live game keeps
-/// their own army's view.
+/// A focus request with a 0-based `index` (-1 every army): the console
+/// command `SetFocusArmy` (FAF's score board sends `armyID - 1`) and the
+/// user function, which is 1-based (`set_focus_army_user`). As moho's
+/// `CWldSession::RequestFocusArmy` (MohoEngine.dll 0x10458d20): an index
+/// outside -1 .. armies - 1 is refused; then `ValidateFocusArmyRequest`
+/// (0x10458da0; FAF's exe 0x896670) allows it when the session is a replay
+/// (no command source), cheats are on, the army is one this client commands,
+/// the game is over, or this client commands no army at all (an observer;
+/// moho also wants the session to allow observers, which ours always do).
+/// Retail moho also let a client whose armies are all out of the game
+/// through; FAF's `ObserverFix` patch (a jump at 0x89671a) dropped that, so a
+/// defeated player becomes an observer only when the sim takes their command
+/// source away (FAF's victory rules, once no allied human is left). So a
+/// player in a live game keeps their own army's view.
 ///
 /// It's the view's alone: the sim, its Lua and the command stream don't
 /// hear of it (moho tells its sim driver, whose `NoteFocusArmyChanged` only
@@ -747,15 +751,10 @@ pub fn request_focus_army(lua: &Lua, index: i64) -> LuaResult<bool> {
             _ => false,
         })
     };
+    // The army this client commands (FAF: one command source, one army;
+    // moho's check walks every army's authorised sources).
     let own = lua.named_registry_value::<Option<i64>>("user.own_army")?.unwrap_or(-1);
-    let own_in_game = || -> LuaResult<bool> {
-        if own < 1 {
-            return Ok(false);
-        }
-        let army = armies.as_ref().map(|a| a.raw_get::<Option<LuaTable>>(own)).transpose()?.flatten();
-        Ok(army.is_some_and(|a| !a.raw_get::<Option<bool>>("outOfGame").ok().flatten().unwrap_or(false)))
-    };
-    let allowed = flag("__engine_replay")? || cheats()? || (new >= 1 && new == own) || crate::ui::session::state(lua).game_over || !own_in_game()?;
+    let allowed = flag("__engine_replay")? || cheats()? || (new >= 1 && new == own) || crate::ui::session::state(lua).game_over || own < 1;
     if !allowed {
         tracing::info!(target: "lua", index, "SetFocusArmy: refused (a player in a live game keeps their army's view)");
         return Ok(false);
@@ -853,6 +852,16 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             Ok(())
         })?;
     lua_fn!(lua, global, LaunchReplaySession = |lua, filename: String| launch_replay_session(lua, &filename))?;
+    lua_fn!(lua, global,
+        /// Ours: starts the model viewer's session from the main menu (its
+        /// Extras entry, `engine/model_viewer.rs`); false during a game.
+        LaunchModelViewer = |lua, ()| {
+            if crate::ui::session::state(lua).ui_state != UiState::Frontend {
+                return Ok(false);
+            }
+            lua.globals().raw_set("__engine_launch_viewer", true)?;
+            Ok(true)
+        })?;
     lua_fn!(lua, global,
         /// A copy of what `SetFrontEndData` kept under `key` (nil if nothing).
         GetFrontEndData = |lua, key: String| match front_end_data().get(&key) {
@@ -974,9 +983,20 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// The army the player sees as, 1-based (`--player`, else observer: -1).
         GetFocusArmy = |lua, ()| lua.named_registry_value::<i64>("user.focus_army"))?;
     lua_fn!(lua, global,
-        /// `index` is 0-based (-1: observer); `GetFocusArmy` is 1-based. A
-        /// request, allowed only as moho allows it ([`request_focus_army`]).
-        SetFocusArmy = |lua, a: i64| request_focus_army(lua, a).map(|_| ()))?;
+        /// `SetFocusArmy(armyIndex or -1)`: 1-based like `GetFocusArmy` (-1:
+        /// observer), unlike the console command of the same name. MohoEngine.dll
+        /// 0x10409440: an index outside 1 .. armies (other than -1) raises
+        /// "Invalid army index of %d; must be between 1 and %d inclusive.",
+        /// then the request goes on 0-based, allowed only as moho allows it
+        /// ([`request_focus_army`]). Real game (`probe_focus_rule`):
+        /// `SetFocusArmy(1)` is army 1, `SetFocusArmy(0)` raises.
+        SetFocusArmy = |lua, index: i64| {
+            let count = lua.globals().raw_get::<Option<LuaTable>>("__engine_armies")?.map_or(0, |a| a.raw_len() as i64);
+            if index != -1 && !(1..=count).contains(&index) {
+                return Err(LuaError::runtime(format!("Invalid army index of {index}; must be between 1 and {count} inclusive.")));
+            }
+            request_focus_army(lua, if index < 0 { -1 } else { index - 1 }).map(|_| ())
+        })?;
     // Engine objects that only need to exist as handles for now: the world
     // UI provider (gamemain drives the game interface through it) and the
     // cursor (its textures are kept by `ui::cursor`).

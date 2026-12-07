@@ -21,18 +21,30 @@ struct Globals {
     terrain: vec4<f32>,
     // x: view depth where sun shadows end.
     shadow_reach: vec4<f32>,
-    // x: FAF's Fidelity (0 low, 1 medium, 2 high).
+    // x: the Fidelity (0 low, 1 medium, 2 high). y: the look (0 classic,
+    // 1 FAF, 2 LOUD; `render/look.rs`). z: the tier of mesh techniques
+    // they give (`techniques::tier`).
     graphics: vec4<f32>,
     // Fog of war's vision circles' grid: origin (world xz), cell size,
     // circles (0: none); cells across and down.
     vision: vec4<f32>,
     vision_dims: vec4<u32>,
+    // The map's water for the mesh shaders (mesh.fx's `surfaceElevation`,
+    // `abyssElevation`): surface (0: no water), abyss; w: the map uses
+    // FAF's advanced water (`MapUsesAdvancedWater`).
+    water: vec4<f32>,
+    // Per mesh technique (`Shading`), four to a vector (`techniques::table`):
+    // the unit pass's pixel shader in the low byte, its environment cube
+    // above it.
+    mesh_ps: array<vec4<u32>, 16>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 // The terrain's heights, every sample ((width + 1) x (height + 1)).
 @group(0) @binding(10) var<storage, read> heights: array<f32>;
 // mesh.fx's `insectTexture` (Cybran units at Medium Fidelity).
 @group(0) @binding(11) var insect_lut: texture_2d<f32>;
+// mesh.fx's `waterRamp` (the map's water ramp; FAF tints what's under water).
+@group(0) @binding(17) var water_ramp: texture_2d<f32>;
 
 // The terrain mesh's vertex at sample (x, z): the same floats as its vertex
 // buffer (`terrain::mesh_vertex`), so a grid built from it rasterises to the
@@ -77,6 +89,10 @@ fn overlay_value(xz: vec2<f32>) -> f32 {
 // wrapping linear sampler for them.
 @group(0) @binding(6) var environment_cube: texture_cube<f32>;
 @group(0) @binding(7) var brdf_lut: texture_2d<f32>;
+// The map's `<aeon>` and `<seraphim>` environment cubes (its default one
+// where it lists none): the techniques mesh.fx marks `string environment`.
+@group(0) @binding(15) var environment_aeon: texture_cube<f32>;
+@group(0) @binding(16) var environment_seraphim: texture_cube<f32>;
 @group(0) @binding(8) var env_smp: sampler;
 // The view army's fog of war (`render/scene.rs`): a level per intel cell
 // (`vision::fog_level` x 85: 0 unexplored, 85 explored, 170 radar, 255
@@ -152,9 +168,23 @@ fn fog_brightness(v: f32) -> f32 {
     return 0.0;
 }
 
-// Sun shadow from the cascaded shadow map at `world` (1 lit, 0 shadowed):
-// the cascade by view depth, a normal offset against acne, 3x3 PCF.
+// Sun shadow from the cascaded shadow map on a model at `world` (1 lit, 0
+// shadowed): a normal offset and a depth bias against acne (a model casts
+// into the map it reads).
 fn sun_shadow(world: vec3<f32>, normal: vec3<f32>) -> f32 {
+    return shadow_lookup(world, normal, 0.04, 0.0008);
+}
+
+// The same on the ground, unbiased: the terrain casts nothing into the map,
+// so it can't shadow itself, and the biases only hid what stands low on it
+// (a wreck's shadow, a unit's lowest parts).
+fn sun_shadow_ground(world: vec3<f32>) -> f32 {
+    return shadow_lookup(world, vec3<f32>(0.0), 0.0, 0.0);
+}
+
+// The cascade by view depth, `world` moved `offset` per cascade along
+// `normal`, the depth less `bias`, 3x3 PCF.
+fn shadow_lookup(world: vec3<f32>, normal: vec3<f32>, offset: f32, bias: f32) -> f32 {
     let count = i32(g.shadow.z);
     if (count == 0) { return 1.0; }
     let depth = dot(world - g.camera.xyz, g.forward.xyz);
@@ -163,11 +193,11 @@ fn sun_shadow(world: vec3<f32>, normal: vec3<f32>) -> f32 {
     if (depth > g.shadow.y) { c = 2; }
     if (depth > g.shadow_reach.x) { return 1.0; }
     if (c >= count) { return 1.0; }
-    let p = world + normal * (0.04 * f32(c + 1));
+    let p = world + normal * (offset * f32(c + 1));
     let l = g.light_vp[c] * vec4<f32>(p, 1.0);
     let uv = vec2<f32>(l.x * 0.5 + 0.5, 0.5 - l.y * 0.5);
     if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || l.z >= 1.0) { return 1.0; }
-    let d = l.z - 0.0008;
+    let d = l.z - bias;
     let t = g.shadow.w;
     var sum = 0.0;
     for (var y = -1; y <= 1; y++) {

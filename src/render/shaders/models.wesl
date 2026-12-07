@@ -1,7 +1,8 @@
 // Models (`render/models.rs`): FAF's `mesh.fx` ports, shields, build-in
 // techniques, effect techniques.
-import package::globals::{Globals, g, overlay_tex, overlay_smp, shadow_map, shadow_cmp, horizon_tex, environment_cube, brdf_lut, env_smp, insect_lut, sun_shadow, terrain_shadow, frame_rgb, fog_factor};
+import package::globals::{Globals, g, overlay_tex, overlay_smp, shadow_map, shadow_cmp, horizon_tex, environment_cube, environment_aeon, environment_seraphim, brdf_lut, env_smp, insect_lut, water_ramp, sun_shadow, terrain_shadow, frame_rgb, fog_factor};
 import package::vertex_motion::{STILL, motion_local, motion_world};
+import package::mod_techniques::mod_shade;
 
 @group(1) @binding(0) var albedo_tex: texture_2d<f32>;
 @group(1) @binding(1) var spec_tex: texture_2d<f32>;
@@ -25,6 +26,10 @@ struct MeshOut {
     @location(6) binormal: vec3<f32>,
     @location(7) uv1: vec2<f32>,
     @location(8) shading: vec4<f32>,
+    // The army's band of the Seraphim falloff ramp plus one (the
+    // instance's `bones.w + 1`: 0 = none, as a vertex shader that doesn't
+    // set it leaves it).
+    @location(9) @interpolate(flat) ramp: u32,
 };
 
 @vertex fn vs_mesh(
@@ -57,14 +62,35 @@ fn mesh_vertex(
         model = model * palette[bones.x + bone];
     }
     var o: MeshOut;
-    o.normal = normalize((model * vec4<f32>(normal, 0.0)).xyz);
-    o.tangent = (model * vec4<f32>(tangent, 0.0)).xyz;
-    o.binormal = (model * vec4<f32>(binormal, 0.0)).xyz;
-    o.world = (model * vec4<f32>(pos, 1.0)).xyz;
+    var local = pos;
+    var fade = 0.0;
+    if (shading.x == 55.0) {
+        // `SonanceFadeVS`: the draw scale's whole part is how far the mote
+        // is still faded out, in tenths; its fraction the mote's size.
+        let scale = length(m0.xyz);
+        let size = fract(scale);
+        fade = clamp(1.0 - 0.1 * (scale - size), 0.0, 1.0);
+        local = pos * (size / max(scale, 1e-6));
+    }
+    // The game's vertex shaders pass the normal, tangent and binormal all
+    // turned by the world matrix, its scale left in, and `ComputeNormal`
+    // normalises only their sum: one scale for all three. The normal is
+    // normalised here, so the tangent and binormal are divided by the same
+    // length (else a unit's draw scale, 0.05 for a T1 tank, a shield's
+    // size for its bubble, weakens or swamps the normal map).
+    let turned = (model * vec4<f32>(normal, 0.0)).xyz;
+    let frame = 1.0 / max(length(turned), 1e-12);
+    o.normal = turned * frame;
+    o.tangent = (model * vec4<f32>(tangent, 0.0)).xyz * frame;
+    o.binormal = (model * vec4<f32>(binormal, 0.0)).xyz * frame;
+    o.world = (model * vec4<f32>(local, 1.0)).xyz;
     if (params.x > 0.5) {
         o.world = crumple(o.world, m3.xyz);
     }
     o.shading = shading;
+    if (shading.x == 55.0) {
+        o.shading.y = fade;
+    }
     // Wrecks scroll their noise by a per-wreck amount (FA's `material.x`).
     if (params.x > 0.5) {
         o.shading.z = length(m3.xyz);
@@ -85,6 +111,7 @@ fn mesh_vertex(
     o.uv1 = uv1 + vec2<f32>(shift, 0.0);
     o.team = team;
     o.params = params;
+    o.ramp = bones.w + 1u;
     return o;
 }
 
@@ -105,8 +132,13 @@ fn crumple(world: vec3<f32>, translation: vec3<f32>) -> vec3<f32> {
 
 const PI: f32 = 3.14159265359;
 
+// A colour sampled from an sRGB texture, back as the texture holds it:
+// sRGB's own encoding, so the value is the stored one. (A plain 2.2 power
+// isn't its inverse: it gave a stored 0.1 back as 0.123 and 0.2 as 0.213,
+// so dark albedos drew too light.)
 fn to_gamma(c: vec3<f32>) -> vec3<f32> {
-    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+    let l = max(c, vec3<f32>(0.0));
+    return select(1.055 * pow(l, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), l * 12.92, l <= vec3<f32>(0.0031308));
 }
 
 // (FAF's results are gamma-space colour, as the frame holds it.)
@@ -118,27 +150,77 @@ fn sun_dir() -> vec3<f32> {
     return -g.light_dir.xyz;
 }
 
-// D3D cube faces in our world (the water shader's convention).
+// The environment cubes are read with the world direction unchanged, as
+// `texCUBE` does in the game: wgpu's face selection is D3D's and our world
+// axes are the game's (checked by drawing an Aeon shield's smooth-normal
+// reflection in the real game, `probe_gfx_wsA`).
 fn cube_dir(d: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(d.x, d.y, -d.z);
+    return d;
 }
+
+// Which of the map's environment cubes this mesh reflects (`techniques::Env`:
+// 0 its default, 1 `<aeon>`, 2 `<seraphim>`), as its technique's
+// `string environment` in mesh.fx says; set by `fs_mesh`.
+var<private> env_kind: u32;
 
 // FAF picks mips as if cube faces were 256 texels (`texCUBEgrad`).
 fn environment(d: vec3<f32>, lod: f32) -> vec3<f32> {
-    return textureSampleLevel(environment_cube, env_smp, cube_dir(d), max(lod + g.ambience.w, 0.0)).rgb;
+    let level = max(lod + g.ambience.w, 0.0);
+    switch env_kind {
+        case 1u: { return textureSampleLevel(environment_aeon, env_smp, cube_dir(d), level).rgb; }
+        case 2u: { return textureSampleLevel(environment_seraphim, env_smp, cube_dir(d), level).rgb; }
+        default: { return textureSampleLevel(environment_cube, env_smp, cube_dir(d), level).rgb; }
+    }
 }
 
 // `ComputeNormal`: x from green, y from alpha, onto (binormal, tangent, normal).
+// z is `sqrt(1 - x^2 - y^2)` as the game's compiled shaders take it: `rsq`
+// then `rcp`, and D3D9's `rsq` reads the absolute value, so past the unit
+// circle z grows again rather than stopping at 0. (The UEF shield's
+// secondary texture lies past it everywhere: measured in the real game,
+// its colour pass came out 0.2 brighter than with z clamped to 0.)
 fn compute_normal(i: MeshOut) -> vec3<f32> {
     let t = textureSample(normals_tex, smp, i.uv1);
     let x = 2.0 * t.g - 1.0;
     let y = 2.0 * t.a - 1.0;
-    let z = sqrt(max(1.0 - x * x - y * y, 0.0));
-    return normalize(x * i.binormal + y * i.tangent + z * normalize(i.normal));
+    let z = sqrt(abs(1.0 - x * x - y * y));
+    return normalize(x * i.binormal + y * i.tangent + z * i.normal);
 }
 
 fn shadow_at(i: MeshOut) -> f32 {
     return sun_shadow(i.world, normalize(i.normal)) * terrain_shadow(i.world.xz);
+}
+
+// Whether the base game's look is drawn (LOUD's too: its `mesh.fx` keeps
+// the base game's shaders beside its own). Where the base game's and FAF's `mesh.fx` have the same
+// pixel shader with a line changed, the line is chosen by this.
+fn classic_look() -> bool {
+    return u32(g.graphics.y + 0.5) != 1u;
+}
+
+// The view direction as the look's vertex shaders give the pixel shaders
+// theirs (`viewDirection`, which they all use negated). FAF's: from the
+// vertex to the camera. The base game's, and LOUD's: the vertex's place on
+// screen (x and y across the view, z its depth) normalised and turned into
+// the world (`normalize(position.xyz / position.w)` through `viewMatrix`),
+// which points roughly from the camera to the vertex: the other way round.
+// The same pixel shader then reflects the environment the other way and
+// shows the sun's highlight only where FAF's would hide it, so the base
+// game's metal reads matte from above where FAF's Medium has a sheen.
+// (The depth turns in against the camera's forward: moho's view space
+// looks down -z. Checked against the real game: with it the base game's
+// Seraphim units are its dark steel with yellow trim; the other way they
+// are black.)
+fn view_direction(world: vec3<f32>) -> vec3<f32> {
+    if (!classic_look()) {
+        return normalize(g.camera.xyz - world);
+    }
+    let clip = g.view_proj * vec4<f32>(world, 1.0);
+    let screen = normalize(clip.xyz / clip.w);
+    let forward = normalize(g.forward.xyz);
+    let right = normalize(cross(forward, vec3<f32>(0.0, 1.0, 0.0)));
+    let up = cross(right, forward);
+    return screen.x * right + screen.y * up - screen.z * forward;
 }
 
 // `ComputeLight`: sun + ambient, the absence of light filled with the
@@ -178,7 +260,7 @@ fn geometry_schlick(nv: f32, r: f32) -> f32 {
 
 // FAF's `PBR()`: Cook-Torrance sun light plus the environment cube.
 fn pbr(i: MeshOut, albedo: vec3<f32>, metallic: f32, roughness: f32, n: vec3<f32>, facing: f32, ao: f32) -> vec3<f32> {
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let r = reflect(-v, n);
     var env_reflection = environment(r, roughness * 10.0);
     var env_irradiance = environment(n, 5.0);
@@ -208,6 +290,30 @@ fn pbr(i: MeshOut, albedo: vec3<f32>, metallic: f32, roughness: f32, n: vec3<f32
     return color;
 }
 
+// FAF's `ApplyWaterColor`: what's under the water's surface takes the
+// water's colour with depth, as the terrain under it does (the base game
+// and LOUD have none). `emission` is the light the surface gives off
+// itself: on a map with advanced water it's absorbed on the way out only.
+fn water_color(i: MeshOut, color: vec3<f32>, emission: vec3<f32>) -> vec3<f32> {
+    if (g.graphics.y != 1.0 || g.water.x <= 0.0) {
+        return color + emission;
+    }
+    let depth = i.world.y - g.water.x;
+    let span = max(g.water.x - g.water.y, 1e-4);
+    if (g.water.w > 0.5) {
+        let scaled = clamp(-depth / span, 0.0, 1.0);
+        let one_over_cos = 1.0 / max(view_direction(i.world).y, 0.0001);
+        let into = exp(-scaled * 2.0);
+        let out = exp(-scaled * one_over_cos);
+        let absorption = 1.0 - into * out;
+        let c = (color * into + emission) * out;
+        let ramp = textureSampleLevel(water_ramp, env_smp, vec2<f32>(absorption, 0.5), 0.0);
+        return mix(c, ramp.rgb, absorption);
+    }
+    let ramp = textureSampleLevel(water_ramp, env_smp, vec2<f32>(-depth / span, 0.5), 0.0);
+    return mix(color + emission, ramp.rgb, ramp.a);
+}
+
 fn team_of(i: MeshOut) -> vec3<f32> {
     return max(i.team.rgb, vec3<f32>(0.0));
 }
@@ -218,6 +324,11 @@ fn team_factor(i: MeshOut) -> f32 {
 
 // `PBR_UEF`.
 fn pbr_uef(i: MeshOut) -> vec3<f32> {
+    return pbr_uef_team(i, team_factor(i));
+}
+
+// `PBR_UEF` with its `teamColorFactor` (the build technique ramps it).
+fn pbr_uef_team(i: MeshOut, team_color_factor: f32) -> vec3<f32> {
     let n = compute_normal(i);
     var albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
     let s = textureSample(spec_tex, smp, i.uv);
@@ -225,17 +336,22 @@ fn pbr_uef(i: MeshOut) -> vec3<f32> {
     let teamcolor = min(pow(s.a * 1.1, 0.6), 1.0);
     let metallic = max(1.0 - teamcolor * 2.2, 0.0);
     albedo = mix(albedo, albedo * 1.9, metallic);
-    albedo = mix(albedo, team_of(i) * 0.6, team_factor(i) * teamcolor);
+    albedo = mix(albedo, team_of(i) * 0.6, team_color_factor * teamcolor);
     let cockpit = clamp((s.r - 0.65) * 3.0, 0.0, 1.0);
     albedo += vec3<f32>(cockpit);
     var roughness = s.g * 0.6 + 0.35 + clamp(pow(s.a * 3.7, 0.6), 0.0, 1.0) * 0.3;
     roughness = clamp(1.0 - (roughness + cockpit - s.b * 3.0), 0.0, 1.0);
     let color = pbr(i, albedo, metallic, roughness, n, 0.04, ao);
-    return color + s.b * 0.8 * albedo;
+    return water_color(i, color, s.b * 0.8 * albedo);
 }
 
 // `PBR_Aeon`.
 fn pbr_aeon(i: MeshOut) -> vec3<f32> {
+    return pbr_aeon_team(i, team_factor(i));
+}
+
+// `PBR_Aeon` with its `teamColorFactor` (the build technique ramps it).
+fn pbr_aeon_team(i: MeshOut, team_color_factor: f32) -> vec3<f32> {
     let n = compute_normal(i);
     var albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
     var s = textureSample(spec_tex, smp, i.uv);
@@ -257,11 +373,11 @@ fn pbr_aeon(i: MeshOut) -> vec3<f32> {
     let roughness = clamp(mix(s.g, 0.03, border) + dark, 0.0, 1.0);
     albedo = albedo * (s.r + 0.3) * 1.25;
     albedo = pow(max(albedo, vec3<f32>(0.0)), vec3<f32>(1.0 - metallic * 0.95));
-    albedo = mix(albedo, team_of(i) * s.a * 0.4, team_factor(i) * full_team);
+    albedo = mix(albedo, team_of(i) * s.a * 0.4, team_color_factor * full_team);
     var facing = mix(0.08, 0.0, dark);
     facing = mix(facing, 0.04, full_team);
     let color = pbr(i, albedo, metallic, roughness, n, facing, 1.0);
-    return color + vec3<f32>(s.b) + s.a * team_of(i) * 0.5;
+    return water_color(i, color, vec3<f32>(s.b) + s.a * team_of(i) * 0.5);
 }
 
 // `PBR_Cybran`.
@@ -281,7 +397,7 @@ fn pbr_cybran_team(i: MeshOut, team_color_factor: f32) -> vec3<f32> {
     albedo = mix(albedo, team_of(i), team_color_factor * s.a);
     let color = pbr(i, albedo, metallic, roughness, n, 0.04, 1.0);
     let emission = pow(max(s.b - 0.04, 0.0), 0.5);
-    return color + emission * albedo;
+    return water_color(i, color, emission * albedo);
 }
 
 // `PBR_Seraphim` (albedo alpha is the team colour mask).
@@ -290,7 +406,7 @@ fn pbr_seraphim(i: MeshOut) -> vec3<f32> {
     let raw = textureSample(albedo_tex, smp, i.uv);
     var albedo = vec4<f32>(to_gamma(raw.rgb), raw.a);
     let s = textureSample(spec_tex, smp, i.uv);
-    var ndv = clamp(dot(normalize(g.camera.xyz - i.world), n), 0.0, 1.0);
+    var ndv = clamp(dot(view_direction(i.world), n), 0.0, 1.0);
     ndv = 2.0 * pow(ndv, 6.0) - 2.0 * ndv + 1.5;
     let team = ndv * team_of(i);
     let whiteness = clamp(albedo.rgb - vec3<f32>(0.4), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -303,7 +419,7 @@ fn pbr_seraphim(i: MeshOut) -> vec3<f32> {
     let emission = vec3<f32>(clamp(s.b - 0.1, 0.0, 1.0)) + team * mask + whiteness * 1.5;
     let glow_mask = clamp(clamp(s.b * 2.0, 0.0, 1.0) - mask, 0.0, 1.0);
     color = mix(color, vec3<f32>(s.b * 2.0), glow_mask);
-    return color + emission * rgb;
+    return water_color(i, color, emission * rgb);
 }
 
 // `PBR_AeonCZARPS` (without the secondary scrolling glow).
@@ -331,7 +447,7 @@ fn pbr_czar(i: MeshOut) -> vec3<f32> {
     var facing = mix(0.08, 0.0, dark);
     facing = mix(facing, 0.04, clamp(s.a * 3.0, 0.0, 1.0));
     let color = pbr(i, albedo, metallic, roughness, n, facing, 1.0);
-    return color + (s.b + pow(s.a, 2.0) * 0.13) * albedo;
+    return water_color(i, color, (s.b + pow(s.a, 2.0) * 0.13) * albedo);
 }
 
 // `VertexNormalPS_HighFidelity` (props: vertex colour white).
@@ -352,7 +468,7 @@ fn normal_mapped(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(i);
     let albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
     let s = textureSample(spec_tex, smp, i.uv);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
     let additive = vec3<f32>(0.6, 0.8, 0.9) * pow(phong, 2.0) * s.g;
@@ -369,7 +485,7 @@ fn normal_mapped_team(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(i);
     let s = textureSample(spec_tex, smp, i.uv);
     let albedo = mix(to_gamma(textureSample(albedo_tex, smp, i.uv).rgb), team_of(i), s.a * team_factor(i));
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
     let additive = vec3<f32>(0.6, 0.8, 0.9) * pow(phong, 2.0) * s.g;
@@ -382,11 +498,12 @@ fn insect_medium(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(i);
     let s = textureSample(spec_tex, smp, i.uv);
     let albedo = mix(to_gamma(textureSample(albedo_tex, smp, i.uv).rgb), team_of(i), s.a * team_factor(i));
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let ndl = dot(sun_dir(), n);
     let aniso = textureSampleLevel(insect_lut, env_smp, clamp(vec2<f32>(dot(reflect(sun_dir(), n), -v), ndl), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-    let additive = (aniso.rgb * s.g + 0.05 * s.r * env) * (1.0 - s.a);
+    // (FAF cut the base game's reflection to a tenth.)
+    let additive = (aniso.rgb * s.g + select(0.05, 0.5, classic_look()) * s.r * env) * (1.0 - s.a);
     var light = 2.0 * g.sun_color.rgb * clamp(ndl, 0.0, 1.0) * shadow_at(i) + g.ambience.rgb;
     light = g.sun_color.w * light + (vec3<f32>(1.0) - light) * g.shadow_fill.rgb;
     return albedo * (2.0 * s.b + light) + additive;
@@ -397,7 +514,7 @@ fn aeon_medium(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(i);
     let s = textureSample(spec_tex, smp, i.uv);
     let albedo = mix(to_gamma(textureSample(albedo_tex, smp, i.uv).rgb), team_of(i), s.a * team_factor(i));
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
     let additive = vec3<f32>(0.8, 0.85, 1.1) * pow(phong, 3.0) * s.g;
@@ -414,15 +531,133 @@ fn unit_falloff(i: MeshOut) -> vec3<f32> {
     let raw = textureSample(albedo_tex, smp, i.uv);
     let diffuse = to_gamma(raw.rgb);
     let s = textureSample(spec_tex, smp, i.uv);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     var ndv = pow(1.0 - clamp(dot(v, n), 0.0, 1.0), 0.6);
-    let falloff = textureSampleLevel(lookup_tex, smp, vec2<f32>(ndv, 0.0), 0.0);
+    // The base game's ramp row is the engine's `colorLookup` for the army
+    // (`UnitFalloffVS`): the band (16 rows of the ramp's 512) of the army's
+    // colour in the lobby's list (`Armies::ramp_band`). The ramp's first
+    // ten bands are colours (red, green, blue, ...) and the rest one
+    // yellow, which an army whose colour isn't in the list shows (the last
+    // row).
+    let classic = classic_look();
+    let row = select((f32(i.ramp - 1u) + 0.5) / 32.0, 1.0, i.ramp == 0u);
+    // (Inside the edge texels: the sampler wraps, and at the edge would
+    // blend the ramp's two ends, and its last row with its first.)
+    let ramp = clamp(vec2<f32>(ndv, select(0.0, row, classic)), vec2<f32>(0.002), vec2<f32>(0.998));
+    let falloff = textureSampleLevel(lookup_tex, smp, ramp, 0.0);
     let additive = vec3<f32>(0.5, 0.6, 0.7) * pow(clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0), 9.0) * s.g;
     let env = environment(reflect(-v, n), 0.0) * s.r * falloff.a;
     let ambient = g.ambience.rgb;
     let light = ambient + (vec3<f32>(1.0) - ambient) * g.shadow_fill.rgb;
+    if (classic) {
+        // The base game's: the ramp's own colour where the albedo's alpha
+        // marks it, not the army's (its Seraphim units show next to no
+        // team colour).
+        return diffuse * light + env + additive + falloff.rgb * raw.a;
+    }
     ndv = 2.0 * pow(ndv, 6.0) - 2.0 * ndv + 1.5;
     return diffuse * light + env + additive + ndv * team_of(i) * raw.a * team_factor(i);
+}
+
+// ---- LOUD's High Fidelity unit shaders (its `mesh.fx`'s `_02` set): the
+// base game's with the sun's highlight and the reflection scaled by the
+// light, so shadowed metal doesn't shine, and an eighth of the albedo
+// always showing.
+
+// What the last `_02` shader adds to its glow (its highlight and
+// reflection bloom a little): `mesh_glow` reads it after `mesh_colour`.
+var<private> loud_glow: f32;
+
+// `ComputeLight_02`: the light multiplier capped at 1, a tenth of the
+// shadow fill (and of white) in the dark, the lot by 1.2.
+fn compute_light_loud(ndl: f32, attenuation: f32) -> vec3<f32> {
+    let light = g.sun_color.rgb * clamp(ndl, 0.0, 1.0) * attenuation + g.ambience.rgb;
+    return (clamp(g.sun_color.w, 0.0, 1.0) * light + (vec3<f32>(0.1) - light * 0.1) * (g.shadow_fill.rgb + vec3<f32>(1.0))) * 1.2;
+}
+
+fn mean(c: vec3<f32>) -> f32 {
+    return (c.r + c.g + c.b) / 3.0;
+}
+
+// `NormalMappedPS_02(maskAlbedo, glow)`: LOUD's UEF units. A tight
+// highlight (power 12; the base game's is 2) and next to no emissive.
+fn normal_mapped_team_loud(i: MeshOut) -> vec3<f32> {
+    let n = compute_normal(i);
+    let s = textureSample(spec_tex, smp, i.uv);
+    let albedo = mix(to_gamma(textureSample(albedo_tex, smp, i.uv).rgb), team_of(i), s.a * team_factor(i));
+    let v = view_direction(i.world);
+    let env = environment(reflect(-v, n), 0.0);
+    let light = compute_light_loud(dot(sun_dir(), n), shadow_at(i));
+    let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
+    let additive = vec3<f32>(0.6, 0.8, 0.9) * pow(phong, 12.0) * s.g * light * 1.4;
+    let multiplicative = env * s.r * light * 0.5;
+    let emissive = 2.0 * s.b * 0.02;
+    // (`alpha + phongAdditive * 0.13`: a float3 into a float, its red.)
+    loud_glow = additive.r * 0.13;
+    return albedo * 0.125 + vec3<f32>(emissive) + light * albedo + multiplicative + additive;
+}
+
+// `NormalMappedInsectPS_02`: LOUD's Cybran units. A Phong highlight where
+// the base game reads the insect lookup; the reflection follows it.
+fn insect_loud(i: MeshOut) -> vec3<f32> {
+    let n = compute_normal(i);
+    let s = textureSample(spec_tex, smp, i.uv);
+    let albedo = mix(to_gamma(textureSample(albedo_tex, smp, i.uv).rgb), team_of(i), s.a * team_factor(i));
+    let v = view_direction(i.world);
+    let env = environment(reflect(-v, n), 0.0);
+    let light = compute_light_loud(dot(sun_dir(), n), shadow_at(i)) * 1.2;
+    let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
+    let additive = pow(phong, 3.0) * s.g * light * 0.5;
+    let multiplicative = phong * env * s.r * light * 2.0;
+    loud_glow = additive.r * 0.04;
+    return albedo * 0.125 + vec3<f32>(2.0 * s.b) + light * albedo + additive + multiplicative;
+}
+
+// `AeonPS_02`: LOUD's Aeon units. The team colour is added on top, unlit,
+// and the light leaves where it is (`(1 - specular.a)^8`).
+fn aeon_loud(i: MeshOut) -> vec3<f32> {
+    let n = compute_normal(i);
+    let s = textureSample(spec_tex, smp, i.uv);
+    let albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
+    let team = team_of(i) * team_factor(i);
+    let v = view_direction(i.world);
+    let env = environment(reflect(-v, n), 0.0);
+    let light = compute_light_loud(dot(sun_dir(), n), shadow_at(i)) * 0.5 * pow(1.0 - s.a, 8.0);
+    let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
+    let additive = vec3<f32>(0.8, 0.85, 1.1) * pow(phong, 5.0) * light * s.g * pow(1.0 - s.a * 0.5, 8.0) * 2.0;
+    let multiplicative = s.r * light * env * (1.0 - s.a) * 1.2;
+    loud_glow = pow(s.a * 1.5, 2.0) * 0.07 * (1.4 - mean(team)) + (mean(multiplicative) + mean(additive)) * 0.05;
+    return albedo * 0.125 + vec3<f32>(2.0 * s.b) + light * albedo + additive + multiplicative + team * s.a;
+}
+
+// `UnitFalloffPS_02`: LOUD's Seraphim units. No lit albedo at all: the
+// army's colour by the view's falloff where the albedo's alpha marks it
+// (no ramp texture), a strong blue-tinted reflection, a highlight and the
+// spec's blue as white.
+fn unit_falloff_loud(i: MeshOut) -> vec3<f32> {
+    let n = compute_normal(i);
+    let raw = textureSample(albedo_tex, smp, i.uv);
+    let diffuse = to_gamma(raw.rgb);
+    let s = textureSample(spec_tex, smp, i.uv);
+    let v = view_direction(i.world);
+    let env = environment(reflect(-v, n), 0.0) * s.r;
+    let ndv = pow(1.0 - clamp(dot(v, n), 0.0, 1.0), 0.6);
+    var light = g.sun_color.rgb * clamp(dot(sun_dir(), n), 0.0, 1.0) * shadow_at(i) + g.ambience.rgb;
+    light = light * (vec3<f32>(0.8) - light * 0.125) * (1.0 - raw.a) * 0.125;
+    // (`float reflection = reflect(...)` keeps the vector's x, and `dot`
+    // of that float with the view direction spreads it over all three:
+    // read from the source, not checked in the game.)
+    let reflection = reflect(sun_dir(), n).x;
+    let amount = clamp(-reflection * (v.x + v.y + v.z), 0.0, 1.0);
+    let additive = pow(amount, 30.0) * s.g * light * pow(diffuse * 5.0, vec3<f32>(2.0)) * 2.0;
+    let dullness = pow(mean(diffuse) * 10.0, 0.3) * 2.0;
+    let multiplicative = (light + vec3<f32>(0.03)) * s.r * (1.0 - dullness * 0.25) * env * (1.0 - raw.a * 0.5) * 15.0;
+    // (Its blue twice, its green not at all: as written.)
+    let reflected = vec3<f32>((multiplicative.r + multiplicative.b + multiplicative.b) / 3.0) * (vec3<f32>(0.5, 0.7, 0.9) + multiplicative);
+    let team = team_of(i) * team_factor(i);
+    let falloff = ndv * team * raw.a;
+    loud_glow = pow(raw.a * 1.5, 2.0) * (1.0 - mean(team)) * 0.05 + (mean(multiplicative) + mean(additive)) * 0.07;
+    return falloff * 2.0 + reflected + additive + vec3<f32>(s.b);
 }
 
 // ---- FAF's Low Fidelity techniques (graphics_Fidelity 0): vertex
@@ -448,7 +683,7 @@ fn unit_falloff_low(i: MeshOut) -> vec3<f32> {
     let s = textureSample(spec_tex, smp, i.uv);
     let diffuse = mix(team_of(i), s.g * s.r * (vec3<f32>(1.0) - albedo), s.g);
     let n = normalize(i.normal);
-    let highlight = pow(clamp(dot(reflect(-normalize(g.camera.xyz - i.world), n), sun_dir()), 0.0, 1.0), 5.0);
+    let highlight = pow(clamp(dot(reflect(-view_direction(i.world), n), sun_dir()), 0.0, 1.0), 5.0);
     return diffuse * compute_light(dot(sun_dir(), n), 1.0) + vec3<f32>(highlight);
 }
 
@@ -471,44 +706,89 @@ fn aeon_build_puddle_low(i: MeshOut) -> vec3<f32> {
     return albedo + environment(reflect(-sun_dir(), normalize(i.normal)), 0.0) * 0.15;
 }
 
-// The colour of technique `shading` at FAF's Fidelity `fidelity`: High is
-// the PBR set; Medium and Low swap the techniques that have their own.
-fn mesh_colour(i: MeshOut, shading: u32, fidelity: u32) -> vec3<f32> {
-    if (fidelity == 0u) {
-        switch shading {
-            case 1u, 2u, 3u, 5u, 19u: { return color_mask_low(i); }
-            case 4u: { return unit_falloff_low(i); }
-            case 6u, 7u, 14u: { return vertex_normal_low(i); }
-            case 15u: { return wreckage_low(i); }
-            case 16u: { return blackened_low(i); }
-            case 17u: { return aeon_build_puddle_low(i); }
-            default: {}
-        }
-    } else if (fidelity == 1u) {
-        switch shading {
-            case 1u: { return normal_mapped_team(i); }
-            case 2u: { return insect_medium(i); }
-            case 3u, 5u: { return aeon_medium(i); }
-            case 4u: { return unit_falloff(i); }
-            default: {}
-        }
-    }
-    switch shading {
-        case 18u: { return flat(i); }
-        case 19u: { return metal(i); }
-        case 1u: { return pbr_uef(i); }
-        case 2u: { return pbr_cybran(i); }
-        case 3u: { return pbr_aeon(i); }
-        case 4u: { return pbr_seraphim(i); }
-        case 5u: { return pbr_czar(i); }
-        case 6u: { return vertex_normal(i); }
-        case 7u, 14u: { return normal_mapped(i); }
-        case 15u: { return wreckage(i); }
-        case 16u: { return blackened(i); }
-        case 17u: { return aeon_build_puddle(i); }
-        case 45u: { return map_imager(i); }
-        case 46u: { return clutter(i); }
-        default: { return normal_mapped_terrain(i); }
+// The tier of `mesh.fx` techniques drawn at the Fidelity option for the
+// look (`techniques::tier`): the build-in shaders pick theirs by it.
+fn mesh_tier() -> u32 {
+    return u32(g.graphics.z + 0.5);
+}
+
+// The unit pass's pixel shaders, `techniques::Ps`'s values (a test keeps
+// them the same). Which one a technique draws with is `mesh.fx`'s choice
+// by look and Fidelity, made in `render/techniques.rs`.
+const PS_NORMAL_MAPPED_TERRAIN: u32 = 0u;
+const PS_PBR_UEF: u32 = 1u;
+const PS_PBR_CYBRAN: u32 = 2u;
+const PS_PBR_AEON: u32 = 3u;
+const PS_PBR_SERAPHIM: u32 = 4u;
+const PS_PBR_AEON_CZAR: u32 = 5u;
+const PS_NORMAL_MAPPED_TEAM: u32 = 6u;
+const PS_INSECT: u32 = 7u;
+const PS_AEON: u32 = 8u;
+const PS_UNIT_FALLOFF: u32 = 9u;
+const PS_COLOR_MASK_LOW: u32 = 10u;
+const PS_UNIT_FALLOFF_LOW: u32 = 11u;
+const PS_VERTEX_NORMAL_LOW: u32 = 12u;
+const PS_WRECKAGE_LOW: u32 = 13u;
+const PS_BLACKENED_LOW: u32 = 14u;
+const PS_AEON_BUILD_PUDDLE_LOW: u32 = 15u;
+const PS_FLAT: u32 = 16u;
+const PS_METAL: u32 = 17u;
+const PS_VERTEX_NORMAL: u32 = 18u;
+const PS_NORMAL_MAPPED: u32 = 19u;
+const PS_NORMAL_MAPPED_GLOW: u32 = 20u;
+const PS_WRECKAGE: u32 = 21u;
+const PS_BLACKENED: u32 = 22u;
+const PS_AEON_BUILD_PUDDLE_PBR: u32 = 23u;
+const PS_AEON_BUILD_PUDDLE: u32 = 24u;
+const PS_MAP_IMAGER: u32 = 25u;
+const PS_CLUTTER: u32 = 26u;
+const PS_NORMAL_MAPPED_TEAM_LOUD: u32 = 27u;
+const PS_INSECT_LOUD: u32 = 28u;
+const PS_AEON_LOUD: u32 = 29u;
+const PS_UNIT_FALLOFF_LOUD: u32 = 30u;
+
+// What technique `shading` draws with this frame (`Globals::mesh_ps`,
+// `techniques::table`): its pixel shader in the low byte, its environment
+// cube above it.
+fn mesh_slot(shading: u32) -> u32 {
+    return g.mesh_ps[shading / 4u][shading % 4u];
+}
+
+// The colour pixel shader `ps` gives.
+fn mesh_colour(i: MeshOut, ps: u32) -> vec3<f32> {
+    switch ps {
+        case PS_PBR_UEF: { return pbr_uef(i); }
+        case PS_PBR_CYBRAN: { return pbr_cybran(i); }
+        case PS_PBR_AEON: { return pbr_aeon(i); }
+        case PS_PBR_SERAPHIM: { return pbr_seraphim(i); }
+        case PS_PBR_AEON_CZAR: { return pbr_czar(i); }
+        case PS_NORMAL_MAPPED_TEAM: { return water_color(i, normal_mapped_team(i), vec3<f32>(0.0)); }
+        case PS_INSECT: { return insect_medium(i); }
+        case PS_AEON: { return aeon_medium(i); }
+        case PS_UNIT_FALLOFF: { return unit_falloff(i); }
+        case PS_COLOR_MASK_LOW: { return color_mask_low(i); }
+        case PS_UNIT_FALLOFF_LOW: { return unit_falloff_low(i); }
+        case PS_VERTEX_NORMAL_LOW: { return vertex_normal_low(i); }
+        case PS_WRECKAGE_LOW: { return wreckage_low(i); }
+        case PS_BLACKENED_LOW: { return blackened_low(i); }
+        case PS_AEON_BUILD_PUDDLE_LOW: { return aeon_build_puddle_low(i); }
+        case PS_FLAT: { return flat(i); }
+        case PS_METAL: { return metal(i); }
+        // (FAF's `VertexNormalPS_HighFidelity`, `NormalMappedPS`,
+        // `WreckagePS` and `NormalMappedTerrainPS` end in `ApplyWaterColor`.)
+        case PS_VERTEX_NORMAL: { return water_color(i, vertex_normal(i), vec3<f32>(0.0)); }
+        case PS_NORMAL_MAPPED, PS_NORMAL_MAPPED_GLOW: { return water_color(i, normal_mapped(i), vec3<f32>(0.0)); }
+        case PS_WRECKAGE: { return water_color(i, wreckage(i), vec3<f32>(0.0)); }
+        case PS_BLACKENED: { return blackened(i); }
+        case PS_AEON_BUILD_PUDDLE_PBR: { return aeon_build_puddle(i); }
+        case PS_AEON_BUILD_PUDDLE: { return aeon_build_puddle_classic(i); }
+        case PS_MAP_IMAGER: { return map_imager(i); }
+        case PS_CLUTTER: { return clutter(i); }
+        case PS_NORMAL_MAPPED_TEAM_LOUD: { return normal_mapped_team_loud(i); }
+        case PS_INSECT_LOUD: { return insect_loud(i); }
+        case PS_AEON_LOUD: { return aeon_loud(i); }
+        case PS_UNIT_FALLOFF_LOUD: { return unit_falloff_loud(i); }
+        default: { return water_color(i, normal_mapped_terrain(i), vec3<f32>(0.0)); }
     }
 }
 
@@ -529,7 +809,7 @@ fn blackened(i: MeshOut) -> vec3<f32> {
     let raw = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
     let albedo = vec3<f32>(dot(raw, vec3<f32>(0.1)));
     let s = textureSample(spec_tex, smp, i.uv);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
     let light = compute_light(dot(sun_dir(), n), shadow_at(i));
@@ -549,11 +829,32 @@ fn aeon_build_puddle(i: MeshOut) -> vec3<f32> {
     return pbr(j, albedo, 1.0, s.g, n, 0.04, 1.0);
 }
 
+// `AeonBuildPuddlePS` (the base game's): the same drifting texture, lit
+// with Phong and the environment cube.
+fn aeon_build_puddle_classic(i: MeshOut) -> vec3<f32> {
+    let t = fa_time();
+    var j = i;
+    j.uv = i.uv + vec2<f32>(-t * 0.002, t * 0.0042);
+    j.uv1 = j.uv;
+    let n = compute_normal(j);
+    let albedo = to_gamma(textureSample(albedo_tex, smp, j.uv).rgb);
+    let s = textureSample(spec_tex, smp, j.uv);
+    let v = view_direction(i.world);
+    let env = environment(reflect(-v, n), 0.0);
+    let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
+    var light = g.sun_color.rgb * clamp(dot(sun_dir(), n), 0.0, 1.0) * shadow_at(i) + g.ambience.rgb;
+    light = 0.6 * g.sun_color.w * light + (vec3<f32>(1.0) - light) * g.shadow_fill.rgb;
+    // (`glowMultiplier` is 2.)
+    return albedo * (2.0 * s.b + light + s.r * env) + vec3<f32>(pow(phong, 8.0) * s.g);
+}
+
 // `NormalMappedTerrainPS` (rocks).
 fn normal_mapped_terrain(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(i);
     let albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
-    return compute_light(dot(sun_dir(), n), shadow_at(i)) * albedo;
+    // (FAF added the shadow: the base game's rocks take none.)
+    let shadow = select(shadow_at(i), 1.0, classic_look());
+    return compute_light(dot(sun_dir(), n), shadow) * albedo;
 }
 
 // `WreckagePS`: the albedo lit without shadows, crunched by the noise
@@ -586,6 +887,11 @@ struct SceneOut {
 fn scene_out(color: vec4<f32>, glow: f32) -> SceneOut {
     var o: SceneOut;
     o.color = color;
+    // The water's reflection pass (`mesh.fx`'s `mirrored ? 0.5 : ...`): the
+    // alpha is the water's mask of what it reflects.
+    if (g.water.z > 0.5) {
+        o.color.a = 0.5;
+    }
     o.glow = vec4<f32>(glow, 0.0, 0.0, glow);
     return o;
 }
@@ -600,18 +906,6 @@ fn fogged(o: SceneOut, xz: vec2<f32>) -> SceneOut {
     return out;
 }
 
-// Two-pass techniques (phase shields, stunned) draw their faction's unit
-// shader first.
-fn base_shading(shading: u32) -> u32 {
-    switch shading {
-        case 34u, 38u: { return 1u; }
-        case 36u, 39u: { return 2u; }
-        case 35u, 40u: { return 3u; }
-        case 37u, 41u: { return 4u; }
-        default: { return shading; }
-    }
-}
-
 // `FlatPS`: the albedo, unlit.
 fn flat(i: MeshOut) -> vec3<f32> {
     return to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
@@ -623,7 +917,7 @@ fn metal(i: MeshOut) -> vec3<f32> {
     let n = compute_normal(i);
     var albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
     let s = textureSample(spec_tex, smp, i.uv);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let ndl = dot(sun_dir(), n);
     let aniso = textureSampleLevel(brdf_lut, env_smp, clamp(vec2<f32>(dot(reflect(sun_dir(), n), -v), ndl), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
@@ -633,22 +927,16 @@ fn metal(i: MeshOut) -> vec3<f32> {
     return albedo * (2.0 * s.b + light) + phong;
 }
 
-// The alpha each FAF technique writes: its glow. (At Medium the unit
-// shaders glow by the spec's blue; Low ones write none.)
-fn mesh_glow(i: MeshOut, shading: u32, fidelity: u32) -> f32 {
+// The alpha pixel shader `ps` writes: its glow. (The base game's unit
+// shaders glow by the spec's blue; the Low ones write the minimum.)
+fn mesh_glow(i: MeshOut, ps: u32) -> f32 {
     let s = textureSample(spec_tex, smp, i.uv);
-    if (fidelity == 0u && shading != 45u) {
-        return GLOW_MINIMUM;
-    }
-    if (fidelity == 1u && shading <= 5u && shading >= 1u) {
-        return s.b + GLOW_MINIMUM;
-    }
-    switch shading {
+    switch ps {
         // `PBR_UEF`: emission = specular.b * 0.8.
-        case 1u: { return s.b * 0.8 + GLOW_MINIMUM; }
-        case 2u: { return min(pow(max(s.b - 0.04, 0.0), 0.5) + GLOW_MINIMUM, 0.3); }
-        case 3u: { return s.b + GLOW_MINIMUM + s.a * 0.13; }
-        case 4u: {
+        case PS_PBR_UEF: { return s.b * 0.8 + GLOW_MINIMUM; }
+        case PS_PBR_CYBRAN: { return min(pow(max(s.b - 0.04, 0.0), 0.5) + GLOW_MINIMUM, 0.3); }
+        case PS_PBR_AEON: { return s.b + GLOW_MINIMUM + s.a * 0.13; }
+        case PS_PBR_SERAPHIM: {
             let albedo = textureSample(albedo_tex, smp, i.uv);
             let team = team_of(i);
             let team_glow = albedo.a * team_factor(i) * (1.0 - (team.r + team.g + team.b) / 3.0) * 0.06;
@@ -657,14 +945,31 @@ fn mesh_glow(i: MeshOut, shading: u32, fidelity: u32) -> f32 {
         }
         // (`PBR_AeonCZARPS` without its scrolling secondary.)
         // (`MapImagerPS1` too.)
-        case 5u, 14u, 17u, 19u, 45u: { return s.b + GLOW_MINIMUM; }
+        case PS_PBR_AEON_CZAR, PS_NORMAL_MAPPED_TEAM, PS_INSECT, PS_AEON, PS_UNIT_FALLOFF, PS_NORMAL_MAPPED_GLOW, PS_AEON_BUILD_PUDDLE_PBR, PS_AEON_BUILD_PUDDLE, PS_METAL, PS_MAP_IMAGER: { return s.b + GLOW_MINIMUM; }
+        // LOUD's: the spec's blue plus what their highlights add.
+        case PS_NORMAL_MAPPED_TEAM_LOUD, PS_INSECT_LOUD, PS_AEON_LOUD, PS_UNIT_FALLOFF_LOUD: { return s.b + GLOW_MINIMUM + loud_glow; }
         default: { return GLOW_MINIMUM; }
     }
 }
 
+// Instances of a mod's technique carry `MOD_TECHNIQUES` + its id where
+// the others carry their `Shading` (`mod_shaders::FIRST`).
+const MOD_TECHNIQUES: u32 = 64u;
+
 @fragment fn fs_mesh(i: MeshOut) -> SceneOut {
     let albedo = textureSample(albedo_tex, smp, i.uv);
-    let shading = base_shading(u32(i.shading.x + 0.5));
+    // The water's reflection pass shows what's above the surface only
+    // (`if ( 1 == mirrored ) clip(vertex.depth)`).
+    if (g.water.z > 0.5 && i.world.y < g.water.x) {
+        discard;
+    }
+    let shading = u32(i.shading.x + 0.5);
+    // A mod's own technique: its `shade` gives the colour (gamma space,
+    // as the rest) and the glow.
+    if (shading >= MOD_TECHNIQUES) {
+        let c = mod_shade(i, shading - MOD_TECHNIQUES);
+        return fogged(scene_out(vec4<f32>(to_target_rgb(c.rgb), i.team.a), clamp(c.a, 0.0, 1.0)), i.world.xz);
+    }
     if (i.params.y > 0.5 && albedo.a < 0.5 && shading != 6u && shading != 46u) {
         discard;
     }
@@ -681,11 +986,13 @@ fn mesh_glow(i: MeshOut, shading: u32, fidelity: u32) -> f32 {
     if (shading == 18u && albedo.a <= 0.5) {
         discard;
     }
-    // FAF's shaders (not for technique-less effect meshes).
+    // `mesh.fx`'s shaders (not for technique-less effect meshes).
     if (shading != 0u && i.params.w < 0.5) {
-        let fidelity = u32(g.graphics.x + 0.5);
-        let c = mesh_colour(i, shading, fidelity);
-        return fogged(scene_out(vec4<f32>(to_target_rgb(c), i.team.a), mesh_glow(i, shading, fidelity)), i.world.xz);
+        let slot = mesh_slot(shading);
+        let ps = slot & 0xffu;
+        env_kind = slot >> 8u;
+        let c = mesh_colour(i, ps);
+        return fogged(scene_out(vec4<f32>(to_target_rgb(c), i.team.a), mesh_glow(i, ps)), i.world.xz);
     }
     let spec = textureSample(spec_tex, smp, i.uv);
     let wreck = i.params.x;
@@ -755,18 +1062,41 @@ fn shield_water(i: MeshOut) -> f32 {
 }
 
 fn pulse(rate: f32) -> f32 {
-    return sin(fract(rate * fa_time()) * 3.14);
+    return swing(rate, 3.14);
 }
 
+// (LOUD's `PhasePS` stops its pulses short of the half turn, at 1.14.)
+fn swing(rate: f32, turn: f32) -> f32 {
+    return sin(fract(rate * fa_time()) * turn);
+}
+
+// (z as in `compute_normal`: the absolute value under the root.)
 fn normal_from(t: vec4<f32>) -> vec3<f32> {
     let x = 2.0 * t.g - 1.0;
     let y = 2.0 * t.a - 1.0;
-    return vec3<f32>(x, y, sqrt(max(1.0 - x * x - y * y, 0.0)));
+    return vec3<f32>(x, y, sqrt(abs(1.0 - x * x - y * y)));
 }
 
 // `ShieldPS` (UEF).
 fn shield_uef(i: MeshOut) -> vec4<f32> {
-    let u = shield_uv(i, vec4<f32>(1.0, 3.0, 32.0, 6.0), vec4<f32>(0.0, 0.0, 0.0003, 0.005), vec4<f32>(-0.001, -0.005, -0.0003, -0.0008));
+    return shield_ps(i, shield_uv(i, vec4<f32>(1.0, 3.0, 32.0, 6.0), vec4<f32>(0.0, 0.0, 0.0003, 0.005), vec4<f32>(-0.001, -0.005, -0.0003, -0.0008)), 3.14, 0.95);
+}
+
+// LOUD's `TDF` (time dilation field): `ShieldPS` at
+// `ShieldPositionNormalOffsetVS`'s rates. (Its 0.02 push out along the
+// normal isn't drawn.)
+fn shield_tdf(i: MeshOut) -> vec4<f32> {
+    return shield_ps(i, shield_uv(i, vec4<f32>(3.0, 3.0, 3.0, 1.0), vec4<f32>(0.01, 0.0, -0.003, 0.0), vec4<f32>(0.0, -0.02, 0.0, -0.001)), 3.14, 0.95);
+}
+
+// LOUD's `Phasing`: `PhasePS`, `ShieldPS` with shorter pulses and less of
+// the mask's blue.
+fn shield_phasing(i: MeshOut) -> vec4<f32> {
+    return shield_ps(i, shield_uv(i, vec4<f32>(1.0, 3.0, 16.0, 12.0), vec4<f32>(-0.001, 0.0, 0.0, 0.0), vec4<f32>(0.0)), 1.14, 0.72);
+}
+
+// `ShieldPS`, and `PhasePS` (its pulses' `turn` and the mask's gain).
+fn shield_ps(i: MeshOut, u: ShieldUv, turn: f32, mask_gain: f32) -> vec4<f32> {
     let mask = shield_albedo(u.a);
     let albedo = shield_albedo(u.b);
     let n = normal_from(textureSample(normals_tex, smp, u.c));
@@ -775,22 +1105,22 @@ fn shield_uef(i: MeshOut) -> vec4<f32> {
     var color = vec4<f32>(vec3<f32>(dot(albedo.rgr, n)) + vec3<f32>(0.0, 0.0, 0.25), 1.0);
     if (spec.g <= albedo.r) {
         if (spec.b >= albedo.g) {
-            color.a = select(mix(0.05, 0.0, pulse(0.01)), 0.12, color.b >= n.z);
+            color.a = select(mix(0.05, 0.0, swing(0.01, turn)), 0.12, color.b >= n.z);
         } else {
-            color.a = select(mix(0.01, 0.1, pulse(0.01)), 0.2, n.z >= albedo.r);
+            color.a = select(mix(0.01, 0.1, swing(0.01, turn)), 0.2, n.z >= albedo.r);
         }
     } else {
         if (spec.r >= albedo.r) {
             color.a = select(0.1, 0.025, spec.b >= albedo.r);
         } else {
-            color.a = select(mix(0.37, 0.46, pulse(0.01)), 0.02, spec.g >= albedo.g);
+            color.a = select(mix(0.37, 0.46, swing(0.01, turn)), 0.02, spec.g >= albedo.g);
         }
     }
     color = vec4<f32>(color.rgb + vec3<f32>(0.0, 0.0, 0.15), color.a);
     var hurt = mix(vec4<f32>(0.5, 0.0, 0.0, 0.05), color, 0.5);
-    hurt = mix(color, hurt + color, pulse(0.06));
+    hurt = mix(color, hurt + color, swing(0.06, turn));
     color = mix(hurt, color, i.team.a);
-    color += vec4<f32>(mask.b * 0.95);
+    color += vec4<f32>(mask.b * mask_gain);
     color.a = color.a * mask.a * shield_water(i);
     return color;
 }
@@ -829,7 +1159,7 @@ fn shield_cybran(i: MeshOut) -> vec4<f32> {
 
 fn shield_normal(i: MeshOut, uv: vec2<f32>) -> vec3<f32> {
     let t = normal_from(textureSample(normals_tex, smp, uv));
-    return normalize(t.x * i.binormal + t.y * i.tangent + t.z * normalize(i.normal));
+    return normalize(t.x * i.binormal + t.y * i.tangent + t.z * i.normal);
 }
 
 // `ShieldAeonPS`.
@@ -839,7 +1169,7 @@ fn shield_aeon(i: MeshOut) -> vec4<f32> {
     let spec = textureSample(spec_tex, smp, u.b).rgb;
     let spec2 = textureSample(spec_tex, smp, u.c).rgb;
     let n = shield_normal(i, u.d * 4.0);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let phong = clamp(dot(reflect(-v, n), v), 0.0, 1.0) * 0.6;
     let env = environment(reflect(-v, n), 0.0);
     let c1 = vec3<f32>(phong) + env - albedo.ggg;
@@ -861,7 +1191,7 @@ fn shield_seraphim(i: MeshOut) -> vec4<f32> {
     let dp = abs(cos(n.y));
     let channel = 0.453 - clamp(1.0 - dp, 0.0, 0.453);
     let t = abs(normalize(i.normal).y);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let dp2 = abs(dot(v, n));
     var m = 1.0;
     if (t >= 0.753) {
@@ -882,6 +1212,11 @@ fn shield_seraphim(i: MeshOut) -> vec4<f32> {
         case 9u: { c = shield_uef(i); }
         case 10u: { c = shield_cybran(i); }
         case 11u: { c = shield_aeon(i); }
+        case 49u: { c = shield_tdf(i); }
+        case 50u: { c = shield_phasing(i); }
+        // `PhasingSeraphim`: the cloak shader at the health fraction, in the
+        // shields' pass (blended, glow written: a whole unit blooms white).
+        case 54u: { c = loud_cloak_base(i, clamp(i.team.a, 0.0, 1.0)); }
         default: { c = shield_seraphim(i); }
     }
     let a = clamp(c.a, 0.0, 1.0);
@@ -891,7 +1226,9 @@ fn shield_seraphim(i: MeshOut) -> vec4<f32> {
 // FAF's `UnitPlace` (mesh.fx): the build placement ghost. Its vertex
 // shader (`PositionNormalOffsetVS(0.05)`) pushes each vertex 0.05 out
 // along its normal; its pixel shader (`UnitPlacePS`) is the instance
-// colour lit by the sun alone (no textures, no shadows) at alpha 0.2.
+// colour times `ComputeLight(N.L, 1)` (the map's sun, ambient, multiplier
+// and shadow fill; no textures, no shadows) at alpha 0.2, blended into the
+// frame and its alpha (`Write_RGBA`: the glow becomes 0.04 + 0.8 x glow).
 @vertex fn vs_place(
     @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) bone: u32,
     @location(4) m0: vec4<f32>, @location(5) m1: vec4<f32>, @location(6) m2: vec4<f32>, @location(7) m3: vec4<f32>,
@@ -908,9 +1245,8 @@ fn shield_seraphim(i: MeshOut) -> vec4<f32> {
     return o;
 }
 
-fn place_linear(i: MeshOut) -> vec4<f32> {
-    let diffuse = max(dot(normalize(i.normal), -g.light_dir.xyz), 0.0);
-    return vec4<f32>(i.team.rgb * (0.45 + 0.65 * diffuse), 0.2);
+fn place_colour(i: MeshOut) -> vec4<f32> {
+    return vec4<f32>(i.team.rgb * compute_light(dot(sun_dir(), normalize(i.normal)), 1.0), 0.2);
 }
 
 // FA's build-in techniques (`mesh.fx`: `UEFBuild`, `CybranBuild`,
@@ -922,9 +1258,11 @@ fn place_linear(i: MeshOut) -> vec4<f32> {
 @group(3) @binding(0) var secondary_tex: texture_2d<f32>;
 @group(3) @binding(1) var secondary_smp: sampler;
 
-// Moho's shader `time`, taken as ticks; render-only (our wall clock).
+// Moho's `mesh.fx` `time`: the game tick plus the frame's fraction of the
+// next, frozen while paused and running with the game speed (real FAF
+// probe_gfx_time); render-only, from the snapshots the frame shows.
 fn fa_time() -> f32 {
-    return g.params.y * 10.0;
+    return g.params.z * 10.0;
 }
 
 // Team colour fades in over the last 10% (`teamColorFactor`).
@@ -935,18 +1273,6 @@ fn team_ramp(f: f32) -> f32 {
 // Overlays fade out over the last 5%.
 fn fade_last(f: f32) -> f32 {
     return select(1.0, 1.0 - (f - 0.95) * 20.0, f >= 0.95);
-}
-
-// The unit lit as `fs_mesh` lights it, team colour scaled by `team_factor`.
-fn build_lit(i: MeshOut, uv: vec2<f32>, team_factor: f32) -> vec3<f32> {
-    let albedo = textureSample(albedo_tex, smp, uv);
-    let spec = textureSample(spec_tex, smp, uv);
-    let team_mask = select(spec.a, 0.0, i.team.r < 0.0) * team_factor;
-    let c = mix(albedo.rgb, max(i.team.rgb, vec3<f32>(0.0)), team_mask);
-    let n = normalize(i.normal);
-    let diffuse = max(dot(n, -g.light_dir.xyz), 0.0) * sun_shadow(i.world, n) * terrain_shadow(i.world.xz);
-    let shine = spec.r * pow(diffuse, 8.0) * 0.3;
-    return c * (0.45 + 0.65 * diffuse) + vec3<f32>(shine);
 }
 
 @vertex fn vs_build(
@@ -974,15 +1300,18 @@ fn build_lit(i: MeshOut, uv: vec2<f32>, team_factor: f32) -> vec3<f32> {
     }
     var o: MeshOut;
     o.clip = g.view_proj * model * vec4<f32>(p, 1.0);
-    o.normal = normalize((model * vec4<f32>(normal, 0.0)).xyz);
+    let turned = (model * vec4<f32>(normal, 0.0)).xyz;
+    let frame = 1.0 / max(length(turned), 1e-12);
+    o.normal = turned * frame;
     o.world = (model * vec4<f32>(p, 1.0)).xyz;
     o.uv = uv;
     o.team = team;
     o.params = params;
     // (The Seraphim technique lights the unit as its own shader does, with
     // the normal map.)
-    o.tangent = (model * vec4<f32>(tangent, 0.0)).xyz;
-    o.binormal = (model * vec4<f32>(binormal, 0.0)).xyz;
+    // (Divided by the normal's length, as in `mesh_vertex`.)
+    o.tangent = (model * vec4<f32>(tangent, 0.0)).xyz * frame;
+    o.binormal = (model * vec4<f32>(binormal, 0.0)).xyz * frame;
     o.uv1 = uv1;
     o.shading = shading;
     return o;
@@ -998,7 +1327,7 @@ fn build_lit(i: MeshOut, uv: vec2<f32>, team_factor: f32) -> vec3<f32> {
 fn seraphim_build(i: MeshOut) -> vec4<f32> {
     let f = clamp(i.team.a, 0.0, 1.0);
     let alpha = max(f, 0.25);
-    let fidelity = u32(g.graphics.x + 0.5);
+    let fidelity = mesh_tier();
     if (fidelity == 0u) {
         // `CybranBuildLoFiPS` (`SeraphimBuildLofiVS`: no ripple).
         let albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
@@ -1022,7 +1351,7 @@ fn seraphim_build(i: MeshOut) -> vec4<f32> {
     }
     // `SeraphimBuildPS`.
     let n = compute_normal(j);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let ndv = clamp(dot(v, n), 0.0, 1.0);
     // The falloff ramp's row is `material.x`, the mesh's age in ticks, which
     // the clamped point sampler holds at the last row after the first tick.
@@ -1051,7 +1380,7 @@ fn cybran_build(i: MeshOut) -> vec4<f32> {
     let f = clamp(i.team.a, 0.0, 1.0);
     let alpha = select(0.4, 0.4 + 0.6 * ((f - 0.7) * 3.33), f >= 0.7);
     let ramp = team_ramp(f) * team_factor(i);
-    let fidelity = u32(g.graphics.x + 0.5);
+    let fidelity = mesh_tier();
     if (fidelity == 2u) {
         return vec4<f32>(pbr_cybran_team(i, ramp), alpha);
     }
@@ -1065,7 +1394,7 @@ fn cybran_build(i: MeshOut) -> vec4<f32> {
     }
     // `CybranBuildPS`.
     let n = compute_normal(i);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let ndl = dot(sun_dir(), n);
     let aniso = textureSampleLevel(insect_lut, env_smp, clamp(vec2<f32>(dot(reflect(sun_dir(), n), -v), ndl), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
@@ -1088,61 +1417,167 @@ fn cybran_build_overlay(i: MeshOut) -> vec4<f32> {
     return vec4<f32>(secondary.a * 0.75, 0.0, 0.0, mask * secondary.a * fade_last(f));
 }
 
-// Pass 0 of each technique (Cybran's and Seraphim's have their own).
-fn build_linear(i: MeshOut) -> vec4<f32> {
-    let style = u32(i.params.x + 0.5);
+// The secondary texture's values as the game reads them (it samples as
+// sRGB here).
+fn secondary_at(uv: vec2<f32>) -> vec4<f32> {
+    let t = textureSample(secondary_tex, secondary_smp, uv);
+    return vec4<f32>(to_gamma(t.rgb), t.a);
+}
+
+// `UEFBuild` pass 0: the unit lit by its faction's own shader at the
+// Fidelity (High `PBR_UEFBuildPS`: `PBR_UEF`; Medium, and the base game's
+// High, `UEFBuildHiFiPS`: `NormalMappedPS`'s lighting), team colour ramped in
+// over the last 10%, giving way from a grey version of itself as it
+// completes; at least half opaque, blended over what's behind it.
+// Gamma-space colour.
+//
+// The grey is what the game's compiler makes of `mesh.fx`'s line
+// `float3 current = lerp(color + secondary.rgb, float3(0,0,1), t)` with
+// `float1 t`: a one-component vector, not a scalar, so the D3D9 compiler cuts
+// every argument down to its first component and spreads the result over
+// the three channels. Read as written it would turn the unit blue; in the
+// real game it is grey, the grid texture's lines white in it, the whole
+// pulsing darker and lighter as `t` (0.35 to 0.7) runs with game time.
+// Measured in the real game by drawing the shader's terms as colours
+// (`dev/probes/maps/probe_gfx_uefbuild` with a changed `mesh.fx`): `current`
+// came out grey (r = g = b), `t` 0.35, `material.y` the fraction.
+fn uef_build(i: MeshOut) -> vec4<f32> {
     let f = clamp(i.team.a, 0.0, 1.0);
+    let ramp = team_ramp(f) * team_factor(i);
+    let tier = mesh_tier();
+    let alpha = max(f, 0.5);
+    if (tier == 0u) {
+        // `UEFBuildLoFiPS` ends `float4 color = ( <lit colour + blue>,
+        // max(material.y, 0.5) )`: HLSL's comma operator, so the colour is
+        // that last number in every channel (the real game's Low draws
+        // these as flat grey to white solids).
+        return vec4<f32>(vec3<f32>(alpha), alpha);
+    }
+    var color: vec3<f32>;
+    if (tier == 2u) {
+        color = pbr_uef_team(i, ramp);
+    } else {
+        let n = compute_normal(i);
+        let s = textureSample(spec_tex, smp, i.uv);
+        let albedo = mix(team_of(i) * ramp, to_gamma(textureSample(albedo_tex, smp, i.uv).rgb), 1.0 - s.a);
+        let v = view_direction(i.world);
+        let env = environment(reflect(-v, n), 0.0);
+        let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
+        let light = compute_light(dot(sun_dir(), n), shadow_at(i));
+        color = albedo * (2.0 * s.b + light + 2.0 * env * s.r) + vec3<f32>(pow(phong, 8.0) * s.g);
+    }
     let t = fa_time();
-    let blue = vec3<f32>(0.0, 0.0, 1.0);
-    if (style == 1u) {
-        // `UEFBuildPS`: the grid pattern pulsing toward blue, giving way to
-        // the lit unit as it completes; at least half opaque.
-        let color = build_lit(i, i.uv, team_ramp(f));
-        let secondary = textureSample(secondary_tex, secondary_smp, i.uv * 50.0 + vec2<f32>(0.0, t * 0.62));
-        let k = clamp(fract(0.02 * t), 0.35, 0.7);
-        let current = mix(color + secondary.rgb, blue, k);
-        return vec4<f32>(mix(current, color, f), max(f, 0.5));
+    let secondary = secondary_at(i.uv * 50.0 + vec2<f32>(0.0, t * 0.62));
+    let k = clamp(fract(0.02 * t), 0.35, 0.7);
+    let current = vec3<f32>(mix(color.r + secondary.r, 0.0, k));
+    return vec4<f32>(mix(current, color, f), alpha);
+}
+
+// `AeonBuild` pass 0, opaque: the unit lit by its faction's own shader at
+// the Fidelity, team colour ramped in over the last 10% (High
+// `PBR_AeonBuildPS`: `PBR_Aeon`; Medium `AeonBuildPS`, which FAF and LOUD
+// light with `ComputeLight_02` and the base game with `AeonPS`'s light; Low
+// `ColorMaskPS_LowFidelity`). The overlay pass carries the liquid.
+fn aeon_build(i: MeshOut) -> vec4<f32> {
+    let f = clamp(i.team.a, 0.0, 1.0);
+    let ramp = team_ramp(f) * team_factor(i);
+    let tier = mesh_tier();
+    if (tier == 2u) {
+        return vec4<f32>(pbr_aeon_team(i, ramp), 1.0);
     }
-    if (style == 3u || style == 4u) {
-        // `AeonBuildPS`: opaque; the overlay pass carries the look.
-        return vec4<f32>(build_lit(i, i.uv, team_ramp(f)), 1.0);
+    if (tier == 0u) {
+        return vec4<f32>(color_mask_low(i), 1.0);
     }
-    // `UEFBuildCubePS` (projectiles have no fraction: 0).
-    let uv = i.uv + t * vec2<f32>(0.012, 0.062);
-    let albedo = textureSample(albedo_tex, smp, uv * 0.025);
-    let secondary = textureSample(secondary_tex, secondary_smp, (uv + vec2<f32>(0.0, t * 0.062)) * 50.0);
-    let current = mix(albedo.rgb + secondary.rgb, blue, max(fract(0.05 * t), 0.35));
+    let n = compute_normal(i);
+    let s = textureSample(spec_tex, smp, i.uv);
+    let raw = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
+    let v = view_direction(i.world);
+    let env = environment(reflect(-v, n), 0.0);
+    let ndl = dot(sun_dir(), n);
+    let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
+    if (classic_look()) {
+        let albedo = mix(team_of(i) * ramp, raw, 1.0 - s.a);
+        var light = g.sun_color.rgb * clamp(ndl, 0.0, 1.0) * shadow_at(i) + g.ambience.rgb;
+        light = 0.6 * g.sun_color.w * light + (vec3<f32>(1.0) - light) * g.shadow_fill.rgb;
+        return vec4<f32>(albedo * (2.0 * s.b + light + s.r * env) + vec3<f32>(pow(phong, 8.0) * s.g), 1.0);
+    }
+    let light = compute_light_loud(ndl, shadow_at(i)) * 0.5 * pow(1.0 - s.a, 8.0);
+    let additive = vec3<f32>(0.8, 0.85, 1.1) * pow(phong, 5.0) * light * s.g * pow(1.0 - s.a * 0.5, 8.0) * 2.0;
+    let multiplicative = s.r * light * env * (1.0 - s.a) * 1.2;
+    var color = raw * 0.125 + (vec3<f32>(2.0 * s.b) + light * raw) + additive + multiplicative;
+    color += ramp * team_of(i) * s.a;
+    return vec4<f32>(color, 1.0);
+}
+
+// `UEFBuildCubePS`. Gamma-space colour. The cube isn't a unit being built:
+// its fraction complete is 1, so it shows its own texture alone, at the
+// texture's alpha (the real game's cube is dark grey with a lilac lid and
+// never pulses blue; with a fraction of 0 ours was a see-through blue box).
+// The texture scrolls by the cube's age in ticks (`material.x`, which the
+// vertex shader makes `time - material.x`; `shading.w`), the pulse by
+// game time.
+fn uef_build_cube(i: MeshOut) -> vec4<f32> {
+    let f = 1.0;
+    let t = fa_time();
+    let age = i.shading.w;
+    if (mesh_tier() == 0u) {
+        // `UEFBuildCubeLoFiPS` (`EffectVertexNormalLoFiVS(0.025, 50,
+        // 0.0012, 0.0062, ...)`: scaled, then scrolled): at a fraction of 1
+        // the albedo alone.
+        let albedo = albedo_at(i.uv * 0.025 + age * vec2<f32>(0.0012, 0.0062));
+        return vec4<f32>(albedo.rgb, max(f, 0.5) * albedo.a);
+    }
+    let uv = i.uv + age * vec2<f32>(0.012, 0.062);
+    let albedo = albedo_at(uv * 0.025);
+    let secondary = secondary_at((uv + vec2<f32>(0.0, age * 0.062)) * 50.0);
+    let current = mix(albedo.rgb + secondary.rgb, vec3<f32>(0.0, 0.0, 1.0), max(fract(0.05 * t), 0.35));
     return vec4<f32>(mix(current, albedo.rgb, f), max(f, 0.5) * albedo.a);
 }
 
-// Pass 1 (UEF, Aeon; Cybran's is `cybran_build_overlay`).
-fn build_overlay_linear(i: MeshOut) -> vec4<f32> {
+// Pass 1 (UEF, Aeon; Cybran's is `cybran_build_overlay`). Gamma-space
+// colour.
+fn build_overlay(i: MeshOut) -> vec4<f32> {
     let style = u32(i.params.x + 0.5);
     let f = clamp(i.team.a, 0.0, 1.0);
     let t = fa_time();
     if (style == 1u) {
         // `UEFBuildOverlayPS` (`EffectVertexNormalHiFiVS(16, 8, ...)`): two
         // scrolling copies of the pattern.
-        let a = textureSample(secondary_tex, secondary_smp, i.uv * 16.0 + t * vec2<f32>(0.0192, 0.0176));
-        let b = textureSample(secondary_tex, secondary_smp, i.uv * 8.0 + vec2<f32>(t * -0.0244));
+        let a = secondary_at(i.uv * 16.0 + t * vec2<f32>(0.0192, 0.0176));
+        let b = secondary_at(i.uv * 8.0 + vec2<f32>(t * -0.0244));
         let alpha = max((a.a + b.a) * (1.0 - f), 0.25) * fade_last(f);
         return vec4<f32>(a.rgb + b.rgb, alpha);
     }
-    // `AeonBuildOverlayPS`: a shifting metallic liquid (lit simply here;
-    // FAF's is PBR).
-    let m1 = textureSample(secondary_tex, secondary_smp, (i.uv + t * vec2<f32>(-0.001, 0.00162)) * 2.0);
-    let m2 = textureSample(secondary_tex, secondary_smp, (i.uv + vec2<f32>(0.0, t * -0.00162)) * 2.0);
+    // (`AeonBuild_LowFidelity` has no overlay pass.)
+    if (mesh_tier() == 0u) { discard; }
+    // `AeonBuildOverlayPS` / FAF's `PBR_AeonBuildOverlayPS`: a shifting
+    // metallic liquid, its normal mixed from the unit's normal map, the
+    // secondary and the liquid itself.
+    let m1 = secondary_at((i.uv + t * vec2<f32>(-0.001, 0.00162)) * 2.0);
+    let m2 = secondary_at((i.uv + vec2<f32>(0.0, t * -0.00162)) * 2.0);
     let liquid = mix(vec3<f32>(m1.r - m2.g + m1.g * m2.r), vec3<f32>(0.5), 0.75);
-    let n = normalize(i.normal);
-    let diffuse = max(dot(n, -g.light_dir.xyz), 0.0);
-    let view = normalize(g.camera.xyz - i.world);
-    let shine = pow(max(dot(reflect(g.light_dir.xyz, n), view), 0.0), 16.0);
-    let color = liquid * (0.45 + 0.65 * diffuse) + vec3<f32>(shine * 0.6);
+    var nt = textureSample(normals_tex, smp, i.uv1).gaa;
+    nt = mix(nt, secondary_at(i.uv * 7.0).baa, 0.5);
+    nt = mix(nt, liquid, 0.5);
+    nt = 2.0 * nt - 1.0;
+    nt.z = sqrt(abs(1.0 - nt.x * nt.x - nt.y * nt.y));
+    let n = normalize(nt.x * i.binormal + nt.y * i.tangent + nt.z * i.normal);
+    var color: vec3<f32>;
+    if (mesh_tier() == 2u) {
+        color = pbr(i, liquid, 1.0, 0.15, n, 0.04, 1.0);
+    } else {
+        let ndl = clamp(dot(sun_dir(), n), 0.0, 1.0);
+        let r = normalize(2.0 * ndl * n - sun_dir());
+        let spec = pow(clamp(dot(r, view_direction(i.world)), 0.0, 1.0), 8.0);
+        color = liquid * ndl + vec3<f32>(spec);
+    }
     return vec4<f32>(color, color.r * 2.0 * fade_last(f));
 }
-@fragment fn fs_place(i: MeshOut) -> @location(0) vec4<f32> {
-    let c = place_linear(i);
-    return vec4<f32>(frame_rgb(c.rgb), c.a);
+@fragment fn fs_place(i: MeshOut) -> SceneOut {
+    let c = place_colour(i);
+    // Gamma-space maths, as the frame holds it; each layer's lit colour
+    // saturates (the game's frame is 8-bit).
+    return scene_out(vec4<f32>(to_target_rgb(c.rgb), c.a), c.a);
 }
 
 @fragment fn fs_build(i: MeshOut) -> @location(0) vec4<f32> {
@@ -1165,17 +1600,30 @@ fn build_overlay_linear(i: MeshOut) -> vec4<f32> {
         let c = seraphim_build(i);
         return vec4<f32>(to_target_rgb(c.rgb), c.a);
     }
-    let c = build_linear(i);
-    return vec4<f32>(frame_rgb(c.rgb), c.a);
+    var c: vec4<f32>;
+    if (style == 1u) {
+        c = uef_build(i);
+    } else if (style == 3u || style == 4u) {
+        c = aeon_build(i);
+    } else {
+        c = uef_build_cube(i);
+    }
+    return vec4<f32>(to_target_rgb(c.rgb), c.a);
 }
 
-@fragment fn fs_build_overlay(i: MeshOut) -> @location(0) vec4<f32> {
+// The overlay's alpha is its glow too: UEF's and Cybran's write it into the
+// frame's alpha (`Write_RGBA`, blended as the colour), so their grid lines
+// and circuits bloom; Aeon's (`Write_RGB`) draws with a pipeline that keeps
+// the glow.
+@fragment fn fs_build_overlay(i: MeshOut) -> SceneOut {
+    var c: vec4<f32>;
     if (u32(i.params.x + 0.5) == 2u) {
-        let c = cybran_build_overlay(i);
-        return vec4<f32>(to_target_rgb(c.rgb), c.a);
+        c = cybran_build_overlay(i);
+    } else {
+        c = build_overlay(i);
     }
-    let c = build_overlay_linear(i);
-    return vec4<f32>(frame_rgb(c.rgb), c.a);
+    let a = clamp(c.a, 0.0, 1.0);
+    return scene_out(vec4<f32>(to_target_rgb(c.rgb), a), a);
 }
 
 // ---- Effect techniques (moho's `mesh.fx` effect section), drawn after the
@@ -1276,7 +1724,7 @@ fn glass(i: MeshOut) -> vec4<f32> {
     let n = compute_normal(i);
     let raw = textureSample(albedo_tex, smp, i.uv);
     let s = textureSample(spec_tex, smp, i.uv);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let ndl = dot(sun_dir(), n);
     let albedo = mix(to_gamma(raw.rgb), team_of(i), team_factor(i) * s.a);
@@ -1292,11 +1740,97 @@ fn cloak(i: MeshOut) -> vec4<f32> {
     var albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
     let s = textureSample(spec_tex, smp, i.uv);
     albedo = mix(albedo, team_of(i), team_factor(i) * s.a);
-    let v = normalize(g.camera.xyz - i.world);
+    let v = view_direction(i.world);
     let env = environment(reflect(-v, n), 0.0);
     let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
     let light = compute_light(dot(sun_dir(), n), shadow_at(i));
     return vec4<f32>(albedo * (2.0 * s.b + light + 2.0 * env * s.r) + vec3<f32>(0.6, 0.8, 0.9) * pow(phong, 2.0) * s.g, 0.5);
+}
+
+// LOUD's cloak and transparent techniques (`UEFCloakPS`, `CybranCloakPS`,
+// `AeonCloakPS`, `SeraphimCloakPS`, `TransparentPS`, `TransparentGlowPS`:
+// one body, the base game's `CybranBuildPS`): the insect lookup's
+// highlights on every faction, the team colour and the alpha ramped by
+// `material.y` (`y`). The technique blocks give that as `int parameter =
+// 0.25` (0.35, 0.75, ...), which reads as 0, `PARAM_UNUSED`, and moho then
+// passes 0: no team colour, alpha 0.4 (seen in real LOUD,
+// `dev/probes/maps/probe_gfx_loudcloak`: with 1 they would be opaque and
+// in team colour). `PhasingSeraphim` binds the same shader with the
+// health fraction.
+fn loud_cloak_base(i: MeshOut, y: f32) -> vec4<f32> {
+    if (mesh_tier() == 0u) {
+        // `*CloakLoFiPS`: `float4 color = ( rgb, alpha );` is the comma
+        // operator, so the colour is its last term in all four channels.
+        return vec4<f32>(max(y, 0.5));
+    }
+    let n = compute_normal(i);
+    var albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
+    let s = textureSample(spec_tex, smp, i.uv);
+    let v = view_direction(i.world);
+    let env = environment(reflect(-v, n), 0.0);
+    let ndl = dot(sun_dir(), n);
+    let aniso = textureSampleLevel(insect_lut, env_smp, clamp(vec2<f32>(dot(reflect(sun_dir(), n), -v), ndl), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    let additive = (aniso.rgb * s.g + 0.5 * s.r * env) * (1.0 - s.a);
+    var light = 2.0 * g.sun_color.rgb * clamp(ndl, 0.0, 1.0) * shadow_at(i) + g.ambience.rgb;
+    light = g.sun_color.w * light + (vec3<f32>(1.0) - light) * g.shadow_fill.rgb;
+    let team = team_of(i) * select(0.0, (y - 0.9) * 10.0, y >= 0.9);
+    albedo = mix(albedo, team, s.a * team_factor(i));
+    let alpha = select(0.4, 0.4 + 0.6 * ((y - 0.7) * 3.33), y >= 0.7);
+    return vec4<f32>(albedo * (2.0 * s.b + light) + additive, alpha);
+}
+
+// `over` blended on `under`, as two alpha-blended passes leave it: the
+// colour and alpha one pass would need.
+fn blend_over(under: vec4<f32>, over: vec4<f32>) -> vec4<f32> {
+    let oa = clamp(over.a, 0.0, 1.0);
+    let ua = clamp(under.a, 0.0, 1.0);
+    let a = 1.0 - (1.0 - ua) * (1.0 - oa);
+    return vec4<f32>((over.rgb * oa + under.rgb * ua * (1.0 - oa)) / max(a, 1e-4), a);
+}
+
+// The cloak techniques' High overlay passes (the build overlays' shaders).
+// They read the mesh's secondary texture and falloff ramp, which a mesh
+// drawn this way doesn't name: moho binds opaque black for a missing
+// texture (real LOUD: the UEF overlay, `rgb = secondary`, `alpha =
+// max(2 secondary.a (1 - y), 0.25)`, is a solid black silhouette), so the
+// lookups are taken as (0, 0, 0, 1).
+// `kind`: 51 UEF, 52 Aeon, 53 Seraphim; Cybran's comes to alpha 0.
+fn loud_cloak(i: MeshOut, kind: u32) -> vec4<f32> {
+    let y = 0.0;
+    let base = loud_cloak_base(i, y);
+    // (The Fidelity itself: the looks that have these techniques draw
+    // High as tier 1.)
+    if (u32(g.graphics.x + 0.5) < 2u || kind == 48u) {
+        return base;
+    }
+    if (kind == 51u) {
+        // `UEFCloakOverlayHiFiPS`.
+        return blend_over(base, vec4<f32>(0.0, 0.0, 0.0, max(2.0 * (1.0 - y), 0.25)));
+    }
+    let v = view_direction(i.world);
+    if (kind == 52u) {
+        // `AeonCloakOverlayPS`: the masks are black, so the liquid is a
+        // flat 0.375 grey, lit with a normal bent halfway to it.
+        let liquid = 0.375;
+        let t = textureSample(normals_tex, smp, i.uv1);
+        var m = mix(mix(vec3<f32>(t.g, t.a, t.a), vec3<f32>(0.0, 1.0, 1.0), 0.5), vec3<f32>(liquid), 0.5);
+        m = 2.0 * m - 1.0;
+        m.z = sqrt(abs(1.0 - m.x * m.x - m.y * m.y));
+        let n = normalize(m.x * i.binormal + m.y * i.tangent + m.z * i.normal);
+        let ndl = clamp(dot(sun_dir(), n), 0.0, 1.0);
+        let reflection = normalize(2.0 * ndl * n - sun_dir());
+        let c = liquid * ndl + pow(clamp(dot(reflection, v), 0.0, 1.0), 128.0);
+        return blend_over(base, vec4<f32>(vec3<f32>(c), c * 2.0));
+    }
+    // `SeraphimCloakOverlayPS`: no ripple (the secondary is black); the
+    // falloff ramp adds nothing and its alpha (1) leaves the reflection
+    // whole. Alpha `max(y, 0.25)`.
+    let n = compute_normal(i);
+    let raw = textureSample(albedo_tex, smp, i.uv);
+    let s = textureSample(spec_tex, smp, i.uv);
+    let env = environment(reflect(-v, n), 0.0) * s.r;
+    let c = to_gamma(raw.rgb) * (g.ambience.rgb + (vec3<f32>(1.0) - g.ambience.rgb) * g.shadow_fill.rgb) + env;
+    return blend_over(base, vec4<f32>(c, max(y, 0.25)));
 }
 
 // The phase shields' electricity (`PhaseShieldPS` and kin): three lookups
@@ -1313,6 +1847,8 @@ fn phase_shield(i: MeshOut, age: f32, s1: f32, d1: vec2<f32>, s2: f32, d2: vec2<
 @fragment fn fs_effect(i: MeshOut) -> SceneOut {
     let age = i.shading.w;
     var c = vec4<f32>(0.0);
+    // The glow written, when it isn't the alpha (negative: the alpha).
+    var glow = -1.0;
     switch u32(i.shading.x + 0.5) {
         // `EffectPS`.
         case 20u: {
@@ -1359,6 +1895,13 @@ fn phase_shield(i: MeshOut, age: f32, s1: f32, d1: vec2<f32>, s2: f32, d2: vec2<
             if (c.a <= 0.137) { discard; }
         }
         case 33u: { c = cloak(i); }
+        // LOUD's cloak techniques: blended over what's behind them
+        // (`AlphaBlend_SrcAlpha_InvSrcAlpha_Write_RGB`: no glow), as real
+        // LOUD shows them.
+        case 48u, 51u, 52u, 53u: {
+            c = loud_cloak(i, u32(i.shading.x + 0.5));
+            glow = 0.0;
+        }
         case 34u: { c = phase_shield(i, age, 0.5, vec2<f32>(0.005, 0.02), 4.0, vec2<f32>(-0.008, 0.008), 0.01, vec2<f32>(-0.0018, 0.0), 1.0, vec4<f32>(0.5, 0.5, 1.0, 1.0), 0.65); }
         case 35u: { c = phase_shield(i, age, 2.0, vec2<f32>(0.005, 0.02), 8.0, vec2<f32>(-0.02, 0.02), 0.03, vec2<f32>(-0.001, 0.0), 0.75, vec4<f32>(0.4, 1.0, 0.6, 0.8), 0.65); }
         // (FA pins the third lookup's v at 4.)
@@ -1382,11 +1925,18 @@ fn phase_shield(i: MeshOut, age: f32, s1: f32, d1: vec2<f32>, s2: f32, d2: vec2<
         // `CommandFeedback3` (ping markers): `CommandFeedbackPS0(false)`
         // with no alpha test.
         case 47u: { c = albedo_at(i.uv); }
+        // FAF's `SonanceFadePS(3.0)`: unlit and additive, the albedo
+        // brightened, weighted by its alpha and the vertex shader's fade.
+        case 55u: {
+            let a = albedo_at(i.uv);
+            c = vec4<f32>(a.rgb * 3.0 * i.shading.y, a.a);
+            glow = 0.0;
+        }
         // `StunnedUnit`.
         default: { c = vec4<f32>(0.0, 0.0, 0.0, 0.66); }
     }
     let a = clamp(c.a, 0.0, 1.0);
-    return scene_out(vec4<f32>(to_target_rgb(c.rgb), a), a);
+    return scene_out(vec4<f32>(to_target_rgb(c.rgb), a), select(a, glow, glow >= 0.0));
 }
 
 // `PositionNormalOffsetVS(0.02)`: phase shield overlays, 0.02 world units

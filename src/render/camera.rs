@@ -1,11 +1,16 @@
 //! RTS camera: looks down at a point on the map from a zoom-dependent
-//! height and tilt. Screen-up is map north (-z), screen-right is +x.
+//! height and tilt. Screen-up is map north (-z), screen-right is +x. The
+//! look-at point rests where the view line meets the surface (terrain or
+//! water), as moho's, so `SnapTo(position)` keeps `position` in the middle
+//! of the view whatever its height.
 
 use glam::{Mat4, Vec3};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
-    /// Point on the map the camera looks at (y follows the terrain).
+    /// Point on the map the camera looks at: moho's look-at point (+0x360),
+    /// resting on the surface (terrain or water) along the view line each
+    /// update ([`Camera::rest_on`]).
     pub target: Vec3,
     /// Moho's zoom: the width of ground across the view's longer side at
     /// the target (the eye backs off to fit it: [`Camera::eye_distance`]).
@@ -236,6 +241,56 @@ impl Camera {
 
     pub fn eye(&self) -> Vec3 {
         self.target - self.forward() * self.eye_distance()
+    }
+
+    /// Moves the look-at point along the view line through it to where that
+    /// line meets the surface (`surface`: the terrain, or the water where
+    /// that is higher), coming from the sky: moho ends every camera update
+    /// with this (SupremeCommander.exe 0x7b0a00, from 0x7b02d0 and the
+    /// update's exits 0x7b0ea4 / 0x7b0ed1 / 0x7b111a): a line through the
+    /// look-at point (+0x360) along the view direction, t from -inf to +inf
+    /// (.bss 0x111ed60 / 0x111ed5c), cast against the map (0x57e690: the
+    /// terrain, then the water plane at its elevation where that is higher);
+    /// a hit becomes the look-at point. So `SnapTo(position)` keeps
+    /// `position` itself (whatever its height) in the middle of the view and
+    /// the eye on its line: real FAF `probe_gfx_campos`, every asked point
+    /// projects to the view's centre and the focus is on the surface along
+    /// the line (asked (420, 18.5, 870) at pitch 0.3 over water at 17.5:
+    /// focus (420, 17.5, 866.77); asked at y 0, under the ground: the line
+    /// back up to (420, 18.65, 930.29)). `top` is at least the highest
+    /// ground; a line that never comes down onto it leaves the point alone.
+    pub fn rest_on(&mut self, surface: impl Fn(f32, f32) -> f32, top: f32) {
+        let (o, d) = (self.target, self.forward());
+        let reach = self.eye_distance() * 6.0 + 1000.0;
+        let above = |t: f32| {
+            let p = o + d * t;
+            p.y > surface(p.x, p.z)
+        };
+        // Start where the line is over all the ground (or as far back as it
+        // reaches, for a level one).
+        let start = if d.y < -1e-4 { ((top - o.y) / d.y).clamp(-reach, reach) } else { -reach };
+        if !above(start) {
+            return;
+        }
+        const STEP: f32 = 0.5;
+        let mut t = start;
+        while above(t) {
+            t += STEP;
+            if t > reach {
+                return;
+            }
+        }
+        let (mut lo, mut hi) = (t - STEP, t);
+        for _ in 0..20 {
+            let mid = 0.5 * (lo + hi);
+            if above(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let p = o + d * hi;
+        self.target = Vec3::new(p.x, surface(p.x, p.z), p.z);
     }
 
     /// Spins the camera by a mouse move of `dx`, `dy` pixels over a view
@@ -553,8 +608,9 @@ fn nearest_heading(from: f32, heading: f32) -> f32 {
 /// closes in rather than rushing the last part.
 #[derive(Clone, Copy, Debug)]
 pub struct CameraMove {
-    from: (f32, f32, f32),
-    to: (f32, f32, f32),
+    /// Look-at point and zoom: (x, y, z, zoom).
+    from: (f32, f32, f32, f32),
+    to: (f32, f32, f32, f32),
     /// `MoveTo`'s orientation: (heading, pitch) from and to.
     rotation: Option<((f32, f32), (f32, f32))>,
     seconds: f32,
@@ -562,9 +618,11 @@ pub struct CameraMove {
 }
 
 impl CameraMove {
-    /// From `cam`'s current view to look at `(x, z)` at `zoom`.
-    pub fn new(cam: &Camera, x: f32, z: f32, zoom: f32, seconds: f32) -> Self {
-        Self { from: (cam.target.x, cam.target.z, cam.zoom), to: (x, z, zoom), rotation: None, seconds, elapsed: 0.0 }
+    /// From `cam`'s current view to look at `at` at `zoom` (the whole
+    /// point, as moho's goal +0x380..+0x388: the camera update then rests
+    /// it on the surface, [`Camera::rest_on`]).
+    pub fn new(cam: &Camera, at: Vec3, zoom: f32, seconds: f32) -> Self {
+        Self { from: (cam.target.x, cam.target.y, cam.target.z, cam.zoom), to: (at.x, at.y, at.z, zoom), rotation: None, seconds, elapsed: 0.0 }
     }
 
     /// The move also turns the camera to `heading` and `pitch` (`MoveTo`'s
@@ -578,9 +636,9 @@ impl CameraMove {
         self
     }
 
-    /// The move heads for `(x, z)` instead (a followed unit moved).
-    pub fn retarget(&mut self, x: f32, z: f32) {
-        (self.to.0, self.to.1) = (x, z);
+    /// The move heads for `at` instead (a followed unit moved).
+    pub fn retarget(&mut self, at: Vec3) {
+        (self.to.0, self.to.1, self.to.2) = (at.x, at.y, at.z);
     }
 
     /// Advances the move by `dt` and places `cam`. True once it has arrived.
@@ -588,17 +646,18 @@ impl CameraMove {
         self.elapsed += dt;
         let t = (self.elapsed / self.seconds.max(1e-6)).clamp(0.0, 1.0);
         let e = t * t * (3.0 - 2.0 * t);
-        let (x0, z0, zoom0) = self.from;
-        let (x1, z1, zoom1) = self.to;
+        let (x0, y0, z0, zoom0) = self.from;
+        let (x1, y1, z1, zoom1) = self.to;
         if let Some(((h0, p0), (h1, p1))) = self.rotation {
             (cam.heading, cam.held_pitch) = if t >= 1.0 { (h1, p1) } else { (h0 + (h1 - h0) * e, p0 + (p1 - p0) * e) };
             (cam.rotation_held, cam.reverting) = (true, false);
         }
         if t >= 1.0 {
-            (cam.target.x, cam.target.z, cam.zoom) = (x1, z1, zoom1);
+            (cam.target, cam.zoom) = (Vec3::new(x1, y1, z1), zoom1);
             return true;
         }
         cam.target.x = x0 + (x1 - x0) * e;
+        cam.target.y = y0 + (y1 - y0) * e;
         cam.target.z = z0 + (z1 - z0) * e;
         cam.zoom = zoom0 * (zoom1 / zoom0.max(1e-3)).powf(e);
         false
@@ -787,7 +846,7 @@ mod tests {
         let pitch0 = cam.pitch();
         // From north (pi) to -0.75 pi: a quarter turn on through +-pi, not
         // three quarters back.
-        let mut m = CameraMove::new(&cam, 200.0, 200.0, 100.0, 1.0).with_rotation(&cam, -0.75 * PI, 0.3);
+        let mut m = CameraMove::new(&cam, Vec3::new(200.0, 0.0, 200.0), 100.0, 1.0).with_rotation(&cam, -0.75 * PI, 0.3);
         assert!(!m.step(&mut cam, 0.0));
         assert!(cam.rotation_held && (cam.heading - PI).abs() < 1e-6 && (cam.pitch() - pitch0).abs() < 1e-6);
         assert!(!m.step(&mut cam, 0.5));
@@ -841,7 +900,7 @@ mod tests {
     fn timed_move_eases_from_the_whole_map_to_the_target() {
         let mut cam = Camera::new(512.0, 512.0);
         let (x0, d0) = (cam.target.x, cam.zoom);
-        let mut m = CameraMove::new(&cam, 100.0, 400.0, 40.0, 1.0);
+        let mut m = CameraMove::new(&cam, Vec3::new(100.0, 0.0, 400.0), 40.0, 1.0);
         assert!(!m.step(&mut cam, 0.0));
         assert_eq!((cam.target.x, cam.zoom), (x0, d0), "starts from the current view");
         assert!(!m.step(&mut cam, 0.5));
@@ -937,5 +996,34 @@ mod tests {
             assert!(c.pitch() >= last);
             last = c.pitch();
         }
+    }
+
+    /// The look-at point rests where the view line through it meets the
+    /// surface, so the asked point stays in the middle of the view (real
+    /// FAF `probe_gfx_campos`: asked (420, 18.5, 870), pitch 0.3, over water
+    /// at 17.5 -> focus (420, 17.5, 866.767)).
+    #[test]
+    fn look_at_rests_on_the_surface_along_the_view_line() {
+        let mut c = Camera::new(1024.0, 1024.0);
+        c.set_rotation(std::f32::consts::PI, 0.3);
+        c.zoom = 40.0;
+        let water = |_: f32, _: f32| 17.5;
+        c.target = Vec3::new(420.0, 18.5, 870.0);
+        let line = c.forward();
+        c.rest_on(water, 30.0);
+        assert!((c.target - Vec3::new(420.0, 17.5, 866.767)).length() < 0.01, "{:?}", c.target);
+        // Still on the asked point's line: it projects to the view's middle.
+        let to = (Vec3::new(420.0, 18.5, 870.0) - c.target).normalize();
+        assert!(to.dot(line).abs() > 0.99999);
+        // Resting again leaves it there.
+        let at = c.target;
+        c.rest_on(water, 30.0);
+        assert!((c.target - at).length() < 1e-3);
+        // Asked under the ground: back up the line to where it comes out.
+        let slope = |_: f32, z: f32| 10.0 + (z - 800.0) * 0.05;
+        c.target = Vec3::new(420.0, 0.0, 870.0);
+        c.rest_on(slope, 100.0);
+        assert!(c.target.z > 870.0 && (c.target.y - slope(0.0, c.target.z)).abs() < 1e-3, "{:?}", c.target);
+        assert!((c.target - Vec3::new(420.0, 0.0, 870.0)).normalize().dot(line).abs() > 0.99999);
     }
 }

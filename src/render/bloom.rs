@@ -2,7 +2,8 @@
 //! scene renders into [`Bloom::scene`] with each pixel's glow beside it in
 //! [`Bloom::glow`] (FA's frame alpha); the glowing part is copied into a
 //! half-size buffer (`TCopyGlowingStuff`: colour times
-//! `saturate((glow - 0.02) * ren_BloomGlowCopyScale + map bloom)`), blurred
+//! `saturate((glow - 0.02) * ren_BloomGlowCopyScale + map bloom)`, the glow
+//! as the game's 8-bit frame alpha holds it: `bloom.wesl` `frame_alpha`), blurred
 //! `ren_BloomBlurCount` times horizontally then vertically (7 taps, each
 //! pass scaled by `ren_BloomBlurKernelScale`) and added back over the frame
 //! (`TFrameAdd`). Like D3D9 FA, the copy, blur and add work on gamma-space
@@ -130,6 +131,7 @@ impl Bloom {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bloom: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("bloom: pipeline layout"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let srgb = [("SRGB_SURFACE", f64::from(u8::from(format.is_srgb())))];
         let pipeline = |label: &str, fs: &str, target: wgpu::TextureFormat| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -139,7 +141,7 @@ impl Bloom {
                     module: &shader,
                     entry_point: Some(fs),
                     targets: &[Some(wgpu::ColorTargetState { format: target, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions { constants: &srgb, ..Default::default() },
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
@@ -246,7 +248,7 @@ impl Bloom {
     }
 
     /// Copies, blurs and adds the glow, writing the finished frame to `target`:
-    /// the sRGB surface, or (`gamma`) a gamma-space frame for SMAA.
+    /// the surface, or (`gamma`) a gamma-space frame for SMAA.
     pub fn apply(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, gamma: bool) {
         let _span = rts_core_engine::prof_span!("bloom");
         let pass = |encoder: &mut wgpu::CommandEncoder, label: &str, view: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, group: &wgpu::BindGroup| {

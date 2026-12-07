@@ -119,10 +119,51 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
         false => (0.0, 0.0),
     };
     let turn = if main_here { axis(&[K::Delete], &[K::Insert]) } else { 0.0 };
-    let (wheel, (dx, dy)) = match pointer_here {
+    let (mut wheel, (mut dx, mut dy)) = match pointer_here {
         true => (std::mem::take(&mut s.input.wheel), std::mem::take(&mut s.input.drag)),
         false => (0.0, (0.0, 0.0)),
     };
+    // Over the minimap the wheel zooms the minimap's camera toward the
+    // cursor, and a middle drag pans it, not a world camera (FAF probes
+    // `probe_gfx_minimapinput` / `2`: the main camera kept its zoom and
+    // focus).
+    if !s.input.middle_down {
+        s.minimap.pan = None;
+    }
+    if head == 0
+        && let Some((x, y)) = cursor
+        && let Some(m) = s.world.minimap.clone()
+        && (s.minimap.pan.is_some()
+            || (m.contains(x, y)
+                && s.world.minimap_under(x, y).is_some()
+                && s.ui.as_ref().is_none_or(|vm| {
+                    let (ux, uy) = s.ui_point(x as f64, y as f64);
+                    vm.hit_minimap(ux, uy).unwrap_or(true)
+                })))
+    {
+        let size = [m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]];
+        if wheel != 0.0 {
+            let amount = s.world.camera().map_or(crate::render::camera::ZOOM_AMOUNT, |c| c.zoom_amount);
+            s.minimap.camera.wheel(wheel, amount, [x, y], size, map);
+        }
+        if s.input.middle_down {
+            // The real game's pan: each mouse move while held moves the
+            // focus by the cursor's whole offset from the press, the
+            // ground's way (10 px left of the press: 6.8 world units east
+            // per move at zoom 605.9 on an 894 px minimap, i.e. a pixel's
+            // worth of ground per pixel of offset; held still, nothing).
+            // Ours moves once a frame the cursor moved.
+            let from = *s.minimap.pan.get_or_insert([x - dx as f32, y - dy as f32]);
+            if dx != 0.0 || dy != 0.0 {
+                s.minimap.camera.pan([x - from[0], y - from[1]], size, map);
+            }
+        }
+        (wheel, dx, dy) = (0.0, 0.0, 0.0);
+    }
+    if head == 0
+        && let Some(rect) = s.world.minimap.as_ref().map(|m| m.rect) {
+        s.minimap.camera.step(dt, rect, map);
+    }
     // The view under the cursor (without one, as for a wheel the interface
     // passed on, the main view).
     let pointer = match cursor {
@@ -166,8 +207,16 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
     // stops following. One following a launcher follows what it fires with
     // `CameraFollowsProjectile`, holds where that ended, then goes back.
     let mut tracks = std::mem::take(&mut s.tracks);
+    // A followed camera looks at its entities' whole position, not the
+    // ground under them: moho's `TrackEntities` (SupremeCommander.exe
+    // 0x7afd55) takes the entity's position (+0x84..+0x8c) as the camera's
+    // focus (+0x380..+0x388), and resting it on the surface along the view
+    // line keeps it there in the middle of the view, so a cinematic
+    // following a gunship has it in the middle.
     let mut follows = std::mem::take(&mut s.projectile_follows);
-    start_follows(&mut tracks, &mut follows, &std::mem::take(&mut s.world.camera_follows));
+    // (`eng_CameraFollowsProjectiles` off: the launches are dropped.)
+    let launches = std::mem::take(&mut s.world.camera_follows);
+    start_follows(&mut tracks, &mut follows, if s.settings.follow_projectiles { &launches } else { &[] });
     tracks.retain_mut(|(name, ids)| {
         if owner(s, name) != head {
             return true;
@@ -184,12 +233,12 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
                 }
             }
         }
-        let Some([x, z]) = middle(s.world.entities(), ids) else { return false };
+        let Some([x, y, z]) = middle(|id| s.world.drawn_position(id), ids) else { return false };
         match s.camera_moves.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-            Some((_, m)) => m.retarget(x, z),
+            Some((_, m)) => m.retarget(glam::Vec3::new(x, y, z)),
             None => {
                 if let Some(cam) = s.world.cameras.get_mut(name) {
-                    (cam.target.x, cam.target.z) = (x, z);
+                    cam.target = glam::Vec3::new(x, y, z);
                 }
             }
         }
@@ -235,15 +284,19 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
         s.world.cameras.insert(&name, cam);
     }
     // Every camera stays over the map (nearer its middle the further out
-    // it is), its look-at height easing toward the ground under it.
+    // it is), its look-at point resting on the surface along its view line
+    // (moho's camera update: the clamp 0x7b08b0, then 0x7b0a00).
     let free = s.cam_free;
     let mine: Vec<bool> = s.world.cameras.iter().map(|(name, _)| owner(s, name) == head).collect();
-    let heights: Vec<f32> = s.world.cameras.iter().map(|(_, c)| s.world.height_at(c.target.x, c.target.z)).collect();
-    for (((_, cam), h), mine) in s.world.cameras.iter_mut().zip(heights).zip(mine) {
+    let world = &mut s.world;
+    let (terrain, top) = (world.terrain_view.clone(), world.terrain_top);
+    for ((_, cam), mine) in world.cameras.iter_mut().zip(mine) {
         if mine {
             cam.step_revert(dt);
             cam.clamp_to(map.0, map.1, free);
-            cam.target.y += (h - cam.target.y) * (dt * 5.0).min(1.0);
+            if let Some(t) = &terrain {
+                cam.rest_on(|x, z| crate::render::terrain::surface_height(t, x, z), top);
+            }
         }
     }
 }
@@ -388,21 +441,22 @@ fn start_follows(tracks: &mut [(String, Vec<u32>)], follows: &mut Vec<Projectile
     }
 }
 
-/// The middle (x, z) of the entities `ids` still in this frame's
-/// `entities` (sorted by id), dropping the ones gone; `None` once none
-/// are left.
-fn middle(entities: &[rts_core_engine::engine::snapshot::EntityView], ids: &mut Vec<u32>) -> Option<[f32; 2]> {
-    let mut sum = [0.0f32; 2];
-    ids.retain(|id| match entities.binary_search_by_key(id, |e| e.id) {
-        Ok(i) => {
-            sum[0] += entities[i].position[0];
-            sum[1] += entities[i].position[2];
+/// The middle of the entities `ids` that `at` still places (where each
+/// is drawn this frame: `World::drawn_position`), dropping the ones gone;
+/// `None` once none are left.
+fn middle(at: impl Fn(u32) -> Option<[f32; 3]>, ids: &mut Vec<u32>) -> Option<[f32; 3]> {
+    let mut sum = [0.0f32; 3];
+    ids.retain(|&id| match at(id) {
+        Some(position) => {
+            for (s, p) in sum.iter_mut().zip(position) {
+                *s += p;
+            }
             true
         }
-        Err(_) => false,
+        None => false,
     });
     let n = ids.len() as f32;
-    (n > 0.0).then(|| [sum[0] / n, sum[1] / n])
+    (n > 0.0).then(|| sum.map(|s| s / n))
 }
 
 /// The head whose frames step camera `name`: the second head for a camera
@@ -468,7 +522,7 @@ fn to_physical(item: rts_core_engine::ui::controls::DrawItem, scale: f32) -> rts
     let r = |r: [f32; 4]| r.map(|v| (v * scale).round());
     match item {
         D::Quad { rect, texture, uv, color, tiled } => D::Quad { rect: r(rect), texture, uv, color, tiled },
-        D::Minimap { rect } => D::Minimap { rect: r(rect) },
+        D::Minimap { rect, cartographic, resources } => D::Minimap { rect: r(rect), cartographic, resources },
         D::World { rect, camera, shapes } => D::World { rect: r(rect), camera, shapes },
         D::Text { rect, text, family, size, color, shadow, vertical } => D::Text { rect: r(rect), text, family, size: size * scale, color, shadow, vertical },
         D::Movie { rect, movie, frame, color } => D::Movie { rect: r(rect), movie, frame, color },
@@ -480,11 +534,12 @@ fn to_physical(item: rts_core_engine::ui::controls::DrawItem, scale: f32) -> rts
 /// the interface pass. Failures are logged and leave the UI off.
 /// Ghost colours: a spot the sim allows, and one it doesn't. FAF's
 /// `UnitPlace` lights the instance colour the engine gives it: moho's
-/// placement ghost gets `SetColor(0xD800D800)` (ARGB: green 216;
-/// MohoEngine.dll 0x10418889). The engine has no red for a refused spot;
-/// ours is a guess (docs/research/verifying-against-the-binary.md).
+/// placement ghost gets ARGB `0xD800D800` (green 216; MohoEngine.dll
+/// 0x10418889), and `0xD8D80000` (red 216) where the placement check
+/// (0x10482e10) refuses the spot (0x104194d7, 0x1041955e; real FAF
+/// `probe_gfx_ghost`: red over water and over a standing structure).
 const GHOST_OK: [f32; 3] = [0.0, 216.0 / 255.0, 0.0];
-const GHOST_BLOCKED: [f32; 3] = [1.0, 0.15, 0.15];
+const GHOST_BLOCKED: [f32; 3] = [216.0 / 255.0, 0.0, 0.0];
 
 /// How near the cursor a deposit pulls an extractor onto it (world units).
 const DEPOSIT_SNAP: f32 = 3.0;
@@ -729,7 +784,7 @@ fn launch_game(s: &mut RenderState, launched: rts_core_engine::engine::session::
             true
         }
         Launch::Restart | Launch::Seek(_) => s.replay,
-        Launch::Game { .. } => {
+        Launch::Game { .. } | Launch::Viewer => {
             s.timeline = None;
             s.keyframes = None;
             false
@@ -758,6 +813,8 @@ fn launch_game(s: &mut RenderState, launched: rts_core_engine::engine::session::
 /// way to the front end the player's army too.
 fn close_session(s: &mut RenderState, end: crate::render::player::SessionEnd) {
     s.control.close();
+    s.settings.force_lod = None;
+    s.settings.follow_projectiles = true;
     s.world.begin_session();
     s.player.end_session(end);
     s.pending_orders.clear();
@@ -1037,6 +1094,40 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             if let Some(w) = r.wheel.take() {
                 s.input.wheel += w;
             }
+            // The minimap's camera: `Reset` (FAF's `CameraReset` a frame
+            // in, and on `CAMERA_SYNC_PLAYABLE_RECT`), `SetMaxZoomMult`,
+            // `SnapTo` / `MoveTo` (at once; their seconds aren't eased).
+            if r.camera.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(MINIMAP)) {
+                // (Before the minimap first shows, the zoom limit and the
+                // reset wait for its size; a move waits a few frames.)
+                let shown = s.world.map_size.zip(s.world.minimap.as_ref().map(|m| [m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]]));
+                let cam = &mut s.minimap.camera;
+                match shown {
+                    Some((map, size)) => {
+                        if let Some(mult) = r.max_zoom_mult {
+                            cam.set_max_zoom_mult(mult, size, map);
+                        }
+                        if r.reset {
+                            cam.reset(size, map);
+                        }
+                        if r.focus.is_some() || r.zoom.is_some() {
+                            cam.snap(r.focus.map(|f| [f[0], f[2]]), r.zoom, size, map);
+                        }
+                    }
+                    None => {
+                        if let Some(mult) = r.max_zoom_mult {
+                            cam.max_zoom_mult = mult.max(0.1);
+                        }
+                        if r.reset {
+                            cam.reset_when_shown();
+                        }
+                        if (r.focus.is_some() || r.zoom.is_some()) && age < CAMERA_WAIT_FRAMES {
+                            s.camera_waiting.push((age + 1, r));
+                        }
+                    }
+                }
+                continue;
+            }
             if s.world.cameras.get(r.camera.as_deref().unwrap_or(MAIN)).is_none() {
                 if age < CAMERA_WAIT_FRAMES {
                     s.camera_waiting.push((age + 1, r));
@@ -1046,11 +1137,11 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             let name = r.camera.unwrap_or_else(|| MAIN.to_owned());
             // `TrackEntities`: heads for the entities' middle and follows
             // them; another place to look at ends the following.
-            let follow = r.track.and_then(|mut ids| middle(s.world.entities(), &mut ids).map(|at| (ids, at)));
+            let follow = r.track.and_then(|mut ids| middle(|id| s.world.drawn_position(id), &mut ids).map(|at| (ids, at)));
             let Some(cam) = s.world.cameras.get_mut(&name) else { continue };
             // Where the request leaves the camera (a timed move starts
             // from where the camera is now).
-            let (mut x, mut z, mut zoom) = (cam.target.x, cam.target.z, cam.zoom);
+            let (mut x, mut y, mut z, mut zoom) = (cam.target.x, cam.target.y, cam.target.z, cam.zoom);
             if r.hold_rotation {
                 cam.hold_rotation();
             }
@@ -1068,25 +1159,27 @@ fn update_ui(s: &mut RenderState, dt: f32) {
                     (x, z, zoom) = (fresh.target.x, fresh.target.z, cam.max_zoom);
                 }
             }
+            // The asked point's height too (moho keeps the whole point,
+            // 0x7b02d0, and rests it on the surface along the view line).
             if let Some(f) = r.focus {
-                (x, z) = (f[0], f[2]);
+                (x, y, z) = (f[0], f[1], f[2]);
             }
             if let Some(asked) = r.zoom {
                 zoom = asked.clamp(cam.min_zoom, cam.max_zoom);
             }
-            if let Some((_, [mx, mz])) = follow {
-                (x, z) = (mx, mz);
+            if let Some((_, [mx, my, mz])) = follow {
+                (x, y, z) = (mx, my, mz);
             }
             if r.reset || r.focus.is_some() || r.zoom.is_some() || follow.is_some() || r.rotation.is_some() {
                 let timed = (r.seconds > 0.0).then(|| {
-                    let m = crate::render::camera::CameraMove::new(cam, x, z, zoom, r.seconds);
+                    let m = crate::render::camera::CameraMove::new(cam, glam::Vec3::new(x, y, z), zoom, r.seconds);
                     match r.rotation {
                         Some((heading, pitch)) => m.with_rotation(cam, heading, pitch),
                         None => m,
                     }
                 });
                 if timed.is_none() {
-                    (cam.target.x, cam.target.z, cam.zoom) = (x, z, zoom);
+                    (cam.target, cam.zoom) = (glam::Vec3::new(x, y, z), zoom);
                     // `SnapTo`: the orientation at once, held.
                     if let Some((heading, pitch)) = r.rotation {
                         cam.set_rotation(heading, pitch);
@@ -1114,6 +1207,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         .cameras
         .iter()
         .map(|(name, c)| rts_core_engine::ui::CameraState { name: name.to_owned(), focus: c.target.into(), zoom: c.zoom, min: c.min_zoom, max: c.max_zoom, pitch: c.pitch(), heading: c.heading })
+        .chain(minimap_camera_state(s))
         .collect();
     let _ = vm.set_camera_states(&states);
     // Each view's camera (on the cursor's head), for the interface's
@@ -1137,6 +1231,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
                 terrain: s.world.terrain_view.clone(),
             })
         })
+        .chain(minimap_pick_view(s, pick_scale))
         .collect();
     vm.set_pick_views(picks);
     // The lobby launched a game: the engine starts it, and the game gets a
@@ -1149,6 +1244,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         let profile = || vm.profile_name().inspect_err(|e| tracing::warn!("profile name: {e}")).ok().flatten();
         match game {
             Some(config) => Some(rts_core_engine::engine::session::Launch::Game { config, profile: profile() }),
+            None if vm.take_viewer_request().unwrap_or(false) => Some(rts_core_engine::engine::session::Launch::Viewer),
             None => vm.take_replay_request().ok().flatten().map(rts_core_engine::engine::session::Launch::Replay),
         }
     } else {
@@ -1159,6 +1255,10 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         // interface once it is up (as `--ui-lua` does in the front end).
         if let Some(code) = std::env::var("RTS_GAME_UI_LUA").ok().and_then(|p| std::fs::read_to_string(p).ok()) {
             s.pending_ui_lua = Some(code);
+        }
+        // The model viewer's panel, once its game's interface is up.
+        if matches!(launched, rts_core_engine::engine::session::Launch::Viewer) {
+            s.startup_ui_lua = Some("import('/lua/ui/game/modelviewer.lua').Create()".into());
         }
         launch_game(s, launched);
         return;
@@ -1387,6 +1487,12 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     if let Ok(Some(ids)) = vm.take_selection_request() {
         s.player.selection = ids;
     }
+    if !s.front_end
+        && let Some(code) = s.startup_ui_lua.take()
+        && let Err(e) = rts_core_engine::ui::run_source(vm.lua(), &code, "=[engine startup interface lua]")
+    {
+        tracing::warn!(target: "lua", "startup interface Lua failed: {e}");
+    }
     if vm.time() > 6.0 {
         if !s.pending_select.is_empty() {
             s.player.selection = std::mem::take(&mut s.pending_select);
@@ -1518,14 +1624,16 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         }
     };
     s.minimap_rect = None;
+    s.minimap_map_rect = None;
+    s.world.minimap = None;
     // The world views the interface shows (back to front), drawn under it.
     let mut views = Vec::new();
     for item in ui {
         match to_physical(item, ui_scale) {
-            rts_core_engine::ui::controls::DrawItem::Minimap { rect } => {
+            rts_core_engine::ui::controls::DrawItem::Minimap { rect, cartographic, resources } => {
                 s.minimap_rect = Some(rect);
                 let _m = rts_core_engine::prof_span!("minimap items");
-                items.extend(minimap_items(s, rect));
+                items.extend(minimap_items(s, rect, cartographic, resources));
             }
             rts_core_engine::ui::controls::DrawItem::World { rect, camera, shapes } => views.push(crate::render::camera::View { camera, rect, shapes }),
             other => items.push(other),
@@ -1634,11 +1742,39 @@ fn selectable_unit(scene: &crate::render::world::World, id: u32) -> bool {
     })
 }
 
-/// The minimap's map preview (the `.scmap`'s image, uploaded as
-/// `#minimap`): looked for once a session, not every frame.
+/// The minimap's pictures of the map, made once a session: the
+/// cartographic one ([`crate::render::minimap::Cartographic`], drawn at the
+/// minimap's size as `#minimap`) and the map's preview image (`#minimap-preview`,
+/// drawn when the interface turns cartographic off: moho then draws the world
+/// itself from above, which ours doesn't yet).
 #[derive(Default)]
 pub struct MinimapPreview {
     tried: bool,
+    pub cartographic: Option<crate::render::minimap::Cartographic>,
+    /// The cartographic image's pixel rectangle and the world rectangle it
+    /// shows, once drawn.
+    pub drawn: Option<([f32; 4], [f32; 4])>,
+    /// Strategic icons' textures and sizes.
+    pub icons: std::collections::HashMap<String, crate::render::overlays::IconInfo>,
+    /// The fog image's pixels, and the snapshot tick, pixel rectangle and
+    /// world rectangle it was drawn for.
+    fog: Vec<u8>,
+    fog_drawn: Option<(u64, [f32; 4], [f32; 4])>,
+    /// The range rings' image, and the rings, pixel rectangle and world
+    /// rectangle it was drawn for.
+    ranges: Vec<u8>,
+    ranges_drawn: Option<(Vec<crate::render::ranges::Group>, [f32; 4], [f32; 4])>,
+    /// The minimap's camera (`GetCamera('MiniMap')`).
+    pub camera: crate::render::minimap::MinimapCamera,
+    /// A left drag that started on the minimap moves the main camera.
+    pub drag: bool,
+    /// A middle drag that started on the minimap: the pixel it was pressed
+    /// at (it pans the minimap's camera).
+    pub pan: Option<[f32; 2]>,
+    /// The deposit icons' texture sizes, by deposit type.
+    resource_sizes: std::collections::BTreeMap<u8, (u32, u32)>,
+    /// Projectile icon textures' sizes.
+    projectile_sizes: std::collections::BTreeMap<String, (u32, u32)>,
 }
 
 impl MinimapPreview {
@@ -1649,15 +1785,32 @@ impl MinimapPreview {
     }
 
     /// The world's map preview when it is still to upload this session
-    /// (`None` once looked for, found or not).
+    /// (`None` once looked for, found or not); the cartographic view's data
+    /// is made at the same time.
     pub fn take_new(&mut self, world: &super::world::World) -> Option<rts_core_engine::engine::assets::dds::Texture> {
         if self.tried {
             return None;
         }
         self.tried = true;
-        let map = world.terrain_view.as_ref().and_then(|t| t.map.clone());
-        let image = map.zip(world.models_vfs()).and_then(|(path, vfs)| {
-            let bytes = vfs.read().ok()?.read(&path).ok()?;
+        let view = world.terrain_view.clone();
+        let map = view.as_ref().and_then(|t| t.map.clone());
+        let vfs = world.models_vfs();
+        let bytes = map.zip(vfs.clone()).and_then(|(path, vfs)| vfs.read().ok()?.read(&path).ok());
+        if let (Some(bytes), Some(view)) = (&bytes, &view) {
+            match rts_core_engine::engine::assets::scmap::read_minimap(bytes) {
+                Ok((water, colors)) => {
+                    // FAF's shader has its own tints for maps without colours.
+                    let fallback = vfs
+                        .as_ref()
+                        .and_then(|v| v.read().ok()?.read("/effects/cartographic.fx").ok())
+                        .is_some_and(|fx| fx.windows(10).any(|w| w == b"chunkiness"));
+                    let _s = rts_core_engine::prof_span!("minimap cartographic data");
+                    self.cartographic = Some(crate::render::minimap::Cartographic::new(view.width, view.height, &view.heights, water.map(|w| (w.surface, w.deep)), &colors, fallback));
+                }
+                Err(e) => tracing::warn!("minimap: {e}"),
+            }
+        }
+        let image = bytes.and_then(|bytes| {
             let dds = rts_core_engine::engine::assets::scmap::read_preview(&bytes).ok()?.to_vec();
             rts_core_engine::engine::assets::dds::read(&dds, false).ok()
         });
@@ -1671,77 +1824,294 @@ impl MinimapPreview {
     }
 }
 
-/// The minimap in `rect`: the map's preview image (from its `.scmap`,
-/// loaded once), a dot per unit and structure in its army's colour, and the
-/// outline of what the main camera sees.
-fn minimap_items(s: &mut RenderState, rect: [f32; 4]) -> Vec<rts_core_engine::ui::controls::DrawItem> {
+/// The minimap camera's name (`GetCamera('MiniMap')`).
+const MINIMAP: &str = "MiniMap";
+
+/// The minimap's camera as the interface reads it (`GetCamera('MiniMap')`:
+/// straight down, north up), while a minimap shows.
+fn minimap_camera_state(s: &RenderState) -> Option<rts_core_engine::ui::CameraState> {
+    let (m, map) = (s.world.minimap.as_ref()?, s.world.map_size?);
+    let cam = &s.minimap.camera;
+    let [x, z] = cam.focus;
+    let size = [m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]];
+    Some(rts_core_engine::ui::CameraState {
+        name: MINIMAP.to_owned(),
+        focus: [x, s.world.height_at(x, z), z],
+        zoom: cam.zoom,
+        min: crate::render::minimap::MinimapCamera::MIN_ZOOM,
+        max: cam.max_zoom(size, map),
+        pitch: std::f32::consts::FRAC_PI_2,
+        heading: crate::render::camera::DEFAULT_HEADING,
+    })
+}
+
+/// The minimap's view for the interface's projections (`Project` on the
+/// minimap: FAF's pings on it) and picks: straight down through its
+/// camera, on top of the world views.
+fn minimap_pick_view(s: &RenderState, ui_scale: f32) -> Option<rts_core_engine::ui::world_pick::PickView> {
+    let m = s.world.minimap.as_ref().filter(|_| s.world.active_head() == 0)?;
+    let (size, [fx, fz]) = ([m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]], m.camera.focus);
+    let view_proj = m.camera.view_proj(size);
+    Some(rts_core_engine::ui::world_pick::PickView {
+        camera: MINIMAP.to_owned(),
+        origin: [m.rect[0], m.rect[1]],
+        view_proj,
+        inv_view_proj: view_proj.inverse(),
+        screen: size,
+        ui_scale,
+        target_y: s.world.height_at(fx, fz),
+        distance: crate::render::minimap::MinimapCamera::EYE_HEIGHT,
+        terrain: s.world.terrain_view.clone(),
+    })
+}
+
+/// The minimap in `rect` (the control), through its camera
+/// ([`crate::render::minimap::MinimapCamera`]: the whole map fitted with
+/// black bars beside it until the wheel zooms it): the cartographic view's
+/// tints and contour lines (or the map's preview image with cartographic
+/// off), each unit and structure as its strategic icon in its army's
+/// colour, and the ground the main camera sees outlined in yellow.
+fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resources: bool) -> Vec<rts_core_engine::ui::controls::DrawItem> {
     use rts_core_engine::ui::controls::DrawItem;
     let mut out = Vec::new();
     let Some((mw, mh)) = s.world.map_size else { return out };
     if let Some(t) = s.minimap.take_new(&s.world) {
-        s.presenter.command(crate::render::present::Command::Image { name: "#minimap".into(), w: t.width, h: t.height, rgba: t.levels[0].clone(), replace: true });
-        s.ui_images.insert("#minimap".into());
+        s.presenter.command(crate::render::present::Command::Image { name: "#minimap-preview".into(), w: t.width, h: t.height, rgba: t.levels[0].clone(), replace: true });
+        s.ui_images.insert("#minimap-preview".into());
     }
-    let quad = |rect: [f32; 4], texture: Option<String>, color: [f32; 4]| DrawItem::Quad { rect, texture, uv: [0.0, 0.0, 1.0, 1.0], color, tiled: false };
-    out.push(quad(rect, Some("#minimap".into()), [1.0; 4]));
-    let (rw, rh) = (rect[2] - rect[0], rect[3] - rect[1]);
-    let to_mini = |x: f32, z: f32| [rect[0] + x / mw * rw, rect[1] + z / mh * rh];
-    // The unit dots: an image the size of the minimap, redrawn each sim
-    // tick and drawn as one quad (a quad per unit was 48k quads a frame in
-    // a big battle, most of the interface upload).
-    let (w, h) = ((rw.round() as u32).max(1), (rh.round() as u32).max(1));
-    if s.world.tick != s.minimap_dots_tick || s.minimap_dots_size != (w, h) {
-        let _d = rts_core_engine::prof_span!("minimap dots image");
-        s.minimap_dots_tick = s.world.tick;
-        s.minimap_dots_size = (w, h);
-        let scale = s.ui_scale();
-        let mut px = std::mem::take(&mut s.minimap_dots);
-        px.clear();
-        px.resize((w * h * 4) as usize, 0);
-        for e in s.world.entities() {
-            if e.army == 0 || !matches!(e.kind, crate::engine::snapshot::ViewKind::Unit | crate::engine::snapshot::ViewKind::Structure) {
-                continue;
+    let quad = |rect: [f32; 4], texture: Option<String>, uv: [f32; 4], color: [f32; 4]| DrawItem::Quad { rect, texture, uv, color, tiled: false };
+    let size = [rect[2] - rect[0], rect[3] - rect[1]];
+    s.minimap.camera.fit(size, (mw, mh));
+    let cam = s.minimap.camera;
+    out.push(quad(rect, None, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]));
+    let Some(map) = cam.map_rect(rect, (mw, mh)) else {
+        s.minimap_map_rect = None;
+        s.world.minimap = Some(crate::render::minimap::MinimapPointer { rect, camera: cam, map: (mw, mh), icons: Vec::new() });
+        return out;
+    };
+    s.minimap_map_rect = Some(map);
+    // The world the map's pixels show, and an image of `world` drawn where
+    // the camera puts it now (an older image stretches while the wheel
+    // zooms: each is redrawn at the minimap's pixels once it settles).
+    let world = {
+        let [x0, z0] = cam.to_world(rect, [map[0], map[1]]);
+        let [x1, z1] = cam.to_world(rect, [map[2], map[3]]);
+        [x0, z0, x1, z1]
+    };
+    let placed = |image_world: [f32; 4]| {
+        let [x0, y0] = cam.to_screen(rect, [image_world[0], image_world[1]]);
+        let [x1, y1] = cam.to_screen(rect, [image_world[2], image_world[3]]);
+        crate::render::overlays::clip_quad([x0, y0, x1, y1], map)
+    };
+    let (w, h) = (((map[2] - map[0]) as u32).max(1), ((map[3] - map[1]) as u32).max(1));
+    let settled = !cam.moving();
+    match (&s.minimap.cartographic, cartographic) {
+        (Some(c), true) => {
+            if s.minimap.drawn.is_none_or(|(px, wd)| (px != map || wd != world) && settled) {
+                let _d = rts_core_engine::prof_span!("minimap cartographic image");
+                let rgba = c.region_image(world, w, h);
+                s.presenter.command(crate::render::present::Command::Image { name: "#minimap".into(), w, h, rgba, replace: true });
+                s.ui_images.insert("#minimap".into());
+                s.minimap.drawn = Some((map, world));
             }
-            let (x, y) = (e.position[0] / mw * w as f32, e.position[2] / mh * h as f32);
-            // Logical pixels, as the interface around it.
-            let half = if e.kind == crate::engine::snapshot::ViewKind::Structure { 1.5 } else { 1.0 } * scale;
-            // A blip or a remembered scouted structure: grey, not its army's colour.
-            let [r, g, b] = if e.sighting != crate::engine::snapshot::Sighting::Seen { crate::render::overlays::UNIDENTIFIED } else { crate::render::scene::army_color(&s.world.army_rgb, e.army) };
-            let rgb = [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8];
-            let (x0, x1) = ((x - half).floor().max(0.0) as u32, ((x + half).ceil().max(0.0) as u32).min(w));
-            let (y0, y1) = ((y - half).floor().max(0.0) as u32, ((y + half).ceil().max(0.0) as u32).min(h));
-            for yy in y0..y1 {
-                for xx in x0..x1 {
-                    let i = ((yy * w + xx) * 4) as usize;
-                    px[i..i + 3].copy_from_slice(&rgb);
-                    px[i + 3] = 255;
-                }
+            if let Some((r, uv)) = s.minimap.drawn.and_then(|(_, wd)| placed(wd)) {
+                out.push(quad(r, Some("#minimap".into()), uv, [1.0; 4]));
             }
         }
-        s.presenter.command(crate::render::present::Command::Image { name: "#minimap-units".into(), w, h, rgba: px.clone(), replace: false });
-        s.minimap_dots = px;
+        _ => {
+            // The preview image covers the whole map.
+            if let Some((r, uv)) = placed([0.0, 0.0, mw, mh]) {
+                out.push(quad(r, Some("#minimap-preview".into()), uv, [1.0; 4]));
+            }
+        }
     }
-    out.push(quad(rect, Some("#minimap-units".into()), [1.0; 4]));
-    // What the main view sees: the ground under its corners, boxed.
+    // Fog of war: moho's vision pass darkens what no vision circle of the
+    // view army's side reaches (black at alpha 0.33, a hard edge per pixel),
+    // on the minimap as on the main view (FAF probe `probe_gfx_minimapfog`:
+    // 0.67 of the lit colour outside, a destroyer's 32 radius exact).
+    if s.world.fog_on {
+        let tick = s.world.latest.as_ref().map_or(0, |l| l.tick);
+        if s.minimap.fog_drawn.is_none_or(|(t, px, wd)| (t != tick || px != map || wd != world) && (settled || (px == map && wd == world))) {
+            let _f = rts_core_engine::prof_span!("minimap fog image");
+            let vision = s.world.latest.as_ref().map(|l| l.vision.clone()).unwrap_or_default();
+            let circles: Vec<[f32; 3]> = vision.iter().map(|v| [v.position[0], v.position[1], v.radius]).collect();
+            crate::render::minimap::fog_image(&mut s.minimap.fog, world, w, h, &circles);
+            s.presenter.command(crate::render::present::Command::Image { name: "#minimap-fog".into(), w, h, rgba: s.minimap.fog.clone(), replace: false });
+            s.ui_images.insert("#minimap-fog".into());
+            s.minimap.fog_drawn = Some((tick, map, world));
+        }
+        if let Some((r, uv)) = s.minimap.fog_drawn.and_then(|(_, _, wd)| placed(wd)) {
+            out.push(quad(r, Some("#minimap-fog".into()), uv, [1.0; 4]));
+        }
+    }
+    // Range rings (`ren_MinimapRanges`): what the main view draws (filters'
+    // rings, the selection's and the hovered unit's, the placement ghost's),
+    // through the minimap's camera, under the icons (FAF probe
+    // `probe_gfx_minimap` `mm_select`). The line widths follow the
+    // minimap's zoom as a view's follow its camera's.
+    if s.settings.minimap_ranges {
+        let zoom = (cam.zoom / cam.max_zoom(size, (mw, mh)).max(1e-3)).clamp(0.0, 1.0);
+        let groups = crate::render::scene::range_groups(&s.frame_input, s.world.entities(), Some((mw, mh)), zoom, (f32::MIN, f32::MAX));
+        if groups.iter().any(|g| !g.rings.is_empty()) {
+            if s.minimap.ranges_drawn.as_ref().is_none_or(|(g, px, wd)| *g != groups || *px != map || *wd != world) {
+                let _r = rts_core_engine::prof_span!("minimap range rings");
+                crate::render::minimap::range_image(&mut s.minimap.ranges, world, w, h, &groups);
+                s.presenter.command(crate::render::present::Command::Image { name: "#minimap-ranges".into(), w, h, rgba: s.minimap.ranges.clone(), replace: false });
+                s.ui_images.insert("#minimap-ranges".into());
+                s.minimap.ranges_drawn = Some((groups, map, world));
+            }
+            if let Some((r, uv)) = s.minimap.ranges_drawn.as_ref().and_then(|(_, _, wd)| placed(*wd)) {
+                out.push(quad(r, Some("#minimap-ranges".into()), uv, [1.0; 4]));
+            }
+        }
+    }
+    let to_mini = |x: f32, z: f32| cam.to_screen(rect, [x, z]);
+    let mut icon_rects = Vec::new();
+    // `EnableResourceRendering`: each deposit as the zoomed-out view's
+    // icon (`mass_strategic` / `hydrocarbon_strategic` at half the
+    // texture's size, centred on a whole pixel), under the units (FAF probe
+    // `probe_gfx_minimap` `mm_res`; their glow is not drawn).
+    if resources && let Some(deposits) = s.world.deposits.clone() {
+        let vfs = s.world.models_vfs();
+        let scale = s.ui_scale();
+        for &(kind, x, z, _) in deposits.iter() {
+            let Some(path) = crate::render::resource_icons::TEXTURES.get((kind as usize).wrapping_sub(1)) else { continue };
+            let (iw, ih) = *s.minimap.resource_sizes.entry(kind).or_insert_with(|| crate::render::overlays::dds_size(vfs.as_ref(), path).unwrap_or((0, 0)));
+            if iw == 0 {
+                continue;
+            }
+            let [px, py] = to_mini(x as f32, z as f32);
+            let (hw, hh) = ((iw / 2) as f32 * 0.5 * scale, (ih / 2) as f32 * 0.5 * scale);
+            if let Some((r, uv)) = crate::render::overlays::clip_quad(crate::render::overlays::pixel_rect(px, py, hw, hh), map) {
+                out.push(quad(r, Some((*path).to_owned()), uv, [1.0; 4]));
+            }
+        }
+    }
+    // Weapon fire: projectiles with a strategic icon as the zoomed-out
+    // view draws them (moho's `UI_forceWeaponsToYellow`, "Force all minimap
+    // weapon fire to yellow": a yellow square `StrategicIconSize` pixels
+    // across, or the icon's texture), under the units, while the minimap's
+    // zoom is past `UI_StrategicProjectileLOD`.
+    if cam.zoom >= crate::render::overlays::STRATEGIC_PROJECTILE_ZOOM {
+        let icons = s.world.projectile_icons.clone();
+        let vfs = s.world.models_vfs();
+        let px = s.ui_scale();
+        for e in s.world.entities().iter().filter(|e| e.kind == crate::engine::snapshot::ViewKind::Projectile) {
+            let Some(Some(icon)) = icons.get(e.blueprint as usize) else { continue };
+            let (w, h, texture, color) = match &icon.texture {
+                Some(path) => {
+                    let (w, h) = *s.minimap.projectile_sizes.entry(path.clone()).or_insert_with(|| crate::render::overlays::dds_size(vfs.as_ref(), path).unwrap_or((0, 0)));
+                    (w as f32, h as f32, Some(path.clone()), [1.0; 4])
+                }
+                None => (icon.size, icon.size, None, crate::render::overlays::PROJECTILE_ICON_YELLOW),
+            };
+            let (w, h) = (w * px, h * px);
+            if w <= 0.0 {
+                continue;
+            }
+            let [x, y] = to_mini(e.position[0], e.position[2]);
+            let (x, y) = (x.round(), y.round());
+            if let Some((r, uv)) = crate::render::overlays::clip_quad([x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0], map) {
+                out.push(quad(r, texture, uv, color));
+            }
+        }
+    }
+    // The units as their strategic icons (the main view's: the texture at its
+    // own size, its grey fill in the army's colour, `_selected` when selected;
+    // contacts as their grey generic shape), drawn in the icon layers' order.
+    {
+        let _i = rts_core_engine::prof_span!("minimap icons");
+        let names = s.world.blueprint_icons.clone();
+        let layers = s.world.blueprint_icon_layer.clone();
+        let vfs = s.world.models_vfs();
+        let (scale, icon_scale) = (s.ui_scale(), s.settings.icon_scale);
+        let mut selection = s.player.selection.clone();
+        selection.sort_unstable();
+        let layer_of = |bp: u32| layers.as_deref().and_then(|l| l.get(bp as usize).copied()).unwrap_or(0);
+        // Each blueprint's (and each contact shape's) icon is looked up once
+        // a frame: `slot` indexes `infos` (a big battle has tens of thousands
+        // of units and a few dozen icons).
+        const UNSEEN: u32 = u32::MAX;
+        const NONE: u32 = u32::MAX - 1;
+        let mut infos: Vec<crate::render::overlays::IconInfo> = Vec::new();
+        let mut by_blueprint: Vec<u32> = vec![UNSEEN; names.as_deref().map_or(0, |n| n.len())];
+        let mut by_contact = [UNSEEN; 2];
+        let mut slot = |cell: &mut u32, name: &str, icons: &mut std::collections::HashMap<String, crate::render::overlays::IconInfo>| {
+            if *cell == UNSEEN {
+                let info = crate::render::overlays::icon_info_of(icons, vfs.as_ref(), name);
+                *cell = if info.sizes[0].0 == 0 { NONE } else {
+                    infos.push(info.clone());
+                    infos.len() as u32 - 1
+                };
+            }
+            *cell
+        };
+        let mut laid: Vec<(u32, u32, [f32; 3], [f32; 2], bool)> = Vec::new();
+        let mut layer = Vec::new();
+        if let Some(names) = names.as_deref() {
+            for e in s.world.entities() {
+                use crate::engine::snapshot::{Sighting, ViewKind};
+                if e.army == 0 || !matches!(e.kind, ViewKind::Unit | ViewKind::Structure) {
+                    continue;
+                }
+                let Some(name) = names.get(e.blueprint as usize).filter(|n| !n.is_empty()) else { continue };
+                let (info, rgb) = if e.sighting == Sighting::Blip {
+                    let air = layer_of(e.blueprint) == crate::render::overlays::AIR_LAYER;
+                    (slot(&mut by_contact[air as usize], crate::render::overlays::unidentified_icon(name, air), &mut s.minimap.icons), crate::render::overlays::UNIDENTIFIED)
+                } else {
+                    (slot(&mut by_blueprint[e.blueprint as usize], name, &mut s.minimap.icons), crate::render::scene::army_color(&s.world.army_rgb, e.army))
+                };
+                if info == NONE {
+                    continue;
+                }
+                let selected = e.sighting != Sighting::Blip && selection.binary_search(&e.id).is_ok();
+                layer.push(if selected { crate::render::overlays::SELECTED_LAYER } else if e.sighting == Sighting::Blip { 0 } else { layer_of(e.blueprint) });
+                laid.push((e.id, info, rgb, to_mini(e.position[0], e.position[2]), selected));
+            }
+        }
+        let mut order = Vec::new();
+        crate::render::overlays::draw_order(&layer, &mut order);
+        out.reserve(order.len());
+        icon_rects.reserve(order.len());
+        for i in order {
+            let &(id, info, [r, g, b], [x, y], selected) = &laid[i as usize];
+            let info = &infos[info as usize];
+            let state = if selected { 2 } else { 0 };
+            let (iw, ih) = info.sizes[state];
+            if iw == 0 {
+                continue;
+            }
+            let (hw, hh) = crate::render::overlays::icon_half_size((iw, ih), icon_scale, scale);
+            let Some((rect, uv)) = crate::render::overlays::clip_quad(crate::render::overlays::pixel_rect(x, y, hw, hh), rect) else { continue };
+            icon_rects.push((id, rect));
+            out.push(DrawItem::Icon { rect, texture: info.paths[state].clone(), uv, color: [r, g, b, 1.0] });
+        }
+    }
+    // What the main view sees: its corners' rays met with the level plane
+    // through the camera's focus, outlined in yellow a pixel wide (a
+    // trapezoid when the camera is tilted; the real game's top and bottom
+    // edges are level whatever the ground, so not the terrain).
     let main = s.world.head_views(0).iter().find(|v| v.camera.eq_ignore_ascii_case(crate::render::camera::MAIN));
     let corners: Vec<glam::Vec3> = match main.and_then(|v| Some((v, s.world.cameras.get(&v.camera)?))) {
         Some((v, cam)) => {
             let [l, t, r, b] = v.rect;
-            [(l, t), (r, t), (l, b), (r, b)].iter().filter_map(|&(x, y)| s.world.ground_through(v, cam, x, y)).collect()
+            [(l, t), (r, t), (r, b), (l, b)].iter().filter_map(|&(x, y)| crate::render::world::World::plane_through(v, cam, x, y, cam.target.y)).collect()
         }
         None => Vec::new(),
     };
     if corners.len() == 4 {
         let pts: Vec<[f32; 2]> = corners.iter().map(|c| to_mini(c.x, c.z)).collect();
-        let (x0, x1) = (pts.iter().map(|p| p[0]).fold(f32::MAX, f32::min).max(rect[0]), pts.iter().map(|p| p[0]).fold(f32::MIN, f32::max).min(rect[2]));
-        let (y0, y1) = (pts.iter().map(|p| p[1]).fold(f32::MAX, f32::min).max(rect[1]), pts.iter().map(|p| p[1]).fold(f32::MIN, f32::max).min(rect[3]));
-        let white = [1.0, 1.0, 1.0, 0.8];
-        // One logical pixel wide.
         let line = s.ui_scale().round().max(1.0);
-        for r in [[x0, y0, x1, y0 + line], [x0, y1 - line, x1, y1], [x0, y0, x0 + line, y1], [x1 - line, y0, x1, y1]] {
-            out.push(quad(r, None, white));
+        for k in 0..4 {
+            for [x, y] in crate::render::minimap::line_pixels(pts[k], pts[(k + 1) % 4]) {
+                let (x, y) = (x as f32, y as f32);
+                if x >= map[0] && y >= map[1] && x < map[2] && y < map[3] {
+                    out.push(quad([x, y, x + line, y + line], None, [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0]));
+                }
+            }
         }
     }
+    s.world.minimap = Some(crate::render::minimap::MinimapPointer { rect, camera: cam, map: (mw, mh), icons: icon_rects });
     out
 }
 
@@ -1906,12 +2276,12 @@ pub fn render_frame(s: &mut RenderState) {
         s.second_stash.extend(deltas.iter().cloned());
     }
     let start_up = s.world.tick < CAMERA_OVERRIDE_TICKS;
+    let override_y = s.camera_override.map(|(x, z, _)| s.world.look_at_height(x, z));
     if let Some(cam) = s.world.camera_mut() {
         // Held through start-up, so the interface's opening camera move
         // (FAF restores its saved view) doesn't replace it.
         if let Some((x, z, d)) = s.camera_override.filter(|_| start_up) {
-            cam.target.x = x;
-            cam.target.z = z;
+            cam.target = glam::Vec3::new(x, override_y.unwrap_or(0.0), z);
             cam.zoom = d.clamp(cam.min_zoom, cam.max_zoom);
         }
     }
@@ -2077,20 +2447,44 @@ pub fn render_frame(s: &mut RenderState) {
                 s.input.keys.remove(&code);
                 continue;
             }
-            // A left click (or drag) on the minimap moves the camera there,
-            // unless a window over it (the cheat menu) has the click.
-            if let (Some(r), crate::render::player::Event::LeftDown(px, py)) = (s.minimap_rect, ev) {
-                let (x, y) = (px as f32, py as f32);
-                let on_top = s.ui.as_ref().is_none_or(|vm| {
-                    let (ux, uy) = s.ui_point(px, py);
-                    vm.hit_minimap(ux, uy).unwrap_or(true)
-                });
-                if on_top && x >= r[0] && x < r[2] && y >= r[1] && y < r[3] {
-                    if let (Some((mw, mh)), Some(cam)) = (s.world.map_size, s.world.camera_mut()) {
-                        cam.target.x = (x - r[0]) / (r[2] - r[0]) * mw;
-                        cam.target.z = (y - r[1]) / (r[3] - r[1]) * mh;
+            // A left click on the minimap moves the main camera there, and
+            // dragging on from it keeps moving it (FAF probe
+            // `probe_gfx_minimapinput`: the focus followed the press and the
+            // drag; the selection stays), unless a window over it (the cheat
+            // menu) has the click. Through the minimap's camera, so a zoomed
+            // minimap's middle is its focus.
+            {
+                use crate::render::player::Event as E;
+                let on_minimap = |s: &RenderState, px: f64, py: f64| {
+                    s.world.minimap_under(px as f32, py as f32).is_some()
+                        && s.ui.as_ref().is_none_or(|vm| {
+                            let (ux, uy) = s.ui_point(px, py);
+                            vm.hit_minimap(ux, uy).unwrap_or(true)
+                        })
+                };
+                let to = match ev {
+                    E::LeftDown(px, py) if on_minimap(s, px, py) => {
+                        s.minimap.drag = true;
+                        Some((px, py))
                     }
-                    continue;
+                    E::Move(px, py) if s.minimap.drag => Some((px, py)),
+                    E::LeftUp(..) if s.minimap.drag => {
+                        s.minimap.drag = false;
+                        continue;
+                    }
+                    _ => None,
+                };
+                if let Some((px, py)) = to {
+                    if let Some([x, z]) = s.world.minimap.as_ref().map(|m| m.ground(px as f32, py as f32)) {
+                        forget(s, crate::render::camera::MAIN);
+                        let y = s.world.look_at_height(x, z);
+                        if let Some(cam) = s.world.camera_mut() {
+                            cam.target = glam::Vec3::new(x, y, z);
+                        }
+                    }
+                    if !matches!(ev, E::Move(..)) {
+                        continue;
+                    }
                 }
             }
             if let (Some(vm), Some((ui_ev, x, y))) = (&s.ui, ui_mouse(ev)) {
@@ -2143,9 +2537,11 @@ pub fn render_frame(s: &mut RenderState) {
                 }
             }
         }
-        if let (Some((x, z)), Some(cam)) = (s.player.focus.take(), s.world.camera_mut()) {
-            cam.target.x = x;
-            cam.target.z = z;
+        if let Some((x, z)) = s.player.focus.take() {
+            let y = s.world.look_at_height(x, z);
+            if let Some(cam) = s.world.camera_mut() {
+                cam.target = glam::Vec3::new(x, y, z);
+            }
         }
         if let Ok(mut r) = s.request.lock()
             && r.selection != s.player.selection {
@@ -2344,18 +2740,20 @@ fn take_present_out(s: &mut RenderState, mut out: crate::render::present::Presen
 
 #[cfg(test)]
 mod follow_middle_tests {
-    /// A followed group's middle counts the entities still there and
-    /// forgets the rest; none left, nothing to follow.
+    /// A followed group's middle (its height too: moho's camera looks at
+    /// a tracked entity's whole position) counts the entities still there
+    /// and forgets the rest; none left, nothing to follow.
     #[test]
     fn middle_follows_the_entities_left() {
         use rts_core_engine::engine::snapshot::{EntityView, Sighting, ViewKind};
-        let at = |id, x, z| EntityView { id, kind: ViewKind::Unit, army: 1, position: [x, 0.0, z], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let at = |id, x, z| EntityView { id, kind: ViewKind::Unit, army: 1, position: [x, z / 4.0, z], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
         let entities = [at(2, 10.0, 20.0), at(5, 30.0, 40.0)];
         let mut ids = vec![2, 4, 5];
-        assert_eq!(super::middle(&entities, &mut ids), Some([20.0, 30.0]));
+        let place = |id: u32| entities.iter().find(|e| e.id == id).map(|e| e.position);
+        assert_eq!(super::middle(place, &mut ids), Some([20.0, 7.5, 30.0]));
         assert_eq!(ids, [2, 5]);
         let mut gone = vec![1, 3];
-        assert_eq!(super::middle(&entities, &mut gone), None);
+        assert_eq!(super::middle(place, &mut gone), None);
         assert!(gone.is_empty());
     }
 

@@ -8,6 +8,7 @@
 //! Skips without a GPU adapter; fails without the game data (`../fa`, the
 //! FA install) unless `RTS_SKIP_DATA_TESTS=1`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,13 +20,21 @@ use rts_core_engine::engine;
 
 use super::scene::Scene;
 
-fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    pollster::block_on(async {
+/// Whether a test in this run has had a GPU device. Until one has, a test
+/// that gets none skips (no GPU, as in CI, or one that can't run them).
+/// After, the GPU demonstrably works, so getting none is a failure (out of
+/// memory, with many tests at once), not a skip that reads as a pass.
+static HAD_DEVICE: AtomicBool = AtomicBool::new(false);
+
+/// A windowless device for a test, with [`GpuErrors`] watching it; `None`
+/// (skip, saying why) without a GPU.
+fn device() -> Option<(wgpu::Device, wgpu::Queue, GpuErrors)> {
+    let got = pollster::block_on(async {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: None, force_fallback_adapter: false })
             .await
-            .ok()?;
+            .map_err(|e| format!("no GPU adapter: {e}"))?;
         adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("render tests"),
@@ -34,9 +43,83 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
                 ..Default::default()
             })
             .await
-            .ok()
-    })
+            .map_err(|e| format!("{} gave no device: {e}", adapter.get_info().name))
+    });
+    let (device, queue) = match got {
+        Ok(got) => got,
+        Err(why) if HAD_DEVICE.load(Ordering::Relaxed) => panic!("{why}\nanother test in this run had a device{}", memory_hint(true)),
+        Err(why) => {
+            eprintln!("skipping render tests: {why}");
+            return None;
+        }
+    };
+    HAD_DEVICE.store(true, Ordering::Relaxed);
+    let errors = GpuErrors::watch(&device);
+    Some((device, queue, errors))
 }
+
+/// The wgpu errors a test's device hit on rayon's workers. wgpu's own
+/// handler panics where the error happens, and on a `rayon::spawn` task
+/// (the model and texture loaders) a panic aborts the whole test binary,
+/// naming no test: on a GPU without the memory for every test at once, the
+/// loaders run out of it. So an error there is kept, and the test fails
+/// with it at its next frame or at its end, with the worker's backtrace
+/// when `RUST_BACKTRACE` asks for one. On any other thread it panics as
+/// wgpu's handler does.
+struct GpuErrors(Arc<Mutex<Vec<KeptError>>>);
+
+struct KeptError {
+    out_of_memory: bool,
+    message: String,
+    backtrace: std::backtrace::Backtrace,
+}
+
+/// What a failure adds when it ran out of GPU memory.
+fn memory_hint(out_of_memory: bool) -> &'static str {
+    if out_of_memory { "\nthe GPU ran out of memory: a smaller GPU test budget runs fewer at once (`RTS_TEST_GPU_SLOTS=2 cargo test --bin rts-core-engine`, docs/guides/testing.md \"GPU memory cap\")" } else { "" }
+}
+
+impl GpuErrors {
+    fn watch(device: &wgpu::Device) -> Self {
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            let out_of_memory = matches!(e, wgpu::Error::OutOfMemory { .. });
+            if rayon::current_thread_index().is_none() {
+                panic!("wgpu error: {e}{}", memory_hint(out_of_memory));
+            }
+            let error = KeptError { out_of_memory, message: e.to_string(), backtrace: std::backtrace::Backtrace::capture() };
+            kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(error);
+        }));
+        Self(errors)
+    }
+
+    /// Fails the test with the errors kept since the last check.
+    fn check(&self) {
+        let errors = std::mem::take(&mut *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let Some(first) = errors.first() else { return };
+        let count = if errors.len() > 1 { format!(" ({} in all)", errors.len()) } else { String::new() };
+        let hint = memory_hint(errors.iter().any(|e| e.out_of_memory));
+        let backtrace = match first.backtrace.status() {
+            std::backtrace::BacktraceStatus::Captured => format!("\nworker backtrace:\n{}", first.backtrace),
+            _ => String::new(),
+        };
+        panic!("wgpu error on a worker thread{count}: {}{hint}{backtrace}", first.message.trim_end());
+    }
+}
+
+impl Drop for GpuErrors {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.check();
+        }
+    }
+}
+
+/// The render tests' Texture Detail (`ren_MipSkipLevels`): the lowest, 4
+/// mips left out of every model and map texture, so a harness takes a
+/// fraction of the GPU memory ([`Harness::full_detail`] for whole ones).
+const TEST_MIP_SKIP: u32 = 4;
 
 struct Harness {
     engine: engine::Engine,
@@ -51,6 +134,11 @@ struct Harness {
     request: crate::engine::snapshot::SharedDebugRequest,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// After the rest, so it checks once they have dropped.
+    gpu_errors: GpuErrors,
+    /// This harness's share of the GPU test memory budget; last, so it's
+    /// given back after everything on the device is gone.
+    _gpu: super::gpu_budget::Permit<'static>,
 }
 
 impl Harness {
@@ -61,17 +149,27 @@ impl Harness {
         Self::new_in(script, ai, map, std::path::Path::new("../faf-vault"))
     }
 
+    /// [`Harness::new`] for a test whose GPU memory peaks at several
+    /// harnesses' worth ([`super::gpu_budget::HEAVY_HARNESS_MB`]).
+    fn heavy(script: Option<&str>, ai: bool, map: Option<&str>) -> Option<Self> {
+        Self::new_costed(script, ai, map, std::path::Path::new("../faf-vault"), super::gpu_budget::HEAVY_HARNESS_MB)
+    }
+
     /// [`Harness::new`] mounting maps from `vault` (e.g. `dev/vault`, the
     /// stress maps).
     fn new_in(script: Option<&str>, ai: bool, map: Option<&str>, vault: &std::path::Path) -> Option<Self> {
+        Self::new_costed(script, ai, map, vault, super::gpu_budget::HARNESS_MB)
+    }
+
+    /// [`Harness::new_in`] charged `gpu_mb` of the GPU test budget, waited
+    /// for before the device is made (`gpu_budget.rs`).
+    fn new_costed(script: Option<&str>, ai: bool, map: Option<&str>, vault: &std::path::Path, gpu_mb: u64) -> Option<Self> {
         // Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips).
         if !rts_core_engine::test_data::require_game("render tests") {
             return None;
         }
-        let Some((device, queue)) = device() else {
-            eprintln!("skipping render tests: no GPU adapter");
-            return None;
-        };
+        let gpu = super::gpu_budget::acquire(gpu_mb);
+        let (device, queue, gpu_errors) = device()?;
         let mut engine = engine::Engine::new_with_vault(crate::INIT_LUA_PATH, crate::FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), vault.exists().then_some(vault)).expect("engine");
         let (sink, rx, request) = crate::engine::snapshot::channel();
         engine.set_snapshot_sink(sink);
@@ -80,12 +178,24 @@ impl Harness {
             session.scenario = m.to_owned();
         }
         engine.start(&session).expect("session");
-        let mut scene = Scene::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb, 640, 480);
+        let mut scene = Scene::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm, 640, 480);
         scene.fixed_alpha = Some(1.0);
         scene.record_all_bones = true;
         scene.stage.particles.record_anchors = true;
+        // Textures at the lowest detail: a test drawing pixels from them
+        // asks for them whole (`full_detail`).
+        scene.set_mip_skip(TEST_MIP_SKIP);
         let world = super::world::World::new(640, 480);
-        Some(Self { engine, scene, world, input: Default::default(), settings: Default::default(), rx, request, device, queue })
+        let settings = super::world::RenderSettings { mip_skip: TEST_MIP_SKIP, ..Default::default() };
+        Some(Self { engine, scene, world, input: Default::default(), settings, rx, request, device, queue, gpu_errors, _gpu: gpu })
+    }
+
+    /// Textures loaded whole (Texture Detail High), for a test whose
+    /// pixels or texture levels need them; before the first frame.
+    fn full_detail(mut self) -> Self {
+        self.scene.set_mip_skip(0);
+        self.settings.mip_skip = 0;
+        self
     }
 
     fn frame(&mut self) {
@@ -97,6 +207,7 @@ impl Harness {
         self.world.frame = self.scene.results();
         let bounds = self.scene.take_new_mesh_bounds();
         self.world.add_mesh_bounds(&bounds);
+        self.gpu_errors.check();
     }
 
     /// Hands the scene the world's cameras, views and tables with the
@@ -259,11 +370,80 @@ fn attached_effects_sit_on_posed_bones() {
     assert!(checked > 0, "no attached Fatboy effects to check");
 }
 
+/// A turret's first muzzle flash is drawn on its muzzle as turned. The
+/// Percival turns a quarter circle to its target; the six flash emitters
+/// of its first shot arrive with the snapshot that shot is in, their
+/// blueprints not yet loaded (first use), and are gone a tick later, so
+/// they are emitted late: from where they were drawn (the posed muzzle),
+/// not from the sim's place for them, which is the rest pose. (Reported:
+/// the first shot's flash where the barrel pointed before the turn.)
+#[test]
+fn first_muzzle_flash_sits_on_the_turned_muzzle() {
+    let Some(mut h) = Harness::new(Some("tests/scenarios/percival_first_shot.lua"), false, None) else { return };
+    h.ticks(5);
+    h.settle();
+    // As a game draws: only effect carriers' bones recorded, the frame
+    // early in the tick, the camera on the unit (one out of view isn't
+    // posed).
+    h.scene.record_all_bones = false;
+    h.scene.fixed_alpha = Some(0.25);
+    {
+        let cam = h.world.camera_mut().expect("camera");
+        cam.target = Vec3::new(420.0, cam.target.y, 600.0);
+        cam.zoom = 60.0;
+    }
+    let percival = {
+        let world = h.engine.sim_lua().app_data_ref::<crate::engine::sim::entity::EntityWorld>().expect("world");
+        world.iter().find(|e| e.cold.blueprint_id == "xel0305" && !e.destroyed).map(|e| e.id).expect("the scenario's Percival")
+    };
+    // (Where the scenario stands it.)
+    let centre = Vec3::new(420.0, 0.0, 600.0);
+    let mut direct = 0;
+    let mut wrong = Vec::new();
+    let mut muzzle = None;
+    for tick in 0..120 {
+        h.engine.tick().expect("tick");
+        h.frame();
+        std::thread::sleep(Duration::from_millis(5));
+        let effects = h.world.latest.as_ref().map_or_else(Vec::new, |s| s.effects.clone());
+        for e in effects.iter().filter(|e| e.attached && e.entity == percival && e.bone != u32::MAX) {
+            let Some(&(anchor, _)) = h.scene.stage.particles.anchors.get(&e.id) else { continue };
+            let Some(bone) = h.scene.bone_world(percival, e.bone) else {
+                wrong.push(format!("tick {tick}: effect {} on bone {}: its bones weren't recorded", e.id, e.bone));
+                continue;
+            };
+            let (_, r, t) = bone.to_scale_rotation_translation();
+            let expected = t + r * Vec3::from_array(e.offset);
+            muzzle = Some(expected);
+            if anchor.distance(expected) > 1e-2 {
+                wrong.push(format!("tick {tick}: effect {} on bone {}: drawn at {anchor}, its posed bone at {expected}", e.id, e.bone));
+            }
+            direct += 1;
+        }
+        if direct >= 6 && tick > 40 {
+            break;
+        }
+    }
+    let muzzle = muzzle.expect("the Percival fired");
+    // The target is to the east: the turned muzzle is east of the unit, the
+    // rest pose's to its south.
+    assert!(muzzle.x - centre.x > 0.5, "the muzzle didn't turn east: {muzzle} from {centre}");
+    let late: Vec<_> = h.scene.stage.particles.late_placed.iter().filter(|(_, entity, _)| *entity == percival).collect();
+    for (id, _, at) in &late {
+        if at.distance(muzzle) > 0.4 {
+            wrong.push(format!("effect {id} emitted late at {at}: the turned muzzle is at {muzzle}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(direct >= 6, "only {direct} muzzle flash emitters seen");
+    eprintln!("first shot: {direct} flash emitters placed, {} emitted late", late.len());
+}
+
 /// A normal AI game on SCMP_009: after loading, nothing with a mesh is
 /// still a box and no model, map or effect asset failed to load.
 #[test]
 fn stock_game_assets_all_load() {
-    let Some(mut h) = Harness::new(None, true, None) else { return };
+    let Some(mut h) = Harness::heavy(None, true, None) else { return };
     h.ticks(400);
     h.settle();
     h.ticks(1);
@@ -317,7 +497,7 @@ fn shadow_cost() {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        format: wgpu::TextureFormat::Bgra8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
@@ -1451,7 +1631,7 @@ fn frame_cost_16k() {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        format: wgpu::TextureFormat::Bgra8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
@@ -1483,6 +1663,71 @@ fn frame_cost_16k() {
     }
 }
 
+/// The water's cost with a fleet on it (`dev/scenes/stress/naval.lua`: up to
+/// 2,000 ships on Seton's Clutch) at High Fidelity, 1920x1080: CPU prepare
+/// and draw + GPU wait, best of the runs, with the water's unit reflection
+/// pass on and off, zoomed out over the water and in over the fleet.
+/// Measurement:
+/// `cargo test --release --bin rts-core-engine frame_cost_water -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn frame_cost_water() {
+    let Some(mut h) = Harness::new(Some("dev/scenes/stress/naval.lua"), false, None) else { return };
+    h.ticks(30);
+    h.settle();
+    h.ticks(2);
+    let target = h.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("offscreen"),
+        size: wgpu::Extent3d { width: 1920, height: 1080, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    h.resize(1920, 1080);
+    h.scene.record_all_bones = false;
+    let ships = h.scene.frame_entities.iter().filter(|e| e.kind == crate::engine::snapshot::ViewKind::Unit).count();
+    assert!(ships > 500, "only {ships} ships placed");
+    let iters: u32 = std::env::var("FRAME_COST_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    for (name, at, dist) in [("whole water", Vec3::new(600.0, 0.0, 710.0), 650.0f32), ("over the fleet", Vec3::new(560.0, 0.0, 700.0), 160.0f32)] {
+        if let Some(c) = h.world.camera_mut() {
+            c.target = at;
+            c.zoom = dist.clamp(c.min_zoom, c.max_zoom);
+        }
+        // Warm up, then on and off every other frame (the frame times drift
+        // over a run), the best of each.
+        for _ in 0..20 {
+            h.frame();
+            h.queue.submit(h.scene.draw(&h.device, &view, None, None).into_iter().map(|e| e.finish()));
+            let _ = h.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let mut best = [[f64::MAX; 2]; 2];
+        for i in 0..iters * 2 {
+            let on = i % 2 == 0;
+            h.scene.water_reflections = on;
+            let t = Instant::now();
+            h.frame();
+            let prep = t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            h.queue.submit(h.scene.draw(&h.device, &view, None, None).into_iter().map(|e| e.finish()));
+            let _ = h.device.poll(wgpu::PollType::wait_indefinitely());
+            let draw = t.elapsed().as_secs_f64() * 1000.0;
+            let b = &mut best[on as usize];
+            b[0] = b[0].min(prep);
+            b[1] = b[1].min(draw);
+        }
+        h.scene.water_reflections = true;
+        let drawn = h.scene.frame_entities.len() - h.scene.stage.culled;
+        eprintln!(
+            "frame_cost_water {name}: {ships} ships, {drawn} entities in view; reflections on: prepare {:.2} ms, draw + GPU {:.2} ms; off: prepare {:.2} ms, draw + GPU {:.2} ms",
+            best[1][0], best[1][1], best[0][0], best[0][1]
+        );
+    }
+}
+
 /// Draws the scene offscreen at `w` x `h` and reads it back as RGBA8.
 fn render_rgba(h: &mut Harness, w: u32, ht: u32) -> Vec<u8> {
     render_views_rgba(h, w, ht, Vec::new())
@@ -1492,7 +1737,7 @@ fn render_rgba(h: &mut Harness, w: u32, ht: u32) -> Vec<u8> {
 /// the frame).
 fn render_views_rgba(h: &mut Harness, w: u32, ht: u32, views: Vec<super::camera::View>) -> Vec<u8> {
     // The scene's pipelines are built for the harness's BGRA target.
-    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let format = wgpu::TextureFormat::Bgra8Unorm;
     let target = h.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("golden"),
         size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
@@ -1538,41 +1783,18 @@ fn render_views_rgba(h: &mut Harness, w: u32, ht: u32, views: Vec<super::camera:
 }
 
 /// Compares `rgba` with `tests/golden/images/<name>.png` (or writes it with
-/// `UPDATE_GOLDEN=1`). Tolerant of GPU / driver rounding: mean channel
-/// difference under 2, and under 1% of pixels off by more than 32 in any
-/// channel. A failing frame is saved beside it as `<name>.actual.png`.
+/// `UPDATE_GOLDEN=1`), see `render/golden.rs`. Tolerant of GPU / driver
+/// rounding: mean channel difference under 2, and under 1% of pixels off
+/// by more than 32 in any channel. A failing frame is saved beside it as
+/// `<name>.actual.png`, with `<name>.diff.png`.
 fn golden_image(name: &str, rgba: &[u8], w: u32, h: u32) {
-    let dir = std::path::Path::new("tests/golden/images");
-    let path = dir.join(format!("{name}.png"));
-    let write = |p: &std::path::Path| {
-        std::fs::create_dir_all(dir).unwrap();
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap()), w, h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.write_header().unwrap().write_image_data(rgba).unwrap();
-    };
-    if std::env::var("UPDATE_GOLDEN").is_ok() || !path.exists() {
-        write(&path);
-        eprintln!("golden image written: {}", path.display());
-        return;
-    }
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
-    let mut reader = decoder.read_info().unwrap();
-    let mut want = vec![0; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut want).unwrap();
-    assert_eq!((info.width, info.height), (w, h), "{name}: golden size differs");
-    let (mut sum, mut bad) = (0u64, 0usize);
-    for (a, b) in rgba.chunks_exact(4).zip(want.chunks_exact(4)) {
-        let d: Vec<u32> = (0..3).map(|i| (a[i] as i32 - b[i] as i32).unsigned_abs()).collect();
-        sum += d.iter().map(|&x| x as u64).sum::<u64>();
-        bad += d.iter().any(|&x| x > 32) as usize;
-    }
-    let pixels = (w * h) as usize;
-    let mean = sum as f64 / (pixels * 3) as f64;
-    let frac = bad as f64 / pixels as f64;
-    if mean >= 2.0 || frac >= 0.01 {
-        write(&dir.join(format!("{name}.actual.png")));
-        panic!("{name}: frame differs from its golden (mean channel diff {mean:.2}, {:.2}% pixels off by > 32); see {name}.actual.png, re-record with UPDATE_GOLDEN=1 if intended", frac * 100.0);
+    golden_image_within(name, rgba, w, h, super::golden::Tolerance::SCENE);
+}
+
+/// `golden_image` with its own tolerance.
+fn golden_image_within(name: &str, rgba: &[u8], w: u32, h: u32, tolerance: super::golden::Tolerance) {
+    if let Err(e) = super::golden::check(std::path::Path::new("tests/golden/images"), name, rgba, w, h, tolerance) {
+        panic!("{e}");
     }
 }
 
@@ -1583,7 +1805,7 @@ fn golden_image(name: &str, rgba: &[u8], w: u32, h: u32) {
 /// `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine golden_images`.
 #[test]
 fn golden_images() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     h.engine
         .sim_lua()
         .load(
@@ -1620,12 +1842,79 @@ fn golden_images() {
     }
 }
 
+/// Every look at every Fidelity, against its golden (`look_<look>_<fidelity>`):
+/// ships of the four factions off Seton's Clutch's beach, close and nearly
+/// level, so their hulls fill much of the frame (a look's unit shaders
+/// change 3-4% of the pixels by more than the tolerance at High, 1.3% at
+/// Medium) with their reflections, the water (refraction, crests; Low and
+/// Medium's flat tints), the beach and the sky behind. (Tanks on the beach
+/// and a submerged submarine are spawned too, mostly out of frame.) On
+/// FAF's data, with the look forced: the classic and LOUD images pin our
+/// ports of their shaders, not those games' own data. Low is the same in
+/// every look, and LOUD's Medium is the classic one. Compared with
+/// `Tolerance::WATER`'s higher mean (the GPUs' wave filtering).
+#[test]
+fn looks_and_fidelities() {
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local function depth(x, z) return GetSurfaceHeight(x, z) - GetTerrainHeight(x, z) end
+            local function find(x0, z0, ok)
+                for r = 0, 60, 2 do
+                    for a = 0, 15 do
+                        local x, z = x0 + r * math.cos(a * 0.39), z0 + r * math.sin(a * 0.39)
+                        if ok(depth(x, z)) then return x, z end
+                    end
+                end
+                return x0, z0
+            end
+            for i, id in { 'uel0201', 'url0107', 'ual0201', 'xsl0201' } do
+                local x, z = find(392 + i * 5, 872, function(d) return d <= -0.3 end)
+                CreateUnitHPR(id, 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 2.5, 0):SetFireState(1)
+            end
+            for i, id in { 'ues0201', 'urs0201', 'uas0201', 'xss0201' } do
+                local x, z = find(405 + i * 9, 852, function(d) return d >= 3 end)
+                CreateUnitHPR(id, 'ARMY_2', x, GetSurfaceHeight(x, z), z, 0, 1.2, 0):SetFireState(1)
+            end
+            local x, z = find(430, 846, function(d) return d >= 4 end)
+            IssueDive({ CreateUnitHPR('ues0203', 'ARMY_2', x, GetSurfaceHeight(x, z), z, 0, 0.4, 0) })
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(40);
+    h.settle();
+    h.ticks(1);
+    h.scene.record_all_bones = false;
+    h.scene.frozen_time = Some(0.0);
+    let (w, ht) = (480, 270);
+    if let Some(c) = h.world.camera_mut() {
+        c.target = Vec3::new(426.0, 17.5, 852.0);
+        c.zoom = 13.0;
+        // Tilted toward level, so the hulls' reflections lie on the water.
+        c.spin(0.0, -50.0, w as f32);
+    }
+    for (look, name) in [(super::look::Look::Classic, "classic"), (super::look::Look::Faf, "faf"), (super::look::Look::Loud, "loud")] {
+        for fidelity in 0..3u8 {
+            h.settings.look = Some(look);
+            h.settings.fidelity = fidelity;
+            h.frame();
+            h.settle();
+            let rgba = render_rgba(&mut h, w, ht);
+            // Mostly water: see `Tolerance::WATER`.
+            golden_image_within(&format!("look_{name}_{fidelity}"), &rgba, w, ht, super::golden::Tolerance::WATER);
+        }
+    }
+}
+
 /// A camera turned and tilted by Space and the mouse (moho's spin): the
 /// start area seen from the east, nearly level, against its golden; a tank
 /// projects into the frame and the ground picked under it is the tank's.
 #[test]
 fn spun_camera_image() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     h.engine
         .sim_lua()
         .load(
@@ -1669,7 +1958,7 @@ fn spun_camera_image() {
 /// ground) and further out, against their goldens.
 #[test]
 fn spread_orders_command_graph_images() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     let ids: mlua::Table = h
         .engine
         .sim_lua()
@@ -1721,7 +2010,7 @@ fn spread_orders_command_graph_images() {
 /// further out; and the same with every grid cell's list overflowed.
 #[test]
 fn selected_range_ring_images() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     let ids: mlua::Table = h
         .engine
         .sim_lua()
@@ -1795,6 +2084,47 @@ fn selected_range_ring_images() {
         assert!(off * 100 < (w * ht) as usize, "{name}: {off} other pixels differ");
         h.scene.set_range_list_limit(None);
     }
+}
+
+/// The bloom adds what the real game's does to plain ground and water
+/// (Seton's Clutch, bloom on against off; the real game: +1 a channel on
+/// mid-tone land, none below 42 / 255, exactly 0 on open water). The
+/// terrain's glow (0.01) is 2 / 255 in the game's frame alpha: as 3 / 255
+/// the grass gained 5-6 levels and the water 9-13.
+#[test]
+fn bloom_gain_on_ground_and_water() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.ticks(3);
+    h.settle();
+    h.ticks(1);
+    h.scene.frozen_time = Some(0.0);
+    let (w, ht) = (480, 270);
+    h.resize(w, ht);
+    // Each channel's gain a pixel, bloom on against off, looking at `at`.
+    let mut gains = |at: Vec3, zoom: f32| {
+        let c = h.world.camera_mut().expect("camera");
+        c.target = at;
+        c.zoom = zoom;
+        h.frame();
+        h.settle();
+        h.settings.bloom = false;
+        let off = render_views_rgba(&mut h, w, ht, Vec::new());
+        h.settings.bloom = true;
+        let on = render_views_rgba(&mut h, w, ht, Vec::new());
+        off.chunks_exact(4).zip(on.chunks_exact(4)).map(|(a, b)| [0, 1, 2].map(|i| (a[i], b[i] as i32 - a[i] as i32))).collect::<Vec<_>>()
+    };
+    // Grass on the south-west plateau: red and green (about 70) gain one
+    // level, blue (about 36) next to none (0.15 in the real game).
+    let grass = gains(Vec3::new(345.0, 19.0, 900.0), 40.0);
+    let share = |i: usize, gain: i32| grass.iter().filter(|p| (48..112).contains(&p[i].0) && p[i].1 == gain).count() as f32 / grass.iter().filter(|p| (48..112).contains(&p[i].0)).count().max(1) as f32;
+    assert!(share(0, 1) > 0.9 && share(1, 1) > 0.9, "mid-tone ground gains one level: red {} green {}", share(0, 1), share(1, 1));
+    let blue = grass.iter().map(|p| p[2].1).sum::<i32>() as f32 / grass.len() as f32;
+    assert!(blue < 0.4, "the grass's dark blue (under 42 / 255) gains next to nothing: {blue}");
+    // Open water in the middle of the map.
+    let water = gains(Vec3::new(512.0, 18.5, 700.0), 120.0);
+    let lit = water.iter().filter(|p| p.iter().any(|c| c.1 != 0)).count();
+    assert!(water.iter().filter(|p| p[2].0 > p[0].0 + 40).count() * 10 > water.len() * 9, "the view is open water");
+    assert!(lit * 50 < water.len(), "open water doesn't bloom: {lit} of {} pixels changed", water.len());
 }
 
 /// FAF's split view: two world views side by side, each drawing its own
@@ -2855,7 +3185,7 @@ fn strategic_icon_transparent_texels_draw_nothing() {
     let Some(mut h) = Harness::new(None, false, None) else { return };
     h.frame();
     let vfs = h.world.models_vfs().expect("vfs");
-    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let format = wgpu::TextureFormat::Bgra8Unorm;
     let mut ui = super::ui::UiRenderer::new(&h.device, format, &super::ui::target_view_formats(format));
     ui.set_vfs(vfs);
     let (w, ht) = (64u32, 64u32);
@@ -2960,7 +3290,7 @@ fn device_texture_levels(device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu
 #[test]
 fn bc7_textures_stream_as_stored() {
     use rts_core_engine::engine::assets::{dds, mips};
-    let Some((device, queue)) = device() else { return };
+    let Some((device, queue, _gpu_errors)) = device() else { return };
     let (w, h) = (64u32, 32u32);
     let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 4) as u8, (i / w * 8) as u8, 90, 255]).collect();
     let mut t = dds::read(&dds::write(&dds::Texture { width: w, height: h, format: dds::Format::Rgba8, levels: vec![rgba] }), false).unwrap();
@@ -3065,6 +3395,57 @@ fn skipped_mips_are_the_full_textures_smaller_levels() {
     assert_eq!(super::texture_load::skip_for(dds::Format::Bc1, [(8, 8), (4, 4)].into_iter(), 2), 1);
     assert_eq!(super::texture_load::skip_for(dds::Format::Bgra8, [(8, 8), (4, 4), (2, 2), (1, 1)].into_iter(), 2), 2);
     assert_eq!(super::texture_load::skip_for(dds::Format::Bc3, [(8, 8)].into_iter(), 3), 0);
+}
+
+/// `ren_MipSkipLevels` on the map: a change loads the map's textures again
+/// (the old ones drawing meanwhile), and then each stratum (albedo and
+/// normals) and wave normal on the GPU is the full upload without its
+/// largest levels, as many as the skip (fewer where a BC texture's next
+/// level isn't whole blocks, never past its smallest); the strata masks
+/// and the water map stay whole, as moho's do.
+#[test]
+fn terrain_textures_load_without_skipped_mips() {
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
+    h.ticks(1);
+    h.settle();
+    assert!(h.scene.map.is_ready(), "map textures not uploaded");
+    // Albedo 0..10, normals 10..19, masks 19 and 20, water map 21, ramp 22,
+    // waves 23..27; the water cube (27, whole) and a missing texture's 1x1
+    // fallback are left out.
+    let read = |v: &wgpu::TextureView| v.texture().width() > 1 && v.texture().dimension() == wgpu::TextureDimension::D2 && v.texture().depth_or_array_layers() == 1;
+    let full: Vec<(wgpu::TextureView, Vec<Vec<u8>>)> = h.scene.map.texture_views().expect("views").iter().map(|v| (v.clone(), if read(v) { texture_levels(&h, v) } else { Vec::new() })).collect();
+    let skip = 2u32;
+    h.settings.mip_skip = skip;
+    h.frame();
+    assert!(h.scene.map.loading(), "a skip change starts loading the map's textures again");
+    assert!(h.scene.map.is_ready(), "the old textures draw until the new are in");
+    h.settle();
+    let views = h.scene.map.texture_views().expect("views").to_vec();
+    assert_eq!(views.len(), full.len());
+    let mut skipped = 0;
+    for (i, (view, (old, whole))) in views.iter().zip(&full).enumerate() {
+        let (new, old) = (view.texture(), old.texture());
+        if !read(view) {
+            continue;
+        }
+        let k = (old.mip_level_count() - new.mip_level_count()) as usize;
+        let expected = if matches!(i, 19..=21) { 0 } else { super::texture_load::skip_for(dds_format(old.format()), (0..old.mip_level_count()).map(|l| ((old.width() >> l).max(1), (old.height() >> l).max(1))), skip) };
+        assert_eq!(k, expected, "texture {i} ({}x{}, {} levels): {k} levels skipped", old.width(), old.height(), old.mip_level_count());
+        assert_eq!((new.width(), new.height()), ((old.width() >> k).max(1), (old.height() >> k).max(1)), "texture {i}");
+        assert!(texture_levels(&h, view) == whole[k..], "texture {i}: levels differ from the full upload's");
+        skipped += usize::from(k == skip as usize);
+    }
+    assert!(skipped >= 4, "only {skipped} map textures lost {skip} levels");
+}
+
+/// The `dds` format whose block rules `format` (an uploaded texture's) has.
+fn dds_format(format: wgpu::TextureFormat) -> rts_core_engine::engine::assets::dds::Format {
+    use rts_core_engine::engine::assets::dds::Format;
+    match format {
+        wgpu::TextureFormat::Bc1RgbaUnorm | wgpu::TextureFormat::Bc1RgbaUnormSrgb => Format::Bc1,
+        f if f.is_compressed() => Format::Bc3,
+        _ => Format::Rgba8,
+    }
 }
 
 /// A texture stored without mips gets its levels generated, and a second
@@ -3398,8 +3779,13 @@ fn shield_bubble_surface_holds_still() {
     }
     let (w, ht) = (480, 360);
     let mut frames = Vec::new();
-    for t in [0.0, 0.5, 1.0] {
-        h.scene.frozen_time = Some(t);
+    // The shield's shader clock is the game's (`fa_time`): half a second
+    // is five ticks.
+    h.scene.frozen_time = Some(0.0);
+    for i in 0..3 {
+        if i > 0 {
+            h.ticks(5);
+        }
         h.frame();
         frames.push(render_rgba(&mut h, w, ht));
     }
@@ -3466,4 +3852,23 @@ fn shield_bubble_draws_whole_over_its_fill() {
     eprintln!("shield row: {first}..{last}, {holes} unchanged");
     assert!(last - first > w as usize / 4, "the bubble spans the view: {first}..{last}");
     assert!(holes * 50 < span.len(), "{holes} of {} pixels across the bubble unchanged (its fill hid them)", span.len());
+}
+
+/// A texture detail change in the input the scene gets while its stage is
+/// with the prepare worker (the frame's second half hands the interface's
+/// input over before it takes the stage back) waits for the next input.
+/// It used to reach for the lent stage and panic: a session whose
+/// interface set the option during a frame crashed now and then.
+#[test]
+fn texture_detail_set_while_the_stage_is_lent_waits_a_frame() {
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
+    h.frame();
+    assert_eq!(h.scene.stage.models.mip_skip(), 0);
+    let stage = h.scene.prepare_begin(&h.device, &h.queue).expect("a stage to lend");
+    h.settings.mip_skip = 2;
+    h.sync();
+    h.scene.prepare_finish(stage, &h.device, &h.queue);
+    assert_eq!(h.scene.stage.models.mip_skip(), 0, "not applied while lent");
+    h.sync();
+    assert_eq!(h.scene.stage.models.mip_skip(), 2, "applied with the next input");
 }

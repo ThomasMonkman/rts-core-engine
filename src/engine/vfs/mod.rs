@@ -195,6 +195,9 @@ struct VfsIndex {
 struct VfsLayer {
     /// Lowercase extension (no leading dot) -> transformer applied on first read.
     transforms: RwLock<HashMap<String, Transform>>,
+    /// Normalised path -> a change to that one file's own text, made before
+    /// its hooks are appended ([`Vfs::register_patch`]).
+    patches: RwLock<HashMap<String, Transform>>,
     /// Normalised path -> processed (transformed) bytes. Lives for the process
     /// lifetime; archives are immutable per run, so the path alone is a safe key.
     processed_cache: RwLock<HashMap<String, Arc<[u8]>>>,
@@ -619,6 +622,14 @@ impl Vfs {
         self.layer.transforms.write().unwrap().insert(ext.to_lowercase(), f);
     }
 
+    /// Registers a change to one file's text, made each time it is read
+    /// with its hooks ([`read_processed`](Self::read_processed) and kin),
+    /// before they are appended: for what a hook can't reach (a script's
+    /// function-local tables).
+    pub fn register_patch(&self, path: &str, f: Transform) {
+        self.layer.patches.write().unwrap().insert(normalise(path), f);
+    }
+
     /// Reads a file, applying any transformer registered for its extension, and
     /// caches the result keyed by normalised path. Repeated reads of the same path
     /// return the cached bytes without re-running the transform. Files with no
@@ -649,6 +660,9 @@ impl Vfs {
             io::Error::new(io::ErrorKind::NotFound, format!("not in VFS: {path}"))
         })?;
         let mut raw = loc.get_file(&self.index.archieves)?;
+        if let Some(patch) = self.layer.patches.read().unwrap().get(key) {
+            raw = patch(&raw);
+        }
         self.append_hooks(key, &mut raw, extra)?;
         let transforms = self.layer.transforms.read().unwrap();
         Ok(match extension(key).and_then(|e| transforms.get(e)) {
@@ -761,7 +775,14 @@ fn get_archive_index(path: &MountPoint) -> io::Result<ArchiveIndex> {
     // read each entry's local header, faulting in pages across the whole
     // archive (300 ms for units.scd with a cold file cache).
     for i in 0..count {
-        let Some(name) = zip.name_for_index(i) else { continue };
+        let name = match zip.name_for_index(i) {
+            Some(Ok(name)) => name,
+            Some(Err(e)) => {
+                tracing::warn!(source = %path.source.display(), index = i, error = %e, "vfs: can't decode a zip entry's name (skipped)");
+                continue;
+            }
+            None => continue,
+        };
         if name.ends_with('/') {
             continue;
         }

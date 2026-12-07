@@ -413,8 +413,8 @@ fn resource_sharing_is_the_focus_armys() {
     let ask = |focus: i64| -> bool {
         vm.lua().load(format!("SetFocusArmy({focus}) return GetResourceSharing()")).eval().unwrap()
     };
-    assert!(ask(0), "army 1 shares");
-    assert!(!ask(1), "army 2 turned it off");
+    assert!(ask(1), "army 1 shares");
+    assert!(!ask(2), "army 2 turned it off");
     assert!(!ask(-1), "observer");
 }
 
@@ -721,9 +721,12 @@ fn camera_api_drives_the_camera() {
     vm.frame(1.0 / 60.0).unwrap();
     vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 60f32.to_radians(), heading: std::f32::consts::PI }]).unwrap();
     // FAF's world view asks for its zoom-out room (gamemain.defaultZoom);
-    // the minimap's own 1.0 doesn't reach the main camera.
+    // the minimap's requests are its own camera's (it registers with 1.4
+    // too, then sets 1.0 a frame in), never the main camera's.
     let start = vm.take_camera_requests().unwrap();
-    assert_eq!(start.iter().filter_map(|r| r.max_zoom_mult).collect::<Vec<_>>(), [1.4]);
+    let mults = |camera: &str| start.iter().filter(|r| r.camera.as_deref().unwrap_or("WorldCamera") == camera).filter_map(|r| r.max_zoom_mult).collect::<Vec<_>>();
+    assert_eq!(mults("WorldCamera"), [1.4]);
+    assert!(mults("MiniMap").iter().all(|&m| m == 1.4 || m == 1.0), "{:?}", mults("MiniMap"));
     let zoom: f64 = vm.lua().load("return GetCamera('WorldCamera'):GetZoom()").eval().unwrap();
     assert_eq!(zoom, 200.0);
     // A live camera (FAF's reclaim labels only update while it is).
@@ -2873,15 +2876,26 @@ fn session_end_gives_the_score_screen_its_data() {
     assert!(texts.iter().any(|t| t.contains("Continue")), "the score screen's dialog built: {texts:?}");
 }
 
-/// `SetFocusArmy` takes a 0-based index (FAF's score board passes
-/// `armyID - 1`); `GetFocusArmy` is 1-based.
+/// The user function `SetFocusArmy` is 1-based like `GetFocusArmy` (-1 the
+/// observer view) and raises outside 1 .. armies; the console command of the
+/// same name is 0-based (FAF's score board sends `armyID - 1`). Real game
+/// (`probe_focus_rule`): `SetFocusArmy(1)` shows army 1, `SetFocusArmy(0)`,
+/// `(-2)` and `(99)` raise "Invalid army index of 0; must be between 1 and 10
+/// inclusive.", the console's `SetFocusArmy 1` shows army 2.
 #[test]
-fn set_focus_army_is_zero_based() {
+fn set_focus_army_is_one_based() {
     let Some(vm) = vm() else { return };
     vm.set_armies(&two_armies(false)).unwrap();
-    let r: (i64, i64) = vm.lua().load("SetFocusArmy(0) local a = GetFocusArmy() SetFocusArmy(-1) return a, GetFocusArmy()").eval().expect("focus");
-    assert_eq!(r, (1, -1));
+    let r: (i64, i64, i64) = vm.lua().load("SetFocusArmy(1) local a = GetFocusArmy() SetFocusArmy(2) local b = GetFocusArmy() SetFocusArmy(-1) return a, b, GetFocusArmy()").eval().expect("focus");
+    assert_eq!(r, (1, 2, -1));
     assert_eq!(vm.focus_army(), None);
+    for bad in [0, -2, 3] {
+        let err = vm.lua().load(format!("SetFocusArmy({bad})")).exec().expect_err("out of range raises");
+        assert!(err.to_string().contains(&format!("Invalid army index of {bad}; must be between 1 and 2 inclusive.")), "{err}");
+    }
+    assert_eq!(vm.lua().load("return GetFocusArmy()").eval::<i64>().unwrap(), -1, "unchanged");
+    vm.console("SetFocusArmy 1").unwrap();
+    assert_eq!(vm.lua().load("return GetFocusArmy()").eval::<i64>().unwrap(), 2, "the console's is 0-based");
 }
 
 /// Two armies, AIs (an observer's game) or army 1 a human player's.
@@ -2990,9 +3004,14 @@ fn an_observer_switches_army_from_the_score_board() {
     assert_eq!(vm.focus_army(), None);
 }
 
-/// A player in a live game can't take another army's view (moho's
-/// `ValidateFocusArmyRequest`): clicking a line, the console command and
-/// the user function all leave the focus on their own army.
+/// A player in a live game can't take another army's view nor drop to the
+/// observer view (moho's `ValidateFocusArmyRequest`): clicking a line, the
+/// console command and the user function all leave the focus on their own
+/// army. Real game (`probe_focus_rule`, cheats off): `SetFocusArmy(-1)` and
+/// `ConExecute('SetFocusArmy -1')` leave army 1's view. (Another army's view
+/// went through there only because a single-player `/map` launch gives its
+/// one client every army's command source; a lobby game gives each player
+/// their own army's.) With cheats on, both go through.
 #[test]
 fn a_player_keeps_their_armys_view() {
     let Some(vm) = score_board(1) else { return };
@@ -3000,14 +3019,21 @@ fn a_player_keeps_their_armys_view() {
     let focus = || -> i64 { vm.lua().load("return GetFocusArmy()").eval().unwrap() };
     assert_eq!(focus(), 1);
     vm.console("SetFocusArmy 1").unwrap();
+    vm.console("SetFocusArmy -1").unwrap();
     vm.lua().load("SetFocusArmy(-1)").exec().unwrap();
+    vm.lua().load("SetFocusArmy(2)").exec().unwrap();
     assert_eq!(focus(), 1);
     assert_eq!(vm.focus_army(), Some(1));
-    // Their own army is always theirs to show; cheats allow any.
-    vm.lua().load("SetFocusArmy(0)").exec().unwrap();
+    // Their own army is always theirs to show; cheats allow any, and the
+    // observer view, and back.
+    vm.lua().load("SetFocusArmy(1)").exec().unwrap();
     assert_eq!(focus(), 1);
-    vm.lua().load("rawget(_G, '__engine_session').Options.CheatsEnabled = 'true' SetFocusArmy(1)").exec().unwrap();
+    vm.lua().load("rawget(_G, '__engine_session').Options.CheatsEnabled = 'true' SetFocusArmy(2)").exec().unwrap();
     assert_eq!(focus(), 2, "cheats on");
+    vm.lua().load("SetFocusArmy(-1)").exec().unwrap();
+    assert_eq!(focus(), -1, "cheats on: the observer view");
+    vm.lua().load("SetFocusArmy(1)").exec().unwrap();
+    assert_eq!(focus(), 1, "and back to their own army");
 }
 
 /// A profile list as FAF writes it (`profiles` an array, `current` an
@@ -3295,6 +3321,37 @@ fn select_by_category_takes_construction_sites_not_cargo() {
         .eval()
         .unwrap();
     assert_eq!(ids, "3,5");
+}
+
+/// Selecting from the interface takes only the focus army's units, as the
+/// real game does (`probe_selcat_focus`): `UISelectionByCategory('LAND')`
+/// leaves out the enemy's tank and land factory, `SelectUnits` handed them
+/// drops them, and an observer (focus -1) gets nothing by category but can
+/// still be handed any army's units.
+#[test]
+fn selecting_takes_only_the_focus_army() {
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    vm.set_focus_army(1).unwrap();
+    vm.start_hud().expect("game interface");
+    vm.frame(1.0 / 60.0).unwrap();
+    let unit = |id, blueprint: &str, army| UnitInfo { id, blueprint: blueprint.into(), army, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None };
+    let units = [unit(3, "uel0201", 1), unit(5, "ueb0101", 1), unit(7, "uel0201", 2), unit(9, "ueb0101", 2)];
+    vm.update_units(&units).unwrap();
+    vm.set_world(units.to_vec());
+    let selected = |code: &str| -> String {
+        vm.lua()
+            .load(format!("SelectUnits(nil) {code} local out = {{}} for _, u in GetSelectedUnits() or {{}} do table.insert(out, u:GetEntityId()) end return table.concat(out, ',')"))
+            .eval()
+            .unwrap()
+    };
+    let all = "SelectUnits({ GetUnitById(3), GetUnitById(5), GetUnitById(7), GetUnitById(9) })";
+    assert_eq!(selected("UISelectionByCategory('LAND', false, false, false, false)"), "3,5", "the land factory is LAND; the enemy's units aren't selected");
+    assert_eq!(selected(all), "3,5", "SelectUnits drops the enemy's units");
+    assert_eq!(selected(&format!("{all} AddSelectUnits({{ GetUnitById(9) }})")), "3,5");
+    vm.set_focus_army(-1).unwrap();
+    assert_eq!(selected("UISelectionByCategory('LAND', false, false, false, false)"), "", "an observer selects nothing by category");
+    assert_eq!(selected(all), "3,5,7,9", "an observer can be handed any army's units");
 }
 
 /// `UserUnit:GetFocus()` is the unit a builder works on although the

@@ -104,9 +104,14 @@ pub mod console;
 pub mod debug_lines;
 pub mod frame;
 pub mod globals;
+#[cfg(test)]
+mod gpu_budget;
 pub mod headless_ui;
 pub mod gpu_prof;
+pub mod look;
 pub mod memory;
+pub mod minimap;
+pub mod mod_shaders;
 pub mod models;
 pub mod overlays;
 pub mod selection_box;
@@ -117,13 +122,18 @@ pub mod present;
 pub mod ranges;
 pub mod resource_icons;
 #[cfg(test)]
+mod golden;
+#[cfg(test)]
 mod render_tests;
 pub mod scene;
+#[cfg(test)]
+mod shader_tests;
 pub mod shadows;
 pub mod sky;
 pub mod smaa;
 pub mod state;
 pub mod status_bar;
+pub mod techniques;
 pub mod terrain;
 pub mod texture_load;
 pub mod ui;
@@ -159,6 +169,9 @@ pub struct Options {
     pub ui_scale: Option<f32>,
     /// `--hold-shift`: Shift counts as held.
     pub hold_shift: bool,
+    /// Lua run in the game's interface as soon as it exists (the model
+    /// viewer's windows).
+    pub startup_lua: Option<String>,
     /// `--cursor`: where the cursor starts, window pixels.
     pub cursor: Option<(f64, f64)>,
     /// Interface Lua to run once it is up (`--ui-lua`).

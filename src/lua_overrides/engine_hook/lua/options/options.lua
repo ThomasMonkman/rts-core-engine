@@ -129,3 +129,32 @@ table.insert(options.video.items, {
         },
     },
 })
+
+-- Engine hook: whose unit shading is drawn (Video tab). The base game, FAF
+-- and LOUD each light units their own way, with textures made for it, so
+-- the engine follows the game data unless told otherwise
+-- (`eng_GraphicsLook`). Listed under Fidelity, which picks the tier.
+local lookAt = table.getn(options.video.items) + 1
+for index, item in options.video.items do
+    if item.key == 'fidelity' then
+        lookAt = index + 1
+    end
+end
+table.insert(options.video.items, lookAt, {
+    title = "<LOC look_0001>Unit Shading",
+    tip = "<LOC look_0002>Whose unit shading is drawn. Follow Game Data picks the one the installed game files were made for. FAF's differs from the original game's at High Fidelity only.",
+    key = 'graphics_look',
+    type = 'toggle',
+    default = 'auto',
+    set = function(key, value, startup)
+        ConExecute("eng_GraphicsLook " .. tostring(value))
+    end,
+    custom = {
+        states = {
+            { text = "<LOC look_0003>Follow Game Data", key = 'auto' },
+            { text = "<LOC look_0004>Original Game", key = 'classic' },
+            { text = "<LOC look_0005>FAF", key = 'faf' },
+            { text = "<LOC look_0006>LOUD", key = 'loud' },
+        },
+    },
+})

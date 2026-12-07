@@ -972,6 +972,9 @@ pub struct Snapshot {
     /// Effect blueprint / texture paths first used since the last delivered
     /// snapshot, by index.
     pub new_effect_assets: Vec<(u32, String)>,
+    /// The blueprint text of those with no file behind them
+    /// (`Presentation::asset_sources`), by index.
+    pub new_effect_sources: Vec<(u32, String)>,
     /// Animation clips (VFS paths) first played since the last delivered
     /// snapshot, by index.
     pub new_clips: Vec<(u32, String)>,
@@ -1106,6 +1109,9 @@ pub struct ArmyDisplay {
     pub player_color: u32,
     /// The interface's `showScore`.
     pub show_score: bool,
+    /// The Seraphim falloff ramp's band ([`crate::engine::sim::army::Armies::ramp_band`]),
+    /// `None` past the lobby's colours.
+    pub ramp_band: Option<u32>,
 }
 
 /// One army's resources this tick, per tick: `[stored, capacity, income,
@@ -3043,6 +3049,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         crate::prof_plot!("snapshot effect curves", curves.len());
         if let Some(p) = presentation.as_deref() {
             snap.new_effect_assets = p.assets.iter().enumerate().skip(sink.sent_effect_assets).map(|(i, a)| (i as u32, a.clone())).collect();
+            snap.new_effect_sources = p.asset_sources.range(sink.sent_effect_assets as u32..).map(|(i, s)| (*i, s.clone())).collect();
         }
         snap.effects = effects;
         snap.effect_curves = curves;
@@ -3131,7 +3138,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         }
         sink.sent_focus_army = Some(focus);
         if sink.sent_army_display != Some(armies.display_version()) {
-            snap.army_display = Some(Arc::new(armies.list.iter().map(|a| ArmyDisplay { army: a.index, color: a.color, player_color: a.player_color, show_score: a.show_score }).collect()));
+            snap.army_display = Some(Arc::new(armies.list.iter().map(|a| ArmyDisplay { army: a.index, color: a.color, player_color: a.player_color, show_score: a.show_score, ramp_band: armies.ramp_band(a.color) }).collect()));
             sink.sent_army_display = Some(armies.display_version());
         }
         if sink.sent_alliances != Some(armies.alliance_version()) {

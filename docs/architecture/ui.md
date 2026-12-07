@@ -160,8 +160,14 @@ window. Picks, box select, orders and rollover go through the view under the cur
 FAF's camera API (`GetCamera(name)`, `src/ui/camera.lua`) reads the renderer's cameras each frame and
 queues moves (`MoveTo`, `SnapTo`, `SetZoom`, `TrackEntities`, `UIZoomTo`, ...), which the renderer
 applies (`UserVm::take_camera_requests`). Timed moves ease from the current view; panning by hand
-ends a move or a track. The camera's own maths follows the retail exe
+ends a move or a track. A move's point is taken whole (its height too) and, after every camera
+update, the look-at point rests where the view line through it meets the terrain or the water
+(`Camera::rest_on`), so the asked point stays in the middle of the view. The camera's own maths follows the retail exe
 ([verifying-against-the-binary.md](../research/verifying-against-the-binary.md#confirmed)).
+
+The minimap (`isMiniMap`) has no camera of its own yet: it always shows the whole map, a left click
+or drag on it moves the main camera to that point of the map (inside its black bars), and
+`GetCamera('MiniMap')` reads the main camera. What it draws: [rendering.md](rendering.md#minimap).
 
 Picture-in-picture popups: [pip.md](pip.md). The replay timeline: [replays.md](replays.md#the-timeline).
 
