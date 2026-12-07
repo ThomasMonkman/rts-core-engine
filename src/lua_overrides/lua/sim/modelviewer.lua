@@ -30,6 +30,18 @@ local function Report(fields)
     Sync.ModelViewer = r
 end
 
+-- Fills the army's storage, with room for 10 million of each.
+-- (`__engine_SetStorage`, not `GiveStorage`: like moho's, each
+-- `GiveStorage` call replaces the last, so mass then energy left no extra
+-- mass room, and a dear unit's build stalled once the builder's own
+-- storage ran dry: a Titan at two thirds.)
+local function Stock(brain)
+    brain:__engine_SetStorage('MASS', 10000000)
+    brain:__engine_SetStorage('ENERGY', 10000000)
+    brain:GiveResource('MASS', 10000000)
+    brain:GiveResource('ENERGY', 10000000)
+end
+
 local function Alive(u)
     return u and not u.Dead and not u:BeenDestroyed()
 end
@@ -255,10 +267,7 @@ function Viewer.ViewerBuild(data)
     place = terrain == 'sea' and sea or land
     local x, z = Centre()
     local brain = ArmyBrains[1]
-    brain:GiveStorage('MASS', 10000000)
-    brain:GiveStorage('ENERGY', 10000000)
-    brain:GiveResource('MASS', 10000000)
-    brain:GiveResource('ENERGY', 10000000)
+    Stock(brain)
     local mobile = __blueprints[by].Physics.MotionType ~= 'RULEUMT_None'
     -- An engineer stands beside the site; a factory builds on itself.
     local bx = mobile and (x - 8) or x
@@ -612,9 +621,6 @@ function Start()
     -- Energy and mass to spare: a shield needs power to stay up, a weapon
     -- to charge.
     local brain = ArmyBrains[1]
-    brain:GiveStorage('MASS', 10000000)
-    brain:GiveStorage('ENERGY', 10000000)
-    brain:GiveResource('MASS', 10000000)
-    brain:GiveResource('ENERGY', 10000000)
+    Stock(brain)
     LOG('model viewer: ready')
 end
