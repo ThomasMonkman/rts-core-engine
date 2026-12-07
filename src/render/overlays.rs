@@ -73,9 +73,10 @@ impl Sources<'_> {
 /// over, selected, selected and over: the selected states are 4 texels
 /// bigger each way, a frame around the resting icon; a missing state's is
 /// the resting one's) and the four textures.
+#[derive(Clone)]
 pub struct IconInfo {
     pub sizes: [(u32, u32); 4],
-    pub paths: [String; 4],
+    pub paths: [Arc<str>; 4],
 }
 
 /// The icons' sizes, read once from their texture headers.
@@ -454,15 +455,18 @@ pub fn icon_items(scene: &Sources, cache: &mut IconCache) -> (Vec<rts_core_engin
     (out, rects)
 }
 
+/// A DDS texture's width and height from its header.
+pub fn dds_size(vfs: Option<&Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>, path: &str) -> Option<(u32, u32)> {
+    let b = vfs?.read().ok()?.read(path).ok()?;
+    (b.get(0..4) == Some(b"DDS ") && b.len() >= 20).then(|| (u32::from_le_bytes(b[16..20].try_into().unwrap()), u32::from_le_bytes(b[12..16].try_into().unwrap())))
+}
+
 /// A strategic icon's textures and sizes (each state's size from its `.dds`
 /// header; the textures load into the atlas when first drawn), read once.
 pub fn icon_info_of<'a>(info: &'a mut std::collections::HashMap<String, IconInfo>, vfs: Option<&Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>, name: &str) -> &'a IconInfo {
     if !info.contains_key(name) {
-        let paths = ["rest", "over", "selected", "selectedover"].map(|state| format!("/textures/ui/common/game/strategicicons/{name}_{state}.dds"));
-        let size_of = |path: &str| -> Option<(u32, u32)> {
-            let b = vfs?.read().ok()?.read(path).ok()?;
-            (b.get(0..4) == Some(b"DDS ") && b.len() >= 20).then(|| (u32::from_le_bytes(b[16..20].try_into().unwrap()), u32::from_le_bytes(b[12..16].try_into().unwrap())))
-        };
+        let paths = ["rest", "over", "selected", "selectedover"].map(|state| Arc::<str>::from(format!("/textures/ui/common/game/strategicicons/{name}_{state}.dds")));
+        let size_of = |path: &str| dds_size(vfs, path);
         let rest = size_of(&paths[0]).unwrap_or((0, 0));
         let sizes = [rest, size_of(&paths[1]).unwrap_or(rest), size_of(&paths[2]).unwrap_or(rest), size_of(&paths[3]).unwrap_or(rest)];
         info.insert(name.to_owned(), IconInfo { sizes, paths });
@@ -561,10 +565,10 @@ pub(crate) fn unidentified_icon(name: &str, air: bool) -> &'static str {
 /// `UI_StrategicProjectileLOD`, 128 by default: MohoEngine.dll .data
 /// 0x10898d8c, compared with `CameraGetZoom` at 0x10427330; its description
 /// says "LODMetric" but the code reads the zoom).
-const STRATEGIC_PROJECTILE_ZOOM: f32 = 128.0;
+pub(crate) const STRATEGIC_PROJECTILE_ZOOM: f32 = 128.0;
 /// Their colour without an icon texture: moho's `UI_forceWeaponsToYellow`
 /// (on by default) draws them `FromSolidColor(0xFFFFFF00)` (0x10427732).
-const PROJECTILE_ICON_YELLOW: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
+pub(crate) const PROJECTILE_ICON_YELLOW: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
 
 /// Projectiles on the strategic view, as moho draws them zoomed out
 /// (MohoEngine.dll 0x104272f0): a yellow square `StrategicIconSize` pixels

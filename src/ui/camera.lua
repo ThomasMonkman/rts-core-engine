@@ -2,8 +2,9 @@
 -- `GetCamera('WorldCamera2')` in split view): reads the renderer's camera of
 -- its name (`__engine_cameras`, set every frame by
 -- `UserVm::set_camera_states`) and queues moves for it
--- (`__engine_camera_requests`, taken by `UserVm::take_camera_requests`). A
--- camera the renderer has none of (the minimap's) reads the main one's.
+-- (`__engine_camera_requests`, taken by `UserVm::take_camera_requests`). The
+-- minimap's (`GetCamera('MiniMap')`) is the renderer's minimap camera while a
+-- minimap shows. A camera the renderer has none of reads the main one's.
 local methods = moho.CameraImpl_methods
 
 local default = { focus = { 0, 0, 0 }, zoom = 100, min = 8, max = 1000, pitch = 0, heading = math.pi }
@@ -36,11 +37,8 @@ methods.GetMaxZoom = function(self) return state(self).max end
 methods.GetMinZoom = function(self) return state(self).min end
 methods.SetZoom = function(self, zoom, seconds) request(self, { zoom = zoom, seconds = seconds or 0 }) end
 methods.SetTargetZoom = function(self, zoom) request(self, { zoom = zoom, seconds = 0 }) end
--- For the world views' cameras (the minimap's sets 1.0 for its own, which
--- the renderer draws from the map image, not a camera).
-methods.SetMaxZoomMult = function(self, mult)
-    if rawget(self, '_c_name') ~= 'MiniMap' then request(self, { max_zoom_mult = mult }) end
-end
+-- The farthest zoom over the whole-map view (FAF's minimap sets 1.0).
+methods.SetMaxZoomMult = function(self, mult) request(self, { max_zoom_mult = mult }) end
 -- Heading and pitch in radians, as moho's (0x7b44f0: the camera's +0x34c
 -- and +0x344), which `RestoreSettings` and `MoveTo` take back.
 methods.SaveSettings = function(self)

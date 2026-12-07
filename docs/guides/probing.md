@@ -98,6 +98,13 @@ left button (the runner reads the log four times a second: wait a second or two 
 result). In ours the same script calls `ConExecute('dev_click X Y')` instead; `__engine_controls`
 exists only in ours, which tells the two apart. Example: `maps/probe_script_click`.
 
+Ours has the rest of the mouse too, at window pixels: `dev_move`, `dev_lclick` / `dev_rclick`,
+`dev_ldown` / `dev_lup`, `dev_rdown` / `dev_rup`, `dev_mdown` / `dev_mup` (a middle drag is the
+`dev_move`s between them) and `dev_wheel X Y N` (N notches, positive away from the user). In the real
+game each needs the runner to call `SetCursorPos` / `mouse_event` for it (`run_faf.ps1` does clicks
+only). Injected wheel turns lost the first notch over the real game's minimap in every run, though
+not over the main view.
+
 At the same `SnapTo` zoom and pitch, moho's camera frames the same ground as ours: in
 `probe_rf_visual` (2026-12-01, zooms 150-430, pitch 1.0) every unit's strategic icon lands on the same
 pixel column in both and 5-8 px apart vertically, with the same spacing near and far (so the same eye

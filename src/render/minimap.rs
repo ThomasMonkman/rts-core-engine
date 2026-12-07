@@ -114,15 +114,25 @@ impl Cartographic {
 
     /// The picture of world [0, `size.0`] x [0, `size.1`] at `w` x `h`
     /// pixels, RGBA (opaque).
+    #[cfg(test)]
     pub fn image(&self, size: (f32, f32), w: u32, h: u32) -> Vec<u8> {
+        self.region_image([0.0, 0.0, size.0, size.1], w, h)
+    }
+
+    /// The picture of world rectangle `world` (x0, z0, x1, z1) at `w` x `h`
+    /// pixels, RGBA (opaque): the part of the map the minimap's camera
+    /// shows, at the minimap's own pixels (the lines stay a pixel wide
+    /// zoomed in, as the real game's).
+    pub fn region_image(&self, world: [f32; 4], w: u32, h: u32) -> Vec<u8> {
         let (w, h) = (w.max(1) as usize, h.max(1) as usize);
+        let size = (world[2] - world[0], world[3] - world[1]);
         // Pass 1 (`TerrainPS0`): tint and band alpha per pixel.
         let mut tint = vec![[0u8; 3]; w * h];
         let mut alpha = vec![0u8; w * h];
         for y in 0..h {
-            let z = (y as f32 + 0.5) / h as f32 * size.1;
+            let z = world[1] + (y as f32 + 0.5) / h as f32 * size.1;
             for x in 0..w {
-                let e = self.elevation_at((x as f32 + 0.5) / w as f32 * size.0, z);
+                let e = self.elevation_at(world[0] + (x as f32 + 0.5) / w as f32 * size.0, z);
                 let i = ((e * 256.0) as usize).min(255);
                 let (mut c, mut a) = (self.tints[i], self.bands[i]);
                 if self.fallback && c == [0, 0, 0] {
@@ -154,30 +164,240 @@ impl Cartographic {
     }
 }
 
-/// Where the map sits in a minimap of `rect` (pixels): the minimap's camera
-/// looks straight down on the map's middle and its reset fits the map's
-/// longer side with a little room (the real game: a 1024 map at 1029 world
-/// units across the control's shorter side, at 201 x 162 and at 894 x 872),
-/// so a map that doesn't fill the control has black bars beside it.
-pub fn map_rect(rect: [f32; 4], map: (f32, f32)) -> [f32; 4] {
+/// The minimap's camera (moho's `MiniMap` camera, `GetCamera('MiniMap')`):
+/// it looks straight down on `focus` and shows `zoom` world units across
+/// the control's longer side (moho's zoom, as the world cameras'). Its reset
+/// fits the map with a little room ([`fit_zoom`]); the wheel over the
+/// minimap zooms it toward the cursor as the main camera's wheel does, and
+/// its focus is kept over the map by the main camera's rule (FAF probe
+/// `probe_gfx_minimapinput`: two notches took 1055 to 605.9 = 1055 x
+/// 2^-0.8, the ground under the cursor stayed put, the focus clamped at
+/// 729.9 = 1024 x (1 - 605.9 / 1055 / 2)).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MinimapCamera {
+    /// World x, z it looks at.
+    pub focus: [f32; 2],
+    pub zoom: f32,
+    /// The farthest zoom over the fit (`SetMaxZoomMult`; FAF's and the
+    /// base game's `minimap.lua` set 1.0).
+    pub max_zoom_mult: f32,
+    /// A wheel zoom under way: its goal and the window pixel the cursor is
+    /// on (the ground under it stays under it while zooming in).
+    wheel: Option<(f32, Option<[f32; 2]>)>,
+    /// The control's size it was last fitted to (`None`: not yet reset).
+    fitted: Option<[f32; 2]>,
+}
+
+impl Default for MinimapCamera {
+    fn default() -> Self {
+        Self { focus: [0.0; 2], zoom: 1.0, max_zoom_mult: crate::render::camera::MAX_ZOOM_MULT, wheel: None, fitted: None }
+    }
+}
+
+/// The minimap as the main thread's picks see it this frame: the control's
+/// rectangle (window pixels, head 0), its camera, the map's size and the
+/// icons drawn on it (bottom to top). A right click there orders at the
+/// ground it shows, and the cursor over an icon rolls over its unit (FAF
+/// probe `probe_gfx_minimapinput`: a move order at the clicked spot,
+/// `GetRolloverInfo` the tank under the cursor).
+#[derive(Clone, Debug, Default)]
+pub struct MinimapPointer {
+    pub rect: [f32; 4],
+    pub camera: MinimapCamera,
+    pub map: (f32, f32),
+    pub icons: Vec<(u32, [f32; 4])>,
+}
+
+impl MinimapPointer {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.rect[0] && y >= self.rect[1] && x < self.rect[2] && y < self.rect[3]
+    }
+
+    /// The map point (x, z) under window pixel (x, y), on the map.
+    pub fn ground(&self, x: f32, y: f32) -> [f32; 2] {
+        let [wx, wz] = self.camera.to_world(self.rect, [x, y]);
+        [wx.clamp(0.0, self.map.0), wz.clamp(0.0, self.map.1)]
+    }
+}
+
+/// The minimap camera's reset zoom for a control of `size` pixels over a
+/// `map`: the map's longer side (at the control's aspect) with a little
+/// room, as the real game's (a 1024 map: 1054.96 at 894 x 872, 1276.72 at
+/// 201 x 162, i.e. 1029 world units across the shorter side).
+pub fn fit_zoom(size: [f32; 2], map: (f32, f32)) -> f32 {
     const ROOM: f32 = 1029.0 / 1024.0;
-    let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
+    let (w, h) = (size[0].max(1.0), size[1].max(1.0));
     let s = (w / (map.0 * ROOM)).min(h / (map.1 * ROOM));
-    let (cx, cy) = ((rect[0] + rect[2]) * 0.5, (rect[1] + rect[3]) * 0.5);
-    let (hw, hh) = (map.0 * s * 0.5, map.1 * s * 0.5);
-    [(cx - hw).round(), (cy - hh).round(), (cx + hw).round(), (cy + hh).round()]
+    w.max(h) / s
+}
+
+impl MinimapCamera {
+    /// The nearest zoom (the world cameras' `cam_NearZoom`).
+    pub const MIN_ZOOM: f32 = crate::render::camera::NEAR_ZOOM;
+
+    pub fn max_zoom(&self, size: [f32; 2], map: (f32, f32)) -> f32 {
+        (fit_zoom(size, map) * self.max_zoom_mult).max(Self::MIN_ZOOM + 1.0)
+    }
+
+    /// Looks at the map's middle from the fit (moho's `Reset`, which FAF's
+    /// `minimap.lua` calls a frame in, `CameraReset`).
+    pub fn reset(&mut self, size: [f32; 2], map: (f32, f32)) {
+        self.focus = [map.0 * 0.5, map.1 * 0.5];
+        self.zoom = fit_zoom(size, map);
+        self.wheel = None;
+        self.fitted = Some(size);
+    }
+
+    /// `Reset` before the minimap has a size: done when it first shows.
+    pub fn reset_when_shown(&mut self) {
+        self.fitted = None;
+        self.wheel = None;
+    }
+
+    /// The control is `size` this frame: reset the first time; when the
+    /// size changes, the zoom keeps its share of the fit (the real game's
+    /// minimap refits when resized: `probe_gfx_minimap`'s two sizes).
+    pub fn fit(&mut self, size: [f32; 2], map: (f32, f32)) {
+        match self.fitted {
+            None => self.reset(size, map),
+            Some(was) if was != size => {
+                let share = self.zoom / fit_zoom(was, map);
+                self.zoom = (fit_zoom(size, map) * share).clamp(Self::MIN_ZOOM, self.max_zoom(size, map));
+                self.wheel = None;
+                self.fitted = Some(size);
+                self.clamp(size, map);
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Screen pixels per world unit in a control of `size`.
+    pub fn scale(&self, size: [f32; 2]) -> f32 {
+        size[0].max(size[1]).max(1.0) / self.zoom.max(1e-3)
+    }
+
+    /// World (x, z) -> window pixel in control `rect`.
+    pub fn to_screen(self, rect: [f32; 4], p: [f32; 2]) -> [f32; 2] {
+        let s = self.scale([rect[2] - rect[0], rect[3] - rect[1]]);
+        [(rect[0] + rect[2]) * 0.5 + (p[0] - self.focus[0]) * s, (rect[1] + rect[3]) * 0.5 + (p[1] - self.focus[1]) * s]
+    }
+
+    /// How high its eye sits for [`Self::view_proj`].
+    pub const EYE_HEIGHT: f32 = 2000.0;
+
+    /// A straight-down orthographic view-projection for a control of
+    /// `size`: world (x, z) to the control's clip space as
+    /// [`Self::to_screen`] places it (north up), for the interface's
+    /// `Project` and picks on the minimap.
+    pub fn view_proj(self, size: [f32; 2]) -> glam::Mat4 {
+        let k = self.scale(size);
+        let (hw, hh) = (size[0] * 0.5 / k, size[1] * 0.5 / k);
+        let [fx, fz] = self.focus;
+        let view = glam::camera::rh::view::look_at_mat4(glam::Vec3::new(fx, Self::EYE_HEIGHT, fz), glam::Vec3::new(fx, 0.0, fz), glam::Vec3::NEG_Z);
+        glam::camera::rh::proj::directx::orthographic(-hw, hw, -hh, hh, 1.0, Self::EYE_HEIGHT * 2.0) * view
+    }
+
+    /// Window pixel in control `rect` -> world (x, z).
+    pub fn to_world(self, rect: [f32; 4], p: [f32; 2]) -> [f32; 2] {
+        let s = self.scale([rect[2] - rect[0], rect[3] - rect[1]]);
+        [self.focus[0] + (p[0] - (rect[0] + rect[2]) * 0.5) / s, self.focus[1] + (p[1] - (rect[1] + rect[3]) * 0.5) / s]
+    }
+
+    /// Where the map shows in control `rect`: its corners' pixels (whole),
+    /// clipped to the control (black bars beside a map that doesn't fill
+    /// it). `None` when none of it shows.
+    pub fn map_rect(&self, rect: [f32; 4], map: (f32, f32)) -> Option<[f32; 4]> {
+        let [x0, y0] = self.to_screen(rect, [0.0, 0.0]);
+        let [x1, y1] = self.to_screen(rect, [map.0, map.1]);
+        let r = [x0.round().max(rect[0]), y0.round().max(rect[1]), x1.round().min(rect[2]), y1.round().min(rect[3])];
+        (r[2] > r[0] && r[3] > r[1]).then_some(r)
+    }
+
+    /// Keeps the focus over the map, nearer its middle the further out (the
+    /// world cameras' rule, moho 0x7b08b0).
+    pub fn clamp(&mut self, size: [f32; 2], map: (f32, f32)) {
+        let share = (self.zoom / self.max_zoom(size, map)).clamp(0.0, 1.0) * 0.5;
+        self.focus[0] = self.focus[0].clamp(map.0 * share, map.0 - map.0 * share);
+        self.focus[1] = self.focus[1].clamp(map.1 * share, map.1 - map.1 * share);
+    }
+
+    /// `SetMaxZoomMult`.
+    pub fn set_max_zoom_mult(&mut self, mult: f32, size: [f32; 2], map: (f32, f32)) {
+        self.max_zoom_mult = mult.max(0.1);
+        self.zoom = self.zoom.min(self.max_zoom(size, map));
+    }
+
+    /// `SnapTo` / `MoveTo` (at once): look at `focus` from `zoom`.
+    pub fn snap(&mut self, focus: Option<[f32; 2]>, zoom: Option<f32>, size: [f32; 2], map: (f32, f32)) {
+        if let Some(f) = focus {
+            self.focus = f;
+        }
+        if let Some(z) = zoom {
+            self.zoom = z.clamp(Self::MIN_ZOOM, self.max_zoom(size, map));
+        }
+        self.wheel = None;
+        self.clamp(size, map);
+    }
+
+    /// A middle drag `offset` pixels from where it was pressed, for one
+    /// mouse move: the focus moves that offset's ground the other way.
+    pub fn pan(&mut self, offset: [f32; 2], size: [f32; 2], map: (f32, f32)) {
+        let s = self.scale(size);
+        self.focus = [self.focus[0] - offset[0] / s, self.focus[1] - offset[1] / s];
+        self.clamp(size, map);
+    }
+
+    /// The wheel turned `steps` notches (positive: in) over the minimap with
+    /// the cursor at window pixel `cursor`: the zoom's goal scales by
+    /// 2^(-`amount` x steps) (`cam_ZoomAmount`, as the world cameras').
+    pub fn wheel(&mut self, steps: f32, amount: f32, cursor: [f32; 2], size: [f32; 2], map: (f32, f32)) {
+        let goal = self.wheel.map_or(self.zoom, |(g, _)| g);
+        let goal = (goal * (-amount * steps).exp2()).clamp(Self::MIN_ZOOM, self.max_zoom(size, map));
+        self.wheel = Some((goal, Some(cursor)));
+    }
+
+    /// Whether a wheel zoom is under way.
+    pub fn moving(&self) -> bool {
+        self.wheel.is_some()
+    }
+
+    /// Eases a wheel zoom by `dt` seconds as the world cameras do
+    /// ([`crate::render::camera::Camera::step_zoom`]); closing in keeps the
+    /// ground under the cursor under it. The focus stays over the map.
+    pub fn step(&mut self, dt: f32, rect: [f32; 4], map: (f32, f32)) {
+        let size = [rect[2] - rect[0], rect[3] - rect[1]];
+        if let Some((goal, cursor)) = self.wheel.take() {
+            let (from, to) = (self.zoom.max(1e-3).log2(), goal.max(1e-3).log2());
+            let gap = to - from;
+            let step = (gap.abs() * crate::render::camera::ZOOM_SPEED_LARGE + crate::render::camera::ZOOM_SPEED_SMALL) * dt;
+            let before = *self;
+            if step >= gap.abs() {
+                self.zoom = goal;
+            } else {
+                self.zoom = (from + step.copysign(gap)).exp2();
+                self.wheel = Some((goal, cursor));
+            }
+            if let Some(c) = cursor.filter(|_| self.zoom < before.zoom) {
+                let (was, now) = (before.to_world(rect, c), self.to_world(rect, c));
+                self.focus = [self.focus[0] + was[0] - now[0], self.focus[1] + was[1] - now[1]];
+            }
+        }
+        self.clamp(size, map);
+    }
 }
 
 /// The minimap's fog: black at alpha 0.33 (moho's vision pass) on every
-/// pixel of the `w` x `h` image of world [0, `size.0`] x [0, `size.1`] whose
-/// centre no circle (`[x, z, radius]`) holds, clear inside them. Into `out`
-/// (RGBA, reused).
-pub fn fog_image(out: &mut Vec<u8>, size: (f32, f32), w: u32, h: u32, circles: &[[f32; 3]]) {
+/// pixel of the `w` x `h` image of world rectangle `world` (x0, z0, x1, z1)
+/// whose centre no circle (`[x, z, radius]`) holds, clear inside them. Into
+/// `out` (RGBA, reused).
+pub fn fog_image(out: &mut Vec<u8>, world: [f32; 4], w: u32, h: u32, circles: &[[f32; 3]]) {
     let (w, h) = (w as usize, h as usize);
     out.clear();
     out.extend(std::iter::repeat_n([0u8, 0, 0, (0.33f32 * 255.0).round() as u8], w * h).flatten());
+    let size = (world[2] - world[0], world[3] - world[1]);
     let (sx, sz) = (w as f32 / size.0, h as f32 / size.1);
     for &[cx, cz, r] in circles {
+        let (cx, cz) = (cx - world[0], cz - world[1]);
         let (y0, y1) = (((cz - r) * sz - 0.5).floor().max(0.0) as usize, (((cz + r) * sz - 0.5).ceil().max(0.0) as usize).min(h.saturating_sub(1)));
         let (x0, x1) = (((cx - r) * sx - 0.5).floor().max(0.0) as usize, (((cx + r) * sx - 0.5).ceil().max(0.0) as usize).min(w.saturating_sub(1)));
         for y in y0..=y1 {
@@ -262,7 +482,7 @@ mod tests {
     #[test]
     fn fog_clears_inside_the_vision_circles() {
         let mut img = Vec::new();
-        fog_image(&mut img, (100.0, 100.0), 100, 100, &[[50.0, 50.0, 10.0]]);
+        fog_image(&mut img, [0.0, 0.0, 100.0, 100.0], 100, 100, &[[50.0, 50.0, 10.0]]);
         let a = |x: usize, y: usize| img[(y * 100 + x) * 4 + 3];
         assert_eq!(a(50, 50), 0);
         assert_eq!(a(58, 50), 0);
@@ -270,12 +490,71 @@ mod tests {
         assert_eq!(a(5, 5), 84);
     }
 
-    /// The real game's fit at two control sizes (FAF probe `probe_gfx_minimap`).
+    /// The real game's fit at two control sizes (FAF probe `probe_gfx_minimap`):
+    /// its minimap camera's zoom (1054.96, 1276.72) and the map's pixels.
     #[test]
     fn the_map_fits_the_shorter_side_with_bars_beside_it() {
-        assert_eq!(map_rect([813.0, 154.0, 1707.0, 1026.0], (1024.0, 1024.0)), [826.0, 156.0, 1694.0, 1024.0]);
+        let map = (1024.0, 1024.0);
+        let mut c = MinimapCamera::default();
+        let big = [813.0, 154.0, 1707.0, 1026.0];
+        c.fit([894.0, 872.0], map);
+        assert!((c.zoom - 1054.96).abs() < 0.05, "{}", c.zoom);
+        assert_eq!(c.map_rect(big, map), Some([826.0, 156.0, 1694.0, 1024.0]));
+        // Resized, the fit follows (the real game's 1276.72 at 201 x 162).
+        let small = [23.0, 191.0, 224.0, 353.0];
+        c.fit([201.0, 162.0], map);
+        assert!((c.zoom - 1276.72).abs() < 0.05, "{}", c.zoom);
         // (The real game's map is 161 high here: a pixel's rounding.)
-        let r = map_rect([23.0, 191.0, 224.0, 353.0], (1024.0, 1024.0));
+        let r = c.map_rect(small, map).unwrap();
         assert!((161.0..=162.0).contains(&(r[3] - r[1])), "{r:?}");
+    }
+
+    /// The interface's projection on the minimap lands where its icons do.
+    #[test]
+    fn the_minimaps_view_projection_matches_its_mapping() {
+        let (map, rect) = ((1024.0, 512.0), [100.0, 50.0, 400.0, 250.0]);
+        let mut c = MinimapCamera::default();
+        c.fit([300.0, 200.0], map);
+        c.snap(Some([300.0, 200.0]), Some(600.0), [300.0, 200.0], map);
+        let m = c.view_proj([300.0, 200.0]);
+        for p in [[300.0, 200.0], [100.0, 400.0], [700.0, 50.0]] {
+            let clip = m * glam::Vec4::new(p[0], 30.0, p[1], 1.0);
+            let (x, y) = ((clip.x / clip.w + 1.0) * 150.0 + rect[0], (1.0 - clip.y / clip.w) * 100.0 + rect[1]);
+            let want = c.to_screen(rect, p);
+            assert!((x - want[0]).abs() < 0.01 && (y - want[1]).abs() < 0.01, "{p:?}: {x} {y} vs {want:?}");
+        }
+    }
+
+    /// Two wheel notches over (600, 300) on the reset minimap (FAF probe
+    /// `probe_gfx_minimapinput`): zoom 605.9, focus (549.9, 421.8) (the
+    /// ground under the cursor kept), then the focus clamped at 729.9.
+    #[test]
+    fn the_wheel_zooms_the_minimap_toward_the_cursor() {
+        let (map, rect) = ((1024.0, 1024.0), [813.0, 154.0, 1707.0, 1026.0]);
+        let size = [894.0, 872.0];
+        let mut c = MinimapCamera { max_zoom_mult: 1.0, ..Default::default() };
+        c.fit(size, map);
+        let cursor = c.to_screen(rect, [600.0, 300.0]);
+        c.wheel(2.0, 0.4, cursor, size, map);
+        for _ in 0..200 {
+            c.step(1.0 / 60.0, rect, map);
+        }
+        assert!(!c.moving());
+        assert!((c.zoom - 605.9).abs() < 0.5, "{}", c.zoom);
+        assert!((c.focus[0] - 549.6).abs() < 1.0 && (c.focus[1] - 421.8).abs() < 1.0, "{:?}", c.focus);
+        let under = c.to_world(rect, cursor);
+        assert!((under[0] - 600.0).abs() < 0.5 && (under[1] - 300.0).abs() < 0.5, "{under:?}");
+        c.snap(Some([900.0, 900.0]), None, size, map);
+        assert!((c.focus[0] - 729.9).abs() < 0.5 && (c.focus[1] - 729.9).abs() < 0.5, "{:?}", c.focus);
+        // A middle drag 10 px left of the press, one move: 6.8 east.
+        c.snap(Some([549.9, 421.8]), None, size, map);
+        c.pan([-10.0, 0.0], size, map);
+        assert!((c.focus[0] - 556.7).abs() < 0.1 && c.focus[1] == 421.8, "{:?}", c.focus);
+        // Out past the fit: back to the whole map, centred.
+        c.wheel(-6.0, 0.4, cursor, size, map);
+        for _ in 0..200 {
+            c.step(1.0 / 60.0, rect, map);
+        }
+        assert!((c.zoom - 1054.96).abs() < 0.05 && c.focus == [512.0, 512.0], "{} {:?}", c.zoom, c.focus);
     }
 }

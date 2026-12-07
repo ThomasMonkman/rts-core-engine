@@ -35,7 +35,7 @@ const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/resource_icons.wgsl
 /// `UI_ResourceLODCutoff`'s default: view depth past which icons draw.
 pub const LOD_CUTOFF: f32 = 75.0;
 /// The icons by deposit type (1 mass, 2 hydrocarbon).
-const TEXTURES: [&str; 2] = ["/env/common/splats/mass_strategic.dds", "/env/common/splats/hydrocarbon_strategic.dds"];
+pub const TEXTURES: [&str; 2] = ["/env/common/splats/mass_strategic.dds", "/env/common/splats/hydrocarbon_strategic.dds"];
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

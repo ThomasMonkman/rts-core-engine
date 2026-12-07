@@ -279,7 +279,8 @@ pub enum DrawItem {
     Quad { rect: [f32; 4], texture: Option<String>, uv: [f32; 4], color: [f32; 4], tiled: bool },
     /// The minimap: the map seen from above, filling `rect`; `cartographic`
     /// (`SetCartographic`): drawn in elevation tints and contour lines.
-    Minimap { rect: [f32; 4], cartographic: bool },
+    /// `resources`: `EnableResourceRendering` (the deposits' icons).
+    Minimap { rect: [f32; 4], cartographic: bool, resources: bool },
     /// A main world view: camera `camera`'s view of the world fills `rect`
     /// (drawn under the interface, not by it).
     World { rect: [f32; 4], camera: String, shapes: Option<std::sync::Arc<crate::engine::api::debug_draw::DebugDraw>> },
@@ -293,7 +294,7 @@ pub enum DrawItem {
     /// texture point sampled, its grey texels (within 0.5 of mid-grey)
     /// replaced by `color`'s RGB, the rest (outline, glyph, tech pip) kept;
     /// `color`'s alpha fades it. `uv` as a quad's.
-    Icon { rect: [f32; 4], texture: String, uv: [f32; 4], color: [f32; 4] },
+    Icon { rect: [f32; 4], texture: std::sync::Arc<str>, uv: [f32; 4], color: [f32; 4] },
 }
 
 /// `"ffRRGGBB"` (ARGB), `"RRGGBB"`, or a moho colour name
@@ -1154,10 +1155,9 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     lua_method!(lua, moho::UIWorldView,
         IsInputLocked = |lua, (this, _camera): (Obj<moho::UIWorldView>, Loose<Option<Obj<moho::CameraImpl>>>)| Ok(with_view(lua, &this, |v| v.input_locks > 0)?.unwrap_or(false)))?;
     lua_method!(lua, moho::UIWorldView,
-        /// Every camera object drives the renderer's one camera, and the minimap
-        /// always shows the whole map: only a main view resets.
+        /// Resets the view's camera (`Reset`): a world view's to the default view, the minimap's to the whole map.
         CameraReset = |lua, this: Obj<moho::UIWorldView>| {
-            let Some(Some(name)) = with_view(lua, &this, |v| v.camera.clone().filter(|_| !v.mini))? else { return Ok(()) };
+            let Some(Some(name)) = with_view(lua, &this, |v| v.camera.clone())? else { return Ok(()) };
             let cameras: LuaTable = lua.named_registry_value("user.cameras")?;
             match cameras.raw_get::<Option<LuaTable>>(name)? {
                 Some(cam) => cam.call_method("Reset", ()),
@@ -1857,7 +1857,7 @@ pub fn draw_list(lua: &Lua, head: usize) -> LuaResult<Vec<DrawItem>> {
         };
         let item = match kind {
             Kind::Other("movie") => movie.map(|frame| DrawItem::Movie { rect: [l, t, l + w, t + h], movie: id, frame, color: [1.0, 1.0, 1.0, alpha] }),
-            Kind::WorldView(WorldView { mini: true, cartographic, .. }) => (w > 1.0 && h > 1.0).then_some(DrawItem::Minimap { rect: [l, t, l + w, t + h], cartographic }),
+            Kind::WorldView(WorldView { mini: true, cartographic, resources, .. }) => (w > 1.0 && h > 1.0).then_some(DrawItem::Minimap { rect: [l, t, l + w, t + h], cartographic, resources }),
             Kind::WorldView(WorldView { camera: Some(camera), custom_render, .. }) => {
                 if w < 1.0 || h < 1.0 {
                     None
@@ -2947,12 +2947,12 @@ mod tests {
     #[test]
     fn the_minimap_is_over_its_window_middle() {
         let quad = |rect: [f32; 4]| DrawItem::Quad { rect, texture: Some("m.dds".into()), uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4], tiled: false };
-        let mini = DrawItem::Minimap { rect: [10.0, 20.0, 90.0, 80.0], cartographic: true };
+        let mini = DrawItem::Minimap { rect: [10.0, 20.0, 90.0, 80.0], cartographic: true, resources: false };
         let out = under_world(vec![(false, mini), (true, quad([0.0, 0.0, 100.0, 100.0]))]);
         let area: f32 = out.iter().filter_map(|i| match i { DrawItem::Quad { rect, .. } => Some((rect[2] - rect[0]) * (rect[3] - rect[1])), _ => None }).sum();
         assert_eq!(area, 100.0 * 100.0 - 80.0 * 60.0);
         // An unmarked control is over it, even one below it by depth.
-        let out = under_world(vec![(false, quad([0.0, 0.0, 100.0, 100.0])), (false, DrawItem::Minimap { rect: [10.0, 20.0, 90.0, 80.0], cartographic: true })]);
+        let out = under_world(vec![(false, quad([0.0, 0.0, 100.0, 100.0])), (false, DrawItem::Minimap { rect: [10.0, 20.0, 90.0, 80.0], cartographic: true, resources: false })]);
         assert!(matches!(out[..], [DrawItem::Minimap { .. }, DrawItem::Quad { .. }]), "{out:?}");
     }
 }
