@@ -413,8 +413,8 @@ fn resource_sharing_is_the_focus_armys() {
     let ask = |focus: i64| -> bool {
         vm.lua().load(format!("SetFocusArmy({focus}) return GetResourceSharing()")).eval().unwrap()
     };
-    assert!(ask(0), "army 1 shares");
-    assert!(!ask(1), "army 2 turned it off");
+    assert!(ask(1), "army 1 shares");
+    assert!(!ask(2), "army 2 turned it off");
     assert!(!ask(-1), "observer");
 }
 
@@ -2873,15 +2873,26 @@ fn session_end_gives_the_score_screen_its_data() {
     assert!(texts.iter().any(|t| t.contains("Continue")), "the score screen's dialog built: {texts:?}");
 }
 
-/// `SetFocusArmy` takes a 0-based index (FAF's score board passes
-/// `armyID - 1`); `GetFocusArmy` is 1-based.
+/// The user function `SetFocusArmy` is 1-based like `GetFocusArmy` (-1 the
+/// observer view) and raises outside 1 .. armies; the console command of the
+/// same name is 0-based (FAF's score board sends `armyID - 1`). Real game
+/// (`probe_focus_rule`): `SetFocusArmy(1)` shows army 1, `SetFocusArmy(0)`,
+/// `(-2)` and `(99)` raise "Invalid army index of 0; must be between 1 and 10
+/// inclusive.", the console's `SetFocusArmy 1` shows army 2.
 #[test]
-fn set_focus_army_is_zero_based() {
+fn set_focus_army_is_one_based() {
     let Some(vm) = vm() else { return };
     vm.set_armies(&two_armies(false)).unwrap();
-    let r: (i64, i64) = vm.lua().load("SetFocusArmy(0) local a = GetFocusArmy() SetFocusArmy(-1) return a, GetFocusArmy()").eval().expect("focus");
-    assert_eq!(r, (1, -1));
+    let r: (i64, i64, i64) = vm.lua().load("SetFocusArmy(1) local a = GetFocusArmy() SetFocusArmy(2) local b = GetFocusArmy() SetFocusArmy(-1) return a, b, GetFocusArmy()").eval().expect("focus");
+    assert_eq!(r, (1, 2, -1));
     assert_eq!(vm.focus_army(), None);
+    for bad in [0, -2, 3] {
+        let err = vm.lua().load(format!("SetFocusArmy({bad})")).exec().expect_err("out of range raises");
+        assert!(err.to_string().contains(&format!("Invalid army index of {bad}; must be between 1 and 2 inclusive.")), "{err}");
+    }
+    assert_eq!(vm.lua().load("return GetFocusArmy()").eval::<i64>().unwrap(), -1, "unchanged");
+    vm.console("SetFocusArmy 1").unwrap();
+    assert_eq!(vm.lua().load("return GetFocusArmy()").eval::<i64>().unwrap(), 2, "the console's is 0-based");
 }
 
 /// Two armies, AIs (an observer's game) or army 1 a human player's.
@@ -2990,9 +3001,14 @@ fn an_observer_switches_army_from_the_score_board() {
     assert_eq!(vm.focus_army(), None);
 }
 
-/// A player in a live game can't take another army's view (moho's
-/// `ValidateFocusArmyRequest`): clicking a line, the console command and
-/// the user function all leave the focus on their own army.
+/// A player in a live game can't take another army's view nor drop to the
+/// observer view (moho's `ValidateFocusArmyRequest`): clicking a line, the
+/// console command and the user function all leave the focus on their own
+/// army. Real game (`probe_focus_rule`, cheats off): `SetFocusArmy(-1)` and
+/// `ConExecute('SetFocusArmy -1')` leave army 1's view. (Another army's view
+/// went through there only because a single-player `/map` launch gives its
+/// one client every army's command source; a lobby game gives each player
+/// their own army's.) With cheats on, both go through.
 #[test]
 fn a_player_keeps_their_armys_view() {
     let Some(vm) = score_board(1) else { return };
@@ -3000,14 +3016,21 @@ fn a_player_keeps_their_armys_view() {
     let focus = || -> i64 { vm.lua().load("return GetFocusArmy()").eval().unwrap() };
     assert_eq!(focus(), 1);
     vm.console("SetFocusArmy 1").unwrap();
+    vm.console("SetFocusArmy -1").unwrap();
     vm.lua().load("SetFocusArmy(-1)").exec().unwrap();
+    vm.lua().load("SetFocusArmy(2)").exec().unwrap();
     assert_eq!(focus(), 1);
     assert_eq!(vm.focus_army(), Some(1));
-    // Their own army is always theirs to show; cheats allow any.
-    vm.lua().load("SetFocusArmy(0)").exec().unwrap();
+    // Their own army is always theirs to show; cheats allow any, and the
+    // observer view, and back.
+    vm.lua().load("SetFocusArmy(1)").exec().unwrap();
     assert_eq!(focus(), 1);
-    vm.lua().load("rawget(_G, '__engine_session').Options.CheatsEnabled = 'true' SetFocusArmy(1)").exec().unwrap();
+    vm.lua().load("rawget(_G, '__engine_session').Options.CheatsEnabled = 'true' SetFocusArmy(2)").exec().unwrap();
     assert_eq!(focus(), 2, "cheats on");
+    vm.lua().load("SetFocusArmy(-1)").exec().unwrap();
+    assert_eq!(focus(), -1, "cheats on: the observer view");
+    vm.lua().load("SetFocusArmy(1)").exec().unwrap();
+    assert_eq!(focus(), 1, "and back to their own army");
 }
 
 /// A profile list as FAF writes it (`profiles` an array, `current` an
