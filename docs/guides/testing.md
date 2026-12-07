@@ -224,6 +224,17 @@ the doctests, `cargo check --benches` and [clippy](#clippy). `--no-fail-fast` re
 
 The player downloads are built by a separate workflow: [packaging.md](packaging.md#builds-in-ci-and-releases).
 
+`.github/workflows/deny.yml` checks the dependencies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny),
+configured by `deny.toml`. On every push and pull request: every crate we ship has a licence on the
+allow list (the same list as `about.toml`, which writes the notices we ship), no wildcard version
+requirements, and crates come from crates.io only. Weekly (Mondays) and on a manual run it also
+checks the [RustSec](https://rustsec.org) advisories: vulnerable, unsound, unmaintained or yanked
+crates. That runs on a schedule so that a newly published advisory doesn't fail unrelated pull requests.
+Run it locally with `cargo deny check` (`cargo install --locked cargo-deny`). For an advisory that
+`cargo update` can't fix (a dependency pins the affected version) and that doesn't reach us, add
+its ID to `[advisories] ignore` in `deny.toml` with the reason. Duplicate crate versions are
+listed as warnings only.
+
 To keep CI quick:
 
 - The compiled dependencies are cached by [rust-cache](https://github.com/Swatinem/rust-cache), keyed
