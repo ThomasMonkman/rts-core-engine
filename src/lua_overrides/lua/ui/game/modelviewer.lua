@@ -164,6 +164,9 @@ end
 local function OnShown(data)
     shown = data.Entity and data or false
     local mine = data
+    if shown and panel and panel.Levels then
+        panel.Levels(shown.Blueprint)
+    end
     -- The unit a builder has started, in the builder's place: the camera
     -- is there already, at the zoom the player left it.
     if data.KeepZoom then
@@ -516,10 +519,43 @@ function Create(unit)
     local shadows = Dropdown(panel, shadowLevels, math.min(math.max(tonumber(options.shadow_quality) or 1, 0), 3) + 1, function(index, key) Console('shadow_Fidelity ' .. key) end)
     LayoutHelpers.Below(shadows, fidelity, 4)
     -- The level of detail every mesh draws at: its own for the camera's
-    -- distance, or one level (a unit's last where it has fewer).
-    local levels = { { 'Detail: by distance', 'auto' }, { 'Detail: LOD 0', 0 }, { 'Detail: LOD 1', 1 }, { 'Detail: LOD 2', 2 }, { 'Detail: LOD 3', 3 } }
-    local detail = Dropdown(panel, levels, 1, function(index, key) Console('eng_ForceLOD ' .. key) end)
+    -- distance, or one of the levels the unit on show has (its blueprint's
+    -- `Display.Mesh.LODs`; refilled for each unit, a level it lacks becoming
+    -- its last).
+    local levels = { { 'Detail: by distance', 'auto' } }
+    local lod = 'auto'
+    local detail = Dropdown(panel, levels, 1, function(index, key)
+        lod = key
+        Console('eng_ForceLOD ' .. key)
+    end)
     LayoutHelpers.Below(detail, shadows, 4)
+    panel.Levels = function(id)
+        local bp = __blueprints[id] or {}
+        local mesh = bp.Display and bp.Display.Mesh
+        local count = mesh and mesh.LODs and table.getn(mesh.LODs) or 0
+        if count < 1 then
+            count = 4
+        end
+        for i = table.getn(levels), 2, -1 do
+            table.remove(levels, i)
+        end
+        for i = 0, count - 1 do
+            table.insert(levels, { 'Detail: LOD ' .. i, i })
+        end
+        if lod ~= 'auto' and lod > count - 1 then
+            lod = count - 1
+            Console('eng_ForceLOD ' .. lod)
+        end
+        local labels = {}
+        for i, item in levels do
+            labels[i] = item[1]
+        end
+        detail:ClearItems()
+        detail:AddItems(labels, lod == 'auto' and 1 or lod + 2)
+    end
+    if shown and shown.Blueprint then
+        panel.Levels(shown.Blueprint)
+    end
     state.Bloom = (tonumber(options.bloom_render) or 0) > 0
     local bloom = Button(panel, function() return OnOff('Bloom', state.Bloom) end, function()
         state.Bloom = not state.Bloom
