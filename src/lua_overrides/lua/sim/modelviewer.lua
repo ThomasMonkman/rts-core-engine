@@ -12,6 +12,35 @@ local shown = false
 local targets = {}
 -- What is building the unit on show (`ViewerBuild`), if anything.
 local builder = false
+-- What a unit can do, for the panel's buttons (defined below the weapon
+-- rules it shares with `ViewerFire`).
+local Can
+-- The last `Sync.ModelViewer` report: a change to the unit on show sends it
+-- again with that change.
+local reported = false
+local function Report(fields)
+    local r = {}
+    for k, v in reported or {} do
+        r[k] = v
+    end
+    for k, v in fields do
+        r[k] = v
+    end
+    reported = r
+    Sync.ModelViewer = r
+end
+
+-- Fills the army's storage, with room for 10 million of each.
+-- (`__engine_SetStorage`, not `GiveStorage`: like moho's, each
+-- `GiveStorage` call replaces the last, so mass then energy left no extra
+-- mass room, and a dear unit's build stalled once the builder's own
+-- storage ran dry: a Titan at two thirds.)
+local function Stock(brain)
+    brain:__engine_SetStorage('MASS', 10000000)
+    brain:__engine_SetStorage('ENERGY', 10000000)
+    brain:GiveResource('MASS', 10000000)
+    brain:GiveResource('ENERGY', 10000000)
+end
 
 local function Alive(u)
     return u and not u.Dead and not u:BeenDestroyed()
@@ -128,7 +157,11 @@ local function Centre()
     return at[1], at[2]
 end
 
+-- Bumped by `ClearTargets`: a launcher's thread stops once it has changed.
+local volley = 0
+
 local function ClearTargets()
+    volley = volley + 1
     for _, t in targets do
         if Alive(t) then
             t:Destroy()
@@ -151,6 +184,7 @@ local function ClearWrecks()
 end
 
 local function Clear()
+    reported = false
     Sync.ModelViewer = {}
     ClearWrecks()
     if Alive(builder) then
@@ -162,6 +196,14 @@ local function Clear()
         shown:Destroy()
     end
     shown = false
+    -- And whatever else the unit made: what an egg hatched into (the
+    -- Megalith's), drones, what a factory let out. The viewer's army has
+    -- nothing of its own.
+    for _, u in ArmyBrains[1]:GetListOfUnits(categories.ALLUNITS, false) or {} do
+        if not u:BeenDestroyed() then
+            u:Destroy()
+        end
+    end
 end
 
 local Viewer = {}
@@ -179,7 +221,7 @@ function Viewer.ViewerSpawn(data)
     local x, z = Centre()
     shown = CreateUnitHPR(id, ArmyBrains[1].Name, x, GetSurfaceHeight(x, z), z, 0, 0, 0)
     -- The panel follows it (`/lua/ui/game/modelviewer.lua`).
-    Sync.ModelViewer = { Entity = shown:GetEntityId(), Blueprint = id, Terrain = terrain, Position = shown:GetPosition() }
+    Report({ Entity = shown:GetEntityId(), Blueprint = id, Terrain = terrain, Position = shown:GetPosition(), Can = Can(id), Building = false, Dead = false, KeepZoom = false })
     LOG('model viewer: showing ' .. id .. ' as entity ' .. tostring(shown:GetEntityId()))
 end
 
@@ -233,10 +275,7 @@ function Viewer.ViewerBuild(data)
     place = terrain == 'sea' and sea or land
     local x, z = Centre()
     local brain = ArmyBrains[1]
-    brain:GiveStorage('MASS', 10000000)
-    brain:GiveStorage('ENERGY', 10000000)
-    brain:GiveResource('MASS', 10000000)
-    brain:GiveResource('ENERGY', 10000000)
+    Stock(brain)
     local mobile = __blueprints[by].Physics.MotionType ~= 'RULEUMT_None'
     -- An engineer stands beside the site; a factory builds on itself.
     local bx = mobile and (x - 8) or x
@@ -248,8 +287,11 @@ function Viewer.ViewerBuild(data)
         IssueBuildFactory({ builder }, id, 1)
     end
     LOG('model viewer: ' .. by .. ' builds ' .. id)
-    -- The panel follows the builder until its unit is there.
-    Sync.ModelViewer = { Entity = builder:GetEntityId(), Blueprint = by, Terrain = terrain, Position = builder:GetPosition() }
+    -- The panel has the builder until its unit is there; the camera looks
+    -- at the site, framed for the unit to come (`Site`, `Kind`), not at
+    -- an engineer walking up.
+    -- (What it can do: the unit being built's, for the panel.)
+    Report({ Entity = builder:GetEntityId(), Blueprint = by, Terrain = terrain, Position = builder:GetPosition(), Site = { x, GetSurfaceHeight(x, z), z }, Kind = id, Can = Can(id), Building = true, Dead = false, KeepZoom = false })
     local mine = builder
     ForkThread(function()
         -- Until the builder has its unit (an engineer walks up first).
@@ -258,7 +300,17 @@ function Viewer.ViewerBuild(data)
         end
         if Alive(mine) and builder == mine then
             shown = mine.UnitBeingBuilt
-            Sync.ModelViewer = { Entity = shown:GetEntityId(), Blueprint = id, Terrain = terrain, Position = shown:GetPosition() }
+            -- (At the zoom the camera has: the player may have scrolled
+            -- while the builder walked up.)
+            Report({ Entity = shown:GetEntityId(), Blueprint = id, Position = shown:GetPosition(), Site = false, Kind = false, KeepZoom = true })
+            -- Finished: the panel's state buttons are the unit's again.
+            local unit = shown
+            while Alive(unit) and shown == unit and unit:GetFractionComplete() < 1 do
+                WaitTicks(2)
+            end
+            if Alive(unit) and shown == unit then
+                Report({ Building = false })
+            end
         end
     end)
 end
@@ -283,6 +335,7 @@ end
 function Viewer.ViewerKill()
     if Alive(shown) then
         shown:Kill()
+        Report({ Dead = true, KeepZoom = true })
     end
 end
 
@@ -298,6 +351,102 @@ local function WeaponKind(w)
         return 'navy'
     end
     return 'ground'
+end
+
+-- How far out from (x, z) along `way` a target can stand on the map (8 in
+-- from its edge): `d`, or less where the edge is nearer; nil where that is
+-- nearer than `least`.
+local function Fit(x, z, way, d, least)
+    local size = { ScenarioInfo.size[1], ScenarioInfo.size[2] }
+    local at = { x, z }
+    for axis = 1, 2 do
+        local step = way[axis]
+        if step > 0 then
+            d = math.min(d, (size[axis] - 8 - at[axis]) / step)
+        elseif step < 0 then
+            d = math.min(d, (at[axis] - 8) / -step)
+        end
+    end
+    if d < least then
+        return nil
+    end
+    return d
+end
+
+-- The reach of a weapon that shoots down tactical missiles (a TMD's), nil
+-- for a unit without one.
+local function TacticalDefence(bp)
+    for _, w in bp.Weapon or {} do
+        local only = w.TargetRestrictOnlyAllow
+        if w.RangeCategory == 'UWRC_Countermeasure' and type(only) == 'string' and string.find(string.upper(only), 'TACTICAL', 1, true)
+            and w.MaxRadius and w.MaxRadius > 0 then
+            return w.MaxRadius
+        end
+    end
+end
+
+-- What the unit `id` can do (the panel greys out the rest): Fire, by the
+-- rules `ViewerFire` places targets by; Shield, a shield of its own (not
+-- one an enhancement adds); Move, mobile; Build, something builds it.
+local can = {}
+Can = function(id)
+    if can[id] then
+        return can[id]
+    end
+    local bp = __blueprints[id] or {}
+    local fire = TacticalDefence(bp) and true or false
+    for _, w in bp.Weapon or {} do
+        if WeaponKind(w) then
+            fire = true
+        end
+    end
+    local shield = bp.Defense and bp.Defense.Shield
+    local motion = bp.Physics and bp.Physics.MotionType
+    can[id] = {
+        Fire = fire,
+        Shield = shield and (shield.ShieldSize or 0) > 0 or false,
+        Move = motion ~= nil and motion ~= 'RULEUMT_None',
+        Build = BuilderFor(id) and true or false,
+    }
+    return can[id]
+end
+
+-- For a unit that shoots down tactical missiles: a launcher of army 2 to
+-- the north (south where the map ends), kept loaded and firing one after
+-- another at the ground just past the unit, so its missiles fly into
+-- the defence's reach.
+local function Missiles(x, z, reach, id)
+    if not __blueprints[id] then
+        WARN('model viewer: no missile launcher ' .. id)
+        return
+    end
+    local way = { 0, -1 }
+    local out = Fit(x, z, way, 80, 40)
+    if not out then
+        way = { 0, 1 }
+        out = Fit(x, z, way, 80, 40) or 80
+    end
+    local lx, lz = x + way[1] * out, z + way[2] * out
+    local t = CreateUnitHPR(id, ArmyBrains[2].Name, lx, GetSurfaceHeight(lx, lz), lz, 0, 0, 0)
+    t:SetCanTakeDamage(false)
+    t:SetCanBeKilled(false)
+    table.insert(targets, t)
+    -- Aimed past the unit, half its reach on: what isn't shot down lands
+    -- clear of it.
+    local ax, az = x - way[1] * reach * 0.5, z - way[2] * reach * 0.5
+    local mine = volley
+    ForkThread(function()
+        while Alive(t) and volley == mine do
+            -- Loaded again once the last one is away (a launch takes a
+            -- few seconds: an order cleared before then is lost).
+            if t:GetTacticalSiloAmmoCount() < 1 then
+                t:GiveTacticalSiloAmmo(1)
+                IssueClearCommands({ t })
+                IssueTactical({ t }, { ax, GetSurfaceHeight(ax, az), az })
+            end
+            WaitSeconds(1)
+        end
+    end)
 end
 
 -- Fires at targets of army 2 that take no damage: one for each kind its
@@ -363,10 +512,20 @@ function Viewer.ViewerFire(data)
             if d > s.Max * 0.95 then
                 d = s.Max * 0.8
             end
+            -- A long reach (a Mavor's 4000, a launcher's 256) on the map and
+            -- in view: a hundred past the minimum range.
+            d = math.min(d, s.Min + 100)
             local sides = s.Count >= 3 and 4 or math.min(s.Count, 2)
             for i = 1, sides do
                 local way = sides == 4 and round[i] or ways[kind][i]
-                local out = d
+                -- On the map: nearer where the edge is in the way (no nearer
+                -- than the minimum range), else the other way.
+                local out = Fit(x, z, way, d, s.Min + 4)
+                if not out then
+                    way = { -way[1], -way[2] }
+                    out = Fit(x, z, way, d, s.Min + 4)
+                end
+                out = out or d
                 -- A ship stands on water: nearer, where the shore is in
                 -- the way (no nearer than the minimum range; else none
                 -- that side).
@@ -409,6 +568,10 @@ function Viewer.ViewerFire(data)
     end
     if first and shown:GetCurrentLayer() == 'Air' then
         IssueAttack({ shown }, first)
+    end
+    local reach = TacticalDefence(shown:GetBlueprint())
+    if reach then
+        Missiles(x, z, reach, string.lower(tostring(data.MissileLauncher or 'ueb2108')))
     end
 end
 
@@ -468,9 +631,6 @@ function Start()
     -- Energy and mass to spare: a shield needs power to stay up, a weapon
     -- to charge.
     local brain = ArmyBrains[1]
-    brain:GiveStorage('MASS', 10000000)
-    brain:GiveStorage('ENERGY', 10000000)
-    brain:GiveResource('MASS', 10000000)
-    brain:GiveResource('ENERGY', 10000000)
+    Stock(brain)
     LOG('model viewer: ready')
 end

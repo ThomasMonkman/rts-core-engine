@@ -481,7 +481,8 @@ LOUD's AI logs a lot when asked: set `ScenarioInfo.EngineerDialog`, `PriorityDia
 
 The model viewer is a session with no AI and no commanders and two windows (the game's own, in its
 skin): **Units** on the left to pick a unit, and **Model Viewer** on the right to put it through
-its states and switch the graphics settings live. It is a real session, so firing, shields and death-to-wreck are the unit's own
+its states and switch the graphics settings live. Both are pinned to the screen's sides, each
+with the game's side tab at the edge that slides it away and back. It is a real session, so firing, shields and death-to-wreck are the unit's own
 script. Open it from the main menu (**Extras > Model Viewer**) or with `--model-viewer`; leave it
 as any game, through the game's menu.
 
@@ -507,7 +508,12 @@ cargo run -- --model-viewer --fa "<FA>/bin/SupComDataPath.lua" --game-dir "<FA>"
   Fatboy's turrets, a battleship's guns: diagonals, since a turret that takes the primary weapon's
   target can't turn to one dead ahead or astern). Each stands past every such weapon's minimum range
   and within every one's reach, and the unit's army is given sight of it, so the unit fires from
-  where it stands; an aircraft is sent at its target, since it attacks by flying at it. Wrecks
+  where it stands; an aircraft is sent at its target, since it attacks by flying at it. A target
+  stands at most a hundred past the minimum range and on the map (the other way where the edge is
+  nearer), so a Mavor's (reach 4000) is in view; its turret turns at 3 degrees a second, so its
+  first shot comes about half a minute after Fire. A unit that shoots down tactical missiles (a
+  TMD) gets an army 2 tactical missile launcher to its north, kept loaded and firing at the ground
+  just past it, so its missiles fly into the defence's reach. Wrecks
   are cleared when another unit is put on show. Build has the unit built as in a game, in
   about ten seconds, by a factory or an engineer of its faction (found from the blueprints'
   `BuildableCategory`), so the build effects and its look while unfinished are the game's; Pause
@@ -518,10 +524,13 @@ cargo run -- --model-viewer --fa "<FA>/bin/SupComDataPath.lua" --game-dir "<FA>"
   by-distance when the session ends.
 - **Camera and time**: Follow the unit (the camera goes to it at once, fitted to its box, and looks
   at the unit's own height: a ship on the water, an aircraft in the air; it stays on the unit while
-  its missiles fly, `eng_CameraFollowsProjectiles false`), Pause.
+  its missiles fly, `eng_CameraFollowsProjectiles false`), Pause. Space and the mouse orbit the
+  camera about the unit at any zoom, and it stays where it's left (`cam_Free on`).
 - **Interface**: the game's own interface (economy, score, orders, map) is hidden while the viewer
   is open, with the function its cinematics use (`HideGameUI`); the button brings it back.
 - **Exit**: back to the main menu (`ExitGame`).
+- **Screenshot**: the frame without the viewer's windows, tabs and the unit's health bars, into the
+  game's screenshots folder (`Dump_Frame`, as Ctrl-F); the chat names the file.
 
 The menu entry is written into the main menu's script as it is read (`engine/model_viewer.rs`: its
 menu tables are function locals, out of a hook's reach) and calls the engine's `LaunchModelViewer()`.
