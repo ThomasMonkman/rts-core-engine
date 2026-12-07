@@ -147,9 +147,10 @@ local function ZoomFor(id)
     return math.max(diagonal * 3, 3)
 end
 
-local function Follow()
+-- (`keepZoom`: at the zoom the camera has.)
+local function Follow(keepZoom)
     if state.Follow and shown and shown.Entity then
-        GetCamera('WorldCamera'):TrackEntities({ shown.Entity }, ZoomFor(shown.Blueprint), 0)
+        GetCamera('WorldCamera'):TrackEntities({ shown.Entity }, not keepZoom and ZoomFor(shown.Blueprint) or nil, 0)
     end
 end
 
@@ -157,11 +158,23 @@ end
 -- stands before one is. The camera goes there at once and follows the
 -- unit; both are asked again for a moment, since the camera takes neither
 -- before the session's first frames are drawn, and drops a unit it can't
--- see yet.
+-- see yet. Only until the camera has moved: each ask snaps it back to where
+-- the unit stood and resets the zoom (an aircraft lifting off flicked back
+-- to its pad; a zoom scrolled since was lost).
 local function OnShown(data)
     shown = data.Entity and data or false
     local mine = data
+    -- The unit a builder has started, in the builder's place: the camera
+    -- is there already, at the zoom the player left it.
+    if data.KeepZoom then
+        Follow(true)
+        return
+    end
     ForkThread(function()
+        -- Where the camera looked before the first ask: once it has moved,
+        -- it took it. (Not the unit's own position: for one in the air the
+        -- focus rests on the ground along the view line, short of it.)
+        local before = false
         for _, wait in { 0, 0.1, 0.2, 0.3, 0.5, 1 } do
             if wait > 0 then
                 WaitSeconds(wait)
@@ -170,8 +183,21 @@ local function OnShown(data)
             if (shown or mine) ~= mine or not state.Follow then
                 return
             end
+            local camera = GetCamera('WorldCamera')
+            local f = camera:GetFocusPosition()
+            local zoom = shown and ZoomFor(shown.Blueprint) or 30
+            if before then
+                -- (Or at the zoom asked for: a unit a factory builds stands
+                -- where the factory did, and the focus doesn't move.)
+                local dx, dz = f[1] - before[1], f[3] - before[3]
+                if dx * dx + dz * dz > 1 or math.abs(camera:GetZoom() - zoom) < 0.01 * zoom then
+                    return
+                end
+            else
+                before = { f[1], f[3] }
+            end
             if mine.Position then
-                GetCamera('WorldCamera'):SnapTo(mine.Position, nil, shown and ZoomFor(shown.Blueprint) or 30)
+                camera:SnapTo(mine.Position, nil, zoom)
             end
             Follow()
         end

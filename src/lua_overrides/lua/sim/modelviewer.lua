@@ -262,7 +262,9 @@ function Viewer.ViewerBuild(data)
         end
         if Alive(mine) and builder == mine then
             shown = mine.UnitBeingBuilt
-            Sync.ModelViewer = { Entity = shown:GetEntityId(), Blueprint = id, Terrain = terrain, Position = shown:GetPosition() }
+            -- (At the zoom the camera has: the player may have scrolled
+            -- while the builder walked up.)
+            Sync.ModelViewer = { Entity = shown:GetEntityId(), Blueprint = id, Terrain = terrain, Position = shown:GetPosition(), KeepZoom = true }
         end
     end)
 end
