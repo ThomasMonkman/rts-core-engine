@@ -138,6 +138,7 @@ instead. Most need `--no-ai` and a `--camera` (the commands below include them):
 | `cargo run -- --no-ai --script dev/scenes/visual/graphics_showcase.lua --camera 415,598,66` | each faction's power and shield generators |
 | `cargo run -- --no-ai --script dev/scenes/visual/particle_cases.lua --camera 370,545,35` | units firing, one effect case per row |
 | `cargo run -- --no-ai --script dev/scenes/visual/all_emitters.lua --camera 383,560,132` | every emitter blueprint in a grid (index logged as `EMITTER` lines) |
+| `cargo run -- --fa <nomads init> --no-ai --script dev/scenes/visual/nomads_army_colours.lua --camera 405,605,60` | Nomads units of four armies fighting: beams, trails and muzzle flashes in each army's colour (needs the Nomads featured mod) |
 | `cargo run -- --no-ai --script dev/scenes/visual/icon_cases.lua --camera 400,600,330` | strategic icons over four armies' units (ids logged as `ICONCASE` lines, for `--select`) |
 | `cargo run -- --no-ai --script dev/scenes/visual/icon_air.lua --camera 405,608,308` | aircraft between the icon zoom and the mesh's last LOD |
 | `cargo run -- --no-ai --script dev/scenes/visual/decal_cases.lua --camera 380,580,66` | decal LOD cutoffs: rows of scorches at three LOD settings; zoom out |

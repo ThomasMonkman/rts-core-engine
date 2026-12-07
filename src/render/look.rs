@@ -9,6 +9,19 @@ use crate::engine::vfs::Vfs;
 
 /// The mounted effect file the look is read from.
 const MESH_FX: &str = "/effects/mesh.fx";
+const PARTICLE_FX: &str = "/effects/particle.fx";
+
+/// Whether a `particle.fx` is Nomads': its pixel shaders recolour an effect
+/// to the army's colour when a ramp row, a beam's `UShift` or a trail's
+/// `Size` holds a hue (`army_tint` in `particles.wesl`).
+pub fn tints_by_army(particle_fx: &[u8]) -> bool {
+    particle_fx.windows(10).any(|w| w == b"FactionHue")
+}
+
+/// Whether the mounted data's particles are recoloured by army.
+pub fn army_tinted_particles(vfs: &Vfs) -> bool {
+    vfs.read(PARTICLE_FX).is_ok_and(|source| tints_by_army(&source))
+}
 
 /// One game's unit shading. The value is what the shaders read
 /// (`Globals::graphics.y`).
@@ -98,6 +111,20 @@ mod tests {
         for (path, look) in cases {
             if let Ok(source) = std::fs::read(path) {
                 assert_eq!(Look::of_mesh_fx(&source), look, "{path}");
+            }
+        }
+    }
+
+    /// Nomads' `particle.fx` recolours by army; FAF's and the base game's
+    /// don't (where they are on disk beside the repo).
+    #[test]
+    fn only_nomads_particles_take_army_colours() {
+        assert!(tints_by_army(b"float FactionHue = (inData.mTex1.y - 361) / 60;"));
+        assert!(!tints_by_army(b"o.color = tex2D(ParticleSampler0,inData.mTex0) * tex2D(ParticleSampler1,inData.mTex1);"));
+        let cases = [("../nomads/effects/particle.fx", true), ("../fa/effects/particle.fx", false), ("../original supreme commander unpacked/gamedata/effects/particle.fx", false)];
+        for (path, tinted) in cases {
+            if let Ok(source) = std::fs::read(path) {
+                assert_eq!(tints_by_army(&source), tinted, "{path}");
             }
         }
     }
