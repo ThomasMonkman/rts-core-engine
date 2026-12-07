@@ -519,8 +519,8 @@ cargo run -- --model-viewer --fa "<FA>/bin/SupComDataPath.lua" --game-dir "<FA>"
   about ten seconds, by a factory or an engineer of its faction (found from the blueprints'
   `BuildableCategory`), so the build effects and its look while unfinished are the game's; Pause
   build holds it part-built.
-- **Graphics**: the look (`eng_GraphicsLook`), Fidelity, Shadow Fidelity and bloom, as the console
-  commands the options send; and Detail, every mesh at one level of detail whatever the camera's
+- **Graphics**: the look (`eng_GraphicsLook`), Fidelity, Shadow Fidelity, Texture Detail
+  (`ren_MipSkipLevels`) and bloom, as the console commands the options send; and Detail, every mesh at one level of detail whatever the camera's
   distance (`eng_ForceLOD auto|0|1|...`; a mesh with fewer levels draws its last). It goes back to
   by-distance when the session ends.
 - **Camera and time**: Follow the unit (the camera goes to it at once, fitted to its box, and looks
