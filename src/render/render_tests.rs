@@ -1849,7 +1849,7 @@ fn golden_images() {
 /// every look, and LOUD's Medium is the classic one.
 #[test]
 fn looks_and_fidelities() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     h.engine
         .sim_lua()
         .load(
