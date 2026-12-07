@@ -151,7 +151,7 @@ crates come from `about.toml`'s accepted licences and targets, the vendored text
 `dev/package/vendored-licenses/`) and commit the result.
 
 Each package also holds `stress-tests/`: the stress scripts from `dev/scenes/stress/` that are
-worth watching (air, land, air_duel), the `stress_63` map under `maps/` (so the folder is its own
+worth watching (air, land, air_duel, front), the `stress_63` map under `maps/` (so the folder is its own
 `--vault`) and `dev/package/stress-tests/README.txt`, the command for each run from the unpacked
 folder. `dev/package/stress-tests.sh` copies them for macOS and Linux; `package-windows.ps1` has the
 same list. The headless timing scripts (stress, headon, city, crossing) stay dev-only, as do

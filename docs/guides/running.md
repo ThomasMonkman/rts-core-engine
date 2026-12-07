@@ -394,6 +394,7 @@ The other scripts in `dev/scenes/stress/` (each one's header has its command lin
 | `air.lua` | the same with fighters: one huge dogfight |
 | `headon.lua` | two armies of 2000 moving straight at each other |
 | `city.lua` | two armies of 1000 crossing a city of ~14k structures |
+| `front.lua` | 1v1 on any map with `ARMY_1` / `ARMY_2` starts (`--armies 2`), e.g. Thawing Glacier (`X1MP_008`) or Emerald Crater (`SCMP_004`): 25k land units a side spread over each half of the map, both sides attack-moving across the middle in lanes (`StressOrders = 'unit'`: an order per unit). `--camera 512,512,1900` shows a whole 20 km map |
 | `crossing.lua` | on any map with start markers: every army crosses to the farthest start |
 | `survival_defence.lua` | on a survival map from a vault (`--player 1 --armies 1`): a ring of heavily buffed defences round the player's start, so the game runs to its end with nobody playing; logs a `SURVDEF` line every 30 game seconds |
 
