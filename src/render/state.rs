@@ -140,13 +140,10 @@ pub struct RenderState {
     pub ui_items: Vec<rts_core_engine::ui::controls::DrawItem>,
     /// Where the interface's minimap is this frame (screen pixels).
     pub minimap_rect: Option<[f32; 4]>,
-    /// The minimap's map preview, looked for once a session.
+    /// Where the map itself is in the minimap (inside its black bars).
+    pub minimap_map_rect: Option<[f32; 4]>,
+    /// The minimap's pictures of the map, made once a session.
     pub minimap: super::frame::MinimapPreview,
-    /// The minimap's unit dots, an image the size of the minimap redrawn
-    /// each sim tick (`frame::minimap_items`): pixels, the tick drawn, size.
-    pub minimap_dots: Vec<u8>,
-    pub minimap_dots_tick: u64,
-    pub minimap_dots_size: (u32, u32),
     /// `--select`: re-applied once the interface is up (FAF's startup
     /// clears the selection).
     pub pending_select: Vec<u32>,
@@ -555,10 +552,8 @@ impl RenderState {
             scale_factor,
             ui_items: Vec::new(),
             minimap_rect: None,
+            minimap_map_rect: None,
             minimap: Default::default(),
-            minimap_dots: Vec::new(),
-            minimap_dots_tick: u64::MAX,
-            minimap_dots_size: (0, 0),
             pending_select: options.select,
             pending_ui_lua: options.ui_lua,
             startup_ui_lua: options.startup_lua,

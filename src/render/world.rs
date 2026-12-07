@@ -246,6 +246,9 @@ pub struct World {
     /// Latest and previous snapshot.
     pub latest: Option<Arc<Snapshot>>,
     pub previous: Option<Arc<Snapshot>>,
+    /// Fog of war is on for the view (the last `Snapshot::fog` was a grid):
+    /// the minimap darkens what the vision circles don't reach.
+    pub fog_on: bool,
     pub map_size: Option<(f32, f32)>,
     /// The map's heights, for picking and the interface.
     pub terrain_view: Option<Arc<TerrainView>>,
@@ -342,6 +345,7 @@ impl World {
             default_lod: super::camera::DEFAULT_LOD,
             latest: None,
             previous: None,
+            fog_on: false,
             map_size: None,
             terrain_view: None,
             vfs: None,
@@ -794,6 +798,11 @@ impl World {
             }
             self.entity_counts = counts;
             drop(_s);
+            match &snap.fog {
+                Some(crate::engine::snapshot::FogUpdate::Off) => self.fog_on = false,
+                Some(crate::engine::snapshot::FogUpdate::Grid { .. }) => self.fog_on = true,
+                None => {}
+            }
             let delta = SceneDelta {
                 arrived,
                 vfs: snap.vfs.take(),
@@ -1061,6 +1070,14 @@ impl World {
         let near = inv.project_point3(ndc.extend(0.0));
         let far = inv.project_point3(ndc.extend(1.0));
         (near, (far - near).normalize())
+    }
+
+    /// Where the ray through window pixel (px, py) of `view` meets the level
+    /// plane at height `y` (none if it points away from it).
+    pub fn plane_through(view: &View, cam: &Camera, px: f32, py: f32, y: f32) -> Option<Vec3> {
+        let (o, d) = Self::ray(view, cam, px, py);
+        let t = (y - o.y) / d.y;
+        (d.y.abs() > 1e-6 && t > 0.0).then(|| o + d * t)
     }
 
     /// Where the ray through window pixel (px, py) of the camera of the

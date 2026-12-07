@@ -152,6 +152,22 @@ pub struct MapRender {
     pub water_map: Vec<u8>,
     /// The sky dome (v60 maps; `None` on v56 ones).
     pub sky: Option<SkyBox>,
+    /// The minimap's colours (the cartographic view's elevation tints).
+    pub minimap: MinimapColors,
+}
+
+/// The cartographic minimap's settings as the map stores them (after the
+/// wave generators): a contour interval and five colours, `0xAARRGGBB`.
+/// Maps from the Ozonex editor and the Neroxis generator leave them 0
+/// (FAF's `cartographic.fx` then draws its own tints).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MinimapColors {
+    pub contour_interval: i32,
+    pub deep_water: u32,
+    pub contour: u32,
+    pub shore: u32,
+    pub land_start: u32,
+    pub land_end: u32,
 }
 
 /// Moho's `SkyDome` as the map stores it (field order as `SkyDome::Load`
@@ -345,7 +361,19 @@ fn blob(r: &mut Reader<'_>, keep: bool) -> io::Result<Vec<u8>> {
     Ok(if keep { b.to_vec() } else { Vec::new() })
 }
 
+/// The water levels and the minimap's settings (the cartographic view),
+/// without keeping the rest of the render data.
+pub fn read_minimap(bytes: &[u8]) -> io::Result<(Option<WaterLevels>, MinimapColors)> {
+    let (t, m) = parse_all(bytes, false)?;
+    Ok((t.water, m.minimap))
+}
+
 fn parse(bytes: &[u8], render: bool) -> io::Result<(TerrainData, Option<MapRender>)> {
+    parse_all(bytes, render).map(|(t, m)| (t, render.then_some(m)))
+}
+
+/// Parses everything; the large blobs are kept only when `render`.
+fn parse_all(bytes: &[u8], render: bool) -> io::Result<(TerrainData, MapRender)> {
     let (header, heightmap, mut r) = read_heightmap_inner(bytes)?;
     if header.version < 56 {
         return Err(invalid(format!("scmap version {} not supported (FA maps are 56 or 60)", header.version)));
@@ -414,7 +442,8 @@ fn parse(bytes: &[u8], render: bool) -> io::Result<(TerrainData, Option<MapRende
             });
         }
     }
-    r.take(4 * 6)?; // minimap colours
+    let [contour_interval, deep_water, contour, shore, land_start, land_end] = [r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?];
+    m.minimap = MinimapColors { contour_interval, deep_water: deep_water as u32, contour: contour as u32, shore: shore as u32, land_start: land_start as u32, land_end: land_end as u32 };
     if header.version > 56 {
         r.take(4)?;
     }
@@ -489,7 +518,7 @@ fn parse(bytes: &[u8], render: bool) -> io::Result<(TerrainData, Option<MapRende
     if r.o != r.b.len() {
         return Err(invalid(format!("scmap: {} trailing bytes", r.b.len() - r.o)));
     }
-    Ok((TerrainData { header, heightmap, water, terrain_types, props }, render.then_some(m)))
+    Ok((TerrainData { header, heightmap, water, terrain_types, props }, m))
 }
 
 /// Parses the header and heightmap of an `.scmap`.
@@ -548,6 +577,20 @@ mod tests {
 
     /// Every stock map parses to exactly its end. Fails without the files
     /// (`RTS_SKIP_DATA_TESTS=1` skips).
+    /// Seton's Clutch's minimap settings (moho's loader, FA exe 0x8a1f87:
+    /// the count, then deep water, contour, shore, land start, land end).
+    /// Fails without the file (`RTS_SKIP_DATA_TESTS=1` skips).
+    #[test]
+    fn reads_the_minimap_colours() {
+        const MAP: &str = "../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap";
+        if !crate::test_data::require("Seton's Clutch", &[MAP]) {
+            return;
+        }
+        let (water, colors) = read_minimap(&std::fs::read(MAP).unwrap()).unwrap();
+        assert_eq!(colors, MinimapColors { contour_interval: 24, deep_water: 0xff478cb5, contour: 0xff707070, shore: 0xff8cc9e0, land_start: 0xff75636b, land_end: 0xffceceb0 });
+        assert_eq!(water, Some(WaterLevels { surface: 17.5, deep: 15.0, abyss: 2.5 }));
+    }
+
     #[test]
     fn parses_every_stock_map_to_the_end() {
         const DIR: &str = "../original supreme commander unpacked/maps";
