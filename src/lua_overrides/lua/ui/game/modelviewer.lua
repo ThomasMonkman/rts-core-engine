@@ -13,6 +13,7 @@ local LayoutHelpers = import('/lua/maui/layouthelpers.lua')
 local Bitmap = import('/lua/maui/bitmap.lua').Bitmap
 local Grid = import('/lua/maui/grid.lua').Grid
 local Window = import('/lua/maui/window.lua').Window
+local Checkbox = import('/lua/maui/checkbox.lua').Checkbox
 local Combo = import('/lua/ui/controls/combo.lua').Combo
 
 -- What the unit fires at, units every game's data has: on the ground a
@@ -302,32 +303,81 @@ function Create(unit)
     end
     local options = import('/lua/user/prefs.lua').GetFromCurrentProfile('options') or {}
     local parent = GetFrame(0)
-    -- Two of the game's own windows (frame, title bar, drag, their place
-    -- kept in the profile): the units on the left, the controls on the
-    -- right. (Neither closes: the session would have no way to pick a unit.)
-    local function Open(title, pref, place)
-        local window = Window(parent, title, nil, false, false, true, false, pref, place)
-        -- Its place is the profile's once moved; its size is always this
-        -- one (the saved one is from another screen, or another version).
-        local left = math.max(parent.Left(), math.min(window.Left(), parent.Right() - (place.Right - place.Left)))
-        local top = math.max(parent.Top(), math.min(window.Top(), parent.Bottom() - (place.Bottom - place.Top)))
-        window.Left:Set(left)
-        window.Top:Set(top)
-        window.Right:Set(left + place.Right - place.Left)
-        window.Bottom:Set(top + place.Bottom - place.Top)
+    -- Two of the game's own windows (frame and title bar), pinned to the
+    -- screen's sides: the units on the left, the controls on the right.
+    -- Each has the game's side tab at the screen edge, as its own panels
+    -- do, which slides it off the screen and back. (Neither closes: the
+    -- session would have no way to pick a unit.)
+    local sides = {}
+    -- (`pref`: the window's key in the profile, which the game's windows
+    -- need; a place saved there is overridden.)
+    local function Open(title, pref, place, side)
+        local window = Window(parent, title, nil, false, false, true, true, pref, place)
+        local width = place.Right - place.Left
+        window.Top:Set(place.Top)
+        window.Bottom:Set(place.Bottom)
         window.Depth:Set(function() return parent.Depth() + 500 end)
         window.OnClose = function(self) end
         if window._closeBtn then
             window._closeBtn:Hide()
         end
+        -- How far out it is: 0 in place, 1 off the screen.
+        local out = 0
+        local function Place()
+            local left = side == 'left' and (place.Left - out * (place.Right + 4)) or (place.Left + out * (parent.Right() - place.Left + 4))
+            window.Left:Set(left)
+            window.Right:Set(left + width)
+        end
+        Place()
+        local dir = side == 'left' and '/game/tab-l-btn/' or '/game/tab-r-btn/'
+        local tab = Checkbox(parent,
+            UIUtil.UIFile(dir .. 'tab-close_btn_up.dds'), UIUtil.UIFile(dir .. 'tab-open_btn_up.dds'),
+            UIUtil.UIFile(dir .. 'tab-close_btn_over.dds'), UIUtil.UIFile(dir .. 'tab-open_btn_over.dds'),
+            UIUtil.UIFile(dir .. 'tab-close_btn_dis.dds'), UIUtil.UIFile(dir .. 'tab-open_btn_dis.dds'))
+        if side == 'left' then
+            LayoutHelpers.AtLeftIn(tab, parent, -3)
+        else
+            LayoutHelpers.AtRightIn(tab, parent, -3)
+        end
+        tab.Top:Set(place.Top + 22)
+        tab.Depth:Set(function() return window.Depth() + 10 end)
+        local goal = 0
+        local function Slide(away, now)
+            goal = away and 1 or 0
+            tab:SetCheck(away, true)
+            if now then
+                out = goal
+                Place()
+                return
+            end
+            -- At the speed of the game's own (1000 pixels a second).
+            window:SetNeedsFrameUpdate(true)
+            window.OnFrame = function(self, delta)
+                local step = delta * 1000 / (place.Right + 4)
+                out = goal > out and math.min(out + step, goal) or math.max(out - step, goal)
+                Place()
+                if out == goal then
+                    self:SetNeedsFrameUpdate(false)
+                end
+            end
+        end
+        tab.OnCheck = function(self, checked)
+            PlaySound(Sound({ Cue = checked and 'UI_Score_Window_Close' or 'UI_Score_Window_Open', Bank = 'Interface' }))
+            Slide(checked)
+        end
+        table.insert(sides, {
+            Away = function() return goal == 1 end,
+            Slide = Slide,
+            Tab = tab,
+        })
         return window:GetClientGroup()
     end
     local right = parent.Right() - 10
     -- The units window runs the height of the screen: the rows that fit
     -- under its title bar, the faction icons and above the name.
     local rows = math.max(math.floor((parent.Height() - 20 - Foot - 132) / Cell), 3)
-    local units = Open('Units', 'model_viewer_units', { Left = 10, Top = 10, Right = 346, Bottom = 10 + 132 + rows * Cell })
-    panel = Open('Model Viewer', 'model_viewer_controls', { Left = right - 336, Top = 10, Right = right, Bottom = 480 })
+    local units = Open('Units', 'model_viewer_units', { Left = 10, Top = 10, Right = 346, Bottom = 10 + 132 + rows * Cell }, 'left')
+    panel = Open('Model Viewer', 'model_viewer_controls', { Left = right - 336, Top = 10, Right = right, Bottom = 480 }, 'right')
     panel.buttons = {}
     panel.Refresh = function()
         for _, button in panel.buttons do
@@ -632,6 +682,38 @@ function Create(unit)
     -- Back to the main menu, as the game's own menu's exit.
     local exit = Button(panel, 'Exit', function() ExitGame() end)
     LayoutHelpers.Below(exit, pause, 2)
+    -- A screenshot of the unit: the viewer's windows and tabs, and the
+    -- unit's health bars, out of it for the frame (the engine's
+    -- `Dump_Frame`, Ctrl-F, into the game's screenshots folder; the chat
+    -- names the file).
+    local shooting = false
+    local shot = Button(panel, 'Screenshot', function()
+        if shooting then
+            return
+        end
+        shooting = true
+        ForkThread(function()
+            local were = {}
+            for i, side in sides do
+                were[i] = side.Away()
+                side.Slide(true, true)
+                side.Tab:Hide()
+            end
+            -- (Toggled, and toggled back after: as the player had them.)
+            Console('UI_RenderUnitBars')
+            -- (A frame drawn without them first.)
+            WaitSeconds(0.1)
+            Console('Dump_Frame')
+            WaitSeconds(0.2)
+            Console('UI_RenderUnitBars')
+            for i, side in sides do
+                side.Tab:Show()
+                side.Slide(were[i], true)
+            end
+            shooting = false
+        end)
+    end)
+    LayoutHelpers.RightOf(shot, exit, 2)
     -- The camera stays on the unit while what it fired flies (a launcher's
     -- camera otherwise goes with its missile).
     Console('eng_CameraFollowsProjectiles false')

@@ -481,7 +481,8 @@ LOUD's AI logs a lot when asked: set `ScenarioInfo.EngineerDialog`, `PriorityDia
 
 The model viewer is a session with no AI and no commanders and two windows (the game's own, in its
 skin): **Units** on the left to pick a unit, and **Model Viewer** on the right to put it through
-its states and switch the graphics settings live. It is a real session, so firing, shields and death-to-wreck are the unit's own
+its states and switch the graphics settings live. Both are pinned to the screen's sides, each
+with the game's side tab at the edge that slides it away and back. It is a real session, so firing, shields and death-to-wreck are the unit's own
 script. Open it from the main menu (**Extras > Model Viewer**) or with `--model-viewer`; leave it
 as any game, through the game's menu.
 
@@ -528,6 +529,8 @@ cargo run -- --model-viewer --fa "<FA>/bin/SupComDataPath.lua" --game-dir "<FA>"
 - **Interface**: the game's own interface (economy, score, orders, map) is hidden while the viewer
   is open, with the function its cinematics use (`HideGameUI`); the button brings it back.
 - **Exit**: back to the main menu (`ExitGame`).
+- **Screenshot**: the frame without the viewer's windows, tabs and the unit's health bars, into the
+  game's screenshots folder (`Dump_Frame`, as Ctrl-F); the chat names the file.
 
 The menu entry is written into the main menu's script as it is read (`engine/model_viewer.rs`: its
 menu tables are function locals, out of a hook's reach) and calls the engine's `LaunchModelViewer()`.
