@@ -6,7 +6,7 @@
 -- land down the middle and water / cliffs left empty. Then both sides
 -- attack-move across the middle (see ORDERS), so the whole front fights at
 -- once (pathing over real terrain, not one brawl). Units spawn PER_TICK a
--- tick, and both armies see the whole map.
+-- tick; both armies see the whole map and have full mass and energy.
 -- Run (windowed, whole map in view; --armies 2 keeps just the two sides):
 --   cargo run --release -- --no-audio --no-ai --armies 2 \
 --     --map /maps/X1MP_008/X1MP_008_scenario.lua --script dev/scenes/stress/front.lua \
@@ -24,15 +24,20 @@ local FULL_VISION = rawget(_G, 'StressFullVision') ~= false
 local ORDERS = rawget(_G, 'StressOrders') or 'lanes'
 local LANES = rawget(_G, 'StressLanes') or 16
 local PER_TICK = 2500
+local STORAGE = 10000000 -- mass and energy each side keeps, refilled every 10 s
 local STEP = 2   -- candidate grid spacing
 local EDGE = 12  -- kept clear of the map edge
 local GAP = 60   -- width of the no-man's land down the middle
 
--- Side 1 (ARMY_1) UEF, side 2 (ARMY_2) Aeon: T1 / T2 tanks, T3 bot, T1 scout, T2 AA.
-local FACTIONS = {
-    {'uel0201', 'uel0202', 'uel0303', 'uel0106', 'uel0205'},
-    {'ual0201', 'ual0202', 'ual0303', 'ual0106', 'ual0205'},
+-- Each side's mix (T1 tank / assault bot, T2 tank, T3 bot, T1 light bot or
+-- artillery, T2 AA), by faction; StressFactions = {'uef', 'cybran'} picks them.
+local MIXES = {
+    uef = {'uel0201', 'uel0202', 'uel0303', 'uel0106', 'uel0205'},
+    aeon = {'ual0201', 'ual0202', 'ual0303', 'ual0106', 'ual0205'},
+    cybran = {'url0107', 'url0202', 'url0303', 'url0103', 'url0205'}, -- no Mole: 5k cloaked units slow the renderer to ~1 s a frame
 }
+local PICK = rawget(_G, 'StressFactions') or {'uef', 'cybran'}
+local FACTIONS = {MIXES[PICK[1]], MIXES[PICK[2]]}
 
 -- Dry and flat enough to stand on.
 local function Open(x, z)
@@ -78,6 +83,16 @@ ForkThread(function()
         SetArmyUnitCap(index[side], PER_ARMY + 100)
     end
     SetAlliance(index[1], index[2], 'Enemy')
+    -- Full storage of both, topped up below, so shields, stealth and the
+    -- rest run (there are no commanders or economy structures).
+    local function Refill()
+        for side = 1, 2 do
+            local b = ArmyBrains[index[side]]
+            b:__engine_SetStorage('MASS', STORAGE) b:__engine_SetStorage('ENERGY', STORAGE)
+            b:GiveResource('MASS', STORAGE) b:GiveResource('ENERGY', STORAGE)
+        end
+    end
+    Refill()
     if FULL_VISION then
         local ScenarioFramework = import('/lua/ScenarioFramework.lua')
         local radius = math.sqrt(w * w + h * h) / 2 + 10
@@ -144,6 +159,7 @@ ForkThread(function()
     LOG('front stress: both sides ordered across at tick ', GetGameTick())
     while true do
         WaitSeconds(10)
+        Refill()
         local alive = {0, 0}
         for side = 1, 2 do
             for _, e in units[side] do if not e[1].Dead then alive[side] = alive[side] + 1 end end
