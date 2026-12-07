@@ -206,6 +206,24 @@ local function Clear()
     end
 end
 
+-- Reports whether `unit` is under the water, each time that changes, while
+-- it is on show: it can be made submerged (a submarine, the Seraphim
+-- destroyer), and dives and surfaces in its own time (`ViewerDive`).
+local function WatchLayer(unit)
+    ForkThread(function()
+        local under = nil
+        while Alive(unit) and shown == unit do
+            local now = unit:GetCurrentLayer() == 'Sub'
+            if now ~= under then
+                under = now
+                -- (At the zoom the camera has.)
+                Report({ Submerged = now, KeepZoom = true })
+            end
+            WaitTicks(2)
+        end
+    end)
+end
+
 local Viewer = {}
 
 -- Replaces the unit on show with one of `data.Blueprint`.
@@ -223,6 +241,7 @@ function Viewer.ViewerSpawn(data)
     -- The panel follows it (`/lua/ui/game/modelviewer.lua`).
     Report({ Entity = shown:GetEntityId(), Blueprint = id, Terrain = terrain, Position = shown:GetPosition(), Can = Can(id), Building = false, Dead = false, KeepZoom = false })
     LOG('model viewer: showing ' .. id .. ' as entity ' .. tostring(shown:GetEntityId()))
+    WatchLayer(shown)
 end
 
 -- A unit that can build `id`: of its faction, a factory for a mobile unit
@@ -310,6 +329,7 @@ function Viewer.ViewerBuild(data)
             end
             if Alive(unit) and shown == unit then
                 Report({ Building = false })
+                WatchLayer(unit)
             end
         end
     end)
@@ -387,7 +407,23 @@ end
 
 -- What the unit `id` can do (the panel greys out the rest): Fire, by the
 -- rules `ViewerFire` places targets by; Shield, a shield of its own (not
--- one an enhancement adds); Move, mobile; Build, something builds it.
+-- one an enhancement adds); Move, mobile; Dive, it can go under the water
+-- and back (its blueprint's `RULEUCC_Dive`); Build, something builds it.
+-- Whether `General.CommandCaps` has `RULEUCC_Dive`. As the game leaves it
+-- once the blueprint is registered: one order's name, or for several their
+-- bits as a number (Dive is bit 19); as the blueprint file has it, a table
+-- of flags.
+local function CanDive(caps)
+    if type(caps) == 'table' then
+        return caps.RULEUCC_Dive and true or false
+    end
+    if caps == 'RULEUCC_Dive' then
+        return true
+    end
+    local bits = tonumber(caps)
+    return bits and math.mod(math.floor(bits / 524288), 2) == 1 or false
+end
+
 local can = {}
 Can = function(id)
     if can[id] then
@@ -406,6 +442,7 @@ Can = function(id)
         Fire = fire,
         Shield = shield and (shield.ShieldSize or 0) > 0 or false,
         Move = motion ~= nil and motion ~= 'RULEUMT_None',
+        Dive = CanDive(bp.General and bp.General.CommandCaps),
         Build = BuilderFor(id) and true or false,
     }
     return can[id]
@@ -604,6 +641,14 @@ function Viewer.ViewerShield(data)
         if shown.EnableShield then shown:EnableShield() end
     else
         if shown.DisableShield then shown:DisableShield() end
+    end
+end
+
+-- Dives or surfaces, for a unit that can (`Can`'s Dive): `IssueDive`
+-- toggles, so only where it isn't as asked already.
+function Viewer.ViewerDive(data)
+    if Alive(shown) and (shown:GetCurrentLayer() == 'Sub') ~= (data.On and true or false) then
+        IssueDive({ shown })
     end
 end
 

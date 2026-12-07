@@ -391,7 +391,7 @@ function Create(unit)
         return math.max(math.floor((parent.Height() - 20 - Foot - 132) / Cell), 3)
     end
     local units = Open('Units', 'model_viewer_units', { Left = 10, Top = 10, Right = 346, Bottom = function() return 10 + 132 + Rows() * Cell end }, 'left')
-    panel = Open('Model Viewer', 'model_viewer_controls', { Left = right - 336, Top = 10, Right = right, Bottom = 480 }, 'right')
+    panel = Open('Model Viewer', 'model_viewer_controls', { Left = right - 336, Top = 10, Right = right, Bottom = 512 }, 'right')
     panel.buttons = {}
     panel.Refresh = function()
         for _, button in panel.buttons do
@@ -609,10 +609,22 @@ function Create(unit)
         Send('ViewerBuildPause', { On = state.BuildPaused })
     end, function() return shown and shown.Building and not shown.Dead end)
     LayoutHelpers.RightOf(hold, build, 2)
+    -- On the surface or under the water, for a unit that can dive: as the
+    -- sim reports it, so it changes once the dive or the surfacing is done.
+    -- (Plain 'Dive' on a unit that can't.)
+    local dive = Button(panel, function()
+        if not Can('Dive') then
+            return 'Dive'
+        end
+        return shown.Submerged and 'Depth: submerged' or 'Depth: surface'
+    end, function()
+        Send('ViewerDive', { On = not shown.Submerged })
+    end, function() return Can('Dive') end)
+    LayoutHelpers.Below(dive, build, 2)
 
     -- The graphics settings, as the options' console commands.
     local graphics = Heading(panel, 'Graphics')
-    LayoutHelpers.Below(graphics, build, 8)
+    LayoutHelpers.Below(graphics, dive, 8)
     local looks = { { 'Shading: follow game data', 'auto' }, { 'Shading: original game', 'classic' }, { 'Shading: FAF', 'faf' }, { 'Shading: LOUD', 'loud' } }
     local lookAt = 1
     for i, l in looks do
