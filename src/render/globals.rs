@@ -55,6 +55,9 @@ pub struct Globals {
     pub vision: [f32; 4],
     /// Its cells across and down.
     pub vision_dims: [u32; 4],
+    /// The map's water for the mesh shaders: surface (0: none), abyss; w:
+    /// FAF's advanced water.
+    pub water: [f32; 4],
     /// Per mesh technique (`Shading`), for this frame's look and Fidelity
     /// (`techniques::table`): the unit pass's pixel shader (`techniques::Ps`)
     /// in the low byte, its environment cube (`techniques::Env`) above it.
@@ -177,6 +180,13 @@ pub fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             // FA's insect lookup (Cybran units at Medium Fidelity).
             wgpu::BindGroupLayoutEntry {
                 binding: 11,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                count: None,
+            },
+            // The map's water ramp (FAF's water tint on meshes).
+            wgpu::BindGroupLayoutEntry {
+                binding: 17,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                 count: None,

@@ -64,12 +64,19 @@ pub struct ShaderKind {
     pub upper_macro: bool,
     /// Lower albedo blended on top: 0 none, 1 lerp, 2 multiply.
     pub lower_macro: u32,
+    /// `Terrain301` (maps from versions 1.11 to 1.14 of the Neroxis map
+    /// generator): FAF's older layout. The height / roughness atlas is the
+    /// stratum 7 normal, stratum 7's albedo a colour over the whole map,
+    /// the upper albedo the utility texture (water depth, shadow), every
+    /// other stratum turned a fixed 30 degrees, the earlier splat maths.
+    pub old: bool,
 }
 
 impl ShaderKind {
     pub fn parse(name: &str) -> Self {
-        let xp = Self { strata: 8, albedo_half: true, normal_half: false, info: false, pbr: false, height_splat: false, tterrain_spec: false, upper_macro: true, lower_macro: 0 };
+        let xp = Self { strata: 8, albedo_half: true, normal_half: false, info: false, pbr: false, height_splat: false, tterrain_spec: false, upper_macro: true, lower_macro: 0, old: false };
         match name {
+            "Terrain301" => Self { strata: 7, normal_half: true, pbr: true, height_splat: true, upper_macro: false, old: true, ..xp },
             "TTerrain" => Self { strata: 4, tterrain_spec: true, ..xp },
             "TTerrainXP" => xp,
             "TTerrainXPExt" => Self { strata: 7, info: true, ..xp },
@@ -86,6 +93,7 @@ impl ShaderKind {
                         tterrain_spec: false,
                         upper_macro: *a == 0,
                         lower_macro: *c,
+                        old: false,
                     },
                     _ => xp,
                 }
@@ -101,6 +109,7 @@ impl ShaderKind {
             | (self.height_splat as u32) << 4
             | (self.tterrain_spec as u32) << 5
             | (self.upper_macro as u32) << 6
+            | (self.old as u32) << 7
     }
 }
 
@@ -627,6 +636,8 @@ struct Ready {
     faction_environments: [Option<wgpu::TextureView>; 2],
     brdf: Option<wgpu::TextureView>,
     insect: Option<wgpu::TextureView>,
+    water_ramp: Option<wgpu::TextureView>,
+    water_levels: Option<[f32; 2]>,
     lighting: scmap::Lighting,
     /// Shoreline wave generators (drawn as particles, `particles.rs`).
     waves: Arc<Vec<scmap::WaveGenerator>>,
@@ -665,6 +676,9 @@ pub struct TerrainRenderer {
     decal_normals_pipeline: wgpu::RenderPipeline,
     decal_albedo_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
+    behind_layout: wgpu::BindGroupLayout,
+    /// The frame behind the water and its depth ([`Self::set_behind`]).
+    behind: Option<wgpu::BindGroup>,
     wrap: wgpu::Sampler,
     clamp: wgpu::Sampler,
     /// The sky's pipelines (each map's sky is in `Ready`).
@@ -763,6 +777,33 @@ impl TerrainRenderer {
         let water_vertex = wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] };
         let layout = |groups: &[Option<&wgpu::BindGroupLayout>]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("terrain: pipeline layout"), bind_group_layouts: groups, immediate_size: 0 });
         let normals_layout = layout(&[Some(globals), Some(&texture_layout)]);
+        // The water reads what's behind it: the frame so far and its depth
+        // (`water2.fx`'s `RefractionSampler`).
+        let behind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("water: the frame behind"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                // The meshes mirrored in the surface (`ReflectionSampler`).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+            ],
+        });
+        let water_layout = layout(&[Some(globals), Some(&texture_layout), Some(&behind_layout)]);
         let albedo_layout = layout(&[Some(globals), Some(&texture_layout), Some(&normal_layout)]);
         let decal_normals_layout = layout(&[Some(globals), Some(&texture_layout), Some(&decal_layout)]);
         let decal_albedo_layout = layout(&[Some(globals), Some(&texture_layout), Some(&decal_layout), Some(&normal_layout)]);
@@ -810,7 +851,9 @@ impl TerrainRenderer {
             decal_normals_pipeline: pipeline("decals: normals", &decal_normals_layout, "vs_decal", "fs_decal_normals", std::slice::from_ref(&decal_vertex), NORMAL_FORMAT, blend, depth_state(false, C::LessEqual, 0)),
             decal_albedo_pipeline: pipeline("decals: albedo", &decal_albedo_layout, "vs_decal", "fs_decal_albedo", &[decal_vertex], format, blend, depth_state(false, C::LessEqual, 0)),
             splat_pipeline: pipeline("splats", &decal_albedo_layout, "vs_splat", "fs_splat", &[splat_vertex], format, blend, depth_state(false, C::LessEqual, 0)),
-            water_pipeline: pipeline("water: map", &normals_layout, "vs_water", "fs_water", &[water_vertex], format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), depth_state(false, C::Less, 0)),
+            water_pipeline: pipeline("water: map", &water_layout, "vs_water", "fs_water", &[water_vertex], format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), depth_state(false, C::Less, 0)),
+            behind_layout,
+            behind: None,
             wrap: wrap_sampler(device),
             sky: super::sky::SkyRenderer::new(device, globals, format, depth),
             clamp: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1120,7 +1163,9 @@ impl TerrainRenderer {
         let mut views: Vec<&wgpu::TextureView> = Vec::with_capacity(25);
         for (i, a) in albedo.iter().enumerate() {
             // Info texture slot defaults to "lit, unoccluded".
-            let fallback = if kind.info && i == 8 { &white } else if i == ALBEDO_SLOTS - 1 { &black } else { &grey };
+            // (Terrain301's stratum 7 is a colour over the whole map: none
+            // without the texture.)
+            let fallback = if kind.info && i == 8 { &white } else if i == ALBEDO_SLOTS - 1 || (kind.old && i == 8) { &black } else { &grey };
             views.push(a.as_ref().unwrap_or(fallback));
         }
         for n in normals {
@@ -1157,7 +1202,7 @@ impl TerrainRenderer {
             water_sun_dir: [wr.sun_direction[0], wr.sun_direction[1], wr.sun_direction[2], 0.0],
             water_color: [wr.surface_color[0], wr.surface_color[1], wr.surface_color[2], wr.sun_shininess],
             water_sun: [wr.sun_color[0], wr.sun_color[1], wr.sun_color[2], wr.sun_strength],
-            water_fresnel: [wr.fresnel_bias, wr.fresnel_power, wr.sky_reflection, 0.0],
+            water_fresnel: [wr.fresnel_bias, wr.fresnel_power, wr.sky_reflection, wr.refraction_scale],
             sky: [sky[0], sky[1], sky[2], 1.0],
         };
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("terrain: map parameters"), contents: bytemuck::bytes_of(&params), usage: wgpu::BufferUsages::UNIFORM });
@@ -1186,12 +1231,14 @@ impl TerrainRenderer {
             views,
             decals,
             decal_groups,
-            water: water.map(|w| w.levels.surface),
+            water: water.as_ref().map(|w| w.levels.surface),
             sun: lg.sun_direction,
             environment: l.environment.clone(),
             faction_environments: l.faction_environments.clone(),
             brdf: l.brdf.clone(),
             insect: l.insect.clone(),
+            water_ramp: l.ramp.clone(),
+            water_levels: water.map(|w| [w.levels.surface, w.levels.abyss]),
             lighting: *lg,
             waves: Arc::new(r.wave_generators.clone()),
             sky: self.sky.sky(device, queue, &l.sky.0, &l.sky.1),
@@ -1246,6 +1293,16 @@ impl TerrainRenderer {
 
     pub fn insect(&self) -> Option<&wgpu::TextureView> {
         self.ready.as_ref().and_then(|r| r.insect.as_ref())
+    }
+
+    /// The map's water ramp, once loaded (the mesh shaders' copy).
+    pub fn water_ramp(&self) -> Option<&wgpu::TextureView> {
+        self.ready.as_ref().and_then(|r| r.water_ramp.as_ref())
+    }
+
+    /// The water's surface and abyss elevations, on a map with water.
+    pub fn water_levels(&self) -> Option<[f32; 2]> {
+        self.ready.as_ref().and_then(|r| r.water_levels)
     }
 
     /// The map's lighting, once loaded.
@@ -1365,12 +1422,33 @@ impl TerrainRenderer {
     }
 
     /// The water surface (after opaque geometry).
+    /// Whether the map's own water will draw (it reads the frame behind
+    /// it: the caller copies that first).
+    pub fn draws_water(&self) -> bool {
+        self.behind.is_some() && self.ready.as_ref().is_some_and(|r| r.water.is_some())
+    }
+
+    pub fn has_behind(&self) -> bool {
+        self.behind.is_some()
+    }
+
+    /// The copies of the frame and its depth the water refracts
+    /// (remade with the frame's buffers).
+    pub fn set_behind(&mut self, device: &wgpu::Device, color: &wgpu::TextureView, depth: &wgpu::TextureView, reflection: &wgpu::TextureView) {
+        self.behind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("water: the frame behind"),
+            layout: &self.behind_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(color) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(depth) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(reflection) }],
+        }));
+    }
+
     pub fn draw_water<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, quad: &'a wgpu::Buffer) -> bool {
         let Some(r) = &self.ready else { return false };
-        if r.water.is_none() {
+        let Some(behind) = self.behind.as_ref().filter(|_| r.water.is_some()) else {
             return true;
-        }
+        };
         pass.set_bind_group(1, &r.textures, &[]);
+        pass.set_bind_group(2, behind, &[]);
         pass.set_pipeline(&self.water_pipeline);
         pass.set_vertex_buffer(0, quad.slice(..));
         pass.draw(0..6, 0..1);
@@ -1742,6 +1820,11 @@ mod tests {
         assert_eq!((a.strata, a.albedo_half, a.pbr, a.height_splat, a.info, a.upper_macro), (7, false, true, true, true, false));
         let b = ShaderKind::parse("Terrain152B");
         assert_eq!((b.albedo_half, b.normal_half, b.pbr, b.height_splat, b.lower_macro), (true, true, true, false, 2));
+        // FAF's `Terrain301AlbedoPS(true)`: half-range masks, no info
+        // texture, no macro texture on top.
+        let o = ShaderKind::parse("Terrain301");
+        assert_eq!((o.strata, o.albedo_half, o.normal_half, o.pbr, o.height_splat, o.info, o.upper_macro, o.lower_macro, o.old), (7, true, true, true, true, false, false, 0, true));
+        assert!(!a.old);
         let e = ShaderKind::parse("TTerrainXPExt");
         assert_eq!((e.strata, e.info, e.upper_macro, e.albedo_half), (7, true, true, true));
     }

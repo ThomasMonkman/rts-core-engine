@@ -64,11 +64,14 @@ fn mask_n(m: f32) -> f32 { return select(m, saturate(m * 2.0 - 1.0), has(2u)); }
 
 // Terrain2xx: every other stratum turned by SpecularColor.(b, a) (30 deg).
 fn rotate_uv(uv: vec2<f32>) -> vec2<f32> {
-    let b = p.specular.z;
-    let a = p.specular.w;
+    // (Terrain301: always 30 degrees.)
+    let b = select(p.specular.z, 0.866, has(128u));
+    let a = select(p.specular.w, 0.5, has(128u));
     return vec2<f32>(uv.x * b + uv.y * a, -uv.x * a + uv.y * b);
 }
 fn unrotate(n: vec2<f32>) -> vec2<f32> {
+    // (Terrain301 leaves the turned strata's normals as sampled.)
+    if (has(128u)) { return n; }
     let b = p.specular.z;
     let a = p.specular.w;
     return vec2<f32>(b * n.x - a * n.y, a * n.x + b * n.y);
@@ -76,9 +79,14 @@ fn unrotate(n: vec2<f32>) -> vec2<f32> {
 
 // The 2x2 PBR atlas in the upper slot (padded tiles).
 fn atlas(uv: vec2<f32>, offset: vec2<f32>) -> vec4<f32> {
+    let t = fract(uv) / 4.0 + offset + vec2<f32>(0.125, 0.125);
+    if (has(128u)) {
+        // Terrain301 keeps it in the stratum 7 normal slot, heights in x
+        // and z, roughness in y and w (`atlas2D` on `Stratum7NormalSampler`).
+        return textureSampleGrad(n7, wrap, t, dpdx(uv) / 4.0, dpdy(uv) / 4.0).yxwz;
+    }
     let dx = dpdx(uv) / 8.0;
     let dy = dpdy(uv) / 8.0;
-    let t = fract(uv) / 4.0 + offset + vec2<f32>(0.125, 0.125);
     return textureSampleGrad(upper_a, wrap, t, dx, dy);
 }
 fn height_at(uv: vec2<f32>, near: f32, far: f32, offset: vec2<f32>, first: bool) -> f32 {
@@ -91,6 +99,16 @@ fn roughness_at(uv: vec2<f32>, offset: vec2<f32>, first: bool) -> f32 {
     return select(a.z, a.x, first);
 }
 fn splat_factor(h0: f32, opacity: f32) -> f32 {
+    if (has(128u)) {
+        // `splatLerp_old`: the layer's height against the full height of
+        // what's under it.
+        let b = p.specular.x;
+        let h2 = h0 * (1.0 - 2.0 * b) + b + opacity;
+        let ma = max(1.0, h2) - b;
+        let f1 = max(1.0 - ma, 0.0);
+        let f2 = max(h2 - ma, 0.0);
+        return f2 / max(f1 + f2, 1e-6);
+    }
     let blur = max(p.specular.x, 0.001);
     var h = mix(h0, 0.5, blur);
     h = (1.0 + p.specular.y) * h - 0.5 * p.specular.y;
@@ -102,6 +120,11 @@ fn splat_lerp(a: vec4<f32>, b: vec4<f32>, h: f32, opacity: f32) -> vec4<f32> {
     return mix(a, b, splat_factor(h, opacity));
 }
 fn splat_normal(a: vec3<f32>, b: vec3<f32>, h: f32, opacity: f32) -> vec3<f32> {
+    if (has(128u)) {
+        // `splatBlendNormal_old`: both weights raised, not one.
+        let f2 = splat_factor(h, opacity);
+        return normalize(vec3<f32>(a.xy * pow(1.0 - f2, 0.6) + b.xy * pow(f2, 0.6), a.z));
+    }
     let f = pow(splat_factor(h, opacity), 0.6);
     return normalize(vec3<f32>(a.xy * (1.0 - f) + b.xy * f, a.z));
 }
@@ -332,14 +355,20 @@ fn light_at(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     // map's baked info texture (FAF shaders) or the horizon map.
     var shadow = sun_shadow(world, n);
     var ao = 1.0;
-    if (has(4u)) {
+    var depth = textureSample(water_map, clamp_smp, uv).g;
+    if (has(128u)) {
+        // Terrain301: the map's utility texture is the upper albedo
+        // (water depth in blue, the terrain's shadow in alpha); no AO.
+        let utility = textureSample(upper_a, clamp_smp, uv);
+        shadow *= utility.a;
+        depth = utility.b;
+    } else if (has(4u)) {
         let info = textureSample(a7, clamp_smp, uv);
         shadow *= info.a;
         ao = info.g;
     } else {
         shadow *= terrain_shadow(world.xz);
     }
-    let depth = textureSample(water_map, clamp_smp, uv).g;
     return vec4<f32>(shadow, ao, depth, 1.0);
 }
 
@@ -388,6 +417,22 @@ fn to_target(c: vec3<f32>) -> vec3<f32> {
     let pbr = has(8u);
     let m0 = textureSample(mask_low, clamp_smp, uv);
     let m1 = textureSample(mask_high, clamp_smp, uv);
+    if (g.graphics.x < 0.5) {
+        // Low Fidelity (`LowFidelityTerrain` x `LowFidelityLighting`, any
+        // map): the lower layer and the first four strata by half-range
+        // masks, lit by the heightfield's normal alone. No normal maps,
+        // specular or water tint.
+        var low = textureSample(lower_a, wrap, uv * tile_a(0u)).rgb;
+        let m = saturate(2.0 * m0 - vec4<f32>(1.0));
+        low = mix(low, textureSample(a0, wrap, uv * tile_a(1u)).rgb, m.x);
+        low = mix(low, textureSample(a1, wrap, uv * tile_a(2u)).rgb, m.y);
+        low = mix(low, textureSample(a2, wrap, uv * tile_a(3u)).rgb, m.z);
+        low = mix(low, textureSample(a3, wrap, uv * tile_a(4u)).rgb, m.w);
+        let shadow = textureLoad(light_buffer, vec2<i32>(i.clip.xy), 0).x;
+        var light = p.sun_color.rgb * saturate(dot(normalize(p.sun_dir.xyz), normalize(i.normal))) * shadow + p.ambience.rgb;
+        light = p.sun_dir.w * light + p.shadow_fill.rgb * (vec3<f32>(1.0) - light);
+        return vec4<f32>(to_target(overlay(i.world.xz, low * light)), 1.0);
+    }
     var a = textureSample(lower_a, wrap, uv * tile_a(0u));
     if (pbr) { a.a = roughness_at(uv * tile_a(0u), vec2<f32>(0.0, 0.0), true); }
     if (0u < strata) {
@@ -500,7 +545,14 @@ fn to_target(c: vec3<f32>) -> vec3<f32> {
     }
     let n = normalize(textureLoad(normal_buffer, vec2<i32>(i.clip.xy), 0).xyz * 2.0 - 1.0);
     // Stratum 7's mask varies the roughness (0.5 neutral) in FAF's shaders.
-    let roughness_mod = select(0.5, m1.w, has(4u));
+    var roughness_mod = select(0.5, m1.w, has(4u));
+    if (has(128u)) {
+        // Terrain301: stratum 7's albedo is a colour laid over the whole
+        // map, its mask (half range, as the others) the roughness.
+        let mapwide = textureSample(a7, clamp_smp, uv);
+        a = vec4<f32>(mix(a.rgb, mapwide.rgb, mapwide.a), a.a);
+        roughness_mod = mask_a(m1.w);
+    }
     let c = shade(i.world, n, a, roughness_mod, textureLoad(light_buffer, vec2<i32>(i.clip.xy), 0));
     return vec4<f32>(to_target(overlay(i.world.xz, c)), 1.0);
 }
@@ -706,43 +758,104 @@ struct WaterOut {
     return o;
 }
 
-// water2.fx's high-fidelity water, without the screen refraction offset:
-// the ground beneath is already drawn (and ramp-tinted), so the surface is
-// a premultiplied blend over it: lerp toward the water colour by the
-// clamped depth, toward the sky cube reflection by fresnel, plus the sun.
+// The frame behind the water and its depth, copied before the water draws
+// (`water2.fx`'s `RefractionSampler`).
+@group(2) @binding(2) var water_behind: texture_2d<f32>;
+@group(2) @binding(3) var water_behind_depth: texture_depth_2d;
+// The meshes above the surface, drawn mirrored in it (`ReflectionSampler`):
+// alpha 0.5 where there is one.
+@group(2) @binding(4) var water_reflection: texture_2d<f32>;
+
+// `water2.fx`'s constants (no map sets them).
+const WAVE_CREST_THRESHOLD: f32 = 1.0;
+const WAVE_CREST_COLOR: vec3<f32> = vec3<f32>(1.0, 1.0, 1.0);
+
 fn wave(t: texture_2d<f32>, k: u32, xz: vec2<f32>, time: f32) -> vec4<f32> {
     let w = p.waves[k];
     return textureSample(t, wrap, (xz + w.yz * time) * w.x);
 }
 
+// `calculateSunReflection`: the old glint when the water's sun is under the
+// horizon (the default: maps that never set it), else Cook-Torrance with
+// the roughness from the sun's shininess.
+fn water_sun(r: vec3<f32>, v: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let l = normalize(p.water_sun_dir.xyz);
+    if (p.water_sun_dir.y < 0.0) {
+        return pow(saturate(dot(-r, l)), max(p.water_color.w, 1.0)) * p.water_sun.rgb * (0.06 + 0.94 * pow(1.0 - max(dot(n, v), 0.0), 5.0));
+    }
+    let roughness = 1.0 / max(p.water_color.w, 1.0);
+    let h = normalize(v + l);
+    let ndl = max(dot(n, l), 0.0);
+    let ndv = abs(dot(n, v)) + 0.001;
+    let f = 0.02 + 0.98 * pow(1.0 - max(dot(h, v), 0.0), 5.0);
+    let reflected = PI * ndf(n, h, roughness) * schlick(ndv, roughness) * schlick(ndl, roughness) * f / (4.0 * ndv * ndl + 0.0001);
+    return reflected * p.water_sun.rgb * ndl;
+}
+
+// `water2.fx`'s `HighFidelityPS` (FAF's): the frame behind, read a little
+// off along the waves' normal (more in deep water) and turned toward the
+// water's colour by the clamped depth; the sky cube's reflection by
+// Fresnel; the sun's glint where the map's water texture lets it (red);
+// white wave crests where the waves' alphas pile up, away from the shore
+// (blue, alpha).
 @fragment fn fs_water(i: WaterOut) -> @location(0) vec4<f32> {
     let time = g.params.y;
     let sum = wave(waves0, 0u, i.world.xz, time) + wave(waves1, 1u, i.world.xz, time) + wave(waves2, 2u, i.world.xz, time) + wave(waves3, 3u, i.world.xz, time);
+    let crest = saturate(sum.a - WAVE_CREST_THRESHOLD);
+    if (g.graphics.x < 1.5) {
+        // `Water_MedFidelity` / `Water_LowFidelity`: a flat colour over
+        // what's behind, more of it with depth (Medium a pale blue up to
+        // 30%, Low a strong blue from 10% up to all of it), then the wave
+        // crests. Two blended passes in the game; one here.
+        let d = textureSample(water_map, clamp_smp, i.world.xz * p.size.xy).g;
+        var flat = vec3<f32>(0.7647, 0.8784, 0.9647);
+        var a0 = clamp(d, 0.0, 0.3);
+        if (g.graphics.x < 0.5) {
+            flat = vec3<f32>(0.1, 0.5, 1.0);
+            a0 = clamp(d, 0.1, 1.0);
+        }
+        let rgb = flat * a0 * (1.0 - crest) + WAVE_CREST_COLOR * crest;
+        return vec4<f32>(to_target(overlay(i.world.xz, rgb)), 1.0 - (1.0 - a0) * (1.0 - crest));
+    }
     let nt = 2.0 * sum.xyz - 4.0;
     let n = normalize(vec3<f32>(nt.x, nt.z, nt.y));
     let v = normalize(g.camera.xyz - i.world);
     let r = reflect(-v, n);
-    let depth = textureSample(water_map, clamp_smp, i.world.xz * p.size.xy).g;
+    let wt = textureSample(water_map, clamp_smp, i.world.xz * p.size.xy);
+    let depth = wt.g;
+
+    // What's behind, straight through and refracted. Something nearer than
+    // the surface at the refracted spot stands out of the water (a hull,
+    // the shore): the straight pixel is used there (FA masks by the
+    // frame's alpha).
+    let size = vec2<f32>(textureDimensions(water_behind));
+    let screen = i.clip.xy / size;
+    let behind = textureSampleLevel(water_behind, clamp_smp, screen, 0.0).rgb;
+    let at = screen - sqrt(depth) * p.water_fresnel.w * n.xz * i.clip.w;
+    var refracted = textureSampleLevel(water_behind, clamp_smp, at, 0.0).rgb;
+    let texel = vec2<i32>(clamp(at, vec2<f32>(0.0), vec2<f32>(1.0)) * (size - vec2<f32>(1.0)));
+    if (textureLoad(water_behind_depth, texel, 0) < i.clip.z) {
+        refracted = behind;
+    }
     let factor = clamp(depth, p.water_lerp.x, p.water_lerp.y);
+
     // FA's cube maps are left-handed (D3D): flip z for the lookup.
     let sky = textureSample(sky_cube, wrap, vec3<f32>(r.x, r.y, -r.z)).rgb;
     let fresnel = 0.08 + 0.92 * pow(1.0 - saturate(dot(v, n)), 5.0);
     var sky_amount = p.water_fresnel.z;
     if (sky_amount == 1.5) { sky_amount = 1.0; }
     let f = saturate(fresnel * sky_amount);
-    // Sun glint (water2.fx's legacy form when the water sun is below the
-    // horizon, else a sharp highlight from its shininess).
-    let l = normalize(p.water_sun_dir.xyz);
-    var sun = vec3<f32>(0.0);
-    if (p.water_sun_dir.y < 0.0) {
-        sun = pow(saturate(dot(-r, l)), max(p.water_color.w, 1.0)) * p.water_sun.rgb * (0.06 + 0.94 * pow(1.0 - saturate(dot(n, v)), 5.0));
-    } else {
-        sun = pow(saturate(dot(r, l)), max(p.water_color.w, 1.0)) * p.water_sun.rgb * p.water_sun.w * 0.1;
-    }
-    // No glint where something shades the water.
-    sun *= sun_shadow(i.world, vec3<f32>(0.0, 1.0, 0.0)) * terrain_shadow(i.world.xz);
-    // Premultiplied: what of the ground shows through is (1 - factor)(1 - f).
-    let color = p.water_color.rgb * factor * (1.0 - f) + sky * f + sun;
-    let alpha = 1.0 - (1.0 - factor) * (1.0 - f);
-    return vec4<f32>(to_target(overlay(i.world.xz, color)), alpha);
+    // What stands in the water is reflected in it, read at the refracted
+    // spot (the game can't tell where the reflected ray lands either), and
+    // hides the sun's glint.
+    let unit = textureSampleLevel(water_reflection, clamp_smp, at, 0.0);
+    let reflections = mix(sky, unit.rgb, saturate(unit.a));
+    let sun = water_sun(r, v, n) * wt.r * (1.0 - saturate(unit.a * 4.0));
+    let k = (1.0 - wt.a) * (1.0 - wt.b) * crest;
+
+    // What's behind is already fogged and overlaid: only the water's own
+    // light is here.
+    let own = (p.water_color.rgb * factor * (1.0 - f) + reflections * f + sun) * (1.0 - k) + WAVE_CREST_COLOR * k;
+    let through = (1.0 - factor) * (1.0 - f) * (1.0 - k);
+    return vec4<f32>(to_target(refracted * through + overlay(i.world.xz, own)), 1.0);
 }
