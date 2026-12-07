@@ -454,19 +454,7 @@ impl RenderState {
 
         let surface_caps = surface.get_capabilities(&adapter);
         let wayland = is_wayland(&window);
-        let surface_format = surface_caps
-            .formats
-            .iter()
-            .find(|&&f| f == wgpu::TextureFormat::Bgra8UnormSrgb)
-            .copied()
-            .unwrap_or_else(|| {
-                surface_caps
-                    .formats
-                    .iter()
-                    .find(|f| f.is_srgb())
-                    .copied()
-                    .unwrap_or(surface_caps.formats[0])
-            });
+        let surface_format = surface_format(&surface_caps.formats);
 
         // COPY_SRC (when offered) lets a frame to save be read back from the
         // window; without it, that frame is drawn offscreen.
@@ -834,7 +822,7 @@ impl RenderState {
         if let Some(surface) = &surface {
             let caps = surface.get_capabilities(&self.gpu.adapter);
             if !caps.formats.contains(&config.format) {
-                config.format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+                config.format = surface_format(&caps.formats);
                 if !config.view_formats.is_empty() {
                     config.view_formats = super::ui::target_view_formats(config.format);
                 }
@@ -1125,6 +1113,18 @@ pub fn parse_mode(value: &str) -> Option<(u32, u32, u32)> {
 /// window, and Mesa's Fifo present waits for one, so a hidden window's
 /// present waits until it is shown, holding the device both heads share,
 /// and winit can't say a Wayland window is covered.
+/// The window's format: a plain 8-bit one where offered. The frame holds
+/// gamma-space bytes (`FRAME_FORMAT`) and moho's Direct3D 9 backbuffer shows
+/// them as they are, so a plain surface takes them straight through. An sRGB
+/// surface (only where nothing plain is offered) encodes what's written, so
+/// the passes that write to it decode first (`SRGB_SURFACE` in the bloom and
+/// SMAA shaders) and the interface draws through its plain view when it can
+/// (`ui::target_view_formats`).
+pub fn surface_format(offered: &[wgpu::TextureFormat]) -> wgpu::TextureFormat {
+    use wgpu::TextureFormat as F;
+    [F::Bgra8Unorm, F::Rgba8Unorm, F::Bgra8UnormSrgb, F::Rgba8UnormSrgb].into_iter().find(|f| offered.contains(f)).unwrap_or(offered[0])
+}
+
 pub fn present_mode(on: bool, offered: &[wgpu::PresentMode], wayland: bool) -> wgpu::PresentMode {
     use wgpu::PresentMode::{Fifo, Immediate, Mailbox};
     if on {

@@ -51,6 +51,7 @@ before committing it.
 | `fight.txt` | `dev/scenes/fight.lua`'s per-tick sim checksum | `UPDATE_GOLDEN=1 cargo test --test golden_fight` |
 | `weapon_audit.txt` | every weapon's audit row ([audits.md](audits.md#weapon-audit)) | `UPDATE_GOLDEN=1 cargo test --test weapon_audit` |
 | `images/*.png` | two rendered scenes: the UEF start area close up, the whole map zoomed out | `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine golden_images`, then look at the new images |
+| `images/look_<look>_<fidelity>.png` | every look (classic, FAF, LOUD) at every Fidelity (0 Low to 2 High): ships of the four factions off Seton's Clutch's beach, close and nearly level, with their reflections, the water and the sky. On FAF's data with the look forced, so the classic and LOUD images pin our ports of their shaders. Low is the same in every look and LOUD's Medium is the classic one | `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine looks_and_fidelities`, then look at the new images |
 
 The image comparison tolerates GPU rounding (mean channel difference under 2, under 1% of pixels off
 by more than 32). The images were recorded on Apple silicon (Metal); another GPU may need its own.
@@ -85,8 +86,8 @@ there would abort the whole test binary.
 Each render test builds its own device and loads its own map, models and render targets, and libtest
 runs one test per core, so a many-core machine with a small GPU would run out of GPU memory. Each
 harness takes a share of a process-wide GPU memory budget before it creates its device, and holds it
-until it's dropped (`src/render/gpu_budget.rs`); CPU tests don't queue. A harness costs 480 MB and
-`stock_game_assets_all_load` 1200 MB; a share bigger than the whole budget waits and runs alone.
+until it's dropped (`src/render/gpu_budget.rs`); CPU tests don't queue. A harness costs 512 MB and
+`stock_game_assets_all_load` 1300 MB; a share bigger than the whole budget waits and runs alone.
 
 The budget is the adapter's memory: Metal's `recommendedMaxWorkingSetSize`, Vulkan's largest
 device-local heap (half of it on a software adapter such as lavapipe, whose memory is system RAM),
@@ -100,12 +101,12 @@ measured on Metal with each test alone (a sampler reading `currentAllocatedSize`
 
 | Test | Full detail | Lowest |
 |---|---|---|
-| `stock_game_assets_all_load` | 2.14 GB | 1.03 GB |
-| shield and build tests | 380-456 MB | 342-394 MB |
-| tests kept at full detail (golden images, terrain mip levels) | 260-290 MB | 260-290 MB |
-| median | 261 MB | 206 MB |
-| `minimap_shows_each_sessions_map` | 68 MB | 68 MB |
-| The biggest 4 / 8 / 16 at once (no cap) | 3.5 / 5.1 / 7.7 GB | 2.2 / 3.6 / 5.8 GB |
+| `stock_game_assets_all_load` | 2.11 GB | 1.08 GB |
+| shield and build tests | 438-456 MB | 393-422 MB |
+| tests kept at full detail (golden images, the looks, terrain mip levels) | 310-350 MB | 310-350 MB |
+| median | 282 MB | 235 MB |
+| `minimap_shows_each_sessions_map` | 84 MB | 84 MB |
+| The biggest 4 / 8 / 16 at once (no cap) | 3.4 / 5.1 / 8.0 GB | 2.3 / 3.8 / 6.1 GB |
 
 What's left of a harness is mostly the render targets, mesh buffers, the 48 MB of shadow maps and the
 masks and water map (kept whole, as moho's are). On a Mac with
