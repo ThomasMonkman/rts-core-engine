@@ -165,9 +165,14 @@ end
 -- see yet. Only until the camera has moved: each ask snaps it back to where
 -- the unit stood and resets the zoom (an aircraft lifting off flicked back
 -- to its pad; a zoom scrolled since was lost).
+-- The kind of unit last on show: a new kind faces the camera the usual way
+-- again (a respawn keeps the angle the player turned it to).
+local lastKind = false
 local function OnShown(data)
     shown = data.Entity and data or false
     local mine = data
+    local turnBack = data.Blueprint ~= lastKind
+    lastKind = data.Blueprint or lastKind
     if shown and shown.Dead then
         state.Move, state.Fire = false, false
     end
@@ -202,14 +207,22 @@ local function OnShown(data)
             if before then
                 -- (Or at the zoom asked for: a unit a factory builds stands
                 -- where the factory did, and the focus doesn't move.)
-                local dx, dz = f[1] - before[1], f[3] - before[3]
-                if dx * dx + dz * dz > 1 or math.abs(camera:GetZoom() - zoom) < 0.01 * zoom then
+                local dx, dz = f[1] - before[1], f[3] - before[2]
+                -- (The zoom as the camera clamps it: a small unit's is
+                -- closer than it goes.)
+                local want = math.min(math.max(zoom, camera:GetMinZoom()), camera:GetMaxZoom())
+                if dx * dx + dz * dz > 1 or math.abs(camera:GetZoom() - want) < 0.01 * want then
                     return
                 end
             else
                 before = { f[1], f[3] }
             end
             if mine.Position then
+                -- (`Reset` drops the camera's turn; the snap that follows
+                -- in the same frame puts it on the unit.)
+                if turnBack then
+                    camera:Reset()
+                end
                 camera:SnapTo(mine.Position, nil, zoom)
             end
             Follow()
