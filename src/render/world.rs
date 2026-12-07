@@ -261,6 +261,9 @@ pub struct World {
     pub map_size: Option<(f32, f32)>,
     /// The map's heights, for picking and the interface.
     pub terrain_view: Option<Arc<TerrainView>>,
+    /// The terrain's (or the water's) highest point, where the cameras'
+    /// look-at search starts (`Camera::rest_on`).
+    pub terrain_top: f32,
     vfs: Option<Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>,
     pub blueprints: Option<Arc<Vec<String>>>,
     /// The same names shared out one by one (`blueprint_name`), for the
@@ -359,6 +362,7 @@ impl World {
             minimap: None,
             map_size: None,
             terrain_view: None,
+            terrain_top: 0.0,
             vfs: None,
             blueprints: None,
             blueprint_names: None,
@@ -650,6 +654,7 @@ impl World {
             if let Some(t) = &snap.terrain {
                 self.map_size = Some((t.width as f32, t.height as f32));
                 self.terrain_view = Some(t.clone());
+                self.terrain_top = super::terrain::top_height(t).max(t.water.unwrap_or(f32::MIN)) + 1.0;
             }
             // The world shows from the first tick (the terrain arrives
             // before it, while the session starts up: `send_terrain`).
@@ -1163,6 +1168,14 @@ impl World {
         let p = o + d * t;
         let (x, z) = (p.x.clamp(0.0, w), p.z.clamp(0.0, h));
         Some(Vec3::new(x, self.surface_at(x, z), z))
+    }
+
+    /// The surface a camera's look-at point rests on at (x, z): the terrain
+    /// (bilinear) or the water where that is higher. A camera sent to a
+    /// ground point looks at it with this height, so resting it along the
+    /// view line (`Camera::rest_on`) leaves it there.
+    pub fn look_at_height(&self, x: f32, z: f32) -> f32 {
+        self.terrain_view.as_ref().map_or(0.0, |t| super::terrain::surface_height(t, x, z))
     }
 
     /// The terrain's height at (x, z), or the water's surface where that's

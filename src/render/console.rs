@@ -616,8 +616,7 @@ fn select_by_category(s: &mut RenderState, args: &str) {
     ids.sort_unstable();
     if has("+goto")
         && let (Some(p), Some(cam)) = (position(ids[0]), s.world.camera_mut()) {
-        cam.target.x = p[0];
-        cam.target.z = p[2];
+        cam.target = glam::Vec3::from_array(p);
     }
     s.player.selection = ids;
 }
