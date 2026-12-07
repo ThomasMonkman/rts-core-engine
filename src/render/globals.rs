@@ -13,8 +13,11 @@ pub struct Globals {
     pub view_proj: [[f32; 4]; 4],
     /// From the sun (models' lighting).
     pub light_dir: [f32; 4],
-    /// x = water height (or -1e9 without water), y = time (s), z = game
-    /// time the frame shows (s; tread marks fade by it).
+    /// x = water height (or -1e9 without water), y = wall-clock time (s;
+    /// interface pulses: command lines, resource icons), z = game time the
+    /// frame shows (s: the sim tick plus the frame's fraction of the next,
+    /// frozen while paused). Moho feeds its shaders' `Time` (water, mesh,
+    /// terrain, sky, particles) from the game clock, so those read z x 10.
     pub params: [f32; 4],
     /// x = overlay on (0/1), y = mode (0 nav, 1 threat), zw = world extent.
     pub overlay: [f32; 4],

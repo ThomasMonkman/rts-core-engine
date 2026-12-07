@@ -1226,7 +1226,9 @@ fn shield_seraphim(i: MeshOut) -> vec4<f32> {
 // FAF's `UnitPlace` (mesh.fx): the build placement ghost. Its vertex
 // shader (`PositionNormalOffsetVS(0.05)`) pushes each vertex 0.05 out
 // along its normal; its pixel shader (`UnitPlacePS`) is the instance
-// colour lit by the sun alone (no textures, no shadows) at alpha 0.2.
+// colour times `ComputeLight(N.L, 1)` (the map's sun, ambient, multiplier
+// and shadow fill; no textures, no shadows) at alpha 0.2, blended into the
+// frame and its alpha (`Write_RGBA`: the glow becomes 0.04 + 0.8 x glow).
 @vertex fn vs_place(
     @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) bone: u32,
     @location(4) m0: vec4<f32>, @location(5) m1: vec4<f32>, @location(6) m2: vec4<f32>, @location(7) m3: vec4<f32>,
@@ -1243,9 +1245,8 @@ fn shield_seraphim(i: MeshOut) -> vec4<f32> {
     return o;
 }
 
-fn place_linear(i: MeshOut) -> vec4<f32> {
-    let diffuse = max(dot(normalize(i.normal), -g.light_dir.xyz), 0.0);
-    return vec4<f32>(i.team.rgb * (0.45 + 0.65 * diffuse), 0.2);
+fn place_colour(i: MeshOut) -> vec4<f32> {
+    return vec4<f32>(i.team.rgb * compute_light(dot(sun_dir(), normalize(i.normal)), 1.0), 0.2);
 }
 
 // FA's build-in techniques (`mesh.fx`: `UEFBuild`, `CybranBuild`,
@@ -1257,9 +1258,11 @@ fn place_linear(i: MeshOut) -> vec4<f32> {
 @group(3) @binding(0) var secondary_tex: texture_2d<f32>;
 @group(3) @binding(1) var secondary_smp: sampler;
 
-// Moho's shader `time`, taken as ticks; render-only (our wall clock).
+// Moho's `mesh.fx` `time`: the game tick plus the frame's fraction of the
+// next, frozen while paused and running with the game speed (real FAF
+// probe_gfx_time); render-only, from the snapshots the frame shows.
 fn fa_time() -> f32 {
-    return g.params.y * 10.0;
+    return g.params.z * 10.0;
 }
 
 // Team colour fades in over the last 10% (`teamColorFactor`).
@@ -1570,9 +1573,11 @@ fn build_overlay(i: MeshOut) -> vec4<f32> {
     }
     return vec4<f32>(color, color.r * 2.0 * fade_last(f));
 }
-@fragment fn fs_place(i: MeshOut) -> @location(0) vec4<f32> {
-    let c = place_linear(i);
-    return vec4<f32>(frame_rgb(c.rgb), c.a);
+@fragment fn fs_place(i: MeshOut) -> SceneOut {
+    let c = place_colour(i);
+    // Gamma-space maths, as the frame holds it; each layer's lit colour
+    // saturates (the game's frame is 8-bit).
+    return scene_out(vec4<f32>(to_target_rgb(c.rgb), c.a), c.a);
 }
 
 @fragment fn fs_build(i: MeshOut) -> @location(0) vec4<f32> {

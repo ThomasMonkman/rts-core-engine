@@ -689,7 +689,8 @@ struct Ready {
     /// Per (texture, spec map) pair: its bind group.
     decal_groups: Vec<wgpu::BindGroup>,
     water: Option<f32>,
-    /// `TTerrainGlow`: the terrain writes the glow ([`ShaderKind::glow`]).
+    /// The terrain writes the glow: `TTerrainGlow` ([`ShaderKind::glow`])
+    /// and `TTerrain` (`0.01 + specular * SpecularColor.w`).
     glow: bool,
     sun: [f32; 3],
     /// The terrain's own shadow (R8, over the whole map).
@@ -1318,7 +1319,8 @@ impl TerrainRenderer {
             decals,
             decal_groups,
             water: water.as_ref().map(|w| w.levels.surface),
-            glow: kind.glow,
+            // `TTerrain` writes its specular into the glow too.
+            glow: kind.glow || kind.tterrain_spec,
             sun: lg.sun_direction,
             environment: l.environment.clone(),
             faction_environments: l.faction_environments.clone(),
