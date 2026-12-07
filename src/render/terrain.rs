@@ -134,7 +134,7 @@ struct TerrainParams {
     flags: [u32; 4],
     /// Per wave layer: repeat, movement x, movement y.
     waves: [[f32; 4]; 4],
-    /// Water colour lerp (min, max).
+    /// Water colour lerp (min, max), unit reflection amount.
     water_lerp: [f32; 4],
     /// Toward the water's sun.
     water_sun_dir: [f32; 4],
@@ -142,7 +142,7 @@ struct TerrainParams {
     water_color: [f32; 4],
     /// Water sun colour; w = sun strength.
     water_sun: [f32; 4],
-    /// Fresnel bias, power, sky reflection, 0.
+    /// Fresnel bias, power, sky reflection, refraction scale.
     water_fresnel: [f32; 4],
     sky: [f32; 4],
 }
@@ -1198,7 +1198,7 @@ impl TerrainRenderer {
             water: [wr.levels.surface, wr.levels.deep, wr.levels.abyss, water.is_some() as u32 as f32],
             flags: [kind.strata, kind.bits(), kind.lower_macro, (lg.multiplier >= 2.2) as u32],
             waves: std::array::from_fn(|i| [wr.waves[i].0, wr.waves[i].1[0], wr.waves[i].1[1], 0.0]),
-            water_lerp: [wr.color_lerp[0], wr.color_lerp[1], 0.0, 0.0],
+            water_lerp: [wr.color_lerp[0], wr.color_lerp[1], wr.unit_reflection, 0.0],
             water_sun_dir: [wr.sun_direction[0], wr.sun_direction[1], wr.sun_direction[2], 0.0],
             water_color: [wr.surface_color[0], wr.surface_color[1], wr.surface_color[2], wr.sun_shininess],
             water_sun: [wr.sun_color[0], wr.sun_color[1], wr.sun_color[2], wr.sun_strength],
