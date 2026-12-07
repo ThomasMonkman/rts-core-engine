@@ -775,7 +775,14 @@ fn get_archive_index(path: &MountPoint) -> io::Result<ArchiveIndex> {
     // read each entry's local header, faulting in pages across the whole
     // archive (300 ms for units.scd with a cold file cache).
     for i in 0..count {
-        let Some(name) = zip.name_for_index(i) else { continue };
+        let name = match zip.name_for_index(i) {
+            Some(Ok(name)) => name,
+            Some(Err(e)) => {
+                tracing::warn!(source = %path.source.display(), index = i, error = %e, "vfs: can't decode a zip entry's name (skipped)");
+                continue;
+            }
+            None => continue,
+        };
         if name.ends_with('/') {
             continue;
         }

@@ -157,7 +157,9 @@ fn http_client() -> Result<reqwest::Client, String> {
 
 fn fetch(url: &str, folder: &str) -> Result<Vec<u8>, String> {
     // reqwest is built (for iroh) without a TLS crypto provider of its own:
-    // use ring's, as iroh does.
+    // use ring's, as iroh does. rustls deprecates it only for lacking a
+    // post-quantum key exchange, which a public map download doesn't need.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async {
@@ -199,7 +201,7 @@ pub fn unpack(zip: &[u8], maps_dir: &Path, folder: &str) -> io::Result<PathBuf> 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(io::Error::other)?;
         let Some(path) = entry.enclosed_name() else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unsafe path in the zip: {}", entry.name())));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unsafe path in the zip: {}", String::from_utf8_lossy(entry.name_raw()))));
         };
         // The map's own folder in the zip is `dest` itself.
         let mut parts = path.components();

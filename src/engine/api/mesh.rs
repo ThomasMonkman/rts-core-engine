@@ -829,7 +829,7 @@ mod tests {
         let f = std::fs::File::open("../Supreme Commander Forged Alliance/gamedata/units.scd").unwrap();
         let mut z = zip::ZipArchive::new(f).unwrap();
         let name = (0..z.len())
-            .map(|i| z.by_index(i).unwrap().name().to_owned())
+            .map(|i| z.by_index(i).unwrap().name().unwrap().into_owned())
             .find(|n| n.eq_ignore_ascii_case("units/uel0001/uel0001_lod0.scm"))
             .unwrap();
         let mut b = Vec::new();
