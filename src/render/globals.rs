@@ -46,13 +46,18 @@ pub struct Globals {
     /// `ren_ShadowLOD` over the LOD scale, or where the view meets the
     /// ground); nothing past it is shadowed.
     pub shadow_reach: [f32; 4],
-    /// x = `graphics_Fidelity` (0 low, 1 medium, 2 high).
+    /// x = `graphics_Fidelity` (0 low, 1 medium, 2 high), y = the look
+    /// (`Look`: 0 classic, 1 FAF, 2 LOUD), z = the tier of mesh techniques
+    /// they give (`techniques::tier`).
     pub graphics: [f32; 4],
     /// Fog of war's vision circles' grid (`render/vision.rs`): origin
     /// (world xz), cell size, circles (0: none).
     pub vision: [f32; 4],
     /// Its cells across and down.
     pub vision_dims: [u32; 4],
+    /// The unit pass's pixel shader (`techniques::Ps`) per mesh technique
+    /// (`Shading`), for this frame's look and Fidelity (`techniques::table`).
+    pub mesh_ps: [[u32; 4]; super::techniques::SLOTS / 4],
 }
 
 /// The scene frame's format: gamma-space colour, as D3D9 FA's framebuffer

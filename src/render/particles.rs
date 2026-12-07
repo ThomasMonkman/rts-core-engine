@@ -224,7 +224,9 @@ struct State {
     dead: bool,
     /// Lights: already spawned.
     spawned: bool,
-    /// Unattached effects: where they started (posed bone), kept.
+    /// Unattached effects: where they started (posed bone), kept. An
+    /// attached emitter still waiting for its blueprint: where it was drawn
+    /// last (its posed bone), for when it is emitted late (`missed`).
     anchor: Option<(Vec3, Quat)>,
     /// Trails: the last segment's direction (the next one's leading edge)
     /// and the distance along the trail so far (texture v).
@@ -356,6 +358,9 @@ pub struct Particles {
     pub trails_laid: Vec<(u32, Vec3, Vec3)>,
     /// Record `anchors` (render tests) and draw everything (no culling).
     pub record_anchors: bool,
+    /// Effects emitted late (their blueprint loaded after they were gone)
+    /// and where: (effect, entity, position), with `record_anchors`.
+    pub late_placed: Vec<(u32, u32, Vec3)>,
 }
 
 const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/particles.wgsl"));
@@ -720,6 +725,7 @@ impl Particles {
             anchors: BTreeMap::new(),
             trails_laid: Vec::new(),
             record_anchors: false,
+            late_placed: Vec::new(),
         }
     }
 
@@ -1152,11 +1158,29 @@ impl Particles {
                     if record {
                         anchors.push((e.id, (position, rotation)));
                     }
+                    // An attached emitter whose blueprint is still loading
+                    // (a weapon's flash, the first time it fires) may be
+                    // gone before it is in, and is then emitted late
+                    // (`carry_gone`): from where it is drawn now, on its
+                    // posed bone. The sim's place for it is the rest pose
+                    // (a turret's flash where its barrel pointed before it
+                    // turned).
+                    let waiting = |st: &mut State| {
+                        if e.attached && e.kind == EffectViewKind::Emitter && pl.at.is_some() {
+                            st.anchor = Some((position, rotation));
+                        }
+                    };
                     let batch = match asset_batch.get(e.asset as usize) {
                         Some(&b) if b != BATCH_UNRESOLVED && b != BATCH_NONE => b,
-                        _ => continue,
+                        _ => {
+                            waiting(st);
+                            continue;
+                        }
                     };
-                    let Some(Some(Slot::Ready(bp))) = blueprints.get(e.asset as usize) else { continue };
+                    let Some(Some(Slot::Ready(bp))) = blueprints.get(e.asset as usize) else {
+                        waiting(st);
+                        continue;
+                    };
                     let overrides = &curves[e.curves_start as usize..(e.curves_start + e.curves_len) as usize];
                     match (e.kind, bp.as_ref()) {
                         (EffectViewKind::Emitter, EffectBp::Emitter(bp)) => {
@@ -1234,8 +1258,12 @@ impl Particles {
                     if age > MISSED_MAX_AGE {
                         continue;
                     }
-                    let position = Vec3::from_array(e.position);
-                    let rotation = Quat::from_array(e.rotation).normalize();
+                    // Where it was drawn while it waited (its posed bone),
+                    // else where the sim had it.
+                    let (position, rotation) = st.anchor.unwrap_or_else(|| (Vec3::from_array(e.position), Quat::from_array(e.rotation).normalize()));
+                    if self.record_anchors {
+                        self.late_placed.push((e.id, e.entity, position));
+                    }
                     match e.kind {
                         EffectViewKind::Light => self.light_at(&e, &mut st, position, now - age as f32),
                         EffectViewKind::Emitter => {

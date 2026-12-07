@@ -63,6 +63,16 @@ pub struct RenderSettings {
     pub shadow_size: u32,
     /// `graphics_Fidelity` (0-2): which of FAF's shader tiers meshes use.
     pub fidelity: u8,
+    /// `eng_GraphicsLook`: whose unit shading is drawn; `None` follows the
+    /// mounted data (`Look::detect`).
+    pub look: Option<super::look::Look>,
+    /// `eng_ForceLOD`: every mesh at this level of detail, not the one for
+    /// its distance (the model viewer's LOD); off again when a session ends.
+    pub force_lod: Option<u8>,
+    /// `eng_CameraFollowsProjectiles`: a camera following a launcher goes
+    /// with what it fires (moho's `CameraFollowsProjectile`); the model
+    /// viewer turns it off. On again when a session ends.
+    pub follow_projectiles: bool,
     /// `ren_Skydome`.
     pub sky: bool,
     /// `ren_MipSkipLevels` (FAF's Texture Detail).
@@ -91,6 +101,9 @@ impl Default for RenderSettings {
             shadow_fidelity: 2,
             shadow_size: super::shadows::SIZE,
             fidelity: 2,
+            look: None,
+            follow_projectiles: true,
+            force_lod: None,
             sky: true,
             mip_skip: 0,
             always_icons: false,
@@ -827,6 +840,31 @@ impl World {
     /// Blueprint `index`'s name, shared (empty when unknown).
     pub fn blueprint_name(&self, index: u32) -> Arc<str> {
         self.blueprint_names.as_ref().and_then(|n| n.get(index as usize).cloned()).unwrap_or_else(|| Arc::from(""))
+    }
+
+    /// How far the frame being drawn is between the last two snapshots
+    /// (0..1), as the scene blends its entities (`Scene::prepare_begin`):
+    /// the time since the latest arrived over the measured interval between
+    /// snapshots.
+    pub fn blend(&self) -> f32 {
+        let Some(&(arrived, _)) = self.arrivals.back() else { return 1.0 };
+        let interval = match (self.arrivals.front(), self.arrivals.back()) {
+            (Some(a), Some(b)) if b.1 > a.1 => b.0.duration_since(a.0).as_secs_f32() / (b.1 - a.1) as f32,
+            _ => 0.1,
+        };
+        (arrived.elapsed().as_secs_f32() / interval.max(1e-3)).clamp(0.0, 1.0)
+    }
+
+    /// Where entity `id` is drawn this frame: between its place in the
+    /// last two snapshots ([`blend`](Self::blend)), not at the latest tick's
+    /// (a camera following it from tick positions moves in steps while the
+    /// entity glides: a jitter on anything fast).
+    pub fn drawn_position(&self, id: u32) -> Option<[f32; 3]> {
+        let at = |snap: &Option<Arc<Snapshot>>| snap.as_ref().and_then(|s| s.entities.binary_search_by_key(&id, |e| e.id).ok().map(|i| s.entities[i].position));
+        let now = at(&self.latest)?;
+        let Some(before) = at(&self.previous) else { return Some(now) };
+        let t = self.blend();
+        Some([0, 1, 2].map(|i| before[i] + (now[i] - before[i]) * t))
     }
 
     /// Sim ticks per second over the last second (10 = real time).

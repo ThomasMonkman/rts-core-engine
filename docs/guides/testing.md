@@ -106,6 +106,22 @@ What's left of a harness is mostly the render targets, mesh buffers, the 48 MB o
 masks and water map (kept whole, as moho's are). On a Mac with
 64 GB the cap doesn't bind; forced down to 2 slots, the render tests take about 30 s instead of 15.
 
+## Shader validation
+
+`src/render/shader_tests.rs` parses every WGSL module `build.rs` compiled and runs naga's validation
+on it, the check wgpu makes when a pipeline is created. It needs no GPU and no game data, so it runs
+in CI. `build.rs` alone doesn't catch these: the WESL compiler links modules without type-checking
+them, and a type or binding error otherwise shows only when a machine with a device builds the
+pipeline.
+
+## Technique table
+
+`render/techniques.rs` maps each mesh technique to a pixel shader per look and Fidelity.
+`matches_the_mounted_mesh_fx` parses the technique blocks of FAF's and the base game's `mesh.fx`
+and fails, naming the technique, when a block binds a different pixel shader than the table: a
+port mistake, or FAF re-pointing a technique after we ported it. It needs the game data.
+`shader_constants_match` keeps the shader's `PS_*` constants equal to the Rust enum.
+
 ## Scenario tests
 
 Each `tests/scenarios/<name>.lua` sets up a situation with FAF's real unit scripts and records checks in

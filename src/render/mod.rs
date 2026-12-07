@@ -108,6 +108,7 @@ pub mod globals;
 mod gpu_budget;
 pub mod headless_ui;
 pub mod gpu_prof;
+pub mod look;
 pub mod memory;
 pub mod models;
 pub mod overlays;
@@ -121,11 +122,14 @@ pub mod resource_icons;
 #[cfg(test)]
 mod render_tests;
 pub mod scene;
+#[cfg(test)]
+mod shader_tests;
 pub mod shadows;
 pub mod sky;
 pub mod smaa;
 pub mod state;
 pub mod status_bar;
+pub mod techniques;
 pub mod terrain;
 pub mod texture_load;
 pub mod ui;

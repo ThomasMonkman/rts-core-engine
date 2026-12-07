@@ -471,43 +471,77 @@ fn aeon_build_puddle_low(i: MeshOut) -> vec3<f32> {
     return albedo + environment(reflect(-sun_dir(), normalize(i.normal)), 0.0) * 0.15;
 }
 
-// The colour of technique `shading` at FAF's Fidelity `fidelity`: High is
-// the PBR set; Medium and Low swap the techniques that have their own.
-fn mesh_colour(i: MeshOut, shading: u32, fidelity: u32) -> vec3<f32> {
-    if (fidelity == 0u) {
-        switch shading {
-            case 1u, 2u, 3u, 5u, 19u: { return color_mask_low(i); }
-            case 4u: { return unit_falloff_low(i); }
-            case 6u, 7u, 14u: { return vertex_normal_low(i); }
-            case 15u: { return wreckage_low(i); }
-            case 16u: { return blackened_low(i); }
-            case 17u: { return aeon_build_puddle_low(i); }
-            default: {}
-        }
-    } else if (fidelity == 1u) {
-        switch shading {
-            case 1u: { return normal_mapped_team(i); }
-            case 2u: { return insect_medium(i); }
-            case 3u, 5u: { return aeon_medium(i); }
-            case 4u: { return unit_falloff(i); }
-            default: {}
-        }
-    }
-    switch shading {
-        case 18u: { return flat(i); }
-        case 19u: { return metal(i); }
-        case 1u: { return pbr_uef(i); }
-        case 2u: { return pbr_cybran(i); }
-        case 3u: { return pbr_aeon(i); }
-        case 4u: { return pbr_seraphim(i); }
-        case 5u: { return pbr_czar(i); }
-        case 6u: { return vertex_normal(i); }
-        case 7u, 14u: { return normal_mapped(i); }
-        case 15u: { return wreckage(i); }
-        case 16u: { return blackened(i); }
-        case 17u: { return aeon_build_puddle(i); }
-        case 45u: { return map_imager(i); }
-        case 46u: { return clutter(i); }
+// The tier of `mesh.fx` techniques drawn at the Fidelity option for the
+// look (`techniques::tier`): the build-in shaders pick theirs by it.
+fn mesh_tier() -> u32 {
+    return u32(g.graphics.z + 0.5);
+}
+
+// The unit pass's pixel shaders, `techniques::Ps`'s values (a test keeps
+// them the same). Which one a technique draws with is `mesh.fx`'s choice
+// by look and Fidelity, made in `render/techniques.rs`.
+const PS_NORMAL_MAPPED_TERRAIN: u32 = 0u;
+const PS_PBR_UEF: u32 = 1u;
+const PS_PBR_CYBRAN: u32 = 2u;
+const PS_PBR_AEON: u32 = 3u;
+const PS_PBR_SERAPHIM: u32 = 4u;
+const PS_PBR_AEON_CZAR: u32 = 5u;
+const PS_NORMAL_MAPPED_TEAM: u32 = 6u;
+const PS_INSECT: u32 = 7u;
+const PS_AEON: u32 = 8u;
+const PS_UNIT_FALLOFF: u32 = 9u;
+const PS_COLOR_MASK_LOW: u32 = 10u;
+const PS_UNIT_FALLOFF_LOW: u32 = 11u;
+const PS_VERTEX_NORMAL_LOW: u32 = 12u;
+const PS_WRECKAGE_LOW: u32 = 13u;
+const PS_BLACKENED_LOW: u32 = 14u;
+const PS_AEON_BUILD_PUDDLE_LOW: u32 = 15u;
+const PS_FLAT: u32 = 16u;
+const PS_METAL: u32 = 17u;
+const PS_VERTEX_NORMAL: u32 = 18u;
+const PS_NORMAL_MAPPED: u32 = 19u;
+const PS_NORMAL_MAPPED_GLOW: u32 = 20u;
+const PS_WRECKAGE: u32 = 21u;
+const PS_BLACKENED: u32 = 22u;
+const PS_AEON_BUILD_PUDDLE_PBR: u32 = 23u;
+const PS_AEON_BUILD_PUDDLE: u32 = 24u;
+const PS_MAP_IMAGER: u32 = 25u;
+const PS_CLUTTER: u32 = 26u;
+
+// The pixel shader technique `shading` draws with this frame
+// (`Globals::mesh_ps`, `techniques::table`).
+fn mesh_ps(shading: u32) -> u32 {
+    return g.mesh_ps[shading / 4u][shading % 4u];
+}
+
+// The colour pixel shader `ps` gives.
+fn mesh_colour(i: MeshOut, ps: u32) -> vec3<f32> {
+    switch ps {
+        case PS_PBR_UEF: { return pbr_uef(i); }
+        case PS_PBR_CYBRAN: { return pbr_cybran(i); }
+        case PS_PBR_AEON: { return pbr_aeon(i); }
+        case PS_PBR_SERAPHIM: { return pbr_seraphim(i); }
+        case PS_PBR_AEON_CZAR: { return pbr_czar(i); }
+        case PS_NORMAL_MAPPED_TEAM: { return normal_mapped_team(i); }
+        case PS_INSECT: { return insect_medium(i); }
+        case PS_AEON: { return aeon_medium(i); }
+        case PS_UNIT_FALLOFF: { return unit_falloff(i); }
+        case PS_COLOR_MASK_LOW: { return color_mask_low(i); }
+        case PS_UNIT_FALLOFF_LOW: { return unit_falloff_low(i); }
+        case PS_VERTEX_NORMAL_LOW: { return vertex_normal_low(i); }
+        case PS_WRECKAGE_LOW: { return wreckage_low(i); }
+        case PS_BLACKENED_LOW: { return blackened_low(i); }
+        case PS_AEON_BUILD_PUDDLE_LOW: { return aeon_build_puddle_low(i); }
+        case PS_FLAT: { return flat(i); }
+        case PS_METAL: { return metal(i); }
+        case PS_VERTEX_NORMAL: { return vertex_normal(i); }
+        case PS_NORMAL_MAPPED, PS_NORMAL_MAPPED_GLOW: { return normal_mapped(i); }
+        case PS_WRECKAGE: { return wreckage(i); }
+        case PS_BLACKENED: { return blackened(i); }
+        case PS_AEON_BUILD_PUDDLE_PBR: { return aeon_build_puddle(i); }
+        case PS_AEON_BUILD_PUDDLE: { return aeon_build_puddle_classic(i); }
+        case PS_MAP_IMAGER: { return map_imager(i); }
+        case PS_CLUTTER: { return clutter(i); }
         default: { return normal_mapped_terrain(i); }
     }
 }
@@ -547,6 +581,25 @@ fn aeon_build_puddle(i: MeshOut) -> vec3<f32> {
     let albedo = to_gamma(textureSample(albedo_tex, smp, j.uv).rgb);
     let s = textureSample(spec_tex, smp, j.uv);
     return pbr(j, albedo, 1.0, s.g, n, 0.04, 1.0);
+}
+
+// `AeonBuildPuddlePS` (the base game's): the same drifting texture, lit
+// with Phong and the environment cube.
+fn aeon_build_puddle_classic(i: MeshOut) -> vec3<f32> {
+    let t = fa_time();
+    var j = i;
+    j.uv = i.uv + vec2<f32>(-t * 0.002, t * 0.0042);
+    j.uv1 = j.uv;
+    let n = compute_normal(j);
+    let albedo = to_gamma(textureSample(albedo_tex, smp, j.uv).rgb);
+    let s = textureSample(spec_tex, smp, j.uv);
+    let v = normalize(g.camera.xyz - i.world);
+    let env = environment(reflect(-v, n), 0.0);
+    let phong = clamp(dot(reflect(sun_dir(), n), -v), 0.0, 1.0);
+    var light = g.sun_color.rgb * clamp(dot(sun_dir(), n), 0.0, 1.0) * shadow_at(i) + g.ambience.rgb;
+    light = 0.6 * g.sun_color.w * light + (vec3<f32>(1.0) - light) * g.shadow_fill.rgb;
+    // (`glowMultiplier` is 2.)
+    return albedo * (2.0 * s.b + light + s.r * env) + vec3<f32>(pow(phong, 8.0) * s.g);
 }
 
 // `NormalMappedTerrainPS` (rocks).
@@ -600,18 +653,6 @@ fn fogged(o: SceneOut, xz: vec2<f32>) -> SceneOut {
     return out;
 }
 
-// Two-pass techniques (phase shields, stunned) draw their faction's unit
-// shader first.
-fn base_shading(shading: u32) -> u32 {
-    switch shading {
-        case 34u, 38u: { return 1u; }
-        case 36u, 39u: { return 2u; }
-        case 35u, 40u: { return 3u; }
-        case 37u, 41u: { return 4u; }
-        default: { return shading; }
-    }
-}
-
 // `FlatPS`: the albedo, unlit.
 fn flat(i: MeshOut) -> vec3<f32> {
     return to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
@@ -633,22 +674,16 @@ fn metal(i: MeshOut) -> vec3<f32> {
     return albedo * (2.0 * s.b + light) + phong;
 }
 
-// The alpha each FAF technique writes: its glow. (At Medium the unit
-// shaders glow by the spec's blue; Low ones write none.)
-fn mesh_glow(i: MeshOut, shading: u32, fidelity: u32) -> f32 {
+// The alpha pixel shader `ps` writes: its glow. (The base game's unit
+// shaders glow by the spec's blue; the Low ones write the minimum.)
+fn mesh_glow(i: MeshOut, ps: u32) -> f32 {
     let s = textureSample(spec_tex, smp, i.uv);
-    if (fidelity == 0u && shading != 45u) {
-        return GLOW_MINIMUM;
-    }
-    if (fidelity == 1u && shading <= 5u && shading >= 1u) {
-        return s.b + GLOW_MINIMUM;
-    }
-    switch shading {
+    switch ps {
         // `PBR_UEF`: emission = specular.b * 0.8.
-        case 1u: { return s.b * 0.8 + GLOW_MINIMUM; }
-        case 2u: { return min(pow(max(s.b - 0.04, 0.0), 0.5) + GLOW_MINIMUM, 0.3); }
-        case 3u: { return s.b + GLOW_MINIMUM + s.a * 0.13; }
-        case 4u: {
+        case PS_PBR_UEF: { return s.b * 0.8 + GLOW_MINIMUM; }
+        case PS_PBR_CYBRAN: { return min(pow(max(s.b - 0.04, 0.0), 0.5) + GLOW_MINIMUM, 0.3); }
+        case PS_PBR_AEON: { return s.b + GLOW_MINIMUM + s.a * 0.13; }
+        case PS_PBR_SERAPHIM: {
             let albedo = textureSample(albedo_tex, smp, i.uv);
             let team = team_of(i);
             let team_glow = albedo.a * team_factor(i) * (1.0 - (team.r + team.g + team.b) / 3.0) * 0.06;
@@ -657,14 +692,14 @@ fn mesh_glow(i: MeshOut, shading: u32, fidelity: u32) -> f32 {
         }
         // (`PBR_AeonCZARPS` without its scrolling secondary.)
         // (`MapImagerPS1` too.)
-        case 5u, 14u, 17u, 19u, 45u: { return s.b + GLOW_MINIMUM; }
+        case PS_PBR_AEON_CZAR, PS_NORMAL_MAPPED_TEAM, PS_INSECT, PS_AEON, PS_UNIT_FALLOFF, PS_NORMAL_MAPPED_GLOW, PS_AEON_BUILD_PUDDLE_PBR, PS_AEON_BUILD_PUDDLE, PS_METAL, PS_MAP_IMAGER: { return s.b + GLOW_MINIMUM; }
         default: { return GLOW_MINIMUM; }
     }
 }
 
 @fragment fn fs_mesh(i: MeshOut) -> SceneOut {
     let albedo = textureSample(albedo_tex, smp, i.uv);
-    let shading = base_shading(u32(i.shading.x + 0.5));
+    let shading = u32(i.shading.x + 0.5);
     if (i.params.y > 0.5 && albedo.a < 0.5 && shading != 6u && shading != 46u) {
         discard;
     }
@@ -681,11 +716,11 @@ fn mesh_glow(i: MeshOut, shading: u32, fidelity: u32) -> f32 {
     if (shading == 18u && albedo.a <= 0.5) {
         discard;
     }
-    // FAF's shaders (not for technique-less effect meshes).
+    // `mesh.fx`'s shaders (not for technique-less effect meshes).
     if (shading != 0u && i.params.w < 0.5) {
-        let fidelity = u32(g.graphics.x + 0.5);
-        let c = mesh_colour(i, shading, fidelity);
-        return fogged(scene_out(vec4<f32>(to_target_rgb(c), i.team.a), mesh_glow(i, shading, fidelity)), i.world.xz);
+        let ps = mesh_ps(shading);
+        let c = mesh_colour(i, ps);
+        return fogged(scene_out(vec4<f32>(to_target_rgb(c), i.team.a), mesh_glow(i, ps)), i.world.xz);
     }
     let spec = textureSample(spec_tex, smp, i.uv);
     let wreck = i.params.x;
@@ -998,7 +1033,7 @@ fn build_lit(i: MeshOut, uv: vec2<f32>, team_factor: f32) -> vec3<f32> {
 fn seraphim_build(i: MeshOut) -> vec4<f32> {
     let f = clamp(i.team.a, 0.0, 1.0);
     let alpha = max(f, 0.25);
-    let fidelity = u32(g.graphics.x + 0.5);
+    let fidelity = mesh_tier();
     if (fidelity == 0u) {
         // `CybranBuildLoFiPS` (`SeraphimBuildLofiVS`: no ripple).
         let albedo = to_gamma(textureSample(albedo_tex, smp, i.uv).rgb);
@@ -1051,7 +1086,7 @@ fn cybran_build(i: MeshOut) -> vec4<f32> {
     let f = clamp(i.team.a, 0.0, 1.0);
     let alpha = select(0.4, 0.4 + 0.6 * ((f - 0.7) * 3.33), f >= 0.7);
     let ramp = team_ramp(f) * team_factor(i);
-    let fidelity = u32(g.graphics.x + 0.5);
+    let fidelity = mesh_tier();
     if (fidelity == 2u) {
         return vec4<f32>(pbr_cybran_team(i, ramp), alpha);
     }
