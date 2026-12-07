@@ -12,6 +12,23 @@ local shown = false
 local targets = {}
 -- What is building the unit on show (`ViewerBuild`), if anything.
 local builder = false
+-- What a unit can do, for the panel's buttons (defined below the weapon
+-- rules it shares with `ViewerFire`).
+local Can
+-- The last `Sync.ModelViewer` report: a change to the unit on show sends it
+-- again with that change.
+local reported = false
+local function Report(fields)
+    local r = {}
+    for k, v in reported or {} do
+        r[k] = v
+    end
+    for k, v in fields do
+        r[k] = v
+    end
+    reported = r
+    Sync.ModelViewer = r
+end
 
 local function Alive(u)
     return u and not u.Dead and not u:BeenDestroyed()
@@ -155,6 +172,7 @@ local function ClearWrecks()
 end
 
 local function Clear()
+    reported = false
     Sync.ModelViewer = {}
     ClearWrecks()
     if Alive(builder) then
@@ -183,7 +201,7 @@ function Viewer.ViewerSpawn(data)
     local x, z = Centre()
     shown = CreateUnitHPR(id, ArmyBrains[1].Name, x, GetSurfaceHeight(x, z), z, 0, 0, 0)
     -- The panel follows it (`/lua/ui/game/modelviewer.lua`).
-    Sync.ModelViewer = { Entity = shown:GetEntityId(), Blueprint = id, Terrain = terrain, Position = shown:GetPosition() }
+    Report({ Entity = shown:GetEntityId(), Blueprint = id, Terrain = terrain, Position = shown:GetPosition(), Can = Can(id), Building = false, Dead = false, KeepZoom = false })
     LOG('model viewer: showing ' .. id .. ' as entity ' .. tostring(shown:GetEntityId()))
 end
 
@@ -253,7 +271,8 @@ function Viewer.ViewerBuild(data)
     end
     LOG('model viewer: ' .. by .. ' builds ' .. id)
     -- The panel follows the builder until its unit is there.
-    Sync.ModelViewer = { Entity = builder:GetEntityId(), Blueprint = by, Terrain = terrain, Position = builder:GetPosition() }
+    -- (What it can do: the unit being built's, for the panel.)
+    Report({ Entity = builder:GetEntityId(), Blueprint = by, Terrain = terrain, Position = builder:GetPosition(), Can = Can(id), Building = true, Dead = false, KeepZoom = false })
     local mine = builder
     ForkThread(function()
         -- Until the builder has its unit (an engineer walks up first).
@@ -264,7 +283,15 @@ function Viewer.ViewerBuild(data)
             shown = mine.UnitBeingBuilt
             -- (At the zoom the camera has: the player may have scrolled
             -- while the builder walked up.)
-            Sync.ModelViewer = { Entity = shown:GetEntityId(), Blueprint = id, Terrain = terrain, Position = shown:GetPosition(), KeepZoom = true }
+            Report({ Entity = shown:GetEntityId(), Blueprint = id, Position = shown:GetPosition(), KeepZoom = true })
+            -- Finished: the panel's state buttons are the unit's again.
+            local unit = shown
+            while Alive(unit) and shown == unit and unit:GetFractionComplete() < 1 do
+                WaitTicks(2)
+            end
+            if Alive(unit) and shown == unit then
+                Report({ Building = false })
+            end
         end
     end)
 end
@@ -289,6 +316,7 @@ end
 function Viewer.ViewerKill()
     if Alive(shown) then
         shown:Kill()
+        Report({ Dead = true, KeepZoom = true })
     end
 end
 
@@ -336,6 +364,32 @@ local function TacticalDefence(bp)
             return w.MaxRadius
         end
     end
+end
+
+-- What the unit `id` can do (the panel greys out the rest): Fire, by the
+-- rules `ViewerFire` places targets by; Shield, a shield of its own (not
+-- one an enhancement adds); Move, mobile; Build, something builds it.
+local can = {}
+Can = function(id)
+    if can[id] then
+        return can[id]
+    end
+    local bp = __blueprints[id] or {}
+    local fire = TacticalDefence(bp) and true or false
+    for _, w in bp.Weapon or {} do
+        if WeaponKind(w) then
+            fire = true
+        end
+    end
+    local shield = bp.Defense and bp.Defense.Shield
+    local motion = bp.Physics and bp.Physics.MotionType
+    can[id] = {
+        Fire = fire,
+        Shield = shield and (shield.ShieldSize or 0) > 0 or false,
+        Move = motion ~= nil and motion ~= 'RULEUMT_None',
+        Build = BuilderFor(id) and true or false,
+    }
+    return can[id]
 end
 
 -- For a unit that shoots down tactical missiles: a launcher of army 2 to

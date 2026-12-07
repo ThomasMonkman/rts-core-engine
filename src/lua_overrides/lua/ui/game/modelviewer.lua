@@ -164,8 +164,14 @@ end
 local function OnShown(data)
     shown = data.Entity and data or false
     local mine = data
-    if shown and panel and panel.Levels then
-        panel.Levels(shown.Blueprint)
+    if shown and shown.Dead then
+        state.Move, state.Fire = false, false
+    end
+    if panel then
+        if shown and panel.Levels then
+            panel.Levels(shown.Blueprint)
+        end
+        panel.Refresh()
     end
     -- The unit a builder has started, in the builder's place: the camera
     -- is there already, at the zoom the player left it.
@@ -219,11 +225,18 @@ local function Show(id, build)
     end
 end
 
--- A text button whose label a function gives (toggles show their state).
-local function Button(parent, label, onClick)
+-- A text button whose label a function gives (toggles show their state),
+-- greyed out while `enabled` (if given) says it doesn't apply.
+local function Button(parent, label, onClick, enabled)
     local button = UIUtil.CreateButtonStd(parent, '/widgets02/small', '', 11)
     button.Relabel = function()
         button.label:SetText(type(label) == 'function' and label() or label)
+        if enabled then
+            local on = enabled() and true or false
+            if on ~= not button:IsDisabled() then
+                if on then button:Enable() else button:Disable() end
+            end
+        end
     end
     button.OnClick = function(self)
         onClick()
@@ -457,47 +470,56 @@ function Create(unit)
     -- Its states.
     local states = Heading(panel, 'State')
     LayoutHelpers.Below(states, ground, 8)
+    -- Whether the unit on show (alive, finished) can do `what`, as the sim
+    -- reports it; nil `what`: anything at all.
+    local function Can(what)
+        if not shown or shown.Dead or shown.Building then
+            return false
+        end
+        return not what or (shown.Can and shown.Can[what])
+    end
     local move = Button(panel, function() return OnOff('Move', state.Move) end, function()
         state.Move = not state.Move
         state.Fire = false
         Send('ViewerMove', { On = state.Move })
-    end)
+    end, function() return Can('Move') end)
     LayoutHelpers.Below(move, states, 2)
     local fire = Button(panel, function() return OnOff('Fire', state.Fire) end, function()
         state.Fire = not state.Fire
         state.Move = false
         Send('ViewerFire', { On = state.Fire, Target = Target, SeaTarget = SeaTarget, AirTarget = AirTarget })
-    end)
+    end, function() return Can('Fire') end)
     LayoutHelpers.RightOf(fire, move, 2)
-    local shield = Button(panel, function() return OnOff('Shield', state.Shield) end, function()
+    -- (Plain 'Shield' on a unit without one.)
+    local shield = Button(panel, function() return Can('Shield') and OnOff('Shield', state.Shield) or 'Shield' end, function()
         state.Shield = not state.Shield
         Send('ViewerShield', { On = state.Shield })
-    end)
+    end, function() return Can('Shield') end)
     LayoutHelpers.Below(shield, move, 2)
-    local stun = Button(panel, 'Stun', function() Send('ViewerStun') end)
+    local stun = Button(panel, 'Stun', function() Send('ViewerStun') end, function() return Can() end)
     LayoutHelpers.RightOf(stun, shield, 2)
     local kill = Button(panel, 'Kill', function()
         state.Move, state.Fire = false, false
         Send('ViewerKill')
-    end)
+    end, function() return Can() end)
     LayoutHelpers.Below(kill, shield, 2)
     local respawn = Button(panel, 'Respawn', function()
         if picked then
             Show(picked)
         end
-    end)
+    end, function() return picked end)
     LayoutHelpers.RightOf(respawn, kill, 2)
     -- Built as in a game, by a factory or an engineer of its faction.
     local build = Button(panel, 'Build', function()
         if picked then
             Show(picked, true)
         end
-    end)
+    end, function() return picked and shown and shown.Can and shown.Can.Build end)
     LayoutHelpers.Below(build, kill, 2)
     local hold = Button(panel, function() return state.BuildPaused and 'Resume build' or 'Pause build' end, function()
         state.BuildPaused = not state.BuildPaused
         Send('ViewerBuildPause', { On = state.BuildPaused })
-    end)
+    end, function() return shown and shown.Building and not shown.Dead end)
     LayoutHelpers.RightOf(hold, build, 2)
 
     -- The graphics settings, as the options' console commands.
