@@ -10,8 +10,11 @@
 //! real game measures it 13 wide at size 13, with Calibri's 12 / 3 ascent
 //! and descent, not Arial's). So a family that isn't the game's is looked
 //! for among the system's fonts ([`Fonts::file`]), and a character the font
-//! lacks in a few system fonts that cover symbols ([`Fonts::placed`]);
-//! without either it is the font's missing-glyph box, as before.
+//! lacks in the next font of a chain that has it ([`Fonts::placed`]): a
+//! few system fonts that cover symbols, the game's own Arial (Latin,
+//! Greek, Cyrillic: Zeroes Three has none of FAF's Russian, issue #182),
+//! then the system's text and CJK fonts; without any it is the font's
+//! missing-glyph box.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -66,8 +69,9 @@ fn system_font_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
-/// The system's `.ttf` / `.otf` file named `name` (no extension; case and
-/// spaces don't count), as a [`SYSTEM`] key.
+/// The system's `.ttf` / `.otf` / `.ttc` file named `name` (no extension;
+/// case and spaces don't count), as a [`SYSTEM`] key. A collection's first
+/// face is used.
 fn system_font(name: &str) -> Option<&'static str> {
     let plain = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
     let want = plain(name);
@@ -76,7 +80,7 @@ fn system_font(name: &str) -> Option<&'static str> {
         let mut found: Vec<std::path::PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf")))
+            .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["ttf", "otf", "ttc"].iter().any(|x| e.eq_ignore_ascii_case(x))))
             .filter(|p| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| plain(s) == want))
             .collect();
         found.sort();
@@ -88,8 +92,31 @@ fn system_font(name: &str) -> Option<&'static str> {
     None
 }
 
-/// System fonts that cover symbols the game's fonts lack, by file name.
-const FALLBACK_FONTS: [&str; 4] = ["seguisym", "Arial Unicode", "arialuni", "DejaVuSans"];
+/// Where a character the line's font lacks is looked for, in order: system
+/// fonts by file name, or (starting `/`) the game's own. Segoe UI Symbol
+/// (Windows' symbols) first; then the game's Arial, the same on every
+/// system, for Latin / Greek / Cyrillic (Segoe UI Symbol has no Cyrillic,
+/// and stock Windows has none of the other symbol fonts); then the other
+/// symbol fonts, text fonts for scripts Arial lacks, and CJK for FAF's
+/// Chinese, Japanese and Korean translations (Windows, macOS, Linux names).
+const FALLBACK_FONTS: [&str; 16] = [
+    "seguisym",
+    "/fonts/arial.ttf",
+    "Arial Unicode",
+    "arialuni",
+    "DejaVuSans",
+    "segoeui",
+    "tahoma",
+    "NotoSans-Regular",
+    "msyh",
+    "msgothic",
+    "malgun",
+    "PingFang",
+    "Hiragino Sans GB",
+    "AppleSDGothicNeo",
+    "NotoSansCJK-Regular",
+    "wqy-microhei",
+];
 
 /// A point size's em in whole pixels: moho draws a size-n font with an em
 /// of n pixels (`probe_ui_controls` text: Arial 14 measures as a 14-pixel
@@ -169,7 +196,7 @@ impl Face {
         use skrifa::raw::types::Tag;
         let data: Arc<[u8]> = bytes.into();
         let font = FontArc::try_from_vec(data.to_vec()).map_err(|e| tracing::warn!("font failed to load: {e}")).ok()?;
-        let r = skrifa::FontRef::new(&data).ok()?;
+        let r = skrifa::FontRef::from_index(&data, 0).ok()?;
         let table = |tag: &[u8; 4]| r.table_data(Tag::new(tag)).map(|t| t.as_bytes().to_vec()).unwrap_or_default();
         let (head, hhea, os2) = (table(b"head"), table(b"hhea"), table(b"OS/2"));
         let upem = f32::from(be16(&head, 18).filter(|&u| u > 0).unwrap_or(2048));
@@ -245,7 +272,7 @@ impl Face {
     fn hinted_advance(&mut self, ppem: u16, glyph: u16) -> Option<f32> {
         use skrifa::MetadataProvider;
         use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, Target, pen::NullPen};
-        let font = skrifa::FontRef::new(&self.data).ok()?;
+        let font = skrifa::FontRef::from_index(&self.data, 0).ok()?;
         let outlines = font.outline_glyphs();
         let hinter = self
             .hinters
@@ -297,8 +324,8 @@ impl Fonts {
     }
 
     /// `ch` of a line of `family` at `ppem`: its glyph in the family's font,
-    /// or, when that font lacks the character, in the first of the system's
-    /// symbol fonts that has it.
+    /// or, when that font lacks the character, in the first of
+    /// [`FALLBACK_FONTS`] that has it.
     pub fn placed(&mut self, family: &str, ppem: u16, ch: char) -> Option<Placed> {
         let file = self.file(family);
         let face = self.face(file)?;
@@ -309,7 +336,7 @@ impl Fonts {
         }
         let missing = Placed { file, glyph, size4: (em_scale(&face.font, ppem).y * 4.0).round() as u32, advance: face.advance(ppem, glyph), shift: 0.0 };
         if self.fallbacks.is_none() {
-            let found: Vec<&'static str> = FALLBACK_FONTS.iter().filter_map(|n| system_font(n)).collect();
+            let found: Vec<&'static str> = FALLBACK_FONTS.iter().filter_map(|n| if n.starts_with('/') { Some(*n) } else { system_font(n) }).collect();
             self.fallbacks = Some(found);
         }
         for file in self.fallbacks.clone().unwrap_or_default() {
@@ -389,5 +416,39 @@ impl Fonts {
         let face = self.face(file).expect("loaded above");
         let (ascent, descent) = face.vertical(ppem);
         Metrics { ascent, descent, advance, leading: (face.leading * f32::from(ppem) / face.upem).round() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::vfs::MountPoint;
+
+    /// The FA install's fonts at `/fonts`, next to the repo (or the
+    /// worktree). `None` only when skipping (`RTS_SKIP_DATA_TESTS=1`).
+    fn fonts() -> Option<Fonts> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dirs = ["..", "../../../.."].map(|up| root.join(up).join("Supreme Commander Forged Alliance/fonts"));
+        let Some(dir) = dirs.iter().find(|d| d.join("ARIAL.TTF").exists() || d.join("arial.ttf").exists()) else {
+            crate::test_data::require("FA fonts", &[dirs[0].join("ARIAL.TTF")]);
+            return None;
+        };
+        let vfs = Vfs::new(vec![MountPoint { source: dir.clone(), mountpoint: "/fonts".into() }], vec![]).ok()?;
+        Some(Fonts::new(Arc::new(RwLock::new(vfs))))
+    }
+
+    /// Zeroes Three has no Cyrillic: FAF's Russian menu buttons draw it from
+    /// the game's Arial, on any system (issue #182), not as empty glyphs.
+    #[test]
+    fn cyrillic_in_zeroes_three_falls_back_to_the_games_arial() {
+        let Some(mut fonts) = fonts() else { return };
+        let latin = fonts.placed("Zeroes Three", 16, 'A').expect("zeroes three");
+        assert_eq!(latin.file, "/fonts/zeroes_3.ttf");
+        for ch in "Кампания".chars() {
+            let p = fonts.placed("Zeroes Three", 16, ch).expect("placed");
+            assert_eq!(p.file, "/fonts/arial.ttf", "{ch}");
+            assert_ne!(p.glyph.0, 0, "{ch}");
+            assert!(p.advance > 0.0, "{ch}");
+        }
     }
 }
