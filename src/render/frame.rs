@@ -1254,7 +1254,12 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         .world
         .cameras
         .iter()
-        .map(|(name, c)| rts_core_engine::ui::CameraState { name: name.to_owned(), focus: c.target.into(), zoom: c.zoom, min: c.min_zoom, max: c.max_zoom, pitch: c.pitch(), heading: c.heading })
+        .map(|(name, c)| {
+            // A timed move under way, or one waiting for its camera's view.
+            let moving = s.camera_moves.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
+                || s.camera_waiting.iter().any(|(_, r)| r.seconds > 0.0 && r.camera.as_deref().unwrap_or(crate::render::camera::MAIN).eq_ignore_ascii_case(name));
+            rts_core_engine::ui::CameraState { name: name.to_owned(), focus: c.target.into(), zoom: c.zoom, min: c.min_zoom, max: c.max_zoom, pitch: c.pitch(), heading: c.heading, moving }
+        })
         .chain(minimap_camera_state(s))
         .collect();
     let _ = vm.set_camera_states(&states);
@@ -1916,6 +1921,7 @@ fn minimap_camera_state(s: &RenderState) -> Option<rts_core_engine::ui::CameraSt
         max: cam.max_zoom(size, map),
         pitch: std::f32::consts::FRAC_PI_2,
         heading: crate::render::camera::DEFAULT_HEADING,
+        moving: false,
     })
 }
 

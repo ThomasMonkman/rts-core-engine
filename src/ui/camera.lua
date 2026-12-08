@@ -20,6 +20,22 @@ local function request(self, r)
     table.insert(q, r)
 end
 
+-- `WaitFor(camera)` (UserCamera.lua's `WaitForCamera`, which then tells the
+-- sim's cinematic to go on): busy while a timed move asked of it hasn't
+-- reached the renderer or is still under way. Without a renderer
+-- (headless) moves are taken at once and nothing waits, as `SimCamera.lua`
+-- says of headless runs.
+function __engine_camera_busy(cam)
+    local name = type(cam) == 'table' and rawget(cam, '_c_name')
+    if not name then return false end
+    for _, r in rawget(_G, '__engine_camera_requests') or {} do
+        if (r.camera or 'WorldCamera') == name and (r.seconds or 0) > 0 then return true end
+    end
+    local all = rawget(_G, '__engine_cameras')
+    local s = all and all[name]
+    return s ~= nil and s.moving == true
+end
+
 methods.GetFocusPosition = function(self) local f = state(self).focus return Vector(f[1], f[2], f[3]) end
 methods.GetZoom = function(self) return state(self).zoom end
 -- The latest zoom asked for this camera and not yet applied, else the

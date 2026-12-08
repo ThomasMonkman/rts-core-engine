@@ -1241,6 +1241,7 @@ user __disc_count native
 user __disc_open native
 user __disc_poll native
 user __engine_avatars native
+user __engine_camera_busy luau
 user __engine_check_queue luau
 user __engine_controls native
 user __engine_cue_busy native

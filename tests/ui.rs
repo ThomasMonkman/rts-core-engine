@@ -733,7 +733,7 @@ fn camera_api_drives_the_camera() {
     vm.start_hud().expect("game interface");
     // The first frame unlocks input (FAF's OnFirstUpdate ends the start-up input lock).
     vm.frame(1.0 / 60.0).unwrap();
-    vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 60f32.to_radians(), heading: std::f32::consts::PI }]).unwrap();
+    vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 60f32.to_radians(), heading: std::f32::consts::PI, moving: false }]).unwrap();
     // FAF's world view asks for its zoom-out room (gamemain.defaultZoom);
     // the minimap's requests are its own camera's (it registers with 1.4
     // too, then sets 1.0 a frame in), never the main camera's.
@@ -781,6 +781,42 @@ fn camera_api_drives_the_camera() {
     assert_eq!(vm.take_console().unwrap(), vec!["cam_ZoomAmount 0.5".to_string()]);
 }
 
+/// `WaitFor(camera)` waits for the camera's timed move (UserCamera.lua's
+/// `WaitForCamera`, whose end tells the sim's cinematic to go on): while the
+/// move waits for the renderer and while the renderer has it under way, not
+/// at once.
+#[test]
+fn wait_for_a_camera_waits_for_its_move() {
+    let Some(vm) = vm() else { return };
+    vm.set_focus_army(1).unwrap();
+    vm.start_hud().expect("game interface");
+    vm.frame(1.0 / 60.0).unwrap();
+    let state = |moving| rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 1.2, heading: std::f32::consts::PI, moving };
+    vm.set_camera_states(&[state(false)]).unwrap();
+    vm.take_camera_requests().unwrap();
+    vm.lua()
+        .load("__wait_test = 'waiting'; ForkThread(function() local c = GetCamera('WorldCamera'); c:MoveTo({ 300, 0, 300 }, { 0, 1, 0 }, 50, 2); WaitFor(c); __wait_test = 'done' end)")
+        .exec()
+        .unwrap();
+    let progress = || vm.lua().load("return __wait_test").eval::<String>().unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    assert_eq!(progress(), "waiting", "the move hasn't reached the renderer");
+    assert!(vm.take_camera_requests().unwrap().iter().any(|r| r.seconds == 2.0), "the move reaches the renderer");
+    vm.set_camera_states(&[state(true)]).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    assert_eq!(progress(), "waiting", "the move is under way");
+    vm.set_camera_states(&[state(false)]).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    assert_eq!(progress(), "done", "the move ended");
+    // A snap has nothing to wait for.
+    vm.lua().load("__wait_test = 'waiting'; ForkThread(function() local c = GetCamera('WorldCamera'); c:SnapTo({ 1, 0, 1 }, { 0, 1, 0 }, 50); WaitFor(c); __wait_test = 'done' end)").exec().unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    assert_eq!(progress(), "done");
+}
+
 /// `SnapTo` / `MoveTo` hand the camera their orientation (heading, pitch,
 /// radians; the roll is unused), as FAF's camera markers, zoom pop and
 /// `RestoreCameraPosition` give it, and `SaveSettings` reads the pitch back
@@ -792,7 +828,7 @@ fn camera_orientation_reaches_the_camera() {
     vm.set_focus_army(1).unwrap();
     vm.start_hud().expect("game interface");
     vm.frame(1.0 / 60.0).unwrap();
-    vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 1.2, heading: std::f32::consts::PI }]).unwrap();
+    vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 1.2, heading: std::f32::consts::PI, moving: false }]).unwrap();
     vm.take_camera_requests().unwrap();
     // A table (a marker's orientation) or a Vector (FAF's zoom pop).
     vm.lua().load("GetCamera('WorldCamera'):SnapTo({ 386, 21, 700 }, { 1.5, 0.2, 0 }, 18)").exec().unwrap();

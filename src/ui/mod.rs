@@ -400,6 +400,9 @@ pub struct CameraState {
     pub pitch: f32,
     /// Radians about the vertical: pi faces north (moho's `Heading`).
     pub heading: f32,
+    /// A timed move is under way or waiting to start (`WaitFor(camera)`
+    /// waits for it to end).
+    pub moving: bool,
 }
 
 /// An active range overlay filter (`SetOverlayFilter` / `SetOverlayFilters`,
@@ -1454,6 +1457,7 @@ impl UserVm {
             t.raw_set("max", c.max)?;
             t.raw_set("pitch", c.pitch)?;
             t.raw_set("heading", c.heading)?;
+            t.raw_set("moving", c.moving)?;
             all.raw_set(c.name.as_str(), t)?;
         }
         self.lua.globals().raw_set("__engine_cameras", all)
