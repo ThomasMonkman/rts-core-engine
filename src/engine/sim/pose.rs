@@ -262,23 +262,93 @@ pub fn bone_world(e: &Entity, bone: Option<u32>, manips: Option<&Manipulators>, 
     if bone as usize >= sk.bones.len() {
         return (e.position(), e.orientation);
     }
+    // Scratch sized to the chain: most are a few bones (a tread mark's is
+    // the root alone), and filling 64 entries cost more than posing them.
+    let mut depth = 0;
+    let mut cur = Some(bone);
+    while let Some(info) = cur.filter(|_| depth < MAX_DEPTH).and_then(|b| sk.bones.get(b as usize)) {
+        depth += 1;
+        cur = info.parent;
+    }
+    if depth <= SHORT_CHAIN {
+        bone_world_in::<SHORT_CHAIN>(e, sk, bone, manips, weapons, clips)
+    } else {
+        bone_world_in::<MAX_DEPTH>(e, sk, bone, manips, weapons, clips)
+    }
+}
+
+/// Chains up to this long pose in a small scratch (see [`bone_world`]).
+const SHORT_CHAIN: usize = 8;
+
+/// `chain`'s bones as a [`Manipulators::bones_moved`] mask.
+fn chain_bones(chain: &[u32]) -> u64 {
+    chain.iter().fold(0, |b, &c| b | Manipulators::bone_bit(c))
+}
+
+/// Whether none of `e`'s manipulators can move `bone` or the bones above
+/// it: [`bone_world`] then gives its rest pose with or without them.
+pub fn unposed(e: &Entity, bone: u32, manips: &Manipulators) -> bool {
+    let Some(sk) = &e.cold.skeleton else { return true };
+    let posed = manips.posed_bones(e.id);
+    if posed == 0 {
+        return true;
+    }
+    let (mut chain, mut depth, mut cur) = (Manipulators::ANY_BONE, 0, Some(bone));
+    while let Some(b) = cur.filter(|_| depth < MAX_DEPTH) {
+        let Some(info) = sk.bones.get(b as usize) else { break };
+        chain |= Manipulators::bone_bit(b);
+        depth += 1;
+        cur = info.parent;
+    }
+    posed & chain == 0
+}
+
+/// [`bone_world`] for a chain of at most `N` bones.
+fn bone_world_in<const N: usize>(e: &Entity, sk: &Arc<crate::engine::assets::scm::Skeleton>, bone: u32, manips: Option<&Manipulators>, weapons: Option<&Weapons>, clips: Option<&Clips>) -> (FxVec3, FxQuat) {
     // The chain bone -> root, and each one's local pose (rest to start).
-    let mut chain = [0u32; MAX_DEPTH];
-    let mut local = [(FxVec3::default(), FxQuat::IDENTITY); MAX_DEPTH];
+    let mut chain = [0u32; N];
+    let mut local = [(FxVec3::default(), FxQuat::IDENTITY); N];
     let mut n = 0;
     let mut cur = Some(bone);
-    while let Some(b) = cur.filter(|_| n < MAX_DEPTH) {
+    while let Some(b) = cur.filter(|_| n < N) {
         let Some(info) = sk.bones.get(b as usize) else { break };
         chain[n] = b;
         local[n] = (info.position, info.rotation);
         n += 1;
         cur = info.parent;
     }
+    // A chain none of the unit's manipulators can move (a tank's root
+    // under aims and recoil that turn its turret): its rest pose, without
+    // a look at them.
+    let manips = manips.filter(|m| m.posed_bones(e.id) & (chain_bones(&chain[..n]) | Manipulators::ANY_BONE) != 0);
     if let Some(m) = manips {
         let slot = |b: u32| chain[..n].iter().position(|&c| c == b);
-        // Clips first, then the rest (as the renderer composes them).
+        // Only manipulators that can move a bone of the chain (clips can
+        // move any): the others' ops would all miss it, so skipping them
+        // gives the same pose without computing their ops or asking
+        // `aim_hidden` (a scan of the owner's manipulators) for each.
+        // Tread marks pose the root of every moving tank each tick, under
+        // turret aims and recoil sliders that never touch it.
+        let in_chain = |b: Option<u32>| b.is_some_and(|b| slot(b).is_some());
+        let touches = |man: &crate::engine::sim::manipulator::Manipulator| match &man.kind {
+            ManipulatorKind::Animator(a) => a.clip.is_some(),
+            ManipulatorKind::Rotator(r) => in_chain(r.bone),
+            ManipulatorKind::Slider(s) => in_chain(s.bone),
+            ManipulatorKind::Thrust(t) => in_chain(t.bone),
+            ManipulatorKind::Aim(a) => in_chain(a.yaw_bone) || in_chain(a.pitch_bone),
+            ManipulatorKind::BuilderArm(b) => in_chain(b.yaw_bone) || in_chain(b.pitch_bone),
+            ManipulatorKind::Slave { dest, src } => src.is_some() && in_chain(*dest),
+            _ => false,
+        };
+        // Clips first, then the rest (as the renderer composes them); the
+        // second pass only if the first saw something for it.
+        let mut rest = false;
         for pass_clips in [true, false] {
-            for man in m.of(e.id).filter(|man| crate::engine::sim::manipulator::Manipulators::poses(man) && !m.aim_hidden(man)) {
+            if !pass_clips && !rest {
+                break;
+            }
+            for man in m.of(e.id).filter(|man| crate::engine::sim::manipulator::Manipulators::poses(man) && touches(man) && !m.aim_hidden(man)) {
+                rest |= !matches!(man.kind, ManipulatorKind::Animator(_));
                 // A slave looks through the owner's manipulators: only for
                 // a bone in the chain, and only once (not in the clip pass).
                 if let ManipulatorKind::Slave { dest, .. } = man.kind

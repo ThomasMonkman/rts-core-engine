@@ -115,6 +115,14 @@ fn intel_type(s: &str) -> LuaResult<crate::engine::sim::intel::IntelType> {
 /// position and orientation (`sim::pose`).
 pub fn posed_bone(lua: &Lua, e: &crate::engine::sim::entity::Entity, bone: Option<u32>) -> (FxVec3, FxQuat) {
     let manips = lua.app_data_ref::<crate::engine::sim::manipulator::Manipulators>();
+    // A bone none of the unit's manipulators can move: its rest pose,
+    // without fetching weapons and clips (`pose::bone_world` would skip
+    // them; tread marks pose every moving tank's root or tread bone each
+    // tick).
+    if let Some(b) = bone
+        && manips.as_deref().is_none_or(|m| crate::engine::sim::pose::unposed(e, b, m)) {
+        return crate::engine::sim::pose::bone_world(e, bone, None, None, None);
+    }
     let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
     let clips = lua.app_data_ref::<crate::engine::sim::pose::Clips>();
     crate::engine::sim::pose::bone_world(e, bone, manips.as_deref(), weapons.as_deref(), clips.as_deref())
@@ -249,6 +257,32 @@ pub(crate) fn bone_position(lua: &Lua, this: &LuaTable, bone: Option<LuaValue>) 
         return Ok(world(lua).get(id).map(|e| e.position()).unwrap_or_default());
     }
     Ok(world(lua).get(id).map(|e| posed_bone(lua, e, index).0).unwrap_or_default())
+}
+
+/// `bone` of entity `id` exactly as [`bone_position`] gives it, and the
+/// entity's orientation (`None`: no such entity), from one look-up of the
+/// entity: `CreateSplatOnBone` runs for every moving tank every tick.
+pub(crate) fn bone_position_and_orientation(lua: &Lua, id: EntityId, bone: &LuaValue) -> LuaResult<Option<(FxVec3, FxQuat)>> {
+    let beam_end = if matches!(bone, LuaValue::Integer(1)) || matches!(bone, LuaValue::Number(n) if *n == 1.0) {
+        crate::engine::api::beam::end_of(lua, id)
+    } else {
+        None
+    };
+    let w = world(lua);
+    let Some(e) = w.get(id) else { return Ok(None) };
+    if let Some(end) = beam_end {
+        return Ok(Some((end, e.orientation)));
+    }
+    // With no skeleton any bone is the origin (`pose::bone_world`).
+    let index = match &e.cold.skeleton {
+        Some(sk) => crate::engine::api::manipulator::skeleton_bone(sk, bone)?,
+        None => None,
+    };
+    let at = match index {
+        None => e.position(),
+        Some(_) => posed_bone(lua, e, index).0,
+    };
+    Ok(Some((at, e.orientation)))
 }
 
 /// Queues a world sound at entity `id` for the next snapshot (presentation
