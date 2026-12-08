@@ -433,16 +433,7 @@ fn main() -> std::process::ExitCode {
                     profile = p.clone();
                     engine::session::SessionConfig { launch: Some(config.clone()), ..session.clone() }
                 }
-                (Some(engine::session::Launch::Viewer), _) => engine::session::SessionConfig {
-                    model_viewer: true,
-                    ai: false,
-                    create_initial_units: false,
-                    human_army: None,
-                    script: None,
-                    launch: None,
-                    fog_of_war: Some("none".into()),
-                    ..session.clone()
-                },
+                (Some(engine::session::Launch::Viewer { mods }), _) => session.model_viewer_session(mods),
                 (_, Some(path)) => match play_replay(&mut engine, path, session.clone()) {
                     Ok(s) => s,
                     Err(e) => {
