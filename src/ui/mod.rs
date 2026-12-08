@@ -1491,12 +1491,56 @@ impl UserVm {
     }
 
     /// The main menu asked for the model viewer (`LaunchModelViewer`),
-    /// taken once.
-    pub fn take_viewer_request(&self) -> LuaResult<bool> {
+    /// taken once: the profile's selected sim mods then, which its session
+    /// runs (as a lobby game with them would).
+    pub fn take_viewer_request(&self) -> LuaResult<Option<Vec<String>>> {
         let g = self.lua.globals();
         let request: Option<bool> = g.raw_get("__engine_launch_viewer")?;
         g.raw_set("__engine_launch_viewer", LuaNil)?;
-        Ok(request.unwrap_or(false))
+        if request != Some(true) {
+            return Ok(None);
+        }
+        Ok(Some(self.selected_sim_mods().unwrap_or_else(|e| {
+            tracing::warn!("selected mods: {e}");
+            Vec::new()
+        })))
+    }
+
+    /// The sim mods the player selected (the `active_mods` preference, as
+    /// FAF's Mods Manager sets it; `mods.lua` `GetSelectedSimMods`): the
+    /// installed ones, UI-only ones left out (the game's interface adds
+    /// those itself, `SessionInit.lua`). Read afresh at each call, so a
+    /// change of selection counts from the next session.
+    pub fn selected_sim_mods(&self) -> LuaResult<Vec<String>> {
+        let selected: Option<LuaTable> = self.lua.load("return GetPreference('active_mods')").set_name("=[engine active mods]").eval()?;
+        let Some(selected) = selected else { return Ok(Vec::new()) };
+        // A set of uids (FAF's `uidSet`), or a list of them.
+        let mut uids = Vec::new();
+        for pair in selected.pairs::<LuaValue, LuaValue>() {
+            match pair? {
+                (LuaValue::String(uid), v) if v.as_boolean() != Some(false) && !v.is_nil() => uids.push(uid.to_str()?.to_owned()),
+                (LuaValue::Integer(_) | LuaValue::Number(_), LuaValue::String(uid)) => uids.push(uid.to_str()?.to_owned()),
+                _ => {}
+            }
+        }
+        if uids.is_empty() {
+            return Ok(uids);
+        }
+        let vfs = self.lua.app_data_ref::<Arc<RwLock<Vfs>>>().map(|v| v.clone()).ok_or_else(|| LuaError::runtime("no VFS"))?;
+        let all = crate::engine::mods::discover(&*vfs.read().map_err(|_| LuaError::runtime("VFS poisoned"))?);
+        let mut sim: Vec<String> = uids
+            .into_iter()
+            .filter(|uid| match all.get(uid) {
+                Some(m) => !m.ui_only,
+                None => {
+                    tracing::warn!(uid, "selected mod not installed, left out");
+                    false
+                }
+            })
+            .collect();
+        sim.sort_unstable();
+        sim.dedup();
+        Ok(sim)
     }
 
     /// The current profile's name (FAF's `Prefs.GetCurrentProfile().Name`),

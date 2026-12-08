@@ -192,6 +192,28 @@ impl Default for SessionConfig {
     }
 }
 
+impl SessionConfig {
+    /// The model viewer's session, opened from the main menu: this one
+    /// with no AI, no commanders, no script or lobby launch and no fog,
+    /// running `selected` (the profile's selected sim mods) besides its
+    /// own `--mod`s, as a lobby game with them would.
+    pub fn model_viewer_session(&self, selected: &[String]) -> SessionConfig {
+        let mut mods = self.mods.clone();
+        mods.extend(selected.iter().filter(|uid| !self.mods.contains(uid)).cloned());
+        SessionConfig {
+            model_viewer: true,
+            ai: false,
+            create_initial_units: false,
+            human_army: None,
+            script: None,
+            launch: None,
+            fog_of_war: Some("none".into()),
+            mods,
+            ..self.clone()
+        }
+    }
+}
+
 /// Sets up `ScenarioInfo`, runs `SetupSession()`, creates the armies/brains
 /// (`OnCreateArmyBrain`) and runs `BeginSession()`.
 /// The game code the sim's files are (FAF's without a VFS: tests).
@@ -434,8 +456,9 @@ pub enum Launch {
     /// A recorded game (`LaunchReplaySession`): its file.
     Replay(std::path::PathBuf),
     /// The model viewer (`LaunchModelViewer`, the main menu's Extras): a
-    /// session with no AI and no commanders ([`SessionConfig::model_viewer`]).
-    Viewer,
+    /// session with no AI and no commanders ([`SessionConfig::model_viewer`]),
+    /// running the profile's selected sim mods (`mods`, their uids).
+    Viewer { mods: Vec<String> },
     /// The last session again, from its start (`RestartSession`): the same
     /// game, or the same recording.
     Restart,

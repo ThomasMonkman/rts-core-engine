@@ -485,7 +485,9 @@ skin): **Units** on the left to pick a unit, and **Model Viewer** on the right t
 its states and switch the graphics settings live. Both are pinned to the screen's sides, each
 with the game's side tab at the edge that slides it away and back. It is a real session, so firing, shields and death-to-wreck are the unit's own
 script. Open it from the main menu (**Extras > Model Viewer**) or with `--model-viewer`; leave it
-as any game, through the game's menu.
+as any game, through the game's menu. Opened from the menu it runs the sim mods selected in the
+profile (the Mods Manager's `active_mods`, installed ones only), as a lobby game with them would,
+besides any `--mod`; from the command line it runs only the `--mod`s.
 
 ```sh
 cargo run -- --model-viewer                       # pick a unit in the panel

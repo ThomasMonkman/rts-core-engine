@@ -784,7 +784,7 @@ fn launch_game(s: &mut RenderState, launched: rts_core_engine::engine::session::
             true
         }
         Launch::Restart | Launch::Seek(_) => s.replay,
-        Launch::Game { .. } | Launch::Viewer => {
+        Launch::Game { .. } | Launch::Viewer { .. } => {
             s.timeline = None;
             s.keyframes = None;
             false
@@ -1244,8 +1244,13 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         let profile = || vm.profile_name().inspect_err(|e| tracing::warn!("profile name: {e}")).ok().flatten();
         match game {
             Some(config) => Some(rts_core_engine::engine::session::Launch::Game { config, profile: profile() }),
-            None if vm.take_viewer_request().unwrap_or(false) => Some(rts_core_engine::engine::session::Launch::Viewer),
-            None => vm.take_replay_request().ok().flatten().map(rts_core_engine::engine::session::Launch::Replay),
+            None => match vm.take_viewer_request().unwrap_or_else(|e| {
+                tracing::error!("model viewer launch: {e}");
+                None
+            }) {
+                Some(mods) => Some(rts_core_engine::engine::session::Launch::Viewer { mods }),
+                None => vm.take_replay_request().ok().flatten().map(rts_core_engine::engine::session::Launch::Replay),
+            },
         }
     } else {
         None
@@ -1257,7 +1262,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             s.pending_ui_lua = Some(code);
         }
         // The model viewer's panel, once its game's interface is up.
-        if matches!(launched, rts_core_engine::engine::session::Launch::Viewer) {
+        if matches!(launched, rts_core_engine::engine::session::Launch::Viewer { .. }) {
             s.startup_ui_lua = Some("import('/lua/ui/game/modelviewer.lua').Create()".into());
         }
         launch_game(s, launched);
