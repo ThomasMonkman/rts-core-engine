@@ -10,6 +10,10 @@ profile=${1:-dist}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$repo"
 
+# The licence notices, regenerated on every build so they match Cargo.lock
+# (first: it fails fast without cargo-about).
+dev/package/third-party-licenses.sh
+
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 commit=$(git rev-parse --short HEAD)
 case $(rustc -vV | sed -n 's/^host: //p') in

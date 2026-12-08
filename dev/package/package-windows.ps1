@@ -9,6 +9,14 @@ $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path "$PSScriptRoot\..\..").Path
 Set-Location $repo
 
+# The licence notices, regenerated on every build so they match Cargo.lock
+# (first: it fails fast without cargo-about). The generator is a shell script:
+# run it with Git for Windows' bash (not WSL's, which `bash` may find first).
+$gitBash = "$env:ProgramFiles\Git\bin\bash.exe"
+if (-not (Test-Path $gitBash)) { throw "Git for Windows' bash is needed for the licence notices (looked for $gitBash)" }
+& $gitBash dev/package/third-party-licenses.sh
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 $commit = (git rev-parse --short HEAD).Trim()
 $hostTriple = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
