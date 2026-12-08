@@ -1328,7 +1328,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     lua_method!(lua, moho::ItemList,
         GetRowHeight = |lua, this: Obj<moho::ItemList>| Ok(with_list(lua, &this, |l| l.clone())?.map_or(0.0, |l| row_height(lua, &l))))?;
     lua_method!(lua, moho::ItemList,
-        GetStringAdvance = |lua, (this, text): (Obj<moho::ItemList>, String)| {
+        GetStringAdvance = |lua, (this, text): (Obj<moho::ItemList>, LuaString)| {
+            let text = text.to_string_lossy();
             let Some((family, size)) = with_list(lua, &this, |l| (l.family.clone(), l.size))? else { return Ok(0.0) };
             Ok(measure(lua, &family, size, &text).advance)
         })?;
@@ -1388,7 +1389,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// a 64 x 64 icon is 62 x 62 and draws its inner 62 x 62 pixels.
         SetNewTexture = |lua, (this, file, border): (Obj<moho::Bitmap>, Loose<Either<String, Vec<String>>>, Option<f64>)| {
         let textures: Vec<String> = match &*file {
-            LuaValue::String(s) => vec![s.to_str()?.to_string()],
+            LuaValue::String(s) => vec![s.to_string_lossy()],
             LuaValue::Table(t) => t.clone().sequence_values::<String>().collect::<LuaResult<_>>()?,
             _ => Vec::new(),
         };
@@ -1533,11 +1534,14 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     }
     lua_method!(lua, moho::Text,
         /// Sets the text (nil is empty, other values are converted to a string) and updates the text metrics.
-        SetText = |lua, (this, text): (Obj<moho::Text>, Loose<Option<Either<String, f64>>>)| {
+        /// Bytes that aren't UTF-8 (FAF's `string.sub` cuts characters in
+        /// half, old mods' files are Windows-1252) draw as U+FFFD instead
+        /// of failing the call, as do the other text setters and measures.
+        SetText =|lua, (this, text): (Obj<moho::Text>, Loose<Option<Either<String, f64>>>)| {
             let text = match text.into_inner() {
-                LuaValue::String(s) => s.to_str()?.to_string(),
+                LuaValue::String(s) => s.to_string_lossy(),
                 LuaValue::Nil => String::new(),
-                v => lua.coerce_string(v)?.map(|s| s.to_str().map(|s| s.to_string())).transpose()?.unwrap_or_default(),
+                v => lua.coerce_string(v)?.map(|s| s.to_string_lossy()).unwrap_or_default(),
             };
             with_text(lua, &this, |t| t.text = text)?;
             update_text_metrics(lua, &this)
@@ -1577,7 +1581,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         SetNewClipToWidth = |lua, (this, on): (Obj<moho::Text>, bool)| with_text(lua, &this, |t| t.clip = on).map(|_| ()))?;
     lua_method!(lua, moho::Text,
         /// The width in pixels of `text` in this control's font.
-        GetStringAdvance = |lua, (this, text): (Obj<moho::Text>, String)| {
+        GetStringAdvance = |lua, (this, text): (Obj<moho::Text>, LuaString)| {
+            let text = text.to_string_lossy();
             let font = with_text(lua, &this, |t| (t.family.clone(), t.size))?.unwrap_or(("Arial".into(), 12.0));
             Ok(match lua.app_data_mut::<crate::ui::fonts::Fonts>() {
                 Some(mut f) => f.measure(&font.0, font.1, &text).advance,
@@ -1595,7 +1600,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// Sets the text, cut to `MaxChars`; the caret moves to the end, and
         /// `OnTextChanged(new, old)` runs if the text changed
         /// (`probe_ui_controls` edit: `SetText('abcdef')` logs `>abcdef;`).
-        SetText = |lua, (this, text): (Obj<moho::Edit>, Option<String>)| set_edit_text(lua, id_of(&this)?, &text.unwrap_or_default()))?;
+        SetText = |lua, (this, text): (Obj<moho::Edit>, Option<LuaString>)| set_edit_text(lua, id_of(&this)?, &text.map(|t| t.to_string_lossy()).unwrap_or_default()))?;
     lua_method!(lua, moho::Edit,
         GetText = |lua, this: Obj<moho::Edit>| with_edit(lua, &this, |e| e.text.text.clone()).map(Option::unwrap_or_default))?;
     lua_method!(lua, moho::Edit,
@@ -1623,7 +1628,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         })?;
     lua_method!(lua, moho::Edit,
         /// The width in pixels of `text` in this edit's font.
-        GetStringAdvance = |lua, (this, text): (Obj<moho::Edit>, String)| {
+        GetStringAdvance = |lua, (this, text): (Obj<moho::Edit>, LuaString)| {
+            let text = text.to_string_lossy();
             let (family, size) = with_edit(lua, &this, |e| (e.text.family.clone(), e.text.size))?.unwrap_or(("Arial".into(), 12.0));
             Ok(measure(lua, &family, size, &text).advance)
         })?;

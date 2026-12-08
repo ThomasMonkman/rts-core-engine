@@ -4038,3 +4038,176 @@ fn a_control_is_drawn_by_its_own_hidden_flag() {
     drawn.sort();
     assert_eq!(drawn, ["item", "moved", "shown"]);
 }
+
+/// FAF's lobby Mods Manager with many mods, one of them with a description
+/// in Cyrillic that FAF cuts to 235 bytes (`string.sub`), in the middle of
+/// a character: its text controls take the bytes that aren't UTF-8 (moho's
+/// strings are bytes) instead of failing, so the list is built to the end
+/// and the grid hides the rows past its height, and typing in the search
+/// box filters the list (issue #187).
+#[test]
+fn mods_manager_lists_many_mods_and_searches() {
+    let Some(vm) = vm() else { return };
+    vm.set_screen(1920.0, 1040.0).unwrap();
+    // The front end sets up the skin (UIUtil's colours) the dialog uses.
+    vm.start_front_end().expect("main menu");
+    vm.lua()
+        .load(
+            r#"
+            local Mods = import('/lua/mods.lua')
+            local all = {}
+            local function add(uid, name, description, ui)
+                all[uid] = { uid = uid, name = name, version = 1, description = description, author = 'tester',
+                    ui_only = ui, selectable = true, enabled = true, exclusive = false, location = '/mods/' .. uid }
+            end
+            for i = 1, 30 do add(string.format('test-ui-%02d', i), string.format('Test UI Mod %02d', i), 'A UI mod.', true) end
+            add('test-cyrillic', 'Test UI Mod 05b', string.rep('Описание мода ', 30), true)
+            add('test-brew', 'BrewLAN Test', 'Brewed.', true)
+            Mods.AllSelectableMods = function() return all end
+            Mods.GetSelectedMods = function() return {} end
+            Mods.GetDependencies = function() return {} end
+            TestModsDialog = import('/lua/ui/lobby/modsmanager.lua').CreateDialog(GetFrame(0), false, nil, nil)
+            "#,
+        )
+        .exec()
+        .unwrap();
+    for _ in 0..10 {
+        vm.frame(1.0 / 60.0).unwrap();
+    }
+    // (rows, shown rows, the grid's visible count)
+    let rows = || -> (i64, i64, i64) {
+        vm.lua()
+            .load(
+                r#"
+                local grid = TestModsDialog.Grid
+                local _, n = grid:GetDimensions()
+                local shown = 0
+                for row = 1, n do
+                    local item = grid:GetItem(1, row)
+                    if item and not item:IsHidden() then shown = shown + 1 end
+                end
+                local _, visible = grid:GetVisible()
+                return n, shown, visible
+                "#,
+            )
+            .eval()
+            .unwrap()
+    };
+    let (n, shown, visible) = rows();
+    assert_eq!(n, 32, "every mod is listed");
+    assert!(visible > 0 && visible < n, "the grid shows {visible} rows of {n}");
+    assert_eq!(shown, visible, "rows past the grid's height are hidden");
+    let subtitle = vm.draw_list().unwrap().into_iter().any(|i| matches!(i, DrawItem::Text { text, .. } if text.contains("mods activated")));
+    assert!(subtitle, "the dialog was built to the end (its subtitle counts the active mods)");
+
+    assert!(vm.typing(), "the search box has the focus");
+    for ch in ["B", "r", "e", "w"] {
+        vm.key(ch, false, false, false).unwrap();
+        vm.text(&ch.to_lowercase()).unwrap();
+    }
+    vm.frame(1.0 / 60.0).unwrap();
+    let (n, shown, _) = rows();
+    assert_eq!((n, shown), (1, 1), "typing 'brew' leaves BrewLAN");
+}
+
+/// The host's way to the Mods Manager: the lobby's Game Options, then the
+/// map dialog's Mods button. The search box has the focus and typing in
+/// it filters the list (issue #187).
+#[test]
+fn mods_manager_search_from_the_lobby() {
+    use rts_core_engine::ui::controls::{Modifiers, MouseEvent};
+    let Some(vm) = vm() else { return };
+    vm.set_screen(1920.0, 1040.0).unwrap();
+    vm.start_front_end().expect("main menu");
+    let run = |seconds: f32| {
+        for _ in 0..(seconds * 60.0) as u32 {
+            vm.frame(1.0 / 60.0).unwrap();
+        }
+    };
+    run(7.0);
+    vm.lua()
+        .load(
+            r#"
+            local Mods = import('/lua/mods.lua')
+            local all = {}
+            for i = 1, 30 do
+                local uid = string.format('test-%02d', i)
+                all[uid] = { uid = uid, name = string.format('Test Mod %02d', i), version = 1, description = 'A mod.', author = 'tester',
+                    ui_only = i > 20, selectable = true, enabled = true, exclusive = false, location = '/mods/' .. uid }
+            end
+            all['test-brew'] = { uid = 'test-brew', name = 'BrewLAN Test', version = 1, description = 'Brewed.', author = 'tester',
+                ui_only = false, selectable = true, enabled = true, exclusive = false, location = '/mods/test-brew' }
+            -- A description FAF cuts mid-character, as in the first test.
+            all['test-cyr'] = { uid = 'test-cyr', name = 'Test Mod 15b', version = 1, description = string.rep('Описание мода ', 30), author = 'tester',
+                ui_only = false, selectable = true, enabled = true, exclusive = false, location = '/mods/test-cyr' }
+            Mods.AllSelectableMods = function() return all end
+            Mods.GetDependencies = function() return {} end
+            local UIUtil = import('/lua/ui/uiutil.lua')
+            local make = UIUtil.CreateButtonWithDropshadow
+            UIUtil.CreateButtonWithDropshadow = function(parent, path, label, ...)
+                local b = make(parent, path, label, ...)
+                if label == '<LOC _Options>' then rawset(_G, 'TestOptionsButton', b) end
+                return b
+            end
+            local mapselect = import('/lua/ui/dialogs/mapselect.lua')
+            local create = mapselect.CreateDialog
+            mapselect.CreateDialog = function(...)
+                local p = create(...)
+                rawset(_G, 'TestMapDialog', p)
+                return p
+            end
+            local modsmanager = import('/lua/ui/lobby/modsmanager.lua')
+            local createMods = modsmanager.CreateDialog
+            modsmanager.CreateDialog = function(...)
+                local d = createMods(...)
+                rawset(_G, 'TestModsDialog', d)
+                return d
+            end
+            import('/lua/user/prefs.lua').SetToCurrentProfile('MenuTutorialPrompt', true)
+            import('/lua/ui/menus/main.lua').ButtonSkirmish()
+            "#,
+        )
+        .exec()
+        .unwrap();
+    run(3.0);
+    vm.lua()
+        .load("local c = import('/lua/ui/lobby/changelog/changelogdialog.lua').ChangelogInstance if c then c:Close() end")
+        .exec()
+        .unwrap();
+    run(0.5);
+    let click = |control: &str| {
+        let (x, y): (f32, f32) = vm
+            .lua()
+            .load(format!("local b = {control} return (b.Left() + b.Right()) / 2, (b.Top() + b.Bottom()) / 2"))
+            .eval()
+            .unwrap();
+        let left = Modifiers { left: true, ..Default::default() };
+        vm.mouse(MouseEvent::Move, x, y, Modifiers::default()).unwrap();
+        vm.mouse(MouseEvent::Press(1), x, y, left).unwrap();
+        vm.mouse(MouseEvent::Release(1), x, y, Modifiers::default()).unwrap();
+        run(0.5);
+    };
+    click("rawget(_G, 'TestOptionsButton')");
+    click("rawget(_G, 'TestMapDialog').content.modButton");
+    let listed = || -> i64 {
+        vm.lua()
+            .load(
+                r#"
+                local d = rawget(_G, 'TestModsDialog')
+                if not d then return -1 end
+                local _, rows = d.Grid:GetDimensions()
+                return rows
+                "#,
+            )
+            .eval()
+            .unwrap()
+    };
+    assert_eq!(listed(), 32, "the Mods Manager lists every mod");
+    assert!(vm.typing(), "its search box has the focus");
+    for ch in ["B", "r", "e", "w"] {
+        vm.key(ch, false, false, false).unwrap();
+        vm.text(&ch.to_lowercase()).unwrap();
+        run(0.1);
+    }
+    assert_eq!(listed(), 1, "typing 'brew' leaves BrewLAN");
+}
