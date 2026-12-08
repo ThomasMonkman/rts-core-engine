@@ -159,6 +159,17 @@ pub(crate) fn issue(lua: &Lua, units: &[EntityId], kind: CommandKind, target: Co
             buildable = units.iter().copied().filter(|&u| crate::engine::api::build::can_build(lua, u, bp).unwrap_or(false)).collect();
             &buildable[..]
         }
+        // An upgrade to something that isn't the unit's upgrade, or that it
+        // can't build, is queued to nobody (`build::can_upgrade`; moho's
+        // order check refuses one that isn't an upgrade, 0x102caac7):
+        // started, it was built in place on top of the unit, which stayed.
+        (Some(bp), CommandKind::Upgrade) => {
+            buildable = units.iter().copied().filter(|&u| crate::engine::api::build::can_upgrade(lua, u, bp).unwrap_or(false)).collect();
+            if buildable.len() < units.len() {
+                tracing::debug!(target: "lua", blueprint = %bp, refused = units.len() - buildable.len(), "upgrade order to a blueprint that isn't the unit's upgrade; not queued");
+            }
+            &buildable[..]
+        }
         _ => units,
     };
     // A silo build order goes to the silo's own requests, not the command
@@ -950,7 +961,9 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             Ok(issue(lua, &units, K::BuildFactory, CommandTarget::None, Some(bp), count.unwrap_or(1.0).max(1.0) as u32))
         })?;
     lua_fn!(lua, global,
-        /// Upgrades each unit into blueprint `bp`.
+        /// Upgrades each unit into blueprint `bp`. A unit `bp` isn't an
+        /// upgrade of, or that can't build it, doesn't take the order
+        /// (`build::can_upgrade`).
         IssueUpgrade = |lua, (units, bp): (shapes::Units, String)| {
             let units = units_of(lua, &units)?;
             Ok(issue(lua, &units, K::Upgrade, CommandTarget::None, Some(bp.to_lowercase()), 1))

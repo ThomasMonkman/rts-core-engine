@@ -300,7 +300,28 @@ pub fn apply(lua: &Lua, c: &PlayerCommand) -> LuaResult<()> {
         }
         _ => units,
     };
-    let units: Vec<EntityId> = units.into_iter().filter(|&u| !refused(u)).collect();
+    // A factory build the unit can't build, or an upgrade that isn't the
+    // unit's (`build::can_upgrade`), is refused before its queue is
+    // cleared, as `IssueBuildFactory` / `IssueUpgrade` refuse one: queued,
+    // the construction panel listed it (a factory's "T1 Land Factory",
+    // #189) until it came up. A Shift-queued one is judged as what the unit
+    // will be once its queued upgrades are done (`build::queued_blueprint`).
+    let buildable = |u: EntityId| -> LuaResult<bool> {
+        match (c.kind, c.blueprint.as_deref().map(str::to_lowercase)) {
+            (CommandKind::BuildFactory, Some(bp)) if c.queue => crate::engine::api::build::can_build_queued(lua, u, &bp),
+            (CommandKind::BuildFactory, Some(bp)) => crate::engine::api::build::can_build(lua, u, &bp),
+            (CommandKind::Upgrade, Some(bp)) if c.queue => crate::engine::api::build::can_upgrade(lua, u, &bp),
+            (CommandKind::Upgrade, Some(bp)) => crate::engine::api::build::can_upgrade_now(lua, u, &bp),
+            _ => Ok(true),
+        }
+    };
+    let mut kept = Vec::with_capacity(units.len());
+    for u in units {
+        if !refused(u) && buildable(u)? {
+            kept.push(u);
+        }
+    }
+    let units = kept;
     if units.is_empty() {
         return Ok(());
     }

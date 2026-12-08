@@ -369,6 +369,41 @@ fn build_orders_from_the_command_stream() {
     assert!(count(&engine, "uel0105") >= 3, "the factory built two engineers (plus the first)");
 }
 
+/// A factory build of something the factory can't build, or an upgrade that
+/// isn't its own, from the command stream is refused, and a refused order
+/// leaves the queue as it was (no clear); valid ones are queued (#189: a
+/// "T1 Land Factory" entry in an upgrading factory's queue).
+#[test]
+fn factory_refuses_builds_and_upgrades_it_cannot_take() {
+    if !have_data() {
+        return;
+    }
+    let (mut engine, _tanks, _) = setup(None);
+    let fac: u32 = engine
+        .sim_lua()
+        .load("return tonumber(CreateUnitHPR('ueb0101', 'ARMY_1', 440, GetTerrainHeight(440, 640), 640, 0, 0, 0):GetEntityId())")
+        .eval()
+        .unwrap();
+    let order = |kind: CommandKind, bp: &str, queue: bool| PlayerCommand { kind, units: vec![fac], target: CommandTarget::None, queue, formation: None, facing: None, blueprint: Some(bp.into()), count: 1, army: 1, toggle: None, script: None, callback: None, category: None, retarget: None, spawn: None };
+    let queue = |e: &engine::Engine| -> Vec<(CommandKind, String)> {
+        let c = e.sim_lua().app_data_ref::<Commands>().unwrap();
+        c.queue(fac).map(|o| (o.kind, o.blueprint.clone().unwrap_or_default())).collect()
+    };
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 0, order(CommandKind::BuildFactory, "uel0105", true));
+    send(&engine, t, 1, order(CommandKind::BuildFactory, "ueb0101", false));
+    send(&engine, t, 2, order(CommandKind::Upgrade, "ueb3201", false));
+    send(&engine, t, 3, order(CommandKind::Upgrade, "ueb0201", true));
+    while tick_now(&engine) <= t {
+        engine.tick().unwrap();
+    }
+    assert_eq!(
+        queue(&engine),
+        vec![(CommandKind::BuildFactory, "uel0105".to_string()), (CommandKind::Upgrade, "ueb0201".to_string())],
+        "the T1 Land Factory build and the T2 radar upgrade were refused without clearing the queue"
+    );
+}
+
 /// Unit settings from the command stream (the order panel's toggles) go
 /// through the units' own methods: fire state, pause, and script bits.
 #[test]

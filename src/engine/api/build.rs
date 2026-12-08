@@ -550,12 +550,19 @@ pub(crate) fn buildable(lua: &Lua, bp_id: &str) -> LuaResult<crate::engine::sim:
 /// Can unit `builder` build blueprint `target`? Its `BuildableCategory`,
 /// minus the unit's and its army's build restrictions.
 pub fn can_build(lua: &Lua, builder: crate::engine::sim::entity::EntityId, target: &str) -> LuaResult<bool> {
+    can_build_as(lua, builder, None, target)
+}
+
+/// [`can_build`], by blueprint `as_bp`'s `BuildableCategory` in place of
+/// the unit's own when given (what it will be once its queued upgrades are
+/// done, [`queued_blueprint`]).
+fn can_build_as(lua: &Lua, builder: crate::engine::sim::entity::EntityId, as_bp: Option<&str>, target: &str) -> LuaResult<bool> {
     let Some(index) = crate::engine::api::categories::domain(lua)?.index_of(&target.to_lowercase()) else { return Ok(false) };
     let (bp_id, army, unit_restricted) = {
         let w = entity::world(lua);
         let Some(e) = w.get(builder).filter(|e| !e.destroyed) else { return Ok(false) };
         let restricted = e.unit.as_deref().and_then(|u| u.build_restrictions.as_ref()).is_some_and(|r| r.contains(index));
-        (e.cold.blueprint_id.clone(), e.army, restricted)
+        (as_bp.map_or_else(|| e.cold.blueprint_id.clone(), str::to_owned), e.army, restricted)
     };
     if unit_restricted || !buildable(lua, &bp_id)?.contains(index) {
         return Ok(false);
@@ -566,6 +573,73 @@ pub fn can_build(lua: &Lua, builder: crate::engine::sim::entity::EntityId, targe
             .unwrap_or(false)
     });
     Ok(!army_restricted)
+}
+
+/// Is blueprint `target` an upgrade of a unit of blueprint `from`? FAF's
+/// rule (`StructureUnit.OnStartBuild`, the same as its construction
+/// panel's), where `'none'` or nothing means unset: `target`'s
+/// `General.UpgradesFrom` is `from` or `from`'s `UpgradesTo`, or its
+/// `UpgradesFromBase` is `from` or `from`'s own `UpgradesFromBase` (mods'
+/// upgrades). Moho's order check (MohoEngine.dll 0x102caac7..0x102cacb1,
+/// static read) compares the same fields (`UpgradesTo` +0x184,
+/// `UpgradesFrom` +0x1a0, `UpgradesFromBase` +0x1bc, against the string
+/// "none"); its exact branches (it also wants `from`'s `UpgradesTo` set,
+/// and tests a field at +0x1d8 first) aren't confirmed, so ours is FAF's.
+pub fn is_upgrade(lua: &Lua, from: &str, target: &str) -> LuaResult<bool> {
+    let general = |id: &str| -> LuaResult<[Option<String>; 3]> {
+        let Ok(bp) = entity::blueprint_table(lua, BlueprintKind::Unit, id) else { return Ok([None, None, None]) };
+        let Some(g) = bp.get::<Option<LuaTable>>("General")? else { return Ok([None, None, None]) };
+        let field = |k: &str| -> LuaResult<Option<String>> {
+            Ok(g.get::<Option<String>>(k)?.map(|s| s.to_lowercase()).filter(|s| !s.is_empty() && s != "none"))
+        };
+        Ok([field("UpgradesFrom")?, field("UpgradesTo")?, field("UpgradesFromBase")?])
+    };
+    let from = from.to_lowercase();
+    let [t_from, _, t_base] = general(&target.to_lowercase())?;
+    let [_, f_to, f_base] = general(&from)?;
+    let named = |field: &Option<String>, by: &Option<String>| field.is_some() && field == by;
+    let from = Some(from);
+    Ok(named(&t_from, &from) || named(&t_from, &f_to) || named(&t_base, &from) || named(&t_base, &f_base))
+}
+
+/// The blueprint unit `unit` will be when an order queued now comes up:
+/// its last queued `Upgrade`'s, else its own (as moho's
+/// `GetUnitCommandData` offers what the last queued upgrade builds,
+/// MohoEngine.dll 0x10406b10; FAF's panel queues an extractor's T2 and T3
+/// upgrades together, and a T2 factory's units behind its upgrade).
+pub fn queued_blueprint(lua: &Lua, unit: crate::engine::sim::entity::EntityId) -> Option<String> {
+    use crate::engine::sim::command::{CommandKind, Commands};
+    let upgrade = lua.app_data_ref::<Commands>().and_then(|c| c.queue(unit).filter(|o| o.kind == CommandKind::Upgrade).filter_map(|o| o.blueprint.clone()).last());
+    upgrade.or_else(|| entity::world(lua).get(unit).filter(|e| !e.destroyed).map(|e| e.cold.blueprint_id.clone()))
+}
+
+/// May unit `builder` take a factory build of `target` queued behind what
+/// it has now: [`can_build`] as the blueprint it will be by then
+/// ([`queued_blueprint`]).
+pub fn can_build_queued(lua: &Lua, builder: crate::engine::sim::entity::EntityId, target: &str) -> LuaResult<bool> {
+    let Some(from) = queued_blueprint(lua, builder) else { return Ok(false) };
+    can_build_as(lua, builder, Some(&from), target)
+}
+
+/// May unit `builder` take an `Upgrade` order to blueprint `target`, queued
+/// behind what it has now: as the blueprint it will be by then
+/// ([`queued_blueprint`]), it can build it and `target` is an upgrade of it
+/// ([`is_upgrade`]). Anything else run as an upgrade is built in place on
+/// top of the unit, and FAF's script, not taking it for an upgrade, never
+/// removes the old one (issue #189: two factories on one spot). As the
+/// upgrade starts the unit is that blueprint (an upgrade done hands its
+/// queue on), so the same check holds then.
+pub fn can_upgrade(lua: &Lua, builder: crate::engine::sim::entity::EntityId, target: &str) -> LuaResult<bool> {
+    let Some(from) = queued_blueprint(lua, builder) else { return Ok(false) };
+    Ok(can_build_as(lua, builder, Some(&from), target)? && is_upgrade(lua, &from, target)?)
+}
+
+/// [`can_upgrade`] for the upgrade the unit is starting now, as its own
+/// blueprint (the order is in its queue, so [`queued_blueprint`] would be
+/// the target itself).
+pub fn can_upgrade_now(lua: &Lua, builder: crate::engine::sim::entity::EntityId, target: &str) -> LuaResult<bool> {
+    let Some(from) = entity::world(lua).get(builder).filter(|e| !e.destroyed).map(|e| e.cold.blueprint_id.clone()) else { return Ok(false) };
+    Ok(can_build(lua, builder, target)? && is_upgrade(lua, &from, target)?)
 }
 
 /// What unit `builder` could build by its blueprint but may not now (its own
