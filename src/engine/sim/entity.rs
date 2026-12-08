@@ -98,17 +98,61 @@ fn query_cell(v: Fx) -> i32 {
     (v / Fx::from_num(QUERY_CELL)).floor().to_num::<i32>()
 }
 
-/// The world bounds of the query cells under a rectangle.
-fn cell_bounds(min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx) -> (Fx, Fx, Fx, Fx) {
-    let c = |v: Fx| Fx::from_num(query_cell(v) * QUERY_CELL);
-    (c(min_x), c(min_z), c(max_x) + Fx::from_num(QUERY_CELL), c(max_z) + Fx::from_num(QUERY_CELL))
+/// The last cell moho's rect lookup can address on an axis.
+const LAST_QUERY_CELL: i32 = 0xffff;
+
+/// The cells a query rectangle covers on one axis, first and last: moho
+/// truncates both ends to whole units, starts at the cell holding `lo` and
+/// ends before the cell `hi` rounds up into, at least one cell
+/// (MohoEngine.dll 0x100e8c80). So a rect ending on a cell's first unit
+/// (x 420 or 420.5) leaves that cell out: `Rect(360, 590, 420, 620)` lists
+/// nothing whose box starts at x 424 or z 620 (dev/probes probe_reclaimrect).
+fn query_span(lo: Fx, hi: Fx) -> (i32, i32) {
+    let whole = |v: Fx| v.round_to_zero().to_num::<i32>();
+    let first = whole(lo).div_euclid(QUERY_CELL).clamp(0, LAST_QUERY_CELL);
+    let end = (whole(hi) + QUERY_CELL - 1).div_euclid(QUERY_CELL);
+    let width = (end - first).clamp(1, LAST_QUERY_CELL - first);
+    (first, first + width - 1)
 }
 
-/// Whether `e`'s box (its collision box or sphere, unrotated; a point
-/// without one) touches a query cell the rectangle overlaps, edges
-/// inclusive. The real game lists an object in every 4x4 cell its box
-/// touches and a rect returns everything in the cells it overlaps, with no
-/// exact test after: a tank half a unit long at z 336.5 shows in rects
+/// The world bounds of the query cells under a rectangle.
+fn cell_bounds(min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx) -> (Fx, Fx, Fx, Fx) {
+    let ((x0, x1), (z0, z1)) = (query_span(min_x, max_x), query_span(min_z, max_z));
+    let c = |cell: i32| Fx::from_num(cell * QUERY_CELL);
+    (c(x0), c(z0), c(x1 + 1), c(z1 + 1))
+}
+
+/// `e`'s footprint on the ground as centre and half extents: the world
+/// bounds of its collision box turned by its orientation (or of its
+/// sphere; a point without one). Seton's Clutch's tree groups, 10.7 long
+/// and turned every way, are listed by where they reach once turned
+/// (dev/probes probe_reclaimrect).
+fn ground_bounds(e: &Entity) -> (Fx, Fx, Fx, Fx) {
+    let (p, q) = (e.position, e.orientation);
+    match e.collision_shape() {
+        CollisionShape::Box { center, half } => {
+            let c = p + q.rotate(center);
+            let axes = [FxVec3 { x: half.x, y: Fx::ZERO, z: Fx::ZERO }, FxVec3 { x: Fx::ZERO, y: half.y, z: Fx::ZERO }, FxVec3 { x: Fx::ZERO, y: Fx::ZERO, z: half.z }];
+            let (mut hx, mut hz) = (Fx::ZERO, Fx::ZERO);
+            for a in axes {
+                let r = q.rotate(a);
+                hx += r.x.abs();
+                hz += r.z.abs();
+            }
+            (c.x, c.z, hx, hz)
+        }
+        CollisionShape::Sphere { center, radius } => {
+            let c = p + q.rotate(center);
+            (c.x, c.z, radius, radius)
+        }
+        CollisionShape::None => (p.x, p.z, Fx::ZERO, Fx::ZERO),
+    }
+}
+
+/// Whether `e`'s box ([`ground_bounds`]) touches a query cell the
+/// rectangle covers ([`query_span`]), box edges inclusive. The real game
+/// lists an object in every 4x4 cell its box touches and a rect returns
+/// everything in the cells it overlaps, with no exact test after: a tank half a unit long at z 336.5 shows in rects
 /// over z 332..340, a wall at 880 in 876..884 (dev/probes probe_re2_build
 /// RECT).
 fn touches_cells(e: &Entity, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx) -> bool {
@@ -123,14 +167,12 @@ fn prop_touches_cells(e: &Entity, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx) ->
 }
 
 fn touches_cells_with(e: &Entity, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx, open_top: bool) -> bool {
-    let p = e.position;
-    let (cx, cz, hx, hz) = match e.collision_shape() {
-        CollisionShape::Box { center, half } => (p.x + center.x, p.z + center.z, half.x, half.z),
-        CollisionShape::Sphere { center, radius } => (p.x + center.x, p.z + center.z, radius, radius),
-        CollisionShape::None => (p.x, p.z, Fx::ZERO, Fx::ZERO),
-    };
+    let (cx, cz, hx, hz) = ground_bounds(e);
     let top = |hi: Fx, lo: Fx| if open_top && hi > lo { query_cell(hi - Fx::from_bits(1)) } else { query_cell(hi) };
-    let overlaps = |lo: Fx, hi: Fx, qlo: Fx, qhi: Fx| query_cell(lo) <= query_cell(qhi) && query_cell(qlo) <= top(hi, lo);
+    let overlaps = |lo: Fx, hi: Fx, qlo: Fx, qhi: Fx| {
+        let (first, last) = query_span(qlo, qhi);
+        query_cell(lo) <= last && first <= top(hi, lo)
+    };
     overlaps(cx - hx, cx + hx, min_x, max_x) && overlaps(cz - hz, cz + hz, min_z, max_z)
 }
 
@@ -301,6 +343,10 @@ impl Default for MotionMults {
     }
 }
 
+/// One quad of `Physics.RaisedPlatforms`: its four corners as (x, z,
+/// height), top left, top right, bottom left, bottom right.
+pub type RaisedQuad = [[Fx; 3]; 4];
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UnitData {
     /// Overcharge auto-fire paused (UI state synced via `SetOverchargePaused`).
@@ -420,6 +466,15 @@ pub struct UnitData {
     pub fuel_recharge: Fx,
     /// Avoidance circle (`sim::avoidance`): half the larger footprint side.
     pub radius: Fx,
+    /// A structure's `Physics.RaisedPlatforms`: quads of (x, z, height)
+    /// corners (top left, top right, bottom left, bottom right; offsets
+    /// from its centre), the raised build pad and the ramps down from it.
+    /// Empty: none.
+    pub raised_platforms: Vec<RaisedQuad>,
+    /// The structure whose raised platform this unit may be standing on:
+    /// set when it's detached from it, cleared once it has moved off
+    /// (`sim::movement`'s `platform_height`).
+    pub platform: Option<EntityId>,
     /// Push mass: `SizeX x SizeY x SizeZ x AverageDensity` (`sim::avoidance`).
     pub mass: Fx,
     /// Air combat tuning (`SetBreakOffTriggerMult` / `SetBreakOffDistanceMult`);
@@ -449,6 +504,16 @@ pub struct UnitData {
     /// `Economy.NeedToFaceTargetToBuild` (the Mantis): turns to face what
     /// it repairs before it starts (`api::construction`).
     pub face_to_build: bool,
+    /// Category `REPAIR` or `REBUILDER`: what moho's guard task asks of the
+    /// guarding unit before it looks for repair / assist work
+    /// (`CUnitGuardTask`'s repair scan, MohoEngine.dll 0x101fda10: the two
+    /// `IsInCategory` tests at 0x101fda33..0x101fdaac, else no work). Not
+    /// its build rate, a command cap or a builder object: the base game's
+    /// Cybran build bot (`ura0001`, `BuildRate = 0`, `REPAIR`) helps the
+    /// engineer it guards, at no speed (the work step divides `BuildTime`
+    /// by the rate, 0x101e1ad6: zero progress); a tank doesn't (dev/probes
+    /// probe_re2_orders ST).
+    pub repairs: bool,
     pub guard_scan_radius: Fx,
     pub guard_return_radius: Fx,
     pub leash: Option<crate::engine::sim::math::FxVec3>,
@@ -514,6 +579,14 @@ pub struct UnitData {
     /// Don't stop at the goal (`navigator:SetSpeedThroughGoal`): an attack
     /// on the dest unit closes to contact instead of weapon range.
     pub speed_through_goal: bool,
+}
+
+impl UnitData {
+    /// Whether the unit, guarding, works on what its guarded unit is
+    /// building or repairs it ([`Self::repairs`]).
+    pub fn helps_build(&self) -> bool {
+        self.repairs
+    }
 }
 
 /// `slot` value of an id whose entity has been removed.
@@ -1591,6 +1664,31 @@ mod tests {
         let (short, on, past) = (rock(&mut w, 18.4), rock(&mut w, 18.5), rock(&mut w, 18.6));
         let next = w.props_in_cells(Fx::from_num(20.2), Fx::from_num(9.9), Fx::from_num(20.3), Fx::from_num(10.1));
         assert!(!next.contains(&short) && !next.contains(&on) && next.contains(&past), "{next:?}");
+    }
+
+    /// dev/probes probe_reclaimrect (`GetReclaimablesInRect(Rect(360, 590,
+    /// 420, 620))` on Seton's Clutch): a long box counts where it reaches once
+    /// turned, and a rect whose end truncates onto a cell's first unit leaves
+    /// that cell out.
+    #[test]
+    fn rect_queries_use_turned_boxes_and_truncated_rect_ends() {
+        let mut w = EntityWorld::default();
+        let fx = Fx::from_num;
+        let prop = |w: &mut EntityWorld, x: f64, yaw: Fx, half: FxVec3| {
+            let id = w.spawn(EntityKind::Prop, BlueprintKind::Prop, String::new(), None, FxVec3::from_f64(x, 0.0, 600.0), FxQuat::from_hpr(yaw, Fx::ZERO, Fx::ZERO));
+            w.get_mut(id).unwrap().cold.base_collision = CollisionShape::Box { center: FxVec3::default(), half };
+            id
+        };
+        // A tree group 10 long, 1 wide, 4.5 left of the rect: in only when turned across.
+        let long = FxVec3::from_f64(0.5, 1.0, 5.0);
+        let along = prop(&mut w, 355.5, Fx::ZERO, long);
+        let across = prop(&mut w, 355.5, Fx::PI / fx(2), long);
+        let q = w.props_in_cells(fx(360), fx(590), fx(370), fx(620));
+        assert!(!q.contains(&along) && q.contains(&across), "{q:?}");
+        // A thin prop in the cell 420..424: out until the rect's end reaches 421.
+        let edge = prop(&mut w, 420.5, Fx::ZERO, FxVec3::from_f64(0.1, 0.1, 0.1));
+        let has = |max_x: f64| w.props_in_cells(fx(410), fx(590), Fx::from_num(max_x), fx(620)).contains(&edge);
+        assert!(!has(420.0) && !has(420.9) && has(421.0));
     }
 
     #[test]

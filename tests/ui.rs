@@ -427,8 +427,8 @@ fn resource_sharing_is_the_focus_armys() {
     let ask = |focus: i64| -> bool {
         vm.lua().load(format!("SetFocusArmy({focus}) return GetResourceSharing()")).eval().unwrap()
     };
-    assert!(ask(0), "army 1 shares");
-    assert!(!ask(1), "army 2 turned it off");
+    assert!(ask(1), "army 1 shares");
+    assert!(!ask(2), "army 2 turned it off");
     assert!(!ask(-1), "observer");
 }
 
@@ -735,9 +735,12 @@ fn camera_api_drives_the_camera() {
     vm.frame(1.0 / 60.0).unwrap();
     vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 60f32.to_radians(), heading: std::f32::consts::PI }]).unwrap();
     // FAF's world view asks for its zoom-out room (gamemain.defaultZoom);
-    // the minimap's own 1.0 doesn't reach the main camera.
+    // the minimap's requests are its own camera's (it registers with 1.4
+    // too, then sets 1.0 a frame in), never the main camera's.
     let start = vm.take_camera_requests().unwrap();
-    assert_eq!(start.iter().filter_map(|r| r.max_zoom_mult).collect::<Vec<_>>(), [1.4]);
+    let mults = |camera: &str| start.iter().filter(|r| r.camera.as_deref().unwrap_or("WorldCamera") == camera).filter_map(|r| r.max_zoom_mult).collect::<Vec<_>>();
+    assert_eq!(mults("WorldCamera"), [1.4]);
+    assert!(mults("MiniMap").iter().all(|&m| m == 1.4 || m == 1.0), "{:?}", mults("MiniMap"));
     let zoom: f64 = vm.lua().load("return GetCamera('WorldCamera'):GetZoom()").eval().unwrap();
     assert_eq!(zoom, 200.0);
     // A live camera (FAF's reclaim labels only update while it is).
@@ -2914,15 +2917,26 @@ fn session_end_gives_the_score_screen_its_data() {
     assert!(texts.iter().any(|t| t.contains("Continue")), "the score screen's dialog built: {texts:?}");
 }
 
-/// `SetFocusArmy` takes a 0-based index (FAF's score board passes
-/// `armyID - 1`); `GetFocusArmy` is 1-based.
+/// The user function `SetFocusArmy` is 1-based like `GetFocusArmy` (-1 the
+/// observer view) and raises outside 1 .. armies; the console command of the
+/// same name is 0-based (FAF's score board sends `armyID - 1`). Real game
+/// (`probe_focus_rule`): `SetFocusArmy(1)` shows army 1, `SetFocusArmy(0)`,
+/// `(-2)` and `(99)` raise "Invalid army index of 0; must be between 1 and 10
+/// inclusive.", the console's `SetFocusArmy 1` shows army 2.
 #[test]
-fn set_focus_army_is_zero_based() {
+fn set_focus_army_is_one_based() {
     let Some(vm) = vm() else { return };
     vm.set_armies(&two_armies(false)).unwrap();
-    let r: (i64, i64) = vm.lua().load("SetFocusArmy(0) local a = GetFocusArmy() SetFocusArmy(-1) return a, GetFocusArmy()").eval().expect("focus");
-    assert_eq!(r, (1, -1));
+    let r: (i64, i64, i64) = vm.lua().load("SetFocusArmy(1) local a = GetFocusArmy() SetFocusArmy(2) local b = GetFocusArmy() SetFocusArmy(-1) return a, b, GetFocusArmy()").eval().expect("focus");
+    assert_eq!(r, (1, 2, -1));
     assert_eq!(vm.focus_army(), None);
+    for bad in [0, -2, 3] {
+        let err = vm.lua().load(format!("SetFocusArmy({bad})")).exec().expect_err("out of range raises");
+        assert!(err.to_string().contains(&format!("Invalid army index of {bad}; must be between 1 and 2 inclusive.")), "{err}");
+    }
+    assert_eq!(vm.lua().load("return GetFocusArmy()").eval::<i64>().unwrap(), -1, "unchanged");
+    vm.console("SetFocusArmy 1").unwrap();
+    assert_eq!(vm.lua().load("return GetFocusArmy()").eval::<i64>().unwrap(), 2, "the console's is 0-based");
 }
 
 /// Two armies, AIs (an observer's game) or army 1 a human player's.
@@ -3031,9 +3045,14 @@ fn an_observer_switches_army_from_the_score_board() {
     assert_eq!(vm.focus_army(), None);
 }
 
-/// A player in a live game can't take another army's view (moho's
-/// `ValidateFocusArmyRequest`): clicking a line, the console command and
-/// the user function all leave the focus on their own army.
+/// A player in a live game can't take another army's view nor drop to the
+/// observer view (moho's `ValidateFocusArmyRequest`): clicking a line, the
+/// console command and the user function all leave the focus on their own
+/// army. Real game (`probe_focus_rule`, cheats off): `SetFocusArmy(-1)` and
+/// `ConExecute('SetFocusArmy -1')` leave army 1's view. (Another army's view
+/// went through there only because a single-player `/map` launch gives its
+/// one client every army's command source; a lobby game gives each player
+/// their own army's.) With cheats on, both go through.
 #[test]
 fn a_player_keeps_their_armys_view() {
     let Some(vm) = score_board(1) else { return };
@@ -3041,14 +3060,21 @@ fn a_player_keeps_their_armys_view() {
     let focus = || -> i64 { vm.lua().load("return GetFocusArmy()").eval().unwrap() };
     assert_eq!(focus(), 1);
     vm.console("SetFocusArmy 1").unwrap();
+    vm.console("SetFocusArmy -1").unwrap();
     vm.lua().load("SetFocusArmy(-1)").exec().unwrap();
+    vm.lua().load("SetFocusArmy(2)").exec().unwrap();
     assert_eq!(focus(), 1);
     assert_eq!(vm.focus_army(), Some(1));
-    // Their own army is always theirs to show; cheats allow any.
-    vm.lua().load("SetFocusArmy(0)").exec().unwrap();
+    // Their own army is always theirs to show; cheats allow any, and the
+    // observer view, and back.
+    vm.lua().load("SetFocusArmy(1)").exec().unwrap();
     assert_eq!(focus(), 1);
-    vm.lua().load("rawget(_G, '__engine_session').Options.CheatsEnabled = 'true' SetFocusArmy(1)").exec().unwrap();
+    vm.lua().load("rawget(_G, '__engine_session').Options.CheatsEnabled = 'true' SetFocusArmy(2)").exec().unwrap();
     assert_eq!(focus(), 2, "cheats on");
+    vm.lua().load("SetFocusArmy(-1)").exec().unwrap();
+    assert_eq!(focus(), -1, "cheats on: the observer view");
+    vm.lua().load("SetFocusArmy(1)").exec().unwrap();
+    assert_eq!(focus(), 1, "and back to their own army");
 }
 
 /// A profile list as FAF writes it (`profiles` an array, `current` an
@@ -3336,6 +3362,37 @@ fn select_by_category_takes_construction_sites_not_cargo() {
         .eval()
         .unwrap();
     assert_eq!(ids, "3,5");
+}
+
+/// Selecting from the interface takes only the focus army's units, as the
+/// real game does (`probe_selcat_focus`): `UISelectionByCategory('LAND')`
+/// leaves out the enemy's tank and land factory, `SelectUnits` handed them
+/// drops them, and an observer (focus -1) gets nothing by category but can
+/// still be handed any army's units.
+#[test]
+fn selecting_takes_only_the_focus_army() {
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    vm.set_focus_army(1).unwrap();
+    vm.start_hud().expect("game interface");
+    vm.frame(1.0 / 60.0).unwrap();
+    let unit = |id, blueprint: &str, army| UnitInfo { id, blueprint: blueprint.into(), army, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None };
+    let units = [unit(3, "uel0201", 1), unit(5, "ueb0101", 1), unit(7, "uel0201", 2), unit(9, "ueb0101", 2)];
+    vm.update_units(&units).unwrap();
+    vm.set_world(units.to_vec());
+    let selected = |code: &str| -> String {
+        vm.lua()
+            .load(format!("SelectUnits(nil) {code} local out = {{}} for _, u in GetSelectedUnits() or {{}} do table.insert(out, u:GetEntityId()) end return table.concat(out, ',')"))
+            .eval()
+            .unwrap()
+    };
+    let all = "SelectUnits({ GetUnitById(3), GetUnitById(5), GetUnitById(7), GetUnitById(9) })";
+    assert_eq!(selected("UISelectionByCategory('LAND', false, false, false, false)"), "3,5", "the land factory is LAND; the enemy's units aren't selected");
+    assert_eq!(selected(all), "3,5", "SelectUnits drops the enemy's units");
+    assert_eq!(selected(&format!("{all} AddSelectUnits({{ GetUnitById(9) }})")), "3,5");
+    vm.set_focus_army(-1).unwrap();
+    assert_eq!(selected("UISelectionByCategory('LAND', false, false, false, false)"), "", "an observer selects nothing by category");
+    assert_eq!(selected(all), "3,5,7,9", "an observer can be handed any army's units");
 }
 
 /// `UserUnit:GetFocus()` is the unit a builder works on although the
@@ -4021,4 +4078,177 @@ fn a_control_is_drawn_by_its_own_hidden_flag() {
         .collect();
     drawn.sort();
     assert_eq!(drawn, ["item", "moved", "shown"]);
+}
+
+/// FAF's lobby Mods Manager with many mods, one of them with a description
+/// in Cyrillic that FAF cuts to 235 bytes (`string.sub`), in the middle of
+/// a character: its text controls take the bytes that aren't UTF-8 (moho's
+/// strings are bytes) instead of failing, so the list is built to the end
+/// and the grid hides the rows past its height, and typing in the search
+/// box filters the list (issue #187).
+#[test]
+fn mods_manager_lists_many_mods_and_searches() {
+    let Some(vm) = vm() else { return };
+    vm.set_screen(1920.0, 1040.0).unwrap();
+    // The front end sets up the skin (UIUtil's colours) the dialog uses.
+    vm.start_front_end().expect("main menu");
+    vm.lua()
+        .load(
+            r#"
+            local Mods = import('/lua/mods.lua')
+            local all = {}
+            local function add(uid, name, description, ui)
+                all[uid] = { uid = uid, name = name, version = 1, description = description, author = 'tester',
+                    ui_only = ui, selectable = true, enabled = true, exclusive = false, location = '/mods/' .. uid }
+            end
+            for i = 1, 30 do add(string.format('test-ui-%02d', i), string.format('Test UI Mod %02d', i), 'A UI mod.', true) end
+            add('test-cyrillic', 'Test UI Mod 05b', string.rep('Описание мода ', 30), true)
+            add('test-brew', 'BrewLAN Test', 'Brewed.', true)
+            Mods.AllSelectableMods = function() return all end
+            Mods.GetSelectedMods = function() return {} end
+            Mods.GetDependencies = function() return {} end
+            TestModsDialog = import('/lua/ui/lobby/modsmanager.lua').CreateDialog(GetFrame(0), false, nil, nil)
+            "#,
+        )
+        .exec()
+        .unwrap();
+    for _ in 0..10 {
+        vm.frame(1.0 / 60.0).unwrap();
+    }
+    // (rows, shown rows, the grid's visible count)
+    let rows = || -> (i64, i64, i64) {
+        vm.lua()
+            .load(
+                r#"
+                local grid = TestModsDialog.Grid
+                local _, n = grid:GetDimensions()
+                local shown = 0
+                for row = 1, n do
+                    local item = grid:GetItem(1, row)
+                    if item and not item:IsHidden() then shown = shown + 1 end
+                end
+                local _, visible = grid:GetVisible()
+                return n, shown, visible
+                "#,
+            )
+            .eval()
+            .unwrap()
+    };
+    let (n, shown, visible) = rows();
+    assert_eq!(n, 32, "every mod is listed");
+    assert!(visible > 0 && visible < n, "the grid shows {visible} rows of {n}");
+    assert_eq!(shown, visible, "rows past the grid's height are hidden");
+    let subtitle = vm.draw_list().unwrap().into_iter().any(|i| matches!(i, DrawItem::Text { text, .. } if text.contains("mods activated")));
+    assert!(subtitle, "the dialog was built to the end (its subtitle counts the active mods)");
+
+    assert!(vm.typing(), "the search box has the focus");
+    for ch in ["B", "r", "e", "w"] {
+        vm.key(ch, false, false, false).unwrap();
+        vm.text(&ch.to_lowercase()).unwrap();
+    }
+    vm.frame(1.0 / 60.0).unwrap();
+    let (n, shown, _) = rows();
+    assert_eq!((n, shown), (1, 1), "typing 'brew' leaves BrewLAN");
+}
+
+/// The host's way to the Mods Manager: the lobby's Game Options, then the
+/// map dialog's Mods button. The search box has the focus and typing in
+/// it filters the list (issue #187).
+#[test]
+fn mods_manager_search_from_the_lobby() {
+    use rts_core_engine::ui::controls::{Modifiers, MouseEvent};
+    let Some(vm) = vm() else { return };
+    vm.set_screen(1920.0, 1040.0).unwrap();
+    vm.start_front_end().expect("main menu");
+    let run = |seconds: f32| {
+        for _ in 0..(seconds * 60.0) as u32 {
+            vm.frame(1.0 / 60.0).unwrap();
+        }
+    };
+    run(7.0);
+    vm.lua()
+        .load(
+            r#"
+            local Mods = import('/lua/mods.lua')
+            local all = {}
+            for i = 1, 30 do
+                local uid = string.format('test-%02d', i)
+                all[uid] = { uid = uid, name = string.format('Test Mod %02d', i), version = 1, description = 'A mod.', author = 'tester',
+                    ui_only = i > 20, selectable = true, enabled = true, exclusive = false, location = '/mods/' .. uid }
+            end
+            all['test-brew'] = { uid = 'test-brew', name = 'BrewLAN Test', version = 1, description = 'Brewed.', author = 'tester',
+                ui_only = false, selectable = true, enabled = true, exclusive = false, location = '/mods/test-brew' }
+            -- A description FAF cuts mid-character, as in the first test.
+            all['test-cyr'] = { uid = 'test-cyr', name = 'Test Mod 15b', version = 1, description = string.rep('Описание мода ', 30), author = 'tester',
+                ui_only = false, selectable = true, enabled = true, exclusive = false, location = '/mods/test-cyr' }
+            Mods.AllSelectableMods = function() return all end
+            Mods.GetDependencies = function() return {} end
+            local UIUtil = import('/lua/ui/uiutil.lua')
+            local make = UIUtil.CreateButtonWithDropshadow
+            UIUtil.CreateButtonWithDropshadow = function(parent, path, label, ...)
+                local b = make(parent, path, label, ...)
+                if label == '<LOC _Options>' then rawset(_G, 'TestOptionsButton', b) end
+                return b
+            end
+            local mapselect = import('/lua/ui/dialogs/mapselect.lua')
+            local create = mapselect.CreateDialog
+            mapselect.CreateDialog = function(...)
+                local p = create(...)
+                rawset(_G, 'TestMapDialog', p)
+                return p
+            end
+            local modsmanager = import('/lua/ui/lobby/modsmanager.lua')
+            local createMods = modsmanager.CreateDialog
+            modsmanager.CreateDialog = function(...)
+                local d = createMods(...)
+                rawset(_G, 'TestModsDialog', d)
+                return d
+            end
+            import('/lua/user/prefs.lua').SetToCurrentProfile('MenuTutorialPrompt', true)
+            import('/lua/ui/menus/main.lua').ButtonSkirmish()
+            "#,
+        )
+        .exec()
+        .unwrap();
+    run(3.0);
+    vm.lua()
+        .load("local c = import('/lua/ui/lobby/changelog/changelogdialog.lua').ChangelogInstance if c then c:Close() end")
+        .exec()
+        .unwrap();
+    run(0.5);
+    let click = |control: &str| {
+        let (x, y): (f32, f32) = vm
+            .lua()
+            .load(format!("local b = {control} return (b.Left() + b.Right()) / 2, (b.Top() + b.Bottom()) / 2"))
+            .eval()
+            .unwrap();
+        let left = Modifiers { left: true, ..Default::default() };
+        vm.mouse(MouseEvent::Move, x, y, Modifiers::default()).unwrap();
+        vm.mouse(MouseEvent::Press(1), x, y, left).unwrap();
+        vm.mouse(MouseEvent::Release(1), x, y, Modifiers::default()).unwrap();
+        run(0.5);
+    };
+    click("rawget(_G, 'TestOptionsButton')");
+    click("rawget(_G, 'TestMapDialog').content.modButton");
+    let listed = || -> i64 {
+        vm.lua()
+            .load(
+                r#"
+                local d = rawget(_G, 'TestModsDialog')
+                if not d then return -1 end
+                local _, rows = d.Grid:GetDimensions()
+                return rows
+                "#,
+            )
+            .eval()
+            .unwrap()
+    };
+    assert_eq!(listed(), 32, "the Mods Manager lists every mod");
+    assert!(vm.typing(), "its search box has the focus");
+    for ch in ["B", "r", "e", "w"] {
+        vm.key(ch, false, false, false).unwrap();
+        vm.text(&ch.to_lowercase()).unwrap();
+        run(0.1);
+    }
+    assert_eq!(listed(), 1, "typing 'brew' leaves BrewLAN");
 }

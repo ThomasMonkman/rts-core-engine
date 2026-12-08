@@ -1131,6 +1131,34 @@ mod tests {
         assert_eq!(rx.try_iter().map(|c| (c.kind, c.target)).collect::<Vec<_>>(), vec![(CommandKind::Attack, CommandTarget::Entity(4))]);
     }
 
+    /// A right click on the minimap orders at the ground it shows there
+    /// (FAF probe `probe_gfx_minimapinput`: a move to the clicked spot).
+    #[test]
+    fn a_right_click_on_the_minimap_orders_at_the_ground_it_shows() {
+        use crate::engine::snapshot::Sighting;
+        let tank = EntityView { id: 1, kind: ViewKind::Unit, army: 1, position: [10.0, 0.0, 10.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let mut w = World::new(640, 480);
+        let map = (1024.0, 1024.0);
+        w.map_size = Some(map);
+        w.blueprint_caps = Some(std::sync::Arc::new(vec![caps::MOVE]));
+        w.blueprint_order_categories = Some(std::sync::Arc::new(vec![0]));
+        w.frame.entities = std::sync::Arc::new(vec![tank]);
+        let mut camera = crate::render::minimap::MinimapCamera::default();
+        camera.fit([200.0, 200.0], map);
+        w.minimap = Some(crate::render::minimap::MinimapPointer { rect: [400.0, 0.0, 600.0, 200.0], camera, map, icons: Vec::new() });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut p = PlayerControl::new(Some(1), vec![1], Some(tx.into()));
+        p.handle(&mut w, Event::RightDown(450.0, 150.0), Mods::default(), None);
+        p.handle(&mut w, Event::RightUp(450.0, 150.0), Mods::default(), None);
+        let sent: Vec<PlayerCommand> = rx.try_iter().collect();
+        assert_eq!(sent.len(), 1);
+        let CommandTarget::Ground(g) = sent[0].target else { panic!("{:?}", sent[0].target) };
+        // The minimap's middle is the map's; 1029 world units across 200 px.
+        let (x, z) = (g.x.to_num::<f64>(), g.z.to_num::<f64>());
+        assert_eq!(sent[0].kind, CommandKind::Move);
+        assert!((x - (512.0 - 50.0 * 1029.0 / 200.0)).abs() < 0.01 && (z - (512.0 + 50.0 * 1029.0 / 200.0)).abs() < 0.01, "{x} {z}");
+    }
+
     #[test]
     fn an_upgraded_structure_takes_the_old_ones_place() {
         let mut p = PlayerControl::new(Some(1), vec![3, 9], None);

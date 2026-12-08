@@ -161,8 +161,14 @@ window. Picks, box select, orders and rollover go through the view under the cur
 FAF's camera API (`GetCamera(name)`, `src/ui/camera.lua`) reads the renderer's cameras each frame and
 queues moves (`MoveTo`, `SnapTo`, `SetZoom`, `TrackEntities`, `UIZoomTo`, ...), which the renderer
 applies (`UserVm::take_camera_requests`). Timed moves ease from the current view; panning by hand
-ends a move or a track. The camera's own maths follows the retail exe
+ends a move or a track. A move's point is taken whole (its height too) and, after every camera
+update, the look-at point rests where the view line through it meets the terrain or the water
+(`Camera::rest_on`), so the asked point stays in the middle of the view. The camera's own maths follows the retail exe
 ([verifying-against-the-binary.md](../research/verifying-against-the-binary.md#confirmed)).
+
+The minimap (`isMiniMap`) has no camera of its own yet: it always shows the whole map, a left click
+or drag on it moves the main camera to that point of the map (inside its black bars), and
+`GetCamera('MiniMap')` reads the main camera. What it draws: [rendering.md](rendering.md#minimap).
 
 Picture-in-picture popups: [pip.md](pip.md). The replay timeline: [replays.md](replays.md#the-timeline).
 
@@ -217,6 +223,11 @@ Run FAF's interface and look for what's missing:
 Implement the API in `ui::user_api` (globals) or on the control in `ui::controls`, with the typed
 macros ([lua-api-types.md](../guides/lua-api-types.md)). Take behaviour from the binary over FAF's
 annotations ([verifying-against-the-binary.md](../research/verifying-against-the-binary.md)).
+
+An engine object that FAF makes from script (`UserDecal`, `WorldMesh`) lives as long as its script
+object, as in moho: FAF holds some only in weak-valued `TrashBag`s. Keep its id in a
+`ui::gc_handle::GcHandle` on the object, and drop the ids its `Collected` queue returns before
+using the objects.
 
 `tests/ui.rs` checks that userInit boots, FAF's layout places controls where it says, the
 economy bar shows the economy after a beat, and FAF's key bindings dialog lists, rebinds (kept

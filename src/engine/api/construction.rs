@@ -786,8 +786,11 @@ fn start(lua: &Lua, builder: EntityId, order: BuildOrder, command: CommandId, gu
         BuildOrder::Mobile | BuildOrder::Upgrade => site,
         BuildOrder::Factory => factory_site(lua, builder)?,
     };
+    // (An upgrade must also be the builder's upgrade, as at issue,
+    // `command::issue`: this is the backstop.)
     let allowed = crate::engine::api::build::can_build(lua, builder, &bp)?
         && (order != BuildOrder::Mobile || crate::engine::api::build::can_build_at(lua, &bp, site)?)
+        && (order != BuildOrder::Upgrade || crate::engine::api::build::can_upgrade_now(lua, builder, &bp)?)
         && script_allows_build(lua, &builder_obj, order, &bp)?;
     if !allowed {
         UnitCallbacks::on_failed_to_build(lua, &builder_obj, "unit")?;
@@ -2056,10 +2059,10 @@ fn assists(lua: &Lua) -> LuaResult<()> {
             }
             continue;
         }
-        // A unit that can't build (a tank) guards without working: the real
-        // tank guarding a building engineer never helps (dev/probes
-        // probe_re2_orders ST).
-        let builder = entity::world(lua).get(assister).and_then(|e| e.unit.as_deref()).is_some_and(|u| u.build_rate > Fx::ZERO);
+        // Only a `REPAIR` / `REBUILDER` unit works under a guard
+        // (`UnitData::repairs`): the real tank guarding a building engineer
+        // never helps (dev/probes probe_re2_orders ST).
+        let builder = entity::world(lua).get(assister).and_then(|e| e.unit.as_deref()).is_some_and(|u| u.helps_build());
         let work = work_target(lua, kind, target).filter(|_| builder);
         // An engineer's guard with nothing to work on ends when an order is
         // queued behind it (or its guarded unit, once built, went idle).

@@ -38,6 +38,7 @@ pub struct SceneDelta {
     pub clips: Vec<(u32, String)>,
     pub meshes: Vec<(u32, crate::engine::api::mesh::RenderAsset)>,
     pub effect_assets: Vec<(u32, String)>,
+    pub effect_sources: Vec<(u32, String)>,
     pub terrain: Option<Arc<TerrainView>>,
     pub fog: Option<crate::engine::snapshot::FogUpdate>,
     pub splats: Vec<super::terrain::Splat>,
@@ -63,6 +64,16 @@ pub struct RenderSettings {
     pub shadow_size: u32,
     /// `graphics_Fidelity` (0-2): which of FAF's shader tiers meshes use.
     pub fidelity: u8,
+    /// `eng_GraphicsLook`: whose unit shading is drawn; `None` follows the
+    /// mounted data (`Look::detect`).
+    pub look: Option<super::look::Look>,
+    /// `eng_ForceLOD`: every mesh at this level of detail, not the one for
+    /// its distance (the model viewer's LOD); off again when a session ends.
+    pub force_lod: Option<u8>,
+    /// `eng_CameraFollowsProjectiles`: a camera following a launcher goes
+    /// with what it fires (moho's `CameraFollowsProjectile`); the model
+    /// viewer turns it off. On again when a session ends.
+    pub follow_projectiles: bool,
     /// `ren_Skydome`.
     pub sky: bool,
     /// `ren_MipSkipLevels` (FAF's Texture Detail).
@@ -72,6 +83,8 @@ pub struct RenderSettings {
     /// `range_RenderSelected` / `range_RenderHighlighted`.
     pub range_selected: bool,
     pub range_highlighted: bool,
+    /// `ren_MinimapRanges` (FAF's binary patch): range rings on the minimap.
+    pub minimap_ranges: bool,
     /// `ren_Bloom` and its blur scale.
     pub bloom: bool,
     pub bloom_blur: f32,
@@ -91,11 +104,15 @@ impl Default for RenderSettings {
             shadow_fidelity: 2,
             shadow_size: super::shadows::SIZE,
             fidelity: 2,
+            look: None,
+            follow_projectiles: true,
+            force_lod: None,
             sky: true,
             mip_skip: 0,
             always_icons: false,
             range_selected: true,
             range_highlighted: true,
+            minimap_ranges: true,
             bloom: true,
             bloom_blur: super::bloom::BLUR_SCALE,
             render_bars: true,
@@ -141,6 +158,9 @@ pub struct FrameInput {
     pub range_styles: Arc<Vec<Option<rts_core_engine::ui::RangeStyle>>>,
     /// The army colours as RGB (index = army - 1).
     pub army_rgb: Arc<Vec<[f32; 3]>>,
+    /// Each army's Seraphim falloff ramp band (`ArmyDisplay::ramp_band`,
+    /// index = army - 1; `u32::MAX`: none).
+    pub army_ramp: Arc<Vec<u32>>,
     /// The sim's blueprint tables (`Snapshot::blueprints` and the rest).
     pub blueprints: Option<Arc<Vec<String>>>,
     pub blueprint_icons: Option<Arc<Vec<String>>>,
@@ -177,6 +197,7 @@ impl Default for FrameInput {
             range_filters: Arc::new(Vec::new()),
             range_styles: Arc::new(Vec::new()),
             army_rgb: Arc::new(Vec::new()),
+            army_ramp: Arc::new(Vec::new()),
             blueprints: None,
             blueprint_icons: None,
             blueprint_icon_zoom: None,
@@ -236,9 +257,17 @@ pub struct World {
     /// Latest and previous snapshot.
     pub latest: Option<Arc<Snapshot>>,
     pub previous: Option<Arc<Snapshot>>,
+    /// Fog of war is on for the view (the last `Snapshot::fog` was a grid):
+    /// the minimap darkens what the vision circles don't reach.
+    pub fog_on: bool,
+    /// The minimap drawn last frame (head 0), for picks and orders over it.
+    pub minimap: Option<super::minimap::MinimapPointer>,
     pub map_size: Option<(f32, f32)>,
     /// The map's heights, for picking and the interface.
     pub terrain_view: Option<Arc<TerrainView>>,
+    /// The terrain's (or the water's) highest point, where the cameras'
+    /// look-at search starts (`Camera::rest_on`).
+    pub terrain_top: f32,
     vfs: Option<Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>,
     pub blueprints: Option<Arc<Vec<String>>>,
     /// The same names shared out one by one (`blueprint_name`), for the
@@ -311,6 +340,7 @@ pub struct World {
     pub army_display: Option<Arc<Vec<crate::engine::snapshot::ArmyDisplay>>>,
     pub team_colors: Option<Vec<u32>>,
     pub army_rgb: Arc<Vec<[f32; 3]>>,
+    pub army_ramp: Arc<Vec<u32>>,
     pub projectile_icons: Arc<Vec<Option<crate::engine::sim::projectile::ProjectileIcon>>>,
     pub alliances: Option<Arc<Vec<(u32, u32, crate::engine::sim::army::Alliance)>>>,
     pub scenario: Option<Arc<crate::engine::sync::SyncValue>>,
@@ -332,8 +362,11 @@ impl World {
             default_lod: super::camera::DEFAULT_LOD,
             latest: None,
             previous: None,
+            fog_on: false,
+            minimap: None,
             map_size: None,
             terrain_view: None,
+            terrain_top: 0.0,
             vfs: None,
             blueprints: None,
             blueprint_names: None,
@@ -379,6 +412,7 @@ impl World {
             army_display: None,
             team_colors: None,
             army_rgb: Arc::new(Vec::new()),
+            army_ramp: Arc::new(Vec::new()),
             projectile_icons: Arc::new(Vec::new()),
             alliances: None,
             scenario: None,
@@ -553,6 +587,11 @@ impl World {
         Some((v, self.cameras.get(&v.camera)?))
     }
 
+    /// The minimap, when window pixel (x, y) of the cursor's head is on it.
+    pub fn minimap_under(&self, x: f32, y: f32) -> Option<&super::minimap::MinimapPointer> {
+        self.minimap.as_ref().filter(|m| self.active == 0 && m.contains(x, y))
+    }
+
     /// Whether world point `p` shows in a world view (on any head).
     pub fn in_view(&self, p: Vec3) -> bool {
         self.heads.iter().flat_map(|h| &h.views).any(|v| self.cameras.get(&v.camera).and_then(|c| v.project(c, p)).is_some_and(|[x, y]| x >= v.rect[0] && y >= v.rect[1] && x <= v.rect[2] && y <= v.rect[3]))
@@ -619,6 +658,7 @@ impl World {
             if let Some(t) = &snap.terrain {
                 self.map_size = Some((t.width as f32, t.height as f32));
                 self.terrain_view = Some(t.clone());
+                self.terrain_top = super::terrain::top_height(t).max(t.water.unwrap_or(f32::MIN)) + 1.0;
             }
             // The world shows from the first tick (the terrain arrives
             // before it, while the session starts up: `send_terrain`).
@@ -784,12 +824,18 @@ impl World {
             }
             self.entity_counts = counts;
             drop(_s);
+            match &snap.fog {
+                Some(crate::engine::snapshot::FogUpdate::Off) => self.fog_on = false,
+                Some(crate::engine::snapshot::FogUpdate::Grid { .. }) => self.fog_on = true,
+                None => {}
+            }
             let delta = SceneDelta {
                 arrived,
                 vfs: snap.vfs.take(),
                 clips: std::mem::take(&mut snap.new_clips),
                 meshes: std::mem::take(&mut snap.new_meshes),
                 effect_assets: std::mem::take(&mut snap.new_effect_assets),
+                effect_sources: std::mem::take(&mut snap.new_effect_sources),
                 terrain: snap.terrain.take(),
                 fog: snap.fog.take(),
                 splats,
@@ -813,6 +859,7 @@ impl World {
         input.views.clear();
         input.views.extend_from_slice(self.head_views(head));
         input.army_rgb = self.army_rgb.clone();
+        input.army_ramp = self.army_ramp.clone();
         input.blueprints = self.blueprints.clone();
         input.blueprint_icons = self.blueprint_icons.clone();
         input.blueprint_icon_zoom = self.blueprint_icon_zoom.clone();
@@ -831,6 +878,31 @@ impl World {
     /// Blueprint `index`'s name, shared (empty when unknown).
     pub fn blueprint_name(&self, index: u32) -> Arc<str> {
         self.blueprint_names.as_ref().and_then(|n| n.get(index as usize).cloned()).unwrap_or_else(|| Arc::from(""))
+    }
+
+    /// How far the frame being drawn is between the last two snapshots
+    /// (0..1), as the scene blends its entities (`Scene::prepare_begin`):
+    /// the time since the latest arrived over the measured interval between
+    /// snapshots.
+    pub fn blend(&self) -> f32 {
+        let Some(&(arrived, _)) = self.arrivals.back() else { return 1.0 };
+        let interval = match (self.arrivals.front(), self.arrivals.back()) {
+            (Some(a), Some(b)) if b.1 > a.1 => b.0.duration_since(a.0).as_secs_f32() / (b.1 - a.1) as f32,
+            _ => 0.1,
+        };
+        (arrived.elapsed().as_secs_f32() / interval.max(1e-3)).clamp(0.0, 1.0)
+    }
+
+    /// Where entity `id` is drawn this frame: between its place in the
+    /// last two snapshots ([`blend`](Self::blend)), not at the latest tick's
+    /// (a camera following it from tick positions moves in steps while the
+    /// entity glides: a jitter on anything fast).
+    pub fn drawn_position(&self, id: u32) -> Option<[f32; 3]> {
+        let at = |snap: &Option<Arc<Snapshot>>| snap.as_ref().and_then(|s| s.entities.binary_search_by_key(&id, |e| e.id).ok().map(|i| s.entities[i].position));
+        let now = at(&self.latest)?;
+        let Some(before) = at(&self.previous) else { return Some(now) };
+        let t = self.blend();
+        Some([0, 1, 2].map(|i| before[i] + (now[i] - before[i]) * t))
     }
 
     /// Sim ticks per second over the last second (10 = real time).
@@ -901,6 +973,13 @@ impl World {
             }
         }
         self.army_rgb = Arc::new(out);
+        let mut ramp = vec![u32::MAX; n as usize];
+        for d in display {
+            if let Some(slot) = d.army.checked_sub(1).and_then(|i| ramp.get_mut(i as usize)) {
+                *slot = d.ramp_band.unwrap_or(u32::MAX);
+            }
+        }
+        self.army_ramp = Arc::new(ramp);
     }
 
     /// The unit, structure or prop under window pixel (px, py): the nearest
@@ -913,6 +992,10 @@ impl World {
     pub fn pick(&self, px: f32, py: f32) -> Option<u32> {
         // A strategic icon covers its unit: the topmost under the point.
         let selectable = |id: u32| self.entities().binary_search_by_key(&id, |e| e.id).is_ok_and(|i| !self.unselectable(&self.entities()[i]));
+        // Over the minimap: its icon under the point, never the world under it.
+        if let Some(m) = self.minimap_under(px, py) {
+            return m.icons.iter().rev().find(|&&(id, r)| px >= r[0] && px < r[2] && py >= r[1] && py < r[3] && selectable(id)).map(|&(id, _)| id);
+        }
         if let Some(&(id, _)) = self.heads[self.active].icon_rects.iter().rev().find(|&&(id, r)| px >= r[0] && px < r[2] && py >= r[1] && py < r[3] && selectable(id)) {
             return Some(id);
         }
@@ -1027,9 +1110,21 @@ impl World {
         (near, (far - near).normalize())
     }
 
+    /// Where the ray through window pixel (px, py) of `view` meets the level
+    /// plane at height `y` (none if it points away from it).
+    pub fn plane_through(view: &View, cam: &Camera, px: f32, py: f32, y: f32) -> Option<Vec3> {
+        let (o, d) = Self::ray(view, cam, px, py);
+        let t = (y - o.y) / d.y;
+        (d.y.abs() > 1e-6 && t > 0.0).then(|| o + d * t)
+    }
+
     /// Where the ray through window pixel (px, py) of the camera of the
     /// view there meets the terrain (clamped to the map).
     pub fn ground_at(&self, px: f32, py: f32) -> Option<Vec3> {
+        if let Some(m) = self.minimap_under(px, py) {
+            let [x, z] = m.ground(px, py);
+            return Some(Vec3::new(x, self.surface_at(x, z), z));
+        }
         let (view, cam) = self.view_at(px, py)?;
         self.ground_through(view, cam, px, py)
     }
@@ -1077,6 +1172,14 @@ impl World {
         let p = o + d * t;
         let (x, z) = (p.x.clamp(0.0, w), p.z.clamp(0.0, h));
         Some(Vec3::new(x, self.surface_at(x, z), z))
+    }
+
+    /// The surface a camera's look-at point rests on at (x, z): the terrain
+    /// (bilinear) or the water where that is higher. A camera sent to a
+    /// ground point looks at it with this height, so resting it along the
+    /// view line (`Camera::rest_on`) leaves it there.
+    pub fn look_at_height(&self, x: f32, z: f32) -> f32 {
+        self.terrain_view.as_ref().map_or(0.0, |t| super::terrain::surface_height(t, x, z))
     }
 
     /// The terrain's height at (x, z), or the water's surface where that's

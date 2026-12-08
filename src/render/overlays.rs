@@ -73,9 +73,10 @@ impl Sources<'_> {
 /// over, selected, selected and over: the selected states are 4 texels
 /// bigger each way, a frame around the resting icon; a missing state's is
 /// the resting one's) and the four textures.
+#[derive(Clone)]
 pub struct IconInfo {
     pub sizes: [(u32, u32); 4],
-    pub paths: [String; 4],
+    pub paths: [Arc<str>; 4],
 }
 
 /// The icons' sizes, read once from their texture headers.
@@ -380,22 +381,7 @@ pub fn icon_items(scene: &Sources, cache: &mut IconCache) -> (Vec<rts_core_engin
         .chain(fakes.iter().map(|f| f.blueprint))
         .filter_map(|bp| Some((bp, unidentified_icon(names.get(bp as usize).filter(|n| !n.is_empty())?, layer_of(bp) == AIR_LAYER))))
         .collect();
-    let info_of = |icon_info: &mut std::collections::HashMap<String, IconInfo>, name: &str| -> (u32, u32) {
-        if let Some(i) = icon_info.get(name) {
-            return i.sizes[0];
-        }
-        let paths = ["rest", "over", "selected", "selectedover"].map(|state| format!("/textures/ui/common/game/strategicicons/{name}_{state}.dds"));
-        // Each state's size from its `.dds` header (the textures load into
-        // the atlas when first drawn).
-        let size_of = |path: &str| -> Option<(u32, u32)> {
-            let b = vfs.as_ref()?.read().ok()?.read(path).ok()?;
-            (b.get(0..4) == Some(b"DDS ") && b.len() >= 20).then(|| (u32::from_le_bytes(b[16..20].try_into().unwrap()), u32::from_le_bytes(b[12..16].try_into().unwrap())))
-        };
-        let rest = size_of(&paths[0]).unwrap_or((0, 0));
-        let sizes = [rest, size_of(&paths[1]).unwrap_or(rest), size_of(&paths[2]).unwrap_or(rest), size_of(&paths[3]).unwrap_or(rest)];
-        icon_info.insert(name.to_owned(), IconInfo { sizes, paths });
-        rest
-    };
+    let info_of = |icon_info: &mut std::collections::HashMap<String, IconInfo>, name: &str| icon_info_of(icon_info, vfs.as_ref(), name).sizes[0];
     // Each view's icons (the lists the frame posed, by camera), clipped to
     // the view. Laid out first (at the resting state's size: what the
     // cursor picks), so the one under the cursor (the topmost: drawn last)
@@ -469,9 +455,28 @@ pub fn icon_items(scene: &Sources, cache: &mut IconCache) -> (Vec<rts_core_engin
     (out, rects)
 }
 
+/// A DDS texture's width and height from its header.
+pub fn dds_size(vfs: Option<&Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>, path: &str) -> Option<(u32, u32)> {
+    let b = vfs?.read().ok()?.read(path).ok()?;
+    (b.get(0..4) == Some(b"DDS ") && b.len() >= 20).then(|| (u32::from_le_bytes(b[16..20].try_into().unwrap()), u32::from_le_bytes(b[12..16].try_into().unwrap())))
+}
+
+/// A strategic icon's textures and sizes (each state's size from its `.dds`
+/// header; the textures load into the atlas when first drawn), read once.
+pub fn icon_info_of<'a>(info: &'a mut std::collections::HashMap<String, IconInfo>, vfs: Option<&Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>, name: &str) -> &'a IconInfo {
+    if !info.contains_key(name) {
+        let paths = ["rest", "over", "selected", "selectedover"].map(|state| Arc::<str>::from(format!("/textures/ui/common/game/strategicicons/{name}_{state}.dds")));
+        let size_of = |path: &str| dds_size(vfs, path);
+        let rest = size_of(&paths[0]).unwrap_or((0, 0));
+        let sizes = [rest, size_of(&paths[1]).unwrap_or(rest), size_of(&paths[2]).unwrap_or(rest), size_of(&paths[3]).unwrap_or(rest)];
+        info.insert(name.to_owned(), IconInfo { sizes, paths });
+    }
+    &info[name]
+}
+
 /// A selected unit's icon layer: over the blueprints' layers
 /// (`snapshot::icon_layer`).
-const SELECTED_LAYER: u8 = 3;
+pub(crate) const SELECTED_LAYER: u8 = 3;
 
 /// The order to draw strategic icons in (indices), from each one's layer,
 /// bottom first, as FA's icon pass keeps them (SupremeCommander.exe
@@ -479,7 +484,7 @@ const SELECTED_LAYER: u8 = 3;
 /// under 65 (2), selected units (3); within a layer in the order given. A
 /// pass per layer, nothing but indices moved: 48k icons (a zoomed-out
 /// 63-army battle) in ~0.07 ms, half a counting scatter's time.
-fn draw_order(layers: &[u8], order: &mut Vec<u32>) {
+pub(crate) fn draw_order(layers: &[u8], order: &mut Vec<u32>) {
     order.clear();
     for layer in 0..=SELECTED_LAYER {
         order.extend(layers.iter().enumerate().filter(|&(_, &l)| l == layer).map(|(i, _)| i as u32));
@@ -494,7 +499,7 @@ fn hovered_last<'a>(order: &'a [u32], hovered: impl Fn(u32) -> bool + Copy + 'a)
 
 /// The part of `rect` inside `clip`, and its texture coordinates (of the
 /// whole texture over `rect`); `None` if none of it is.
-fn clip_quad(rect: [f32; 4], clip: [f32; 4]) -> Option<([f32; 4], [f32; 4])> {
+pub(crate) fn clip_quad(rect: [f32; 4], clip: [f32; 4]) -> Option<([f32; 4], [f32; 4])> {
     let out = [rect[0].max(clip[0]), rect[1].max(clip[1]), rect[2].min(clip[2]), rect[3].min(clip[3])];
     if out[2] <= out[0] || out[3] <= out[1] {
         return None;
@@ -506,7 +511,7 @@ fn clip_quad(rect: [f32; 4], clip: [f32; 4]) -> Option<([f32; 4], [f32; 4])> {
 /// An icon's rectangle centred on (`cx`, `cy`), its corners on whole pixels:
 /// point sampled, each texel covers the same pixels (a 2x display: two by
 /// two) wherever the unit is.
-fn pixel_rect(cx: f32, cy: f32, hw: f32, hh: f32) -> [f32; 4] {
+pub(crate) fn pixel_rect(cx: f32, cy: f32, hw: f32, hh: f32) -> [f32; 4] {
     let (l, t) = ((cx - hw).round(), (cy - hh).round());
     [l, t, l + (2.0 * hw).round(), t + (2.0 * hh).round()]
 }
@@ -516,7 +521,7 @@ fn pixel_rect(cx: f32, cy: f32, hw: f32, hh: f32) -> [f32; 4] {
 /// multiplies it (FA-Binary-Patches `hooks/Strategic.hook`: every icon
 /// state, blips, the pause / stun overlays and the objective underlay), then
 /// the display's scale makes it physical pixels.
-fn icon_half_size((w, h): (u32, u32), icon_scale: f32, display: f32) -> (f32, f32) {
+pub(crate) fn icon_half_size((w, h): (u32, u32), icon_scale: f32, display: f32) -> (f32, f32) {
     ((w / 2) as f32 * icon_scale * display, (h / 2) as f32 * icon_scale * display)
 }
 
@@ -533,7 +538,7 @@ const LAND_CONTACT: &str = "icon_land_generic";
 const AIR_CONTACT: &str = "icon_fighter_generic";
 
 /// The draw layer of aircraft icons (`snapshot::icon_layer`).
-const AIR_LAYER: u8 = 1;
+pub(crate) const AIR_LAYER: u8 = 1;
 
 /// A radar / sonar contact's (or a jammer fake's) shape, from its unit's
 /// strategic icon: the game's four contact shapes (`GenericIcons` in
@@ -545,7 +550,7 @@ const AIR_LAYER: u8 = 1;
 /// shows a gunship's contact as the triangle, never `icon_gunship_generic`
 /// (an upside-down trapezoid that reads as a half-dome). The shape follows the
 /// blueprint, not the surface under the unit.
-fn unidentified_icon(name: &str, air: bool) -> &'static str {
+pub(crate) fn unidentified_icon(name: &str, air: bool) -> &'static str {
     let shape = name.strip_prefix("icon_").and_then(|r| r.split('_').next()).map(|s| s.trim_end_matches(|c: char| c.is_ascii_digit())).unwrap_or("");
     match shape {
         "structure" | "factory" | "factoryhq" => "icon_structure_generic",
@@ -560,10 +565,10 @@ fn unidentified_icon(name: &str, air: bool) -> &'static str {
 /// `UI_StrategicProjectileLOD`, 128 by default: MohoEngine.dll .data
 /// 0x10898d8c, compared with `CameraGetZoom` at 0x10427330; its description
 /// says "LODMetric" but the code reads the zoom).
-const STRATEGIC_PROJECTILE_ZOOM: f32 = 128.0;
+pub(crate) const STRATEGIC_PROJECTILE_ZOOM: f32 = 128.0;
 /// Their colour without an icon texture: moho's `UI_forceWeaponsToYellow`
 /// (on by default) draws them `FromSolidColor(0xFFFFFF00)` (0x10427732).
-const PROJECTILE_ICON_YELLOW: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
+pub(crate) const PROJECTILE_ICON_YELLOW: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
 
 /// Projectiles on the strategic view, as moho draws them zoomed out
 /// (MohoEngine.dll 0x104272f0): a yellow square `StrategicIconSize` pixels

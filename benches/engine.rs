@@ -1553,6 +1553,9 @@ fn poses(c: &mut Criterion) {
     manips.add(mounted, ManipulatorKind::Aim(aim(turret_yaw, 0.0)));
     let e = world.get(mounted).unwrap();
     c.bench_function("pose/aim base turret on turret", |b| b.iter(|| black_box(pose::aim_base(e, 0, turret_yaw, Some(black_box(deepest)), Some(deepest), &manips, None, None))));
+    // Per shot (`Weapon:CreateProjectile`): the muzzle posed under both
+    // aims, each asked whether a builder arm hides it.
+    c.bench_function("pose/sim muzzle turret on turret", |b| b.iter(|| black_box(pose::bone_world(e, Some(black_box(deepest)), Some(&manips), None, None))));
     let _e = world.get(walker).unwrap();
     // Per tick: 100 entities attached to the animated walker's deepest bone
     // (cargo, beams, effect entities on posed bones: FA's tractor claw).
@@ -2607,6 +2610,73 @@ fn hot_accessors(c: &mut Criterion) {
     g.finish();
 }
 
+/// FAF's tread marks (`CreateTreadsThread`): `CreateSplatOnBone` for 1000
+/// tanks, each a 4-bone skeleton with two turret rotators (not on the
+/// root), at bone 0 (the default) and at a named bone with an offset. The
+/// marks are dropped after each pass (as the snapshot takes them).
+fn splats(c: &mut Criterion) {
+    use rts_core_engine::engine::api::blueprints::BlueprintKind;
+    use rts_core_engine::engine::api::entity::EntityHandle;
+    use rts_core_engine::engine::assets::scm::{Bone, Skeleton};
+    use rts_core_engine::engine::lua::script_cache::ScriptCache;
+    use rts_core_engine::engine::sim::entity::{EntityKind, EntityWorld};
+    use rts_core_engine::engine::sim::manipulator::{ManipulatorKind, Manipulators, Rotator};
+    use rts_core_engine::engine::sim::math::{FxQuat, FxVec3};
+    use rts_core_engine::engine::sim::presentation::Presentation;
+    use rts_core_engine::engine::vfs::Vfs;
+    use std::sync::{Arc, RwLock};
+
+    let vfs = Arc::new(RwLock::new(Vfs::new(Vec::new(), Vec::new()).unwrap()));
+    let lua = Lua::new();
+    lua.set_app_data(vfs.clone());
+    lua.set_app_data(Arc::new(ScriptCache::new(vfs)));
+    api::register_safe(&lua).unwrap();
+    let bone = |name: &str, parent: Option<u32>, y: f64| Bone { name: name.into(), parent, position: FxVec3::from_f64(0.0, y, 0.1), rotation: FxQuat::IDENTITY };
+    let skeleton = Arc::new(Skeleton::new(vec![bone("Root", None, 0.0), bone("Turret", Some(0), 0.5), bone("Barrel", Some(1), 0.2), bone("Tread_L", Some(0), 0.0)]));
+    let mut world = EntityWorld::default();
+    let mut manips = Manipulators::default();
+    let ids: Vec<_> = (0..1000u32)
+        .map(|i| {
+            let id = world.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3::from_f64((i % 40) as f64 * 25.0, 0.0, (i / 40) as f64 * 40.0), FxQuat::IDENTITY);
+            world.get_mut(id).unwrap().cold.skeleton = Some(skeleton.clone());
+            for (bone, axis) in [(1, "y"), (2, "x")] {
+                let r = Rotator { bone: Some(bone), axis: axis.into(), angle: Fx::from_num(15), goal: None, speed: Fx::ZERO, accel: Fx::ZERO, target_speed: Fx::ZERO, spin: Fx::ZERO };
+                manips.add(id, ManipulatorKind::Rotator(r));
+            }
+            id
+        })
+        .collect();
+    lua.set_app_data(world);
+    lua.set_app_data(manips);
+    let make: LuaFunction = lua.load("local mt = { __index = moho.unit_methods } return function(h) return setmetatable({ _c_object = h }, mt) end").eval().unwrap();
+    let units = lua.create_table().unwrap();
+    for (i, &id) in ids.iter().enumerate() {
+        units.raw_set(i + 1, make.call::<LuaTable>(EntityHandle(id)).unwrap()).unwrap();
+    }
+    let mut g = c.benchmark_group("CreateSplatOnBone x1000");
+    for (name, args) in [("bone 0", "{ 0, 0, 0 }, 0"), ("named bone, offset", "{ 0.2, 0, -0.5 }, 'Tread_L'")] {
+        let f: LuaFunction = lua
+            .load(format!(
+                "local units = ...
+                 local offset, bone = {args}
+                 return function()
+                     for i = 1, 1000 do
+                         CreateSplatOnBone(units[i], offset, bone, 'tank_treads_albedo', 0.6, 0.8, 120, 1, 1)
+                     end
+                 end"
+            ))
+            .call(units.clone())
+            .unwrap();
+        g.bench_function(name, |b| {
+            b.iter(|| {
+                f.call::<()>(()).unwrap();
+                lua.app_data_mut::<Presentation>().unwrap().fresh_splats.clear();
+            })
+        });
+    }
+    g.finish();
+}
+
 /// The interface's per-frame work with FAF's Unit Manager open in the
 /// skirmish lobby (~3400 drawn controls, ~6000 live): the draw list
 /// (`UserVm::draw_list`, every rendered frame) and a mouse move's hit test.
@@ -2732,5 +2802,5 @@ fn audio(c: &mut Criterion) {
     eprintln!("audio bench: {} cues active", e.active());
 }
 
-criterion_group!(benches, scripts, blueprints, mods, categories, rng, bounded_props, terrain, trig, scheduler, sim_tick, entities, spatial, economy, checksum, unit_stats, projectiles, projectile_collision, projectile_refusals, beams, weapons, threat, movement, avoidance, effects, attachments, intel, nav, snapshot, poses, models, map_render, manipulators, transport, construction, placement, lua_call_overhead, lua_table_shims, objects_table, lua_api, hot_accessors, lua_interrupt, interface, movies, audio);
+criterion_group!(benches, scripts, blueprints, mods, categories, rng, bounded_props, terrain, trig, scheduler, sim_tick, entities, spatial, economy, checksum, unit_stats, projectiles, projectile_collision, projectile_refusals, beams, weapons, threat, movement, avoidance, effects, attachments, intel, nav, snapshot, poses, models, map_render, manipulators, transport, construction, placement, lua_call_overhead, lua_table_shims, objects_table, lua_api, hot_accessors, splats, lua_interrupt, interface, movies, audio);
 criterion_main!(benches);

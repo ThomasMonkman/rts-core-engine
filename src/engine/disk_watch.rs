@@ -235,6 +235,8 @@ fn deliver_changes(lua: &Lua, after_blueprints: impl FnOnce(&Lua) -> LuaResult<(
             hooks.forget(path);
         }
     }
+    // Script classes cached from modules a change may take out of `__modules`.
+    crate::engine::api::projectile::forget_launch_blueprints(lua);
     let globals = lua.globals();
     if let Some(watchers) = globals.raw_get::<Option<LuaTable>>("__diskwatch")? {
         let watchers: Vec<LuaFunction> = watchers.sequence_values().collect::<LuaResult<_>>()?;

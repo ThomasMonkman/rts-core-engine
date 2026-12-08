@@ -83,6 +83,17 @@ pub struct Cli {
     #[arg(long)]
     pub prebuilt: bool,
 
+    /// The model viewer: a session with no AI and no commanders, and a
+    /// panel in the game's interface that puts one unit at a time on show
+    /// (pick it, make it move, fire or die, switch look and Fidelity).
+    #[arg(long, conflicts_with_all = ["replay", "net_host", "net_join", "headless"])]
+    pub model_viewer: bool,
+
+    /// The unit the model viewer starts with (a blueprint id, e.g.
+    /// `uel0201`).
+    #[arg(long, value_name = "BLUEPRINT", requires = "model_viewer")]
+    pub viewer_unit: Option<String>,
+
     /// Armies are unplayed slots: no AI and no starting commanders (only a
     /// --script moves their units; stress tests).
     #[arg(long)]
@@ -572,7 +583,7 @@ fn parse_overlay(s: &str) -> Result<Overlay, String> {
 /// skips the main menu, as `--session` does.
 const SESSION_OPTIONS: &[&str] = &[
     "ticks", "map", "armies", "teams", "auto_teams", "fog", "victory", "difficulty", "prebuilt", "no_ai", "ai", "faction", "seed", "script", "camera", "overlay", "select", "player", "record", "replay", "load",
-    "profile_stages", "net_host", "net_join", "net_bot", "mods",
+    "profile_stages", "net_host", "net_join", "net_bot", "mods", "model_viewer",
 ];
 
 impl Cli {
@@ -613,6 +624,17 @@ impl Cli {
         Ok(cli)
     }
 
+    /// The Lua that opens the model viewer's windows
+    /// (`/lua/ui/game/modelviewer.lua`), run as soon as the game's
+    /// interface exists.
+    pub fn viewer_lua(&self) -> Option<String> {
+        if !self.model_viewer {
+            return None;
+        }
+        let unit = self.viewer_unit.as_ref().map_or("nil".to_owned(), |id| format!("'{}'", id.replace(['\\', '\''], "")));
+        Some(format!("import('/lua/ui/game/modelviewer.lua').Create({unit})"))
+    }
+
     pub fn session(&self) -> SessionConfig {
         SessionConfig {
             scenario: self.map.clone(),
@@ -622,13 +644,14 @@ impl Cli {
             // Headless without --ticks: setup only.
             ticks: self.ticks.or(self.headless.then_some(0)),
             script: self.script.clone(),
-            ai: !self.no_ai,
-            create_initial_units: !self.no_ai,
+            ai: !self.no_ai && !self.model_viewer,
+            create_initial_units: !self.no_ai && !self.model_viewer,
+            model_viewer: self.model_viewer,
             human_army: self.player.filter(|&a| a > 0),
             prebuilt: self.prebuilt,
             auto_teams: self.auto_teams,
             net_bot: self.net_bot,
-            fog_of_war: self.fog.clone(),
+            fog_of_war: self.fog.clone().or(self.model_viewer.then(|| "none".to_owned())),
             victory: self.victory.clone(),
             difficulty: self.difficulty,
             mods: self.mods.clone(),

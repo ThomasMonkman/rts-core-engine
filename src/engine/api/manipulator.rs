@@ -39,13 +39,22 @@ pub fn resolve_bone(lua: &Lua, entity: EntityId, bone: &LuaValue) -> LuaResult<O
     let w = entity::world(lua);
     let skel = w.get(entity).and_then(|e| e.cold.skeleton.clone());
     Ok(match (bone, skel) {
-        (LuaValue::String(s), Some(sk)) => sk.find(&s.to_str()?),
-        (LuaValue::Integer(i), Some(sk)) if *i >= 0 && (*i as usize) < sk.bones.len() => Some(*i as u32),
-        (LuaValue::Number(n), Some(sk)) if *n >= 0.0 && (*n as usize) < sk.bones.len() => Some(*n as u32),
+        (bone, Some(sk)) => skeleton_bone(&sk, bone)?,
         // A collision beam has no skeleton but two points: 0 its start, 1
         // its far end (FAF puts end-point effects on bone 1).
         (LuaValue::Integer(i @ (0 | 1)), None) if crate::engine::api::beam::end_of(lua, entity).is_some() => Some(*i as u32),
         (LuaValue::Number(n), None) if (*n == 0.0 || *n == 1.0) && crate::engine::api::beam::end_of(lua, entity).is_some() => Some(*n as u32),
+        _ => None,
+    })
+}
+
+/// `bone` (a name or an index) in skeleton `sk`, as [`resolve_bone`]
+/// resolves it on an entity that has one.
+pub fn skeleton_bone(sk: &crate::engine::assets::scm::Skeleton, bone: &LuaValue) -> LuaResult<Option<u32>> {
+    Ok(match bone {
+        LuaValue::String(s) => sk.find(&s.to_str()?),
+        LuaValue::Integer(i) if *i >= 0 && (*i as usize) < sk.bones.len() => Some(*i as u32),
+        LuaValue::Number(n) if *n >= 0.0 && (*n as usize) < sk.bones.len() => Some(*n as u32),
         _ => None,
     })
 }

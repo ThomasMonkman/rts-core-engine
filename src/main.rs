@@ -333,7 +333,7 @@ fn main() -> std::process::ExitCode {
     }
     // Windowed games are recorded by default (not replays, not --record'ed
     // ones, which go where asked), into the player's profile folder.
-    let record_root = (!headless && !cli.no_record && record.is_none() && replay.is_none()).then(rts_core_engine::install::replays_dir).flatten();
+    let record_root = (!headless && !cli.no_record && !cli.model_viewer && record.is_none() && replay.is_none()).then(rts_core_engine::install::replays_dir).flatten();
     let (net_host, net_join, net_port, net_name) = (cli.net_host, cli.net_join.clone(), cli.net_port, cli.net_name.clone());
     // A window runs in real time at --speed (normal by default), --ticks or
     // not. A headless run goes flat out unless given a --speed.
@@ -438,6 +438,7 @@ fn main() -> std::process::ExitCode {
                     profile = p.clone();
                     engine::session::SessionConfig { launch: Some(config.clone()), ..session.clone() }
                 }
+                (Some(engine::session::Launch::Viewer { mods }), _) => session.model_viewer_session(mods),
                 (_, Some(path)) => match play_replay(&mut engine, path, session.clone()) {
                     Ok(s) => s,
                     Err(e) => {
@@ -494,7 +495,7 @@ fn main() -> std::process::ExitCode {
             last = launched;
             // A game carried on from a save isn't recorded: its commands
             // from the start aren't in the save.
-            if let Some(root) = record_root.as_deref().filter(|_| !engine.is_replay() && !engine.is_loaded_save()) {
+            if let Some(root) = record_root.as_deref().filter(|_| !engine.is_replay() && !engine.is_loaded_save() && !session.model_viewer) {
                 engine.record_into(&engine::replay::profile_dir(root, profile.as_deref().unwrap_or(engine::replay::DEFAULT_PROFILE)));
             }
             // Headless network test: the lobby is the harness.
@@ -587,8 +588,9 @@ fn main() -> std::process::ExitCode {
         camera: cli.camera,
         prefs,
         player: cli.player.filter(|&a| a > 0),
-        select: cli.select,
-        ui_lua: cli.ui_lua,
+        select: cli.select.clone(),
+        ui_lua: cli.ui_lua.clone(),
+        startup_lua: cli.viewer_lua(),
         replay: cli.replay.clone(),
         front_end,
         launch: Some(launch),

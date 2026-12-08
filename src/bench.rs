@@ -19,6 +19,9 @@ pub enum BenchCase {
     Land,
     /// Two armies of 10,000 fighters on Seton's Clutch.
     AirDuel,
+    /// Two armies of 25,000 land units spread over each half of Emerald
+    /// Crater, attacking across the middle on a broad front.
+    Front,
     /// A 60-minute 4v4 of the base AI on Seton's Clutch: a whole game's
     /// economy, building and fighting rather than one battle.
     Ai,
@@ -30,7 +33,9 @@ pub enum BenchCase {
 /// on stress_63); `ticks` is the measured part (unless `--ticks` says),
 /// chosen to cover the battle's peak: on an M5 Pro, land and air peak at
 /// ticks 100-250 and are winding down by 400, air-duel peaks at 250-350
-/// and is over by 500. The measured window spans several of the sim's full
+/// and is over by 500, and front (its 50k units spawned by tick 24, the
+/// lines meeting by ~300) holds its peak from 300 to 1000 and winds down
+/// past 1200. The measured window spans several of the sim's full
 /// Lua collections (`sim::gc::EVERY`), the usual worst ticks. The AI game
 /// has no warmup: its whole hour is measured.
 struct Preset {
@@ -47,11 +52,12 @@ struct Preset {
 const AIR: Preset = Preset { name: "air", map: "/maps/stress_63/stress_63_scenario.lua", script: Some("air.lua"), armies: 0, warmup: 70, ticks: 330 };
 const LAND: Preset = Preset { name: "land", map: "/maps/stress_63/stress_63_scenario.lua", script: Some("land.lua"), armies: 0, warmup: 70, ticks: 330 };
 const AIR_DUEL: Preset = Preset { name: "air-duel", map: "/maps/SCMP_009/SCMP_009_scenario.lua", script: Some("air_duel.lua"), armies: 2, warmup: 70, ticks: 430 };
+const FRONT: Preset = Preset { name: "front", map: "/maps/SCMP_004/SCMP_004_scenario.lua", script: Some("front.lua"), armies: 2, warmup: 300, ticks: 700 };
 // Every start spot (8: a 4v4 with the default teams), 60 game minutes.
 const AI: Preset = Preset { name: "ai", map: "/maps/SCMP_009/SCMP_009_scenario.lua", script: None, armies: 0, warmup: 0, ticks: 36_000 };
 
 /// The cases `all` runs, in order.
-const ALL: [BenchCase; 4] = [BenchCase::Air, BenchCase::Land, BenchCase::AirDuel, BenchCase::Ai];
+const ALL: [BenchCase; 5] = [BenchCase::Air, BenchCase::Land, BenchCase::AirDuel, BenchCase::Front, BenchCase::Ai];
 
 /// The seed every bench plays with (any fixed one: the same battle each run).
 const SEED: u64 = 1;
@@ -62,6 +68,7 @@ impl BenchCase {
             BenchCase::Air => &AIR,
             BenchCase::Land => &LAND,
             BenchCase::AirDuel => &AIR_DUEL,
+            BenchCase::Front => &FRONT,
             BenchCase::Ai => &AI,
             BenchCase::All => unreachable!("`all` runs the others"),
         }

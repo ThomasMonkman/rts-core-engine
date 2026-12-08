@@ -1058,6 +1058,11 @@ pub fn create_armies(lua: &Lua) -> LuaResult<()> {
     let on_create: LuaFunction = lua.globals().get(crate::engine::api::callbacks::SimGlobals::ON_CREATE_ARMY_BRAIN)?;
     // Moho reads the colours from `/lua/gameColors.lua` (with its hooks).
     let game_colors: LuaTable = import.call::<LuaTable>("/lua/gamecolors.lua")?.get("GameColors")?;
+    let palette = match game_colors.get::<Option<LuaTable>>("ArmyColors")? {
+        Some(t) => t.sequence_values::<String>().filter_map(|c| c.ok().as_deref().and_then(crate::engine::api::colors::decode)).collect(),
+        None => Vec::new(),
+    };
+    lua.app_data_mut::<Armies>().expect("Armies not in app_data").set_palette(palette);
     // Each human army's player is a command source, in army order
     // (observers come after them).
     let mut human_sources = 0;

@@ -144,7 +144,8 @@ pub const MAX_VIEWS: usize = 4;
 /// A value lent to the prepare worker for part of the frame: taken out of
 /// the scene before the worker starts and put back when it joins, so the
 /// interface, which runs meanwhile on the main thread, keeps the scene.
-/// Dereferencing it while it is out panics; no interface path does.
+/// Dereferencing it while it is out panics; no interface path does, and
+/// `Scene::set_input`, which runs while it is out, asks first.
 pub struct Lent<T>(Option<T>);
 
 impl<T> Lent<T> {
@@ -154,6 +155,11 @@ impl<T> Lent<T> {
 
     fn take(&mut self) -> T {
         self.0.take().expect("lent to the prepare worker")
+    }
+
+    /// Whether it is out with the worker.
+    fn is_lent(&self) -> bool {
+        self.0.is_none()
     }
 
     fn put(&mut self, v: T) {
@@ -192,6 +198,8 @@ pub struct Stage {
     blueprint_icons: Option<Arc<Vec<String>>>,
     blueprint_icon_zoom: Option<Arc<Vec<f32>>>,
     army_rgb: Vec<[f32; 3]>,
+    /// Each army's Seraphim falloff ramp band (`FrameInput::army_ramp`).
+    army_ramp: Vec<u32>,
     record_all_bones: bool,
     always_icons: bool,
     terrain_view: Option<Arc<TerrainView>>,
@@ -252,6 +260,8 @@ pub struct Scene {
     /// (`--enable-disk-watch`: `engine::disk_watch`).
     disk_watch_cursor: usize,
     vfs: Option<Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>,
+    /// The look of the files in `vfs` (FAF's until a snapshot brings them).
+    data_look: super::look::Look,
     /// The map's own terrain, decals and water, once its textures load.
     pub map: super::terrain::TerrainRenderer,
     /// Particle effects, beams and trails.
@@ -300,6 +310,9 @@ pub struct Scene {
     frame_game_seconds: f32,
     /// Its mesh and instance slot (after the models') once prepared.
     ghost_draw: Option<(u32, u32)>,
+    /// Where the ghosts start in this frame's model list (none casts a
+    /// shadow).
+    ghosts_from: usize,
     /// Queued builds' ghosts (mesh, instance slots): the army's build
     /// orders whose structure isn't started (`DebugData::queued_builds`).
     queued_ghost_draws: Vec<(u32, std::ops::Range<u32>)>,
@@ -333,6 +346,13 @@ pub struct Scene {
     /// so the fill hides nothing drawn after the shields (particles, range
     /// overlays, ghosts, selection brackets).
     shield_depth: (wgpu::Texture, wgpu::TextureView),
+    /// What the water reflects (`water2.fx`'s `ReflectionSampler`): the
+    /// meshes above the surface drawn mirrored in it, with its own glow
+    /// (unused) and depth. Made with the frame's buffers ([`Self::remake_behind`]).
+    reflection: Option<[wgpu::TextureView; 3]>,
+    /// Whether the water's reflection pass runs (on; `frame_cost_water`
+    /// times the frame without it).
+    pub(super) water_reflections: bool,
     ranges: super::ranges::Ranges,
     /// The frame and glow targets, and the bloom that finishes the frame.
     pub bloom: super::bloom::Bloom,
@@ -378,6 +398,10 @@ pub struct Scene {
 struct ViewGpu {
     globals: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// The same for the water's reflection pass: the view mirrored in the
+    /// water's surface.
+    mirror_globals: wgpu::Buffer,
+    mirror_bind_group: wgpu::BindGroup,
     /// The `Scene::bind_generation` its bind group was made for.
     bound: u64,
     /// The terrain's level of detail (an index into `TerrainMesh::lods`),
@@ -527,6 +551,9 @@ fn make_bind_group(
             wgpu::BindGroupEntry { binding: 12, resource: vision.rings.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 13, resource: vision.cells.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 14, resource: vision.lists.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(env.faction_cubes[0].as_ref().or(env.cube.as_ref()).unwrap_or(&env.default_cube)) },
+            wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(env.faction_cubes[1].as_ref().or(env.cube.as_ref()).unwrap_or(&env.default_cube)) },
+            wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(env.water_ramp.as_ref().unwrap_or(&env.default_brdf)) },
         ],
     })
 }
@@ -535,9 +562,14 @@ fn make_bind_group(
 /// lookup (neutral stand-ins until the map loads), and their sampler.
 pub struct EnvBindings {
     pub cube: Option<wgpu::TextureView>,
+    /// The map's `<aeon>` and `<seraphim>` cubes (the default one where it
+    /// has none).
+    pub faction_cubes: [Option<wgpu::TextureView>; 2],
     pub brdf: Option<wgpu::TextureView>,
     /// `/textures/engine/insectlookup.dds` (mesh.fx's `insectTexture`).
     pub insect: Option<wgpu::TextureView>,
+    /// The map's water ramp (mesh.fx's `waterRamp`).
+    pub water_ramp: Option<wgpu::TextureView>,
     pub default_cube: wgpu::TextureView,
     pub default_brdf: wgpu::TextureView,
     pub sampler: wgpu::Sampler,
@@ -563,8 +595,10 @@ impl EnvBindings {
         );
         Self {
             cube: None,
+            faction_cubes: [None, None],
             brdf: None,
             insect: None,
+            water_ramp: None,
             default_cube: cube.create_view(&wgpu::TextureViewDescriptor { label: Some("scene: default environment cube"), dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() }),
             default_brdf: super::models::solid(device, queue, "scene: default BRDF lookup", [128, 0, 0, 255], wgpu::TextureFormat::Rgba8Unorm),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -666,6 +700,7 @@ impl Stage {
             blueprint_icons: None,
             blueprint_icon_zoom: None,
             army_rgb: Vec::new(),
+            army_ramp: Vec::new(),
             always_icons: false,
             record_all_bones: false,
             terrain_view: None,
@@ -747,6 +782,9 @@ impl Stage {
                 // drawn: the icon stands alone, and a unit without one draws
                 // nothing (moho shows nothing there); props aren't
                 // drawn either.
+                // (A timed mesh ages whether or not it's drawn: moho times it
+                // from when the entity took the mesh.)
+                p.timed = e.mesh != u32::MAX && models.ready(e.mesh).is_some_and(|m| m.timed());
                 if lod.is_none() {
                     p.what = if has_icon { What::Icon } else { What::Skip };
                     return p;
@@ -790,7 +828,7 @@ impl Stage {
                         p.mesh = mesh;
                         p.bones = if e.pose_len == 0 || m.skeleton.is_empty() { 0 } else { m.skeleton.len() as u32 };
                         p.effect = record_all_bones || effect_entities.binary_search(&e.id).is_ok();
-                        p.timed = m.shading.timed();
+                        p.timed |= m.timed();
                     }
                     // Not drawn until its model loads (moho shows no
                     // stand-in); mesh-less entities (FAF's script helpers:
@@ -878,7 +916,7 @@ impl Stage {
                 }
             }
         }
-        let (plans, entities, prev_pose, army_rgb, effect_ages) = (&self.plans, &self.frame_entities, &self.frame_prev_pose, &self.army_rgb, &self.effect_ages);
+        let (plans, entities, prev_pose, army_rgb, army_ramp, effect_ages) = (&self.plans, &self.frame_entities, &self.frame_prev_pose, &self.army_rgb, &self.army_ramp, &self.effect_ages);
         let model_of = |e: &EntityView| Mat4::from_translation(Vec3::from_array(e.position)) * Mat4::from_quat(Quat::from_array(e.rotation).normalize()) * Mat4::from_scale(Vec3::from_array(e.scale));
         // 3. Instances (parallel), each into its slot.
         {
@@ -888,15 +926,18 @@ impl Stage {
                 let bones = if p.bones > 0 { p.offset } else { super::models::NO_BONES };
                 let model = model_of(e);
                 let [r, g, b] = army_color(army_rgb, e.army);
+                // The falloff ramp's band (`MeshInstance::bones` w).
+                let ramp = e.army.checked_sub(1).and_then(|i| army_ramp.get(i as usize)).copied().unwrap_or(u32::MAX);
                 let (wreck, cutout, effect) = (m.wreck, m.cutout, m.effect);
                 // No army (props, effects): no team colour (rgb < 0 = off).
                 let [r, g, b] = if e.army == 0 { [-1.0; 3] } else { [r, g, b] };
                 // Effect techniques read their mesh's age in ticks (moho's
-                // `time - material.x`): from the frame the entity first
-                // drew with this mesh (a new or changed entry: 0).
+                // `time - material.x`): from the frame the entity was first
+                // seen with this mesh, drawn or not (a new or changed
+                // entry: 0).
                 let age = if p.timed {
                     match effect_ages.get(&e.id) {
-                        Some(&(seen, since, _)) if seen == p.mesh => (now - since).max(0.0),
+                        Some(&(seen, since, _)) if seen == e.mesh => (now - since).max(0.0),
                         _ => 0.0,
                     }
                 } else {
@@ -904,11 +945,11 @@ impl Stage {
                 };
                 let instance = match m.build {
                     // Build-in techniques read the fraction complete from
-                    // `team.a` (projectiles, the UEF cube: none, 0) and the
-                    // technique from `params.x`.
+                    // `team.a` (projectiles, the UEF cube: none, 0), the
+                    // technique from `params.x` and (the cube) the age.
                     Some(style) => {
                         let fraction = if e.kind == ViewKind::Projectile { 0.0 } else { e.build };
-                        super::models::MeshInstance { model: model.to_cols_array_2d(), team: [r, g, b, fraction], params: [style as u8 as f32, 0.0, 0.0, 0.0], bones: [bones, 0, 0, 0], shading: [m.shading as u8 as f32, 0.0, 0.0, 0.0] }
+                        super::models::MeshInstance { model: model.to_cols_array_2d(), team: [r, g, b, fraction], params: [style as u8 as f32, 0.0, 0.0, 0.0], bones: [bones, 0, 0, 0], shading: [m.shading as u8 as f32, 0.0, 0.0, age] }
                     }
                     // Shields: `team.a` carries the health fraction.
                     None if m.shading.is_shield() => super::models::MeshInstance {
@@ -928,7 +969,7 @@ impl Stage {
                         } else {
                             (0.0, 0.0)
                         };
-                        super::models::MeshInstance { model: model.to_cols_array_2d(), team, params: [wreck as u32 as f32, cutout as u32 as f32, 0.0, effect as u32 as f32], bones: [bones, m.vertex_motion as u32, 0, 0], shading: [m.shading as u8 as f32, s1, s2, age] }
+                        super::models::MeshInstance { model: model.to_cols_array_2d(), team, params: [wreck as u32 as f32, cutout as u32 as f32, 0.0, effect as u32 as f32], bones: [bones, m.vertex_motion as u32, 0, ramp], shading: [m.technique_value(), s1, s2, age] }
                     }
                 };
                 (p.mesh, instance)
@@ -1001,10 +1042,13 @@ impl Stage {
         // Timed effect techniques: their age entries, after the reads.
         let generation = self.age_generation;
         for (p, e) in self.plans.iter().zip(&self.frame_entities) {
-            if p.what == What::Instance && p.timed {
-                let entry = self.effect_ages.entry(e.id).or_insert((p.mesh, now, generation));
-                if entry.0 != p.mesh {
-                    *entry = (p.mesh, now, generation);
+            // By the entity's mesh, not the level of detail drawn, and
+            // off screen too: a shield's pulse doesn't start again when the
+            // camera comes back or zooms.
+            if p.timed {
+                let entry = self.effect_ages.entry(e.id).or_insert((e.mesh, now, generation));
+                if entry.0 != e.mesh {
+                    *entry = (e.mesh, now, generation);
                 }
                 entry.2 = generation;
             }
@@ -1218,88 +1262,18 @@ impl Scene {
         self.vfs.as_ref()
     }
 
+    /// The look drawn: the setting's, else the mounted data's.
+    pub fn look(&self) -> super::look::Look {
+        self.input.settings.look.unwrap_or(self.data_look)
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, w: u32, h: u32) -> Self {
         // The scene renders into the gamma-space frame; the bloom writes
         // the surface (`format`).
         let surface_format = format;
         let format = super::globals::FRAME_FORMAT;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("scene: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let vision_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scene: globals layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
-                // Sun shadows: cascades, comparison sampler, terrain horizon.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                    count: None,
-                },
-                // Environment cube, BRDF lookup, their sampler.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::Cube, multisampled: false },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 9,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                    count: None,
-                },
-                // The terrain's heights (decal and tread grids).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 10,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                // FA's insect lookup (Cybran units at Medium Fidelity).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 11,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                    count: None,
-                },
-                // Fog of war's vision circles: circles, grid cells, lists.
-                vision_entry(12),
-                vision_entry(13),
-                vision_entry(14),
-            ],
-        });
+        let layout = super::globals::layout(device);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("scene: overlay sampler"), ..Default::default() });
         let (overlay_view, _) = overlay_texture(device, "scene: grid overlay (none)", 1, 1);
         let (fog_view, _) = overlay_texture(device, "scene: fog of war (none)", 1, 1);
@@ -1389,12 +1363,14 @@ impl Scene {
             stage: Lent::new(Stage::new(models, particles)),
             disk_watch_cursor: rts_core_engine::engine::disk_watch::change_count(),
             vfs: None,
+            data_look: super::look::Look::Faf,
             model_instances,
             model_capacity,
             model_draws: Vec::new(),
             pending_splats: Vec::new(),
             frame_game_seconds: 0.0,
             ghost_draw: None,
+            ghosts_from: 0,
             queued_ghost_draws: Vec::new(),
             queued_ghost_models: Vec::new(),
             template_ghost_draws: Vec::new(),
@@ -1418,7 +1394,9 @@ impl Scene {
             instance_count: 0,
             depth: depth.1,
             depth_texture: depth.0,
-            shield_depth: depth_texture(device, "scene: depth + shield fill", w, h, wgpu::TextureUsages::COPY_DST),
+            shield_depth: depth_texture(device, "scene: depth + shield fill", w, h, wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING),
+            reflection: None,
+            water_reflections: true,
             ranges: super::ranges::Ranges::new(device, DEPTH_FORMAT, w, h),
             bloom,
             smaa,
@@ -1440,15 +1418,39 @@ impl Scene {
         }
     }
 
+    /// The water's inputs, the size of the frame: the reflection pass's
+    /// targets, and the water's bind group of them with the copies of the
+    /// frame and its depth.
+    fn remake_behind(&mut self, device: &wgpu::Device) {
+        let size = self.bloom.scene_texture.size();
+        let target = |label: &str, format| {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            super::view(&t, label)
+        };
+        let views = [target("water: reflection", super::globals::FRAME_FORMAT), target("water: reflection glow (unused)", super::globals::GLOW_FORMAT), target("water: reflection depth", DEPTH_FORMAT)];
+        self.map.set_behind(device, &self.bloom.background, &self.shield_depth.1, &views[0]);
+        self.reflection = Some(views);
+    }
+
     pub fn resize(&mut self, device: &wgpu::Device, w: u32, h: u32) {
         (self.depth_texture, self.depth) = depth_target(device, w, h);
-        self.shield_depth = depth_texture(device, "scene: depth + shield fill", w, h, wgpu::TextureUsages::COPY_DST);
+        self.shield_depth = depth_texture(device, "scene: depth + shield fill", w, h, wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING);
         self.ranges.resize(device, DEPTH_FORMAT, w, h);
         self.command_graph.resize(w, h);
         self.screen = [w as f32, h as f32];
         self.bloom.resize(device, w, h);
         self.smaa.resize(device, w, h);
         self.stage.particles.set_background(device, &self.bloom.background);
+        self.remake_behind(device);
         self.map.resize(device, w, h);
     }
 
@@ -1461,11 +1463,18 @@ impl Scene {
         if self.applied.is_none_or(|a| a.shadow_size != s.shadow_size) {
             self.set_shadow_size(device, s.shadow_size);
         }
-        if self.applied.is_some_and(|a| a.mip_skip != s.mip_skip) || (self.applied.is_none() && s.mip_skip != 0) {
-            self.set_mip_skip(device, s.mip_skip);
+        // The texture detail goes to the models, which are with the prepare
+        // worker during the frame's second half (`Present::late` hands over
+        // the interface's input before it takes the stage back): a change
+        // the interface made this frame waits for the next input, when the
+        // stage is home.
+        let mip_applied = self.applied.map_or(0, |a| a.mip_skip);
+        let mip_waits = s.mip_skip != mip_applied && self.stage.is_lent();
+        if s.mip_skip != mip_applied && !mip_waits {
+            self.set_mip_skip(s.mip_skip);
         }
         (self.bloom.enabled, self.bloom.blur_scale) = (s.bloom, s.bloom_blur);
-        self.applied = Some(s);
+        self.applied = Some(super::world::RenderSettings { mip_skip: if mip_waits { mip_applied } else { s.mip_skip }, ..s });
         if let Some(d) = input.user_decals.as_ref().filter(|d| !self.user_decals.as_ref().is_some_and(|u| Arc::ptr_eq(u, d))) {
             self.map.set_user_decals(d.clone());
             self.user_decals = Some(d.clone());
@@ -1480,12 +1489,24 @@ impl Scene {
         {
             let _s = rts_core_engine::prof_span!("snapshot: new meshes");
             self.stage.models.receive(delta.vfs, delta.clips, delta.meshes);
-            self.vfs = self.stage.models.vfs().cloned();
+            let vfs = self.stage.models.vfs().cloned();
+            // New files (a session's first snapshot): their look.
+            if let Some(new) = vfs.as_ref().filter(|new| !self.vfs.as_ref().is_some_and(|old| Arc::ptr_eq(old, new)))
+                && let Ok(files) = new.read()
+            {
+                self.data_look = super::look::Look::detect(&files);
+                tracing::info!(look = self.data_look.name(), "the mounted data's look");
+                // And the mesh techniques its mods bring.
+                self.stage.models.set_mod_shaders(device, super::mod_shaders::load(&files));
+                // And whether its particles take army colours (Nomads).
+                self.stage.particles.set_army_tint(super::look::army_tinted_particles(&files));
+            }
+            self.vfs = vfs;
         }
         {
             let _s = rts_core_engine::prof_span!("snapshot: new effect assets");
             let mut assets = delta.effect_assets;
-            self.stage.particles.receive(&mut assets, self.vfs.as_ref());
+            self.stage.particles.receive(&mut assets, delta.effect_sources, self.vfs.as_ref());
         }
         let changed = rts_core_engine::engine::disk_watch::changes_since(&mut self.disk_watch_cursor);
         if !changed.is_empty() {
@@ -1626,8 +1647,10 @@ impl Scene {
             stage.blueprint_icons = self.input.blueprint_icons.clone();
             stage.blueprint_icon_zoom = self.input.blueprint_icon_zoom.clone();
             stage.army_rgb.clone_from(&*self.input.army_rgb);
+            stage.army_ramp.clone_from(&*self.input.army_ramp);
             stage.record_all_bones = self.record_all_bones;
             stage.always_icons = self.input.settings.always_icons;
+            stage.models.force_lod = self.input.settings.force_lod;
             stage.terrain_view = self.terrain_view.clone();
         }
         Some(self.stage.take())
@@ -1648,6 +1671,9 @@ impl Scene {
     /// uploads, map, command graph, overlays, shadows, globals.
     pub fn prepare_finish(&mut self, stage: Stage, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.stage.put(stage);
+        // The Fidelity option picks which emitters show (their blueprints'
+        // `LowFidelity` / `MedFidelity` / `HighFidelity`).
+        self.stage.particles.fidelity = super::particles::Fidelity::of(self.input.settings.fidelity);
         std::mem::swap(&mut self.frame_entities, &mut self.stage.frame_entities);
         std::mem::swap(&mut self.icons, &mut self.stage.icons);
         std::mem::swap(&mut self.icon_cameras, &mut self.stage.icon_cameras);
@@ -1681,7 +1707,9 @@ impl Scene {
         }
         // Queued builds' ghosts: every build order of the army's (selected
         // or not) whose structure isn't started, as the base game draws them;
-        // one draw per mesh.
+        // one draw per mesh. (Every ghost from here on: `UnitPlace` has no
+        // depth technique, so they cast no shadow.)
+        self.ghosts_from = self.stage.model_list.len();
         self.queued_ghost_draws.clear();
         self.queued_ghost_models.clear();
         if let (Some(latest), Some(meshes)) = (&self.latest, self.input.blueprint_meshes.as_deref()) {
@@ -1767,8 +1795,10 @@ impl Scene {
         if self.map.horizon().is_some() && !self.horizon_bound {
             // The map's lighting textures come with it.
             self.env.cube = self.map.environment().map(|(v, _)| v.clone());
+            self.env.faction_cubes = [0, 1].map(|i| self.map.faction_environment(i).cloned());
             self.env.brdf = self.map.brdf().cloned();
             self.env.insect = self.map.insect().cloned();
+            self.env.water_ramp = self.map.water_ramp().cloned();
             self.rebind();
             self.horizon_bound = true;
         }
@@ -1776,8 +1806,9 @@ impl Scene {
         // A HiDPI window's scale (2 on Retina) remakes the frame's
         // buffers: the refracting particles then read the new background,
         // not the old one, which nothing draws into any more (black).
-        if self.bloom.set_scale(device, self.input.ui_scale) {
+        if self.bloom.set_scale(device, self.input.ui_scale) || !self.map.has_behind() {
             self.stage.particles.set_background(device, &self.bloom.background);
+            self.remake_behind(device);
         }
         self.bloom.prepare(queue);
         self.smaa.prepare(queue);
@@ -1823,6 +1854,7 @@ impl Scene {
         let mut v = self.views_gpu[index].take().unwrap_or_else(|| self.view_gpu(device));
         if v.bound != self.bind_generation {
             v.bind_group = self.view_bind_group(device, &v.globals);
+            v.mirror_bind_group = self.view_bind_group(device, &v.mirror_globals);
             v.bound = self.bind_generation;
         }
         if let Some(mesh) = &self.terrain {
@@ -1909,7 +1941,7 @@ impl Scene {
                 })
                 .collect();
             // Every placement ghost's skirt (a drag's or a template's too).
-            let ghost_sites: Vec<[f32; 4]> = self.input.ghost.iter().chain(&self.input.template_ghosts).filter_map(|g| g.site).collect();
+            let ghost_sites: Vec<([f32; 4], [f32; 3])> = self.input.ghost.iter().chain(&self.input.template_ghosts).filter_map(|g| Some((g.site?, g.color))).collect();
             let nearby = self.nearby_skirts();
             self.command_graph.update(device, queue, orders, &brackets, &ghost_sites, &nearby, &self.frame_entities, &view, &mut v.graph);
             // Deposits stand on the ground (moho's `GetElevation`), under
@@ -1932,7 +1964,8 @@ impl Scene {
             // Units are lit from the map's sun once it is known.
             let light = self.map.sun_direction().map_or(Vec3::new(-0.4, -1.0, -0.3), |s| -Vec3::from_array(s)).normalize();
             // Sun shadow cascades around what the camera sees.
-            let cascades = super::shadows::fit(c, -light, self.height_range, self.shadows.size, self.input.settings.shadow_lod / c.lod_factor().max(1e-3), self.shadow_cascades());
+            let ground = super::shadows::ground_under_view(c, self.height_range, |x, z| self.height_at(x, z));
+            let cascades = super::shadows::fit(c, -light, ground, self.shadows.size, self.input.settings.shadow_lod / c.lod_factor().max(1e-3), self.shadow_cascades());
             v.lights.write(queue, &cascades, self.frame_game_seconds / TICK_SECONDS);
             v.cascades = Some(cascades);
             // Casters per cascade: only those in its column along the sun.
@@ -1944,13 +1977,14 @@ impl Scene {
                 if !on || c >= cascades.count {
                     continue;
                 }
-                for (mesh, inst) in &self.stage.model_list {
+                for (mesh, inst) in &self.stage.model_list[..self.ghosts_from.min(self.stage.model_list.len())] {
                     let Some(m) = self.stage.models.ready(*mesh) else { continue };
                     // Shield bubbles are see-through: no shadow (moho's
-                    // shield techniques have no shadow pass).
+                    // shield techniques have no shadow pass); nor the effect
+                    // techniques but the cloaks.
                     use crate::engine::api::mesh::Shading;
                     // (Nor does the border round the map.)
-                    if m.effect || matches!(m.shading, Shading::NormalMappedGlow | Shading::MapImager | Shading::ShieldFill) || m.shading.effect_only() || m.shading.is_shield() {
+                    if m.effect || matches!(m.shading, Shading::NormalMappedGlow | Shading::MapImager | Shading::ShieldFill) || (m.shading.effect_only() && !m.shading.effect_casts_shadow()) || m.shading.is_shield() {
                         continue;
                     }
                     let model = Mat4::from_cols_array_2d(&inst.model);
@@ -2009,11 +2043,27 @@ impl Scene {
                     None => [0.0, 1.0, 1.0, 0.0],
                 },
                 shadow_reach: [cascades.ends[cascades.count - 1], 0.0, 0.0, 0.0],
-                graphics: [self.input.settings.fidelity as f32, 0.0, 0.0, 0.0],
+                graphics: [self.input.settings.fidelity as f32, self.look() as u8 as f32, super::techniques::tier(self.look(), self.input.settings.fidelity) as f32, 0.0],
+                mesh_ps: super::techniques::table(self.look(), self.input.settings.fidelity),
                 vision: self.vision.globals().0,
                 vision_dims: self.vision.globals().1,
+                water: {
+                    let [surface, abyss] = self.map.water_levels().unwrap_or([0.0, 0.0]);
+                    [surface, abyss, 0.0, lighting.is_some_and(|l| l.multiplier > 2.1) as u32 as f32]
+                },
             };
             queue.write_buffer(&v.globals, 0, bytemuck::bytes_of(&globals));
+            // The reflection pass's: everything turned over in the water's
+            // surface (y -> 2 * surface - y), the eye with it, and the flag
+            // that clips what's under the surface (`water.z`).
+            if globals.water[0] > 0.0 {
+                let surface = globals.water[0];
+                let flip = Mat4::from_translation(Vec3::new(0.0, 2.0 * surface, 0.0)) * Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
+                let mut mirrored = globals;
+                mirrored.view_proj = (c.view_proj() * flip).to_cols_array_2d();
+                mirrored.water[2] = 1.0;
+                queue.write_buffer(&v.mirror_globals, 0, bytemuck::bytes_of(&mirrored));
+            }
         }
         // Scripts' debug lines: the sim canvas (listed once per snapshot)
         // and this view's world shapes.
@@ -2025,9 +2075,12 @@ impl Scene {
     /// A view's own GPU state, empty (`prepare_view` fills it).
     fn view_gpu(&self, device: &wgpu::Device) -> ViewGpu {
         let globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("scene: globals"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mirror_globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("scene: globals (mirrored in the water)"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         ViewGpu {
             bind_group: self.view_bind_group(device, &globals),
             globals,
+            mirror_bind_group: self.view_bind_group(device, &mirror_globals),
+            mirror_globals,
             bound: self.bind_generation,
             terrain_lod: 0,
             terrain_step: 1,
@@ -2088,11 +2141,12 @@ impl Scene {
     }
 
     /// `ren_MipSkipLevels` (FAF's Texture Detail: 0 high, 1 medium, 2 low):
-    /// models and the terrain's strata sampled from that many mips down.
-    pub fn set_mip_skip(&mut self, device: &wgpu::Device, skip: u32) {
+    /// models' and the map's textures load without that many of their
+    /// largest mip levels.
+    pub fn set_mip_skip(&mut self, skip: u32) {
         tracing::info!(skip, "texture mip skip");
-        self.stage.models.set_mip_skip(device, skip);
-        self.map.set_mip_skip(device, skip);
+        self.stage.models.set_mip_skip(skip);
+        self.map.set_mip_skip(skip);
     }
 
     /// Sun shadows drawn: on (the debug switch) and Shadow Fidelity not Off.
@@ -2472,8 +2526,8 @@ impl Scene {
                         depth_slice: None,
                         ops: wgpu::Operations { load: clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                     }),
-                    // Glow starts at FA's terrain value (`glowMinimum`), which
-                    // terrain and water keep.
+                    // Glow starts at FA's terrain value (`TerrainPS`'s alpha,
+                    // 0.01), which the terrain keeps.
                     Some(wgpu::RenderPassColorAttachment {
                         view: &self.bloom.glow,
                         resolve_target: None,
@@ -2528,19 +2582,9 @@ impl Scene {
                 let mut bound = self.stage.models.begin(&mut pass, &self.model_instances);
                 let mut current = None;
                 for (mesh, range) in &self.model_draws {
-                    use crate::engine::api::mesh::BuildShader;
                     let Some(m) = self.stage.models.ready(*mesh) else { continue };
-                    if let Some(style) = m.build {
-                        // Moho's build techniques: pass 0, then the overlay
-                        // (UEF, Cybran, Aeon); the cube writes no depth.
-                        current = None;
-                        pass.set_pipeline(if style == BuildShader::UefBuildCube { &self.stage.models.build_cube_pipeline } else { &self.stage.models.build_pipeline });
-                        self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
-                        if !matches!(style, BuildShader::Seraphim | BuildShader::UefBuildCube) {
-                            pass.set_pipeline(&self.stage.models.build_overlay_pipeline);
-                            self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
-                        }
-                        continue;
+                    if m.build.is_some() {
+                        continue; // after the other models, below
                     }
                     if m.shading.is_shield() || m.shading == crate::engine::api::mesh::Shading::ShieldFill || m.shading.effect_only() {
                         continue; // after the water
@@ -2556,6 +2600,31 @@ impl Scene {
                     }
                     self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
                 }
+                // Moho's build techniques, after the other models: the UEF
+                // build cubes first (no depth written; at Low written, as
+                // its block leaves the depth state), then each unit's
+                // pass 0 and its overlay (UEF, Cybran, Aeon). In the real
+                // game the half-built structure draws over its cube (a
+                // probe drawing the cube opaque showed the structure over
+                // it); the other way round the cube's haze and its bloom lay
+                // over the structure.
+                use crate::engine::api::mesh::BuildShader;
+                let cube_pipeline = if self.input.settings.fidelity == 0 { &self.stage.models.build_cube_low_pipeline } else { &self.stage.models.build_cube_pipeline };
+                for cubes in [true, false] {
+                    for (mesh, range) in &self.model_draws {
+                        let Some(style) = self.stage.models.ready(*mesh).and_then(|m| m.build) else { continue };
+                        if cubes != (style == BuildShader::UefBuildCube) {
+                            continue;
+                        }
+                        pass.set_pipeline(if cubes { cube_pipeline } else { &self.stage.models.build_pipeline });
+                        self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
+                        if !cubes && style != BuildShader::Seraphim {
+                            let glows = matches!(style, BuildShader::Uef | BuildShader::Cybran);
+                            pass.set_pipeline(if glows { &self.stage.models.build_overlay_glow_pipeline } else { &self.stage.models.build_overlay_pipeline });
+                            self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
+                        }
+                    }
+                }
                 pass.timed_pop();
             }
             // Particles sorted under the water surface (torpedo wakes,
@@ -2563,6 +2632,41 @@ impl Scene {
             pass.timed_push("particles: underwater");
             self.stage.particles.draw_underwater(&mut pass);
             pass.timed_pop();
+            // The map's water refracts what's behind it (`water2.fx`'s
+            // `RefractionSampler`): copy the frame so far and its depth,
+            // then go on in another pass.
+            if self.water.is_some() && self.map.draws_water() && self.input.settings.fidelity >= 2 {
+                drop(pass);
+                // What the water reflects: the opaque meshes, mirrored in
+                // its surface and clipped at it (`mesh.fx`'s `mirrored`).
+                if let Some([color, glow, depth]) = self.reflection.as_ref().filter(|_| self.water_reflections) {
+                    let clear = |view, color| Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(color), store: wgpu::StoreOp::Store } });
+                    let mut mirror = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("world (mirrored in the water)"),
+                        color_attachments: &[clear(color, wgpu::Color::TRANSPARENT), clear(glow, wgpu::Color::TRANSPARENT)],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
+                        timestamp_writes: super::gpu_prof::pass_writes("world (mirrored in the water)"),
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    shown.bind(&mut mirror);
+                    mirror.set_bind_group(0, &v.mirror_bind_group, &[]);
+                    let mut bound = self.stage.models.begin(&mut mirror, &self.model_instances);
+                    for (mesh, range) in &self.model_draws {
+                        let Some(m) = self.stage.models.ready(*mesh) else { continue };
+                        if m.build.is_some() || m.effect || m.shading.is_shield() || m.shading == crate::engine::api::mesh::Shading::ShieldFill || m.shading.effect_only() {
+                            continue;
+                        }
+                        mirror.set_pipeline(if m.cutout { &self.stage.models.mirror_cutout_pipeline } else { &self.stage.models.mirror_pipeline });
+                        self.stage.models.draw(&mut mirror, &mut bound, *mesh, range.clone());
+                    }
+                }
+                self.bloom.copy_background(encoder);
+                encoder.copy_texture_to_texture(self.depth_texture.as_image_copy(), self.shield_depth.0.as_image_copy(), self.depth_texture.size());
+                pass = self.resume_pass(encoder, "world (water)");
+                shown.bind(&mut pass);
+                pass.set_bind_group(0, &v.bind_group, &[]);
+            }
             if let Some((vb, _)) = &self.water {
                 let _s = rts_core_engine::prof_span!("draw water");
                 pass.timed_push("water");
@@ -2571,6 +2675,7 @@ impl Scene {
                     pass.set_vertex_buffer(0, vb.slice(..));
                     pass.draw(0..6, 0..1);
                 }
+                self.map.draw_water_decals(&mut pass, &v.decals);
                 pass.timed_pop();
             }
             // Shield bubbles and effect techniques, after the water (FA's
@@ -2729,107 +2834,11 @@ impl Scene {
     }
 
     pub(super) fn range_groups(&self, c: &Camera) -> Vec<super::ranges::Group> {
-        use super::ranges::{Group, Ring};
-        let Some(ranges) = &self.input.blueprint_ranges else { return Vec::new() };
-        // The placement ghost's ranges, and its assist ring (moho's ghost
-        // rings, MohoEngine.dll 0x103b7e50: `GuardScanRadius` when
-        // `ShowAssistRangeOnSelect`), drawn in the misc overlay's colour (ours).
-        let assist = self.input.ghost.as_ref().and_then(|g| self.input.blueprint_assist_range.as_ref()?.get(g.blueprint as usize).copied()).filter(|&r| r > 0.0);
-        let ghost = self.input.ghost.as_ref().and_then(|g| Some((g.position, ranges.get(g.blueprint as usize).filter(|r| !r.is_empty() || assist.is_some())?)));
-        let hovered = self.input.hovered;
-        let own = (self.input.settings.range_selected && !self.input.selection.is_empty()) || (self.input.settings.range_highlighted && hovered.is_some());
-        if self.input.range_filters.is_empty() && ghost.is_none() && !own {
-            return Vec::new();
-        }
-        // A ring's line width (FA exe 0x7ef67e): from the filter's zoomed-in
-        // width to its zoomed-out one scaled by the map's larger side x
-        // `range_Inner/OuterThicknessCoeff` (1/1024), by zoom / max zoom
-        // (camera vtable +0x4c / +0x50). So a ring is as wide on screen
-        // zoomed out on any map size: 4 units on a 20 km map, 1 on a 5 km one.
-        const THICKNESS_COEFF: f32 = 1.0 / 1024.0;
-        let size = self.map_size.map_or(1024.0, |(w, h)| w.max(h));
-        let zoom = (c.zoom / c.max_zoom.max(1e-3)).clamp(0.0, 1.0);
-        let lerp = |t: [f32; 2]| t[0] + (t[1] * THICKNESS_COEFF * size - t[0]) * zoom;
         let water = self.water.as_ref().map(|w| w.1);
         let low = water.map_or(self.height_range.0, |w| w.min(self.height_range.0)) - 5.0;
         let high = self.height_range.1.max(water.unwrap_or(f32::MIN)) + 1.0;
-        let mut normal = Vec::new();
-        let mut selected = Vec::new();
-        let mut rollover = Vec::new();
-        for f in self.input.range_filters.iter() {
-            let (outer, inner) = (lerp(f.outer), lerp(f.inner));
-            let mut groups = [Vec::new(), Vec::new(), Vec::new()];
-            for e in &self.frame_entities {
-                // A blip's ranges would identify it, a remembered one's
-                // would describe a structure that may be gone; a unit still
-                // being built (an upgrade inside its structure, a factory's
-                // unit) has no weapons or intel working yet.
-                if !matches!(e.kind, ViewKind::Unit | ViewKind::Structure) || e.sighting != crate::engine::snapshot::Sighting::Seen || e.build < 1.0 || !f.members.get(e.blueprint as usize).copied().unwrap_or(false) {
-                    continue;
-                }
-                let Some(list) = ranges.get(e.blueprint as usize) else { continue };
-                let state = if hovered == Some(e.id) {
-                    2
-                } else if self.input.selection.contains(&e.id) {
-                    1
-                } else {
-                    0
-                };
-                for &(kind, min, max) in list {
-                    if f.kinds & (1 << kind) != 0 {
-                        groups[state].push(Ring { center_band: [e.position[0], e.position[2], low, high], radii: [max, outer, min, inner] });
-                    }
-                }
-            }
-            let [n, s, r] = groups;
-            normal.push(Group { color: f.colors[0], rings: n });
-            selected.push(Group { color: f.colors[1], rings: s });
-            rollover.push(Group { color: f.colors[2], rings: r });
-        }
-        // Selected (then hovered) units' own rings: the kinds no active
-        // filter takes them in for, in each kind's selected / rollover
-        // colour. Kinds sharing an overlay (countermeasure and shields) share
-        // a group.
-        let mut own_groups: Vec<Group> = Vec::new();
-        if own {
-            let mut add = |ids: &mut dyn Iterator<Item = u32>, state: usize| {
-                for id in ids {
-                    let Some(e) = self.frame_entities.binary_search_by_key(&id, |e| e.id).ok().map(|i| &self.frame_entities[i]) else { continue };
-                    if !matches!(e.kind, ViewKind::Unit | ViewKind::Structure) || e.sighting != crate::engine::snapshot::Sighting::Seen || e.build < 1.0 {
-                        continue;
-                    }
-                    let Some(list) = ranges.get(e.blueprint as usize) else { continue };
-                    let drawn = self.input.range_filters.iter().filter(|f| f.members.get(e.blueprint as usize).copied().unwrap_or(false)).fold(0u16, |k, f| k | f.kinds);
-                    for &(kind, min, max) in list {
-                        if SELECTION_RANGE_KINDS & (1 << kind) == 0 || drawn & (1 << kind) != 0 {
-                            continue;
-                        }
-                        let Some(style) = self.input.range_styles.get(kind as usize).copied().flatten() else { continue };
-                        let ring = Ring { center_band: [e.position[0], e.position[2], low, high], radii: [max, lerp(style.outer), min, lerp(style.inner)] };
-                        let color = style.colors[state];
-                        match own_groups.iter_mut().find(|g| g.color == color) {
-                            Some(g) => g.rings.push(ring),
-                            None => own_groups.push(Group { color, rings: vec![ring] }),
-                        }
-                    }
-                }
-            };
-            let hover = hovered.filter(|_| self.input.settings.range_highlighted);
-            if self.input.settings.range_selected {
-                add(&mut self.input.selection.iter().copied().filter(|&id| Some(id) != hover), 1);
-            }
-            add(&mut hover.into_iter(), 2);
-        }
-        let mut ghost_groups = Vec::new();
-        if let Some((at, list)) = ghost {
-            let misc = crate::engine::snapshot::RANGE_KINDS.iter().position(|k| *k == "MISC").unwrap_or(0) as u8;
-            for &(kind, min, max) in list.iter().chain(assist.map(|r| (misc, 0.0, r)).as_ref()) {
-                let Some(style) = self.input.range_styles.get(kind as usize).copied().flatten() else { continue };
-                let ring = Ring { center_band: [at.x, at.z, low, high], radii: [max, lerp(style.outer), min, lerp(style.inner)] };
-                ghost_groups.push(Group { color: style.colors[0], rings: vec![ring] });
-            }
-        }
-        normal.into_iter().chain(selected).chain(rollover).chain(own_groups).chain(ghost_groups).collect()
+        let zoom = (c.zoom / c.max_zoom.max(1e-3)).clamp(0.0, 1.0);
+        range_groups(&self.input, &self.frame_entities, self.map_size, zoom, (low, high))
     }
 
     /// The scene pass again, keeping what it drew (frame, glow, depth).
@@ -3063,3 +3072,110 @@ fn terrain_patch(device: &wgpu::Device, old: &TerrainView, new: Arc<TerrainView>
 /// Changed samples in a row this close (in samples) are copied as one span:
 /// a copy each costs more than the few bytes between.
 const SPAN_GAP: u32 = 16;
+
+/// The range rings a view draws (filters' rings by unit state, selected and
+/// hovered units' own, the placement ghost's), in groups by colour: `zoom` is
+/// the view camera's zoom over its largest (the ring lines' width follows
+/// it), `band` the height band the rings' volumes span. The main views' and
+/// the minimap's (`frame.rs`, `ren_MinimapRanges`) rings. `entities` sorted
+/// by id.
+pub(crate) fn range_groups(input: &super::world::FrameInput, entities: &[EntityView], map_size: Option<(f32, f32)>, zoom: f32, band: (f32, f32)) -> Vec<super::ranges::Group> {
+    use super::ranges::{Group, Ring};
+    let Some(ranges) = &input.blueprint_ranges else { return Vec::new() };
+    // The placement ghost's ranges, and its assist ring (moho's ghost
+    // rings, MohoEngine.dll 0x103b7e50: `GuardScanRadius` when
+    // `ShowAssistRangeOnSelect`), drawn in the misc overlay's colour (ours).
+    let assist = input.ghost.as_ref().and_then(|g| input.blueprint_assist_range.as_ref()?.get(g.blueprint as usize).copied()).filter(|&r| r > 0.0);
+    let ghost = input.ghost.as_ref().and_then(|g| Some((g.position, ranges.get(g.blueprint as usize).filter(|r| !r.is_empty() || assist.is_some())?)));
+    let hovered = input.hovered;
+    let own = (input.settings.range_selected && !input.selection.is_empty()) || (input.settings.range_highlighted && hovered.is_some());
+    if input.range_filters.is_empty() && ghost.is_none() && !own {
+        return Vec::new();
+    }
+    // A ring's line width (FA exe 0x7ef67e): from the filter's zoomed-in
+    // width to its zoomed-out one scaled by the map's larger side x
+    // `range_Inner/OuterThicknessCoeff` (1/1024), by zoom / max zoom
+    // (camera vtable +0x4c / +0x50). So a ring is as wide on screen
+    // zoomed out on any map size: 4 units on a 20 km map, 1 on a 5 km one.
+    const THICKNESS_COEFF: f32 = 1.0 / 1024.0;
+    let size = map_size.map_or(1024.0, |(w, h)| w.max(h));
+    let lerp = |t: [f32; 2]| t[0] + (t[1] * THICKNESS_COEFF * size - t[0]) * zoom;
+    let (low, high) = band;
+    let mut normal = Vec::new();
+    let mut selected = Vec::new();
+    let mut rollover = Vec::new();
+    for f in input.range_filters.iter() {
+        let (outer, inner) = (lerp(f.outer), lerp(f.inner));
+        let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+        for e in entities {
+            // A blip's ranges would identify it, a remembered one's
+            // would describe a structure that may be gone; a unit still
+            // being built (an upgrade inside its structure, a factory's
+            // unit) has no weapons or intel working yet.
+            if !matches!(e.kind, ViewKind::Unit | ViewKind::Structure) || e.sighting != crate::engine::snapshot::Sighting::Seen || e.build < 1.0 || !f.members.get(e.blueprint as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(list) = ranges.get(e.blueprint as usize) else { continue };
+            let state = if hovered == Some(e.id) {
+                2
+            } else if input.selection.contains(&e.id) {
+                1
+            } else {
+                0
+            };
+            for &(kind, min, max) in list {
+                if f.kinds & (1 << kind) != 0 {
+                    groups[state].push(Ring { center_band: [e.position[0], e.position[2], low, high], radii: [max, outer, min, inner] });
+                }
+            }
+        }
+        let [n, s, r] = groups;
+        normal.push(Group { color: f.colors[0], rings: n });
+        selected.push(Group { color: f.colors[1], rings: s });
+        rollover.push(Group { color: f.colors[2], rings: r });
+    }
+    // Selected (then hovered) units' own rings: the kinds no active
+    // filter takes them in for, in each kind's selected / rollover
+    // colour. Kinds sharing an overlay (countermeasure and shields) share
+    // a group.
+    let mut own_groups: Vec<Group> = Vec::new();
+    if own {
+        let mut add = |ids: &mut dyn Iterator<Item = u32>, state: usize| {
+            for id in ids {
+                let Some(e) = entities.binary_search_by_key(&id, |e| e.id).ok().map(|i| entities[i]) else { continue };
+                if !matches!(e.kind, ViewKind::Unit | ViewKind::Structure) || e.sighting != crate::engine::snapshot::Sighting::Seen || e.build < 1.0 {
+                    continue;
+                }
+                let Some(list) = ranges.get(e.blueprint as usize) else { continue };
+                let drawn = input.range_filters.iter().filter(|f| f.members.get(e.blueprint as usize).copied().unwrap_or(false)).fold(0u16, |k, f| k | f.kinds);
+                for &(kind, min, max) in list {
+                    if SELECTION_RANGE_KINDS & (1 << kind) == 0 || drawn & (1 << kind) != 0 {
+                        continue;
+                    }
+                    let Some(style) = input.range_styles.get(kind as usize).copied().flatten() else { continue };
+                    let ring = Ring { center_band: [e.position[0], e.position[2], low, high], radii: [max, lerp(style.outer), min, lerp(style.inner)] };
+                    let color = style.colors[state];
+                    match own_groups.iter_mut().find(|g| g.color == color) {
+                        Some(g) => g.rings.push(ring),
+                        None => own_groups.push(Group { color, rings: vec![ring] }),
+                    }
+                }
+            }
+        };
+        let hover = hovered.filter(|_| input.settings.range_highlighted);
+        if input.settings.range_selected {
+            add(&mut input.selection.iter().copied().filter(|&id| Some(id) != hover), 1);
+        }
+        add(&mut hover.into_iter(), 2);
+    }
+    let mut ghost_groups = Vec::new();
+    if let Some((at, list)) = ghost {
+        let misc = crate::engine::snapshot::RANGE_KINDS.iter().position(|k| *k == "MISC").unwrap_or(0) as u8;
+        for &(kind, min, max) in list.iter().chain(assist.map(|r| (misc, 0.0, r)).as_ref()) {
+            let Some(style) = input.range_styles.get(kind as usize).copied().flatten() else { continue };
+            let ring = Ring { center_band: [at.x, at.z, low, high], radii: [max, lerp(style.outer), min, lerp(style.inner)] };
+            ghost_groups.push(Group { color: style.colors[0], rings: vec![ring] });
+        }
+    }
+    normal.into_iter().chain(selected).chain(rollover).chain(own_groups).chain(ghost_groups).collect()
+}

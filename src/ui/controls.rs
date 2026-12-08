@@ -277,8 +277,10 @@ const DOUBLE_CLICK_DISTANCE: f32 = 2.0;
 pub enum DrawItem {
     /// A textured (or, with `texture: None`, flat) rectangle.
     Quad { rect: [f32; 4], texture: Option<String>, uv: [f32; 4], color: [f32; 4], tiled: bool },
-    /// The minimap: the map seen from above, filling `rect`.
-    Minimap { rect: [f32; 4] },
+    /// The minimap: the map seen from above, filling `rect`; `cartographic`
+    /// (`SetCartographic`): drawn in elevation tints and contour lines.
+    /// `resources`: `EnableResourceRendering` (the deposits' icons).
+    Minimap { rect: [f32; 4], cartographic: bool, resources: bool },
     /// A main world view: camera `camera`'s view of the world fills `rect`
     /// (drawn under the interface, not by it).
     World { rect: [f32; 4], camera: String, shapes: Option<std::sync::Arc<crate::engine::api::debug_draw::DebugDraw>> },
@@ -292,7 +294,7 @@ pub enum DrawItem {
     /// texture point sampled, its grey texels (within 0.5 of mid-grey)
     /// replaced by `color`'s RGB, the rest (outline, glyph, tech pip) kept;
     /// `color`'s alpha fades it. `uv` as a quad's.
-    Icon { rect: [f32; 4], texture: String, uv: [f32; 4], color: [f32; 4] },
+    Icon { rect: [f32; 4], texture: std::sync::Arc<str>, uv: [f32; 4], color: [f32; 4] },
 }
 
 /// `"ffRRGGBB"` (ARGB), `"RRGGBB"`, or a moho colour name
@@ -1153,10 +1155,9 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     lua_method!(lua, moho::UIWorldView,
         IsInputLocked = |lua, (this, _camera): (Obj<moho::UIWorldView>, Loose<Option<Obj<moho::CameraImpl>>>)| Ok(with_view(lua, &this, |v| v.input_locks > 0)?.unwrap_or(false)))?;
     lua_method!(lua, moho::UIWorldView,
-        /// Every camera object drives the renderer's one camera, and the minimap
-        /// always shows the whole map: only a main view resets.
+        /// Resets the view's camera (`Reset`): a world view's to the default view, the minimap's to the whole map.
         CameraReset = |lua, this: Obj<moho::UIWorldView>| {
-            let Some(Some(name)) = with_view(lua, &this, |v| v.camera.clone().filter(|_| !v.mini))? else { return Ok(()) };
+            let Some(Some(name)) = with_view(lua, &this, |v| v.camera.clone())? else { return Ok(()) };
             let cameras: LuaTable = lua.named_registry_value("user.cameras")?;
             match cameras.raw_get::<Option<LuaTable>>(name)? {
                 Some(cam) => cam.call_method("Reset", ()),
@@ -1327,7 +1328,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     lua_method!(lua, moho::ItemList,
         GetRowHeight = |lua, this: Obj<moho::ItemList>| Ok(with_list(lua, &this, |l| l.clone())?.map_or(0.0, |l| row_height(lua, &l))))?;
     lua_method!(lua, moho::ItemList,
-        GetStringAdvance = |lua, (this, text): (Obj<moho::ItemList>, String)| {
+        GetStringAdvance = |lua, (this, text): (Obj<moho::ItemList>, LuaString)| {
+            let text = text.to_string_lossy();
             let Some((family, size)) = with_list(lua, &this, |l| (l.family.clone(), l.size))? else { return Ok(0.0) };
             Ok(measure(lua, &family, size, &text).advance)
         })?;
@@ -1387,7 +1389,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// a 64 x 64 icon is 62 x 62 and draws its inner 62 x 62 pixels.
         SetNewTexture = |lua, (this, file, border): (Obj<moho::Bitmap>, Loose<Either<String, Vec<String>>>, Option<f64>)| {
         let textures: Vec<String> = match &*file {
-            LuaValue::String(s) => vec![s.to_str()?.to_string()],
+            LuaValue::String(s) => vec![s.to_string_lossy()],
             LuaValue::Table(t) => t.clone().sequence_values::<String>().collect::<LuaResult<_>>()?,
             _ => Vec::new(),
         };
@@ -1532,11 +1534,14 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     }
     lua_method!(lua, moho::Text,
         /// Sets the text (nil is empty, other values are converted to a string) and updates the text metrics.
-        SetText = |lua, (this, text): (Obj<moho::Text>, Loose<Option<Either<String, f64>>>)| {
+        /// Bytes that aren't UTF-8 (FAF's `string.sub` cuts characters in
+        /// half, old mods' files are Windows-1252) draw as U+FFFD instead
+        /// of failing the call, as do the other text setters and measures.
+        SetText =|lua, (this, text): (Obj<moho::Text>, Loose<Option<Either<String, f64>>>)| {
             let text = match text.into_inner() {
-                LuaValue::String(s) => s.to_str()?.to_string(),
+                LuaValue::String(s) => s.to_string_lossy(),
                 LuaValue::Nil => String::new(),
-                v => lua.coerce_string(v)?.map(|s| s.to_str().map(|s| s.to_string())).transpose()?.unwrap_or_default(),
+                v => lua.coerce_string(v)?.map(|s| s.to_string_lossy()).unwrap_or_default(),
             };
             with_text(lua, &this, |t| t.text = text)?;
             update_text_metrics(lua, &this)
@@ -1576,7 +1581,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         SetNewClipToWidth = |lua, (this, on): (Obj<moho::Text>, bool)| with_text(lua, &this, |t| t.clip = on).map(|_| ()))?;
     lua_method!(lua, moho::Text,
         /// The width in pixels of `text` in this control's font.
-        GetStringAdvance = |lua, (this, text): (Obj<moho::Text>, String)| {
+        GetStringAdvance = |lua, (this, text): (Obj<moho::Text>, LuaString)| {
+            let text = text.to_string_lossy();
             let font = with_text(lua, &this, |t| (t.family.clone(), t.size))?.unwrap_or(("Arial".into(), 12.0));
             Ok(match lua.app_data_mut::<crate::ui::fonts::Fonts>() {
                 Some(mut f) => f.measure(&font.0, font.1, &text).advance,
@@ -1594,7 +1600,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// Sets the text, cut to `MaxChars`; the caret moves to the end, and
         /// `OnTextChanged(new, old)` runs if the text changed
         /// (`probe_ui_controls` edit: `SetText('abcdef')` logs `>abcdef;`).
-        SetText = |lua, (this, text): (Obj<moho::Edit>, Option<String>)| set_edit_text(lua, id_of(&this)?, &text.unwrap_or_default()))?;
+        SetText = |lua, (this, text): (Obj<moho::Edit>, Option<LuaString>)| set_edit_text(lua, id_of(&this)?, &text.map(|t| t.to_string_lossy()).unwrap_or_default()))?;
     lua_method!(lua, moho::Edit,
         GetText = |lua, this: Obj<moho::Edit>| with_edit(lua, &this, |e| e.text.text.clone()).map(Option::unwrap_or_default))?;
     lua_method!(lua, moho::Edit,
@@ -1622,7 +1628,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         })?;
     lua_method!(lua, moho::Edit,
         /// The width in pixels of `text` in this edit's font.
-        GetStringAdvance = |lua, (this, text): (Obj<moho::Edit>, String)| {
+        GetStringAdvance = |lua, (this, text): (Obj<moho::Edit>, LuaString)| {
+            let text = text.to_string_lossy();
             let (family, size) = with_edit(lua, &this, |e| (e.text.family.clone(), e.text.size))?.unwrap_or(("Arial".into(), 12.0));
             Ok(measure(lua, &family, size, &text).advance)
         })?;
@@ -1856,7 +1863,7 @@ pub fn draw_list(lua: &Lua, head: usize) -> LuaResult<Vec<DrawItem>> {
         };
         let item = match kind {
             Kind::Other("movie") => movie.map(|frame| DrawItem::Movie { rect: [l, t, l + w, t + h], movie: id, frame, color: [1.0, 1.0, 1.0, alpha] }),
-            Kind::WorldView(WorldView { mini: true, .. }) => (w > 1.0 && h > 1.0).then_some(DrawItem::Minimap { rect: [l, t, l + w, t + h] }),
+            Kind::WorldView(WorldView { mini: true, cartographic, resources, .. }) => (w > 1.0 && h > 1.0).then_some(DrawItem::Minimap { rect: [l, t, l + w, t + h], cartographic, resources }),
             Kind::WorldView(WorldView { camera: Some(camera), custom_render, .. }) => {
                 if w < 1.0 || h < 1.0 {
                     None
@@ -2007,29 +2014,40 @@ const UIRP_POST_GLOW: i32 = 8;
 /// Moho's under-world pass: world views and the controls marked
 /// `UIRP_UnderWorld` draw together by depth, the rest of the interface over
 /// all of them. The renderer draws every world view first, so a marked item
-/// (a `Window`'s middle, as the minimap's) gives way to each world view
-/// above it: it's cut out of their rectangles. Over the views below it (the
-/// main one), it draws as any item.
+/// (a `Window`'s middle, as a picture-in-picture's) gives way to each world
+/// view above it: it's cut out of their rectangles. Over the views below it
+/// (the main one), it draws as any item. The minimap draws in this pass too,
+/// ahead of every unmarked control whatever its depth (FAF's pause overlay, a
+/// full-screen fill at depth 0, darkens the real game's minimap to 187/255),
+/// and over every marked one: FAF gives it its window's depth, under its
+/// window's middle (`mini-map_brd_m`, black at 112/255), yet the real game's
+/// minimap isn't darkened by that (FAF probe `probe_gfx_minimap`).
 fn under_world(items: Vec<(bool, DrawItem)>) -> Vec<DrawItem> {
-    let mut above: Vec<[f32; 4]> = Vec::new();
-    let mut out: Vec<DrawItem> = Vec::with_capacity(items.len());
+    let mut above: Vec<[f32; 4]> = items.iter().filter_map(|(_, i)| if let DrawItem::Minimap { rect, .. } = i { Some(*rect) } else { None }).collect();
+    // (In the under-world pass, item.)
+    let mut out: Vec<(bool, DrawItem)> = Vec::with_capacity(items.len());
     for (under, item) in items.into_iter().rev() {
         match &item {
-            DrawItem::World { rect, .. } | DrawItem::Minimap { rect } => above.push(*rect),
+            DrawItem::World { rect, .. } => above.push(*rect),
+            DrawItem::Minimap { .. } => {
+                out.push((true, item));
+                continue;
+            }
             _ if under && !above.is_empty() => {
                 let mut pieces = vec![item];
                 for hole in &above {
                     pieces = pieces.into_iter().flat_map(|p| cut(p, *hole)).collect();
                 }
-                out.extend(pieces.into_iter().rev());
+                out.extend(pieces.into_iter().rev().map(|p| (true, p)));
                 continue;
             }
             _ => {}
         }
-        out.push(item);
+        out.push((under, item));
     }
     out.reverse();
-    out
+    let (pass, rest): (Vec<_>, Vec<_>) = out.into_iter().partition(|(first, _)| *first);
+    pass.into_iter().chain(rest).map(|(_, i)| i).collect()
 }
 
 /// `item` without the part inside `hole`: a quad as up to four quads (its
@@ -2926,5 +2944,21 @@ mod tests {
         assert_eq!(rects(&under_world(vec![(false, view([10.0, 20.0, 90.0, 80.0])), (true, quad([0.0, 0.0, 100.0, 100.0]))])).len(), 1);
         // Covered completely: gone.
         assert!(rects(&under_world(vec![(true, quad([20.0, 30.0, 40.0, 50.0])), (false, view([10.0, 20.0, 90.0, 80.0]))])).is_empty());
+    }
+
+    /// The minimap's window middle (marked, above the minimap by depth, as
+    /// FAF lays it out) still gives way to the minimap, and the unmarked
+    /// interface is over it whatever the depths: the real game's minimap is
+    /// darkened by FAF's pause overlay, not by its window's middle.
+    #[test]
+    fn the_minimap_is_over_its_window_middle() {
+        let quad = |rect: [f32; 4]| DrawItem::Quad { rect, texture: Some("m.dds".into()), uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4], tiled: false };
+        let mini = DrawItem::Minimap { rect: [10.0, 20.0, 90.0, 80.0], cartographic: true, resources: false };
+        let out = under_world(vec![(false, mini), (true, quad([0.0, 0.0, 100.0, 100.0]))]);
+        let area: f32 = out.iter().filter_map(|i| match i { DrawItem::Quad { rect, .. } => Some((rect[2] - rect[0]) * (rect[3] - rect[1])), _ => None }).sum();
+        assert_eq!(area, 100.0 * 100.0 - 80.0 * 60.0);
+        // An unmarked control is over it, even one below it by depth.
+        let out = under_world(vec![(false, quad([0.0, 0.0, 100.0, 100.0])), (false, DrawItem::Minimap { rect: [10.0, 20.0, 90.0, 80.0], cartographic: true, resources: false })]);
+        assert!(matches!(out[..], [DrawItem::Minimap { .. }, DrawItem::Quad { .. }]), "{out:?}");
     }
 }

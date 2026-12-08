@@ -1106,6 +1106,7 @@ user KeycodeMauiToMSW native
 user KillThread native
 user LOG native
 user LaunchGPGNet native
+user LaunchModelViewer native
 user LaunchReplaySession native
 user LaunchSinglePlayerSession native
 user LoadSavedGame native

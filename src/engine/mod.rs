@@ -12,6 +12,7 @@ pub mod lua;
 pub mod lua_translation;
 pub mod game_code;
 pub mod mods;
+pub mod model_viewer;
 pub mod vfs;
 pub mod watchdog;
 pub mod disk_watch;
@@ -994,6 +995,8 @@ fn build_game_files(mount_points: Vec<MountPoint>, hook_paths: Vec<String>) -> L
     let translate: vfs::Transform = Arc::new(lua_translation::translate_bytes);
     vfs.register_transform("lua", translate.clone());
     vfs.register_transform("bp", translate);
+    // The main menu's Model Viewer entry.
+    vfs.register_patch(model_viewer::MENU, Arc::new(model_viewer::add_menu_entry));
     let vfs = Arc::new(RwLock::new(vfs));
 
     let tree = {
@@ -1134,6 +1137,9 @@ pub(crate) const LUA_OVERRIDES: &[(&str, &[u8])] = &[
     // Picture-in-picture popups.
     ("/lua/sim/pip.lua", include_bytes!("../lua_overrides/lua/sim/pip.lua")),
     ("/lua/ui/game/pip.lua", include_bytes!("../lua_overrides/lua/ui/game/pip.lua")),
+    // The model viewer (`--model-viewer`): its sim half and its panel.
+    ("/lua/ui/game/modelviewer.lua", include_bytes!("../lua_overrides/lua/ui/game/modelviewer.lua")),
+    ("/lua/sim/modelviewer.lua", include_bytes!("../lua_overrides/lua/sim/modelviewer.lua")),
     // The replay timeline.
     ("/lua/ui/game/timeline.lua", include_bytes!("../lua_overrides/lua/ui/game/timeline.lua")),
     // Ctrl-F's chat line once a screenshot is written.

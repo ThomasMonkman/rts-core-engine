@@ -12,6 +12,7 @@ use mlua::prelude::*;
 use crate::engine::api::moho::{self, MohoClass};
 use crate::lua_api::{LuaTable, Obj, Status, lua_fn, lua_method};
 use crate::engine::api::script_object::C_OBJECT;
+use crate::ui::gc_handle::{Collected, GcHandle};
 
 /// A mesh to draw this frame, in world space.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,15 +59,11 @@ struct WorldMeshes {
     blips: Vec<Blip>,
     /// `MapBorderAdd`'s meshes, until `MapBorderClear`.
     border: Vec<InterfaceMesh>,
+    /// Meshes whose script object was collected: they go with it, as in
+    /// moho ([`crate::ui::gc_handle`]).
+    collected: Collected,
 }
 
-#[derive(Clone, Copy)]
-struct WorldMeshHandle(u32);
-impl LuaUserData for WorldMeshHandle {
-    fn add_methods<M: LuaUserDataMethods<Self>>(methods: &mut M) {
-        crate::engine::api::nil_metatable::add_nil_index(methods);
-    }
-}
 
 fn now(lua: &Lua) -> f64 {
     lua.named_registry_value::<Option<f64>>("user.time").ok().flatten().unwrap_or(0.0)
@@ -76,11 +73,15 @@ fn state(lua: &Lua) -> mlua::AppDataRefMut<'_, WorldMeshes> {
     if lua.app_data_ref::<WorldMeshes>().is_none() {
         lua.set_app_data(WorldMeshes::default());
     }
-    lua.app_data_mut::<WorldMeshes>().expect("WorldMeshes")
+    let mut s = lua.app_data_mut::<WorldMeshes>().expect("WorldMeshes");
+    for id in s.collected.take() {
+        s.meshes.remove(&id);
+    }
+    s
 }
 
 fn id_of(this: &LuaTable) -> LuaResult<u32> {
-    Ok(this.raw_get::<LuaAnyUserData>(C_OBJECT)?.borrow::<WorldMeshHandle>()?.0)
+    Ok(this.raw_get::<LuaAnyUserData>(C_OBJECT)?.borrow::<GcHandle>()?.id)
 }
 
 fn vector(v: &LuaTable) -> LuaResult<[f32; 3]> {
@@ -183,7 +184,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// to an engine mesh, hidden until `SetMesh` / `SetStance`.
         InternalCreateWorldMesh = |lua, this: Obj<moho::WorldMesh>| {
             let created = now(lua);
-            let id = {
+            let handle = {
                 let mut s = state(lua);
                 let id = s.next;
                 s.next += 1;
@@ -202,9 +203,9 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
                         created,
                     },
                 );
-                id
+                s.collected.handle(id)
             };
-            this.raw_set(C_OBJECT, lua.create_userdata(WorldMeshHandle(id))?)
+            this.raw_set(C_OBJECT, lua.create_userdata(handle)?)
         })?;
     fn with(lua: &Lua, this: &LuaTable, f: &mut dyn FnMut(&mut WorldMesh)) -> LuaResult<()> {
         let id = id_of(this)?;
@@ -267,4 +268,34 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             Ok(())
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `WorldMesh` goes with its script object, as a `UserDecal` does.
+    #[test]
+    fn a_collected_world_mesh_is_removed() {
+        let lua = Lua::new();
+        crate::engine::api::moho::register_classes(&lua, crate::ui::USER_CLASSES).unwrap();
+        register(&lua).unwrap();
+        lua.load(
+            "local function WorldMesh() \
+                 local m = setmetatable({}, {__index = moho.world_mesh_methods}) \
+                 InternalCreateWorldMesh(m) \
+                 m:SetMesh({MeshName = '/m.scm', TextureName = '/t.dds', ShaderName = 'RallyPoint'}) \
+                 m:SetStance({1, 2, 3}) m:SetHidden(false) \
+                 return m \
+             end \
+             kept = WorldMesh() \
+             local gone = WorldMesh() gone:Destroy() \
+             setmetatable({}, {__mode = 'v'})[1] = WorldMesh()",
+        )
+        .exec()
+        .unwrap();
+        assert_eq!(meshes(&lua).len(), 2);
+        lua.load("collectgarbage()").exec().unwrap();
+        assert_eq!(meshes(&lua).len(), 1);
+    }
 }

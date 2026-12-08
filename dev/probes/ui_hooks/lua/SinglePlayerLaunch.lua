@@ -8,6 +8,8 @@
 --   /probeteams <n>            n teams by start spot, alternating (2 = odd
 --                              against even), as ours' `--teams`; default
 --                              free for all
+--   /probenocheats             `CheatsEnabled = 'false'` (both launches set
+--                              'true' otherwise, as FAF's stock `/map` does)
 -- The session is set up as ours sets up `--session --ai`: the same options
 -- (and every other lobby option at its default, the mods' AI options
 -- included), the factions spread UEF, Aeon, Cybran, Seraphim by army, the
@@ -133,6 +135,14 @@ local function ProbeAllAISession(mapName, aiKeys)
         end
     end
     return sessionInfo
+end
+
+local ProbeLaunchSinglePlayerSession = LaunchSinglePlayerSession
+function LaunchSinglePlayerSession(sessionInfo)
+    if HasCommandLineArg("/probenocheats") and sessionInfo.scenarioInfo and sessionInfo.scenarioInfo.Options then
+        sessionInfo.scenarioInfo.Options.CheatsEnabled = 'false'
+    end
+    return ProbeLaunchSinglePlayerSession(sessionInfo)
 end
 
 function StartCommandLineSession(mapName, isPerfTest)

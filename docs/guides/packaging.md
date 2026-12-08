@@ -144,14 +144,16 @@ strips symbols (`strip = true`) and remaps source paths (`trim-paths = "all"`, a
 program, `README.txt` (`dev/package/README.txt`: what to install, first start, where settings live),
 `LICENSE.txt` (a copy of the repository's `LICENSE`, the GNU GPL v3; also what `--license`
 prints) and `THIRD-PARTY-LICENSES.txt`: the licence notices of every Rust crate the program links
-and of the vendored Luau and PL_MPEG. That file is committed (`dev/package/THIRD-PARTY-LICENSES.txt`),
-so packaging doesn't need extra tools; after changing dependencies, regenerate it with
-`dev/package/third-party-licenses.sh` (needs `cargo install --locked --features cli cargo-about`;
-crates come from `about.toml`'s accepted licences and targets, the vendored texts from
-`dev/package/vendored-licenses/`) and commit the result.
+and of the vendored Luau and PL_MPEG. Every package script regenerates it first
+with `dev/package/third-party-licenses.sh`, so it always matches `Cargo.lock`; it is not committed
+(`.gitignore`). That needs cargo-about: `cargo install --locked --features cli cargo-about@0.9.2`,
+the version CI pins (the Windows script runs the generator with Git for Windows' bash). Crates come
+from `about.toml`'s accepted licences and targets, the vendored texts from
+`dev/package/vendored-licenses/`. CI's [cargo-deny](testing.md#continuous-integration) check fails
+a pull request that brings in a crate whose licence isn't on that list.
 
 Each package also holds `stress-tests/`: the stress scripts from `dev/scenes/stress/` that are
-worth watching (air, land, air_duel), the `stress_63` map under `maps/` (so the folder is its own
+worth watching (air, land, air_duel, front), the `stress_63` map under `maps/` (so the folder is its own
 `--vault`) and `dev/package/stress-tests/README.txt`, the command for each run from the unpacked
 folder. `dev/package/stress-tests.sh` copies them for macOS and Linux; `package-windows.ps1` has the
 same list. The headless timing scripts (stress, headon, city, crossing) stay dev-only, as do
@@ -207,13 +209,11 @@ The workflow is `.github/workflows/release.yml`.
   `git tag v0.1.0 && git push origin v0.1.0`.
 - A tag with a `-` in it (`v0.2.0-rc1`) is published as a **prerelease**.
 
-The builds are unsigned as before (macOS ad-hoc), and use the committed `THIRD-PARTY-LICENSES.txt`,
-so regenerate it before tagging if dependencies changed.
+The builds are unsigned as before (macOS ad-hoc). Each leg installs cargo-about (pinned) and
+regenerates `THIRD-PARTY-LICENSES.txt`, so nothing needs regenerating before tagging.
 
 ## Not done yet
 
-- Third-party licence notices: the MIT / Apache / BSD crates we link ask for their notices to travel
-  with binaries. `cargo about generate` can produce one file to embed beside `--license`.
 - Code signing (Windows certificate; Apple Developer ID + notarisation), an app icon, and hiding the
   console window on Windows (`windows_subsystem = "windows"` plus attaching to a parent console for
   `--help`).

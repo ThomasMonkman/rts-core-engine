@@ -115,6 +115,14 @@ fn intel_type(s: &str) -> LuaResult<crate::engine::sim::intel::IntelType> {
 /// position and orientation (`sim::pose`).
 pub fn posed_bone(lua: &Lua, e: &crate::engine::sim::entity::Entity, bone: Option<u32>) -> (FxVec3, FxQuat) {
     let manips = lua.app_data_ref::<crate::engine::sim::manipulator::Manipulators>();
+    // A bone none of the unit's manipulators can move: its rest pose,
+    // without fetching weapons and clips (`pose::bone_world` would skip
+    // them; tread marks pose every moving tank's root or tread bone each
+    // tick).
+    if let Some(b) = bone
+        && manips.as_deref().is_none_or(|m| crate::engine::sim::pose::unposed(e, b, m)) {
+        return crate::engine::sim::pose::bone_world(e, bone, None, None, None);
+    }
     let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
     let clips = lua.app_data_ref::<crate::engine::sim::pose::Clips>();
     crate::engine::sim::pose::bone_world(e, bone, manips.as_deref(), weapons.as_deref(), clips.as_deref())
@@ -146,6 +154,17 @@ fn take_off(lua: &Lua, unit: EntityId, parent: Option<EntityId>) -> LuaResult<()
         crate::engine::api::movement::set_layer(lua, unit, Layer::Air)?;
     }
     if let Some(factory) = parent {
+        // Let go on a structure's raised platform (a factory's build pad):
+        // it stands on it until it has moved off (moho's
+        // `CUnitMotion::NotifyDetached`, MohoEngine.dll 0x10297f40, flags
+        // the motion to look for one).
+        {
+            let mut w = world(lua);
+            let raised = w.get(factory).and_then(|f| f.unit.as_deref()).is_some_and(|f| !f.raised_platforms.is_empty());
+            if raised && let Some(u) = w.get_mut(unit).and_then(|e| e.unit.as_deref_mut()) {
+                u.platform = Some(factory);
+            }
+        }
         crate::engine::api::command::hover_off_factory(lua, unit, factory)?;
     }
     Ok(())
@@ -238,6 +257,32 @@ pub(crate) fn bone_position(lua: &Lua, this: &LuaTable, bone: Option<LuaValue>) 
         return Ok(world(lua).get(id).map(|e| e.position()).unwrap_or_default());
     }
     Ok(world(lua).get(id).map(|e| posed_bone(lua, e, index).0).unwrap_or_default())
+}
+
+/// `bone` of entity `id` exactly as [`bone_position`] gives it, and the
+/// entity's orientation (`None`: no such entity), from one look-up of the
+/// entity: `CreateSplatOnBone` runs for every moving tank every tick.
+pub(crate) fn bone_position_and_orientation(lua: &Lua, id: EntityId, bone: &LuaValue) -> LuaResult<Option<(FxVec3, FxQuat)>> {
+    let beam_end = if matches!(bone, LuaValue::Integer(1)) || matches!(bone, LuaValue::Number(n) if *n == 1.0) {
+        crate::engine::api::beam::end_of(lua, id)
+    } else {
+        None
+    };
+    let w = world(lua);
+    let Some(e) = w.get(id) else { return Ok(None) };
+    if let Some(end) = beam_end {
+        return Ok(Some((end, e.orientation)));
+    }
+    // With no skeleton any bone is the origin (`pose::bone_world`).
+    let index = match &e.cold.skeleton {
+        Some(sk) => crate::engine::api::manipulator::skeleton_bone(sk, bone)?,
+        None => None,
+    };
+    let at = match index {
+        None => e.position(),
+        Some(_) => posed_bone(lua, e, index).0,
+    };
+    Ok(Some((at, e.orientation)))
 }
 
 /// Queues a world sound at entity `id` for the next snapshot (presentation
@@ -461,12 +506,22 @@ pub fn objects_table<C>(lua: &Lua, ids: &[EntityId]) -> LuaResult<shapes::List<O
 /// Instantiates `import(module)[class]` (FAF class factories create the
 /// instance table), binds it to entity `id` and registers it.
 pub(crate) fn create_object(lua: &Lua, id: EntityId, module: &str, class: &str) -> LuaResult<LuaTable> {
+    instantiate(lua, id, &script_class(lua, module, class)?)
+}
+
+/// `import(module)[class]`: a script class table.
+pub(crate) fn script_class(lua: &Lua, module: &str, class: &str) -> LuaResult<LuaTable> {
     let import: LuaFunction = lua.globals().get("import")?;
     let m: LuaTable = import.call(module)?;
-    let class_table: LuaTable = match m.get::<LuaValue>(class)? {
-        LuaValue::Table(t) => t,
-        _ => return Err(LuaError::runtime(format!("script class '{class}' not found in '{module}'"))),
-    };
+    match m.get::<LuaValue>(class)? {
+        LuaValue::Table(t) => Ok(t),
+        _ => Err(LuaError::runtime(format!("script class '{class}' not found in '{module}'"))),
+    }
+}
+
+/// An instance of script class `class_table` (FAF class factories create
+/// the instance table), bound to entity `id` and registered.
+pub(crate) fn instantiate(lua: &Lua, id: EntityId, class_table: &LuaTable) -> LuaResult<LuaTable> {
     let instance: LuaTable = class_table.call(())?;
     instance.raw_set(script_object::C_OBJECT, EntityHandle(id))?;
     objects(lua)?.raw_set(id, instance.clone())?;

@@ -216,8 +216,8 @@ pub fn blend_vision(latest: &[VisionSource], previous: &[VisionSource], alpha: f
 /// A timed splat for the renderer (see [`Snapshot::splats`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroundSplat {
-    /// Full texture path.
-    pub texture: String,
+    /// Full texture path (shared: one per texture, not per splat).
+    pub texture: Arc<str>,
     pub centre: [f32; 3],
     pub heading: f32,
     pub size: [f32; 2],
@@ -980,6 +980,9 @@ pub struct Snapshot {
     /// Effect blueprint / texture paths first used since the last delivered
     /// snapshot, by index.
     pub new_effect_assets: Vec<(u32, String)>,
+    /// The blueprint text of those with no file behind them
+    /// (`Presentation::asset_sources`), by index.
+    pub new_effect_sources: Vec<(u32, String)>,
     /// Animation clips (VFS paths) first played since the last delivered
     /// snapshot, by index.
     pub new_clips: Vec<(u32, String)>,
@@ -1114,6 +1117,9 @@ pub struct ArmyDisplay {
     pub player_color: u32,
     /// The interface's `showScore`.
     pub show_score: bool,
+    /// The Seraphim falloff ramp's band ([`crate::engine::sim::army::Armies::ramp_band`]),
+    /// `None` past the lobby's colours.
+    pub ramp_band: Option<u32>,
 }
 
 /// One army's resources this tick, per tick: `[stored, capacity, income,
@@ -1160,6 +1166,10 @@ pub struct SnapshotSink {
     clips: Vec<String>,
     sent_clips: usize,
     sent_effect_assets: usize,
+    /// Splat textures as scripts named them -> their full paths (render
+    /// bookkeeping), by the name's `Arc` (a handful: one per tread
+    /// texture), so ~20k tread marks a tick share a few paths.
+    splat_paths: Vec<(Arc<str>, Arc<str>)>,
     /// Scratch: manipulator pose ops sorted by owner.
     pose_ops: Vec<(u32, Pose)>,
     hidden: Vec<(u32, u32)>,
@@ -1201,7 +1211,7 @@ pub fn channel() -> (SnapshotSink, Receiver<Snapshot>, SharedDebugRequest) {
 
 impl SnapshotSink {
     fn new(tx: SyncSender<Snapshot>, in_flight: Arc<std::sync::atomic::AtomicUsize>, request: SharedDebugRequest) -> Self {
-        SnapshotSink { in_flight, tx, tick: 0, terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, pose_ops: Vec::new(), hidden: Vec::new(), request, grid_key: None, grid: None, fog: Default::default(), sent_game_over: false, consumer: None }
+        SnapshotSink { in_flight, tx, tick: 0, terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, grid_key: None, grid: None, fog: Default::default(), sent_game_over: false, consumer: None }
     }
 
     /// The same channel to the renderer for another session, with nothing
@@ -2213,6 +2223,20 @@ fn blueprint_icon_layer(lua: &mlua::Lua, ids: &[String]) -> Vec<u8> {
         .collect()
 }
 
+/// [`splat_texture`] of `name`, shared through `paths` (keyed by the
+/// name's `Arc`; started over past a few dozen).
+fn splat_path(paths: &mut Vec<(Arc<str>, Arc<str>)>, name: &Arc<str>) -> Arc<str> {
+    if let Some((_, path)) = paths.iter().find(|(n, _)| Arc::ptr_eq(n, name)) {
+        return path.clone();
+    }
+    if paths.len() >= 64 {
+        paths.clear();
+    }
+    let path: Arc<str> = splat_texture(name).into();
+    paths.push((name.clone(), path.clone()));
+    path
+}
+
 /// A splat texture's path: bare names live in `/env/common/splats/`.
 fn splat_texture(name: &str) -> String {
     let path = if name.starts_with('/') { name.to_lowercase() } else { format!("/env/common/splats/{}", name.to_lowercase()) };
@@ -3067,6 +3091,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         crate::prof_plot!("snapshot effect curves", curves.len());
         if let Some(p) = presentation.as_deref() {
             snap.new_effect_assets = p.assets.iter().enumerate().skip(sink.sent_effect_assets).map(|(i, a)| (i as u32, a.clone())).collect();
+            snap.new_effect_sources = p.asset_sources.range(sink.sent_effect_assets as u32..).map(|(i, s)| (*i, s.clone())).collect();
         }
         snap.effects = effects;
         snap.effect_curves = curves;
@@ -3155,7 +3180,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         }
         sink.sent_focus_army = Some(focus);
         if sink.sent_army_display != Some(armies.display_version()) {
-            snap.army_display = Some(Arc::new(armies.list.iter().map(|a| ArmyDisplay { army: a.index, color: a.color, player_color: a.player_color, show_score: a.show_score }).collect()));
+            snap.army_display = Some(Arc::new(armies.list.iter().map(|a| ArmyDisplay { army: a.index, color: a.color, player_color: a.player_color, show_score: a.show_score, ramp_band: armies.ramp_band(a.color) }).collect()));
             sink.sent_army_display = Some(armies.display_version());
         }
         if sink.sent_alliances != Some(armies.alliance_version()) {
@@ -3166,10 +3191,11 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     drop(mid_span);
     let pres_span = crate::prof_span!("snapshot splats + decals");
     if let Some(mut p) = lua.app_data_mut::<crate::engine::sim::presentation::Presentation>() {
+        let paths = &mut sink.splat_paths;
         snap.splats = std::mem::take(&mut p.fresh_splats)
             .into_iter()
             .map(|sp| GroundSplat {
-                texture: splat_texture(&sp.texture),
+                texture: splat_path(paths, &sp.texture),
                 centre: sp.position.map(|v| v as f32),
                 heading: sp.heading as f32,
                 size: sp.size.map(|v| v as f32),

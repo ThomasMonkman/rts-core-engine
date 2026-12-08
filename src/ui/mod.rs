@@ -19,6 +19,7 @@ pub mod cursor;
 pub mod decals;
 mod engine_stats;
 pub mod fonts;
+pub mod gc_handle;
 pub mod input;
 pub mod keymap;
 pub mod movie;
@@ -599,8 +600,8 @@ impl UserVm {
         lua_fn!(&lua, global_raw,
             /// `UISelectionByCategory`'s units (user_api.rs), worked out at once
             /// as moho does, so `GetSelectedUnits()` on the next line sees them:
-            /// the focus army's units (any army's with none) in the category
-            /// expression, idle / on screen / the one nearest the cursor when
+            /// the focus army's units in the category expression (an observer,
+            /// focus -1, gets none, as in the real game: `probe_selcat_focus`), idle / on screen / the one nearest the cursor when
             /// asked, plus the selection when adding. Structures still being
             /// built count; cargo, units inside their factory and upgrades'
             /// unfinished structures don't (as the real game's
@@ -610,15 +611,15 @@ impl UserVm {
             __engine_select_by_category = |lua, (expr, add, in_view, nearest, idle): (String, bool, bool, bool, bool)| {
                 let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
                 let units: Vec<(u32, std::sync::Arc<str>, [f32; 3])> = match lua.app_data_ref::<UiWorld>() {
-                    Some(w) => {
+                    Some(w) if focus >= 1 => {
                         let skip = lua.app_data_ref::<UiUnselectable>();
                         w.0.iter()
-                            .filter(|u| focus < 1 || i64::from(u.army) == focus)
+                            .filter(|u| i64::from(u.army) == focus)
                             .filter(|u| skip.as_ref().is_none_or(|s| s.0.binary_search(&u.id).is_err()))
                             .map(|u| (u.id, u.blueprint.clone(), u.position))
                             .collect()
                     }
-                    None => Vec::new(),
+                    _ => Vec::new(),
                 };
                 let list = lua.create_table_with_capacity(units.len() * 2, 0)?;
                 for (id, bp, _) in &units {
@@ -1524,6 +1525,59 @@ impl UserVm {
             g.raw_set("__engine_load_save", LuaNil)?;
         }
         Ok(request.map(std::path::PathBuf::from))
+    }
+
+    /// The main menu asked for the model viewer (`LaunchModelViewer`),
+    /// taken once: the profile's selected sim mods then, which its session
+    /// runs (as a lobby game with them would).
+    pub fn take_viewer_request(&self) -> LuaResult<Option<Vec<String>>> {
+        let g = self.lua.globals();
+        let request: Option<bool> = g.raw_get("__engine_launch_viewer")?;
+        g.raw_set("__engine_launch_viewer", LuaNil)?;
+        if request != Some(true) {
+            return Ok(None);
+        }
+        Ok(Some(self.selected_sim_mods().unwrap_or_else(|e| {
+            tracing::warn!("selected mods: {e}");
+            Vec::new()
+        })))
+    }
+
+    /// The sim mods the player selected (the `active_mods` preference, as
+    /// FAF's Mods Manager sets it; `mods.lua` `GetSelectedSimMods`): the
+    /// installed ones, UI-only ones left out (the game's interface adds
+    /// those itself, `SessionInit.lua`). Read afresh at each call, so a
+    /// change of selection counts from the next session.
+    pub fn selected_sim_mods(&self) -> LuaResult<Vec<String>> {
+        let selected: Option<LuaTable> = self.lua.load("return GetPreference('active_mods')").set_name("=[engine active mods]").eval()?;
+        let Some(selected) = selected else { return Ok(Vec::new()) };
+        // A set of uids (FAF's `uidSet`), or a list of them.
+        let mut uids = Vec::new();
+        for pair in selected.pairs::<LuaValue, LuaValue>() {
+            match pair? {
+                (LuaValue::String(uid), v) if v.as_boolean() != Some(false) && !v.is_nil() => uids.push(uid.to_str()?.to_owned()),
+                (LuaValue::Integer(_) | LuaValue::Number(_), LuaValue::String(uid)) => uids.push(uid.to_str()?.to_owned()),
+                _ => {}
+            }
+        }
+        if uids.is_empty() {
+            return Ok(uids);
+        }
+        let vfs = self.lua.app_data_ref::<Arc<RwLock<Vfs>>>().map(|v| v.clone()).ok_or_else(|| LuaError::runtime("no VFS"))?;
+        let all = crate::engine::mods::discover(&*vfs.read().map_err(|_| LuaError::runtime("VFS poisoned"))?);
+        let mut sim: Vec<String> = uids
+            .into_iter()
+            .filter(|uid| match all.get(uid) {
+                Some(m) => !m.ui_only,
+                None => {
+                    tracing::warn!(uid, "selected mod not installed, left out");
+                    false
+                }
+            })
+            .collect();
+        sim.sort_unstable();
+        sim.dedup();
+        Ok(sim)
     }
 
     /// The current profile's name (FAF's `Prefs.GetCurrentProfile().Name`),

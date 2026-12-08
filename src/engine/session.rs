@@ -32,6 +32,9 @@ pub struct SessionConfig {
     /// FAF's `PrebuiltUnits` lobby option: each army starts with a basic
     /// base (factory, generators, extractors).
     pub prebuilt: bool,
+    /// The model viewer's session (`--model-viewer`): its sim half
+    /// (`/lua/sim/modelviewer.lua`) starts after `BeginSession`.
+    pub model_viewer: bool,
     /// A lobby's launch (`CLobby:LaunchGame`): `{Config = gameConfig, LocalID
     /// = peer id}`. The scenario, options and armies are then the lobby's
     /// (`scenario`, `ai_armies`, `ai`, `teams` and `prebuilt` are unused) and
@@ -178,6 +181,7 @@ impl Default for SessionConfig {
             script: None,
             human_army: None,
             prebuilt: false,
+            model_viewer: false,
             launch: None,
             auto_teams: None,
             net_bot: false,
@@ -188,6 +192,28 @@ impl Default for SessionConfig {
             ai_choice: AiChoice::default(),
             factions: AiChoice::default(),
             ai_cheat: None,
+        }
+    }
+}
+
+impl SessionConfig {
+    /// The model viewer's session, opened from the main menu: this one
+    /// with no AI, no commanders, no script or lobby launch and no fog,
+    /// running `selected` (the profile's selected sim mods) besides its
+    /// own `--mod`s, as a lobby game with them would.
+    pub fn model_viewer_session(&self, selected: &[String]) -> SessionConfig {
+        let mut mods = self.mods.clone();
+        mods.extend(selected.iter().filter(|uid| !self.mods.contains(uid)).cloned());
+        SessionConfig {
+            model_viewer: true,
+            ai: false,
+            create_initial_units: false,
+            human_army: None,
+            script: None,
+            launch: None,
+            fog_of_war: Some("none".into()),
+            mods,
+            ..self.clone()
         }
     }
 }
@@ -289,6 +315,9 @@ pub fn setup(lua: &Lua, cfg: &SessionConfig) -> LuaResult<()> {
         // so one probe body gives the same here and in the real game.
         lua.load(crate::engine::lua_translation::translate(&code)).set_name(format!("@{path}")).exec()?;
         info!(path, "session script complete");
+    }
+    if cfg.model_viewer {
+        lua.load("import('/lua/sim/modelviewer.lua').Start()").set_name("=[engine model viewer]").exec()?;
     }
     Ok(())
 }
@@ -439,6 +468,10 @@ pub enum Launch {
     Game { config: crate::engine::sim::lua_data::LuaData, profile: Option<String> },
     /// A recorded game (`LaunchReplaySession`): its file.
     Replay(std::path::PathBuf),
+    /// The model viewer (`LaunchModelViewer`, the main menu's Extras): a
+    /// session with no AI and no commanders ([`SessionConfig::model_viewer`]),
+    /// running the profile's selected sim mods (`mods`, their uids).
+    Viewer { mods: Vec<String> },
     /// The last session again, from its start (`RestartSession`): the same
     /// game, or the same recording.
     Restart,

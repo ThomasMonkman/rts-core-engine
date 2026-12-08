@@ -1,0 +1,77 @@
+# cargo-deny (`cargo deny check`): the dependency checks run in CI
+# (.github/workflows/deny.yml). See docs/guides/testing.md "Continuous integration".
+#
+# - licenses: every crate we ship must carry a licence we can ship. The allow
+#   list matches about.toml's `accepted` (the notices in THIRD-PARTY-LICENSES.txt).
+# - bans: no wildcard version requirements; duplicate versions are listed only.
+# - sources: crates come from crates.io only.
+# - advisories: RustSec vulnerabilities, unsound, unmaintained and yanked crates.
+#   Run on a schedule, not on every PR, so a new advisory doesn't fail unrelated work.
+
+[graph]
+# The platforms we package for (dev/package, .github/workflows/release.yml).
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+# Dev-dependencies don't ship.
+exclude-dev = true
+
+[licenses]
+# Keep in step with about.toml's `accepted`.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "Zlib",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "Unlicense",
+    "0BSD",
+    "MIT-0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "bzip2-1.0.6",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "MPL-2.0",
+]
+# An allowed licence nothing uses any more is not an error.
+unused-allowed-license = "allow"
+confidence-threshold = 0.8
+
+# Our own crates (rts-core-engine, crates/*) are GPL-3.0 and unpublished.
+[licenses.private]
+ignore = true
+
+[bans]
+# Many crates come in at two versions through the windowing / networking
+# stacks; worth knowing (`cargo deny check bans`), not worth failing on.
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between our unpublished crates have no version.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
+[advisories]
+ignore = [
+    # quick-xml 0.39: quadratic duplicate-attribute check, unbounded namespace
+    # allocation. Only wayland-scanner uses it, at build time, on Wayland's own
+    # protocol XML; we never parse untrusted XML with it. Fixed in 0.41, which
+    # wayland-scanner doesn't allow yet.
+    { id = "RUSTSEC-2026-0194", reason = "build-time use by wayland-scanner on trusted protocol XML" },
+    { id = "RUSTSEC-2026-0195", reason = "build-time use by wayland-scanner on trusted protocol XML" },
+    # imbl-sized-chunks 0.1: double free when an element's Drop panics. Only
+    # egui_tracing (the log window) uses it, through imbl 7, which pins ^0.1.
+    { id = "RUSTSEC-2026-0292", reason = "egui_tracing log UI only; needs a panicking Drop; imbl pins ^0.1" },
+]

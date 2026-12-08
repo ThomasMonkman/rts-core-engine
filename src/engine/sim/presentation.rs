@@ -7,7 +7,9 @@
 pub struct Splat {
     pub position: [f64; 3],
     pub heading: f64,
-    pub texture: String,
+    /// Shared: tread marks lay ~20k a tick from a handful of textures
+    /// (serialised as a plain string).
+    pub texture: std::sync::Arc<str>,
     pub size: [f64; 2],
     pub lod: f64,
     /// Seconds; 0 = never expires.
@@ -183,6 +185,11 @@ pub struct Presentation {
     /// bookkeeping: the sim never reads them.
     pub assets: Vec<String>,
     asset_ids: std::collections::BTreeMap<String, u32>,
+    /// The blueprint text of effect assets with no file behind them, by
+    /// asset index: blueprints a mod stored from script (Nomads copies its
+    /// beams and trails once per army colour). The renderer reads these
+    /// in place of the file.
+    pub asset_sources: std::collections::BTreeMap<u32, String>,
     /// Private so every change goes through [`Presentation::add_effect`],
     /// [`Presentation::effect_mut`] and [`Presentation::remove_effect`],
     /// which keep [`EffectIndex`] in step; read with [`Presentation::effects`].
@@ -385,6 +392,17 @@ impl Presentation {
     /// in [`Presentation::assets`], adding it on first use. Interned once
     /// when an effect is made, so snapshots copy an index rather than look
     /// up a path for every effect every tick.
+    /// Whether `path` (as given) has been interned.
+    pub fn knows_asset(&self, path: &str) -> bool {
+        self.asset_ids.contains_key(path)
+    }
+
+    /// Gives effect asset `path` its blueprint text (the first one stays).
+    pub fn set_asset_source(&mut self, path: &str, source: String) {
+        let i = self.intern_asset(path);
+        self.asset_sources.entry(i).or_insert(source);
+    }
+
     pub fn intern_asset(&mut self, path: &str) -> u32 {
         if let Some(&i) = self.asset_ids.get(path) {
             return i;

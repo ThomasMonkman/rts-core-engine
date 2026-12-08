@@ -34,6 +34,11 @@ Air duel: two armies of 10,000 fighters on Seton's Clutch. You fly army 1.
 
     --no-audio --no-ai --armies 2 --player 1 --map /maps/SCMP_009/SCMP_009_scenario.lua --script stress-tests/air_duel.lua
 
+Front: two armies of 25,000 land units spread over each half of Emerald
+Crater, attacking across the middle on a broad front. You watch the whole map.
+
+    --no-audio --no-ai --armies 2 --map /maps/SCMP_004/SCMP_004_scenario.lua --script stress-tests/front.lua --camera 512,512,1900
+
 
 Benchmark
 ---------
@@ -42,7 +47,7 @@ tick, the slowest ticks, which parts of the sim took the time):
 
     --bench land
 
-The tests are air, land, air-duel and ai (an hour-long 4v4 of the built-in
+The tests are air, land, air-duel, front and ai (an hour-long 4v4 of the built-in
 AI, a few minutes to run); --bench all runs each in turn and prints a table. --ticks 100 makes a run shorter. Compare numbers only between
 runs whose checksum line matches: those played the same battle.
 
