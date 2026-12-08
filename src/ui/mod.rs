@@ -19,6 +19,7 @@ pub mod cursor;
 pub mod decals;
 mod engine_stats;
 pub mod fonts;
+pub mod gc_handle;
 pub mod input;
 pub mod keymap;
 pub mod movie;

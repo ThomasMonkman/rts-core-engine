@@ -223,6 +223,11 @@ Implement the API in `ui::user_api` (globals) or on the control in `ui::controls
 macros ([lua-api-types.md](../guides/lua-api-types.md)). Take behaviour from the binary over FAF's
 annotations ([verifying-against-the-binary.md](../research/verifying-against-the-binary.md)).
 
+An engine object that FAF makes from script (`UserDecal`, `WorldMesh`) lives as long as its script
+object, as in moho: FAF holds some only in weak-valued `TrashBag`s. Keep its id in a
+`ui::gc_handle::GcHandle` on the object, and drop the ids its `Collected` queue returns before
+using the objects.
+
 `tests/ui.rs` checks that userInit boots, FAF's layout places controls where it says, the
 economy bar shows the economy after a beat, and FAF's key bindings dialog lists, rebinds (kept
 across a restart) and resets to its presets.
