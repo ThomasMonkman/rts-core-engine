@@ -742,6 +742,12 @@ impl Manipulators {
     /// builder arm is still measured from rest, so it and an aim can't both
     /// show.
     pub fn aim_hidden(&self, m: &Manipulator) -> bool {
+        Self::aim_hidden_among(m, self.of(m.owner))
+    }
+
+    /// [`Self::aim_hidden`] given the owner's manipulators (`owned`, as
+    /// [`Self::of`] lists them), for a caller that has them listed already.
+    pub fn aim_hidden_among<'a>(m: &Manipulator, mut owned: impl Iterator<Item = &'a Manipulator>) -> bool {
         let bones = |k: &ManipulatorKind| match k {
             ManipulatorKind::Aim(a) => [a.yaw_bone, a.pitch_bone],
             ManipulatorKind::BuilderArm(b) => [b.yaw_bone, b.pitch_bone],
@@ -750,9 +756,9 @@ impl Manipulators {
         let mine = bones(&m.kind);
         let shares = |o: &Manipulator| o.id != m.id && Self::poses(o) && bones(&o.kind).iter().flatten().any(|b| mine.contains(&Some(*b)));
         match &m.kind {
-            ManipulatorKind::Aim(_) => self.of(m.owner).any(|o| matches!(&o.kind, ManipulatorKind::BuilderArm(b) if b.active) && o.precedence >= m.precedence && shares(o)),
+            ManipulatorKind::Aim(_) => owned.any(|o| matches!(&o.kind, ManipulatorKind::BuilderArm(b) if b.active) && o.precedence >= m.precedence && shares(o)),
             ManipulatorKind::BuilderArm(b) => {
-                let weapon = self.of(m.owner).filter(|o| matches!(o.kind, ManipulatorKind::Aim(_)) && shares(o)).map(|o| o.precedence).max();
+                let weapon = owned.filter(|o| matches!(o.kind, ManipulatorKind::Aim(_)) && shares(o)).map(|o| o.precedence).max();
                 weapon.is_some_and(|p| !b.active || p > m.precedence)
             }
             _ => false,
