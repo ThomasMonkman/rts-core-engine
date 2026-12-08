@@ -2,7 +2,7 @@
 
 A from-scratch reimplementation of the Supreme Commander: Forged Alliance engine.
 
-With a strong focus on perforance and cross platform (ARM, x86, windows, mac, and linux) determinism.
+With a strong focus on performance and cross platform (ARM, x86, windows, mac, and linux) determinism.
 
 It runs [FAF](https://www.faforever.com)'s Lua unchanged.
 

@@ -492,6 +492,12 @@ pub struct Manipulators {
     thrusts: std::collections::BTreeSet<ManipulatorId>,
     /// Speed-aligned animators (walk cycles), stepped after movement.
     aligned: std::collections::BTreeSet<ManipulatorId>,
+    /// The bones each owner's manipulators may move ([`Self::posed_bones`];
+    /// owners with none left out). Derived from `map`: built on first use
+    /// (so not saved), then kept up as manipulators come and go. Looked up
+    /// only (a hash: tens of thousands of tanks), never iterated in order.
+    #[serde(skip)]
+    posed: std::sync::OnceLock<crate::engine::sim::hpa::CellMap<u64>>,
 }
 
 impl Manipulators {
@@ -506,6 +512,11 @@ impl Manipulators {
         }
         let seq = self.next_seq;
         self.next_seq += 1;
+        let bones = Self::bones_moved(&kind);
+        if bones != 0
+            && let Some(posed) = self.posed.get_mut() {
+            *posed.entry(owner).or_default() |= bones;
+        }
         self.map.insert(id, Manipulator { id, owner, precedence: 0, seq, enabled: true, kind });
         self.by_owner.insert((owner, 0, seq, id));
         id
@@ -523,8 +534,15 @@ impl Manipulators {
         self.by_owner.insert((m.owner, precedence, seq, id));
     }
 
+    /// (An animator's clip may start through this: its owner counts as
+    /// having its every bone posed from here, [`Self::posed_bones`].)
     pub fn get_mut(&mut self, id: ManipulatorId) -> Option<&mut Manipulator> {
-        self.map.get_mut(&id)
+        let m = self.map.get_mut(&id)?;
+        if matches!(m.kind, ManipulatorKind::Animator(_))
+            && let Some(posed) = self.posed.get_mut() {
+            *posed.entry(m.owner).or_default() |= Self::ANY_BONE;
+        }
+        Some(m)
     }
 
     pub fn get(&self, id: ManipulatorId) -> Option<&Manipulator> {
@@ -536,7 +554,8 @@ impl Manipulators {
         self.map.values()
     }
 
-    /// Every manipulator, by id, mutably.
+    /// Every manipulator, by id, mutably. Mustn't give one new bones or
+    /// start an animator's clip ([`Self::posed_bones`] wouldn't see it).
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Manipulator> {
         self.map.values_mut()
     }
@@ -544,6 +563,17 @@ impl Manipulators {
     pub fn remove(&mut self, id: ManipulatorId) -> Option<Manipulator> {
         let m = self.map.remove(&id)?;
         self.by_owner.remove(&(m.owner, m.precedence, m.seq, id));
+        if Self::bones_moved(&m.kind) != 0 && self.posed.get().is_some() {
+            // What the owner's others move (rare: a few per unit).
+            let bones = self.of(m.owner).fold(0, |b, o| b | Self::bones_moved(&o.kind));
+            if let Some(posed) = self.posed.get_mut() {
+                if bones == 0 {
+                    posed.remove(&m.owner);
+                } else {
+                    posed.insert(m.owner, bones);
+                }
+            }
+        }
         self.thrusts.remove(&id);
         self.aligned.remove(&id);
         Some(m)
@@ -630,6 +660,9 @@ impl Manipulators {
             keep
         });
         self.by_owner.retain(|(o, ..)| owners.binary_search(o).is_err());
+        if let Some(posed) = self.posed.get_mut() {
+            posed.retain(|o, _| owners.binary_search(o).is_err());
+        }
         for id in &removed {
             self.aligned.remove(id);
         }
@@ -647,6 +680,53 @@ impl Manipulators {
         self.by_owner.iter().filter_map(|(.., id)| self.map.get(id))
     }
 
+    /// The bones a manipulator of kind `kind` could ever move, as a mask:
+    /// bit `b` for bone `b` < 63, [`Self::ANY_BONE`] for any other and for
+    /// an animator playing a clip. A manipulator's bones are fixed when
+    /// it's made; an animator's clip starts through [`Self::get_mut`]
+    /// (`PlayAnim`; FAF makes many animators it never plays). Kinds the
+    /// pose doesn't read ([`crate::engine::sim::pose::ops_of`]) move none.
+    pub fn bones_moved(kind: &ManipulatorKind) -> u64 {
+        let bit = |b: Option<u32>| b.map_or(0, Self::bone_bit);
+        match kind {
+            ManipulatorKind::Animator(a) if a.clip.is_some() => Self::ANY_BONE,
+            ManipulatorKind::Animator(_) => 0,
+            ManipulatorKind::Rotator(r) => bit(r.bone),
+            ManipulatorKind::Slider(s) => bit(s.bone),
+            ManipulatorKind::Thrust(t) => bit(t.bone),
+            ManipulatorKind::Aim(a) => bit(a.yaw_bone) | bit(a.pitch_bone),
+            ManipulatorKind::BuilderArm(b) => bit(b.yaw_bone) | bit(b.pitch_bone),
+            ManipulatorKind::Slave { dest, .. } => bit(*dest),
+            ManipulatorKind::FootPlant(_) | ManipulatorKind::CollisionDetector(_) | ManipulatorKind::Storage(_) => 0,
+        }
+    }
+
+    /// In a [`Self::bones_moved`] mask: bones past 62, and clips.
+    pub const ANY_BONE: u64 = 1 << 63;
+
+    /// Bone `b`'s bit in a [`Self::bones_moved`] mask.
+    pub fn bone_bit(b: u32) -> u64 {
+        if b < 63 { 1 << b } else { Self::ANY_BONE }
+    }
+
+    /// The bones `owner`'s manipulators may move ([`Self::bones_moved`]
+    /// of each, together; 0: none). A bone chain none of them touches shows
+    /// its rest pose without a look at them: tread marks pose every moving
+    /// tank's root or tread bone each tick, under aims that turn its turret.
+    pub fn posed_bones(&self, owner: EntityId) -> u64 {
+        let posed = self.posed.get_or_init(|| {
+            let mut posed = crate::engine::sim::hpa::CellMap::default();
+            for m in self.map.values() {
+                let bones = Self::bones_moved(&m.kind);
+                if bones != 0 {
+                    *posed.entry(m.owner).or_default() |= bones;
+                }
+            }
+            posed
+        });
+        posed.get(&owner).copied().unwrap_or(0)
+    }
+
     /// An entity's manipulators in the order moho applies them.
     pub fn of(&self, owner: EntityId) -> impl Iterator<Item = &Manipulator> {
         self.by_owner.range((owner, i32::MIN, 0, ManipulatorId::MIN)..=(owner, i32::MAX, u64::MAX, ManipulatorId::MAX)).filter_map(|(.., id)| self.map.get(id))
@@ -662,6 +742,12 @@ impl Manipulators {
     /// builder arm is still measured from rest, so it and an aim can't both
     /// show.
     pub fn aim_hidden(&self, m: &Manipulator) -> bool {
+        Self::aim_hidden_among(m, self.of(m.owner))
+    }
+
+    /// [`Self::aim_hidden`] given the owner's manipulators (`owned`, as
+    /// [`Self::of`] lists them), for a caller that has them listed already.
+    pub fn aim_hidden_among<'a>(m: &Manipulator, mut owned: impl Iterator<Item = &'a Manipulator>) -> bool {
         let bones = |k: &ManipulatorKind| match k {
             ManipulatorKind::Aim(a) => [a.yaw_bone, a.pitch_bone],
             ManipulatorKind::BuilderArm(b) => [b.yaw_bone, b.pitch_bone],
@@ -670,9 +756,9 @@ impl Manipulators {
         let mine = bones(&m.kind);
         let shares = |o: &Manipulator| o.id != m.id && Self::poses(o) && bones(&o.kind).iter().flatten().any(|b| mine.contains(&Some(*b)));
         match &m.kind {
-            ManipulatorKind::Aim(_) => self.of(m.owner).any(|o| matches!(&o.kind, ManipulatorKind::BuilderArm(b) if b.active) && o.precedence >= m.precedence && shares(o)),
+            ManipulatorKind::Aim(_) => owned.any(|o| matches!(&o.kind, ManipulatorKind::BuilderArm(b) if b.active) && o.precedence >= m.precedence && shares(o)),
             ManipulatorKind::BuilderArm(b) => {
-                let weapon = self.of(m.owner).filter(|o| matches!(o.kind, ManipulatorKind::Aim(_)) && shares(o)).map(|o| o.precedence).max();
+                let weapon = owned.filter(|o| matches!(o.kind, ManipulatorKind::Aim(_)) && shares(o)).map(|o| o.precedence).max();
                 weapon.is_some_and(|p| !b.active || p > m.precedence)
             }
             _ => false,
@@ -695,6 +781,48 @@ mod tests {
             last_orientation: None,
             turned: false,
             disabled_bones: Default::default(),
+        }
+    }
+
+    /// `posed_bones` matches a scan of all manipulators through adds,
+    /// removes and owner removal, whether built before them or after, and
+    /// after a save and load (it isn't saved).
+    #[test]
+    fn posed_bone_index_tracks_adds_and_removes() {
+        let slider = |bone: u32| ManipulatorKind::Slider(Slider { bone: Some(bone), ..Default::default() });
+        let scan = |m: &Manipulators, owner: EntityId| m.iter().filter(|x| x.owner == owner).fold(0, |b, x| b | Manipulators::bones_moved(&x.kind));
+        for built_early in [false, true] {
+            let mut m = Manipulators::default();
+            if built_early {
+                m.posed_bones(1);
+            }
+            let a = m.add(1, slider(0));
+            let b = m.add(1, slider(0));
+            let c = m.add(1, slider(2));
+            m.add(2, slider(70));
+            m.add(3, ManipulatorKind::Animator(anim(false, 1.0)));
+            m.add(4, slider(0));
+            m.add(5, ManipulatorKind::CollisionDetector(Default::default()));
+            // An animator not playing poses nothing until its clip starts
+            // (through `get_mut`).
+            let idle = m.add(6, ManipulatorKind::Animator(Animator { clip: None, ..anim(false, 1.0) }));
+            assert_eq!(m.posed_bones(6), 0);
+            if let Some(ManipulatorKind::Animator(a)) = m.get_mut(idle).map(|x| &mut x.kind) {
+                a.clip = Some("b.sca".into());
+            }
+            assert_eq!(m.posed_bones(6), Manipulators::ANY_BONE);
+            m.remove(a);
+            m.remove_owners(&[4]);
+            for owner in 1..=6 {
+                assert_eq!(m.posed_bones(owner), scan(&m, owner), "owner {owner}");
+            }
+            assert_eq!([1, 2, 3, 4, 5].map(|o| m.posed_bones(o)), [0b101, Manipulators::ANY_BONE, Manipulators::ANY_BONE, 0, 0]);
+            m.remove(b);
+            assert_eq!(m.posed_bones(1), 0b100);
+            m.remove(c);
+            assert_eq!(m.posed_bones(1), 0);
+            let loaded: Manipulators = postcard::from_bytes(&postcard::to_allocvec(&m).unwrap()).unwrap();
+            assert_eq!([1, 2, 3].map(|o| loaded.posed_bones(o)), [0, Manipulators::ANY_BONE, Manipulators::ANY_BONE]);
         }
     }
 

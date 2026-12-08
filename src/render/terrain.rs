@@ -430,7 +430,8 @@ struct SplatInstance {
 /// A timed splat to lay (FAF's tread marks and footprints).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Splat {
-    pub texture: String,
+    /// Shared per texture (the snapshot's path).
+    pub texture: Arc<str>,
     /// Centre on the ground (x, z).
     pub centre: [f32; 2],
     /// Radians: the mark's z axis points along (sin, cos).
@@ -462,7 +463,7 @@ struct SplatRing {
 
 #[derive(Default)]
 struct Splats {
-    rings: BTreeMap<String, SplatRing>,
+    rings: BTreeMap<Arc<str>, SplatRing>,
     /// Marks whose texture was still loading when laid: retried each
     /// `lay_splats` until it's in (dropped if it fails, or once their
     /// lifetime has run out). Without this a one-off splat (`CreateSplat`)
@@ -1021,7 +1022,7 @@ impl TerrainRenderer {
     /// tests).
     #[allow(dead_code)]
     pub fn splat_textures(&self) -> Vec<String> {
-        self.splats.rings.keys().cloned().collect()
+        self.splats.rings.keys().map(|t| t.to_string()).collect()
     }
 
     /// Marks laid into the splat ring of each texture whose path contains
@@ -1162,35 +1163,48 @@ impl TerrainRenderer {
         let _s = rts_core_engine::prof_span!("lay splats");
         let (vfs, bc) = (self.vfs.clone(), self.bc);
         let waiting = std::mem::take(&mut self.splats.waiting);
-        let mut by_texture: BTreeMap<String, Vec<SplatInstance>> = BTreeMap::new();
+        // Each texture's bind group and new marks, found once per texture
+        // rather than per mark (tread marks come by the thousand from a
+        // few textures, each sharing its texture's `Arc`).
+        let mut batches: Vec<(Arc<str>, Option<usize>, f32, Vec<SplatInstance>)> = Vec::new();
         for m in waiting.iter().chain(marks) {
             if m.born + m.lifetime <= now {
                 continue;
             }
-            let Some(group) = request_group(&mut self.script, &self.gpu, device, &self.decal_layout, &self.no_spec, &vfs, bc, &m.texture, "") else {
-                if matches!(self.script.textures.get(&m.texture), Some(DecalTexture::Loading)) {
+            let b = match batches.iter().position(|(t, ..)| Arc::ptr_eq(t, &m.texture)).or_else(|| batches.iter().position(|(t, ..)| *t == m.texture)) {
+                Some(b) => b,
+                None => {
+                    let group = request_group(&mut self.script, &self.gpu, device, &self.decal_layout, &self.no_spec, &vfs, bc, &m.texture, "");
+                    batches.push((m.texture.clone(), group, 0.0, Vec::new()));
+                    batches.len() - 1
+                }
+            };
+            let (_, group, radius, instances) = &mut batches[b];
+            if group.is_none() {
+                if matches!(self.script.textures.get(&*m.texture), Some(DecalTexture::Loading)) {
                     self.splats.waiting.push(m.clone());
                 }
                 continue;
-            };
+            }
             // No marks under water.
             if view.water.is_some_and(|w| height(&view, m.centre[0], m.centre[1]) < w) {
                 continue;
             }
             let (hx, hz) = (m.size[0] / 2.0, m.size[1] / 2.0);
-            let ring = self.splats.rings.entry(m.texture.clone()).or_insert_with(|| SplatRing {
+            *radius = radius.max(hx.hypot(hz));
+            instances.push(SplatInstance { centre_half: [m.centre[0], m.centre[1], hx, hz], heading_time: [m.heading, m.born, m.lifetime, m.lod] });
+        }
+        let stride = std::mem::size_of::<SplatInstance>() as u64;
+        for (texture, group, radius, marks) in batches {
+            let Some(group) = group.filter(|_| !marks.is_empty()) else { continue };
+            let ring = self.splats.rings.entry(texture).or_insert_with_key(|texture| SplatRing {
                 group,
-                instances: device.create_buffer(&wgpu::BufferDescriptor { label: Some(&format!("splats: {}", m.texture)), size: (SPLAT_RING as usize * std::mem::size_of::<SplatInstance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+                instances: device.create_buffer(&wgpu::BufferDescriptor { label: Some(&format!("splats: {texture}")), size: (SPLAT_RING as usize * std::mem::size_of::<SplatInstance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
                 head: 0,
                 count: 0,
                 radius: 0.0,
             });
-            ring.radius = ring.radius.max(hx.hypot(hz));
-            by_texture.entry(m.texture.clone()).or_default().push(SplatInstance { centre_half: [m.centre[0], m.centre[1], hx, hz], heading_time: [m.heading, m.born, m.lifetime, m.lod] });
-        }
-        let stride = std::mem::size_of::<SplatInstance>() as u64;
-        for (texture, marks) in by_texture {
-            let Some(ring) = self.splats.rings.get_mut(&texture) else { continue };
+            ring.radius = ring.radius.max(radius);
             // More than a ring's worth at once: keep the newest.
             let marks = &marks[marks.len().saturating_sub(SPLAT_RING as usize)..];
             let n = marks.len() as u32;

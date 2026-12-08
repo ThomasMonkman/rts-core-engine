@@ -112,6 +112,7 @@ pub fn load(lua: &Lua, keyframe: &Keyframe) -> LuaResult<()> {
     drop(loaded);
     // Registry tables cached before the load may have been replaced.
     api::script_object::clear_registry_cache(lua);
+    api::projectile::forget_launch_blueprints(lua);
     // The saved game had just collected (keyframes are taken on collection
     // ticks): so does this one, dropping what its own start-up made that the
     // game had since let go.

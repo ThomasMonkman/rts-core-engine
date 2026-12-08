@@ -792,9 +792,20 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             rescale_after_create: true,
             script_made: false,
         };
-        let projectile_id = st.projectile_id.clone();
-        drop(weapons);
-        crate::engine::api::projectile::spawn_projectile(lua, h.unit, &projectile_id, position, launch).map(Some)
+        // Cached after its first shot; that one reads the blueprint with the
+        // weapons let go (a first read may add app data).
+        let blueprint = match crate::engine::api::projectile::cached_launch_blueprint(lua, &st.projectile_id) {
+            Some(b) => {
+                drop(weapons);
+                Ok(b)
+            }
+            None => {
+                let id = st.projectile_id.clone();
+                drop(weapons);
+                crate::engine::api::projectile::launch_blueprint(lua, &id)?
+            }
+        };
+        crate::engine::api::projectile::spawn_launched(lua, h.unit, blueprint, position, launch).map(Some)
     })?;
     lua_method!(lua, moho::Weapon,
         /// Queues `sound` at the weapon's unit; nil does nothing.

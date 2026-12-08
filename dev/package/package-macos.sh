@@ -80,5 +80,7 @@ cp dev/package/README.txt "$out/README.txt"
 cp LICENSE "$out/LICENSE.txt"
 cp dev/package/THIRD-PARTY-LICENSES.txt "$out/THIRD-PARTY-LICENSES.txt"
 dev/package/stress-tests.sh "$out/stress-tests"
-(cd "$repo/dist" && ditto -c -k --keepParent "$name" "$name.zip")
+# No extended attributes or resource forks: ditto would store them as `._*`
+# files beside each file (macOS tags generated files with com.apple.provenance).
+(cd "$repo/dist" && ditto -c -k --norsrc --noextattr --keepParent "$name" "$name.zip")
 echo "$out.zip"

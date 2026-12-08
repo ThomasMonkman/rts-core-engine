@@ -4,7 +4,7 @@ use crate::lua_api::shapes;
 use mlua::prelude::*;
 
 use crate::engine::api::blueprints::BlueprintKind;
-use crate::engine::api::entity::{blueprint_table, create_object, entity_id, world};
+use crate::engine::api::entity::{blueprint_table, entity_id, instantiate, script_class, world};
 use crate::engine::api::callbacks::ProjectileCallbacks;
 use crate::engine::api::moho;
 use crate::lua_api::{MohoClass, Obj, Status, lua_method};
@@ -273,13 +273,112 @@ pub(crate) fn template_of(lua: &Lua, bp_id: &str, bp: &LuaTable) -> LuaResult<st
     }
 }
 
+/// What every launch of one projectile blueprint reads the same, by the
+/// path a script or weapon names it with: its id (lowercased), `Physics`
+/// template, script module, class and class table, and category index. Read
+/// on its first launch, then shared, so a shot allocates no strings and
+/// reads no blueprint fields. Not saved: each value is read again from the
+/// same blueprint, template cache and modules after a load (the template
+/// is [`template_of`]'s, which is saved). Forgotten when blueprints reload
+/// (a [`DerivedCache`](crate::engine::api::blueprints::DerivedCache)) and
+/// when scripts change on disk or a keyframe loads
+/// ([`forget_launch_blueprints`]).
+pub(crate) struct LaunchBlueprint {
+    bp_id: String,
+    template: std::sync::Arc<ProjectileTemplate>,
+    /// `script_of`'s module and class.
+    module: String,
+    class: String,
+    category_index: Option<u32>,
+    /// `import(module)[class]`, taken on the first launch's `create_object`
+    /// (where it always was: a module's first import runs its file).
+    class_table: std::cell::RefCell<Option<LuaTable>>,
+}
+
+/// [`LaunchBlueprint`]s by the path they were asked for. Looked up only,
+/// never iterated (no order reaches the sim).
+#[allow(clippy::disallowed_types)]
+#[derive(Default)]
+pub(crate) struct LaunchBlueprints(std::collections::HashMap<String, std::rc::Rc<LaunchBlueprint>>);
+
+crate::engine::api::blueprints::derived_cache!(LaunchBlueprints);
+
+/// Drops the cache: a script changed on disk (FAF's `dirty_module` takes
+/// its module out of `__modules`, and the next import runs the file again,
+/// making new classes) or a keyframe was loaded (a class made after the
+/// base is a new object).
+pub(crate) fn forget_launch_blueprints(lua: &Lua) {
+    if let Some(mut c) = lua.app_data_mut::<LaunchBlueprints>() {
+        c.0.clear();
+    }
+}
+
+/// A blueprint's [`LaunchBlueprint`], or (lowercased id, error) for one
+/// whose script can't be named (not a `_proj.bp`, no `ScriptModule`): not
+/// cached, the error raised by [`spawn_launched`] where it always was,
+/// after the launch direction's draws.
+pub(crate) type Launchable = Result<std::rc::Rc<LaunchBlueprint>, (String, LuaError)>;
+
+/// The launch data cached for `bp_path`, if any. Inserts no app data, so a
+/// weapon can ask while it still borrows its projectile id (no copy of it
+/// per shot).
+pub(crate) fn cached_launch_blueprint(lua: &Lua, bp_path: &str) -> Option<std::rc::Rc<LaunchBlueprint>> {
+    lua.app_data_ref::<LaunchBlueprints>().and_then(|c| c.0.get(bp_path).cloned())
+}
+
+/// The launch data for `bp_path`, read on first use (which may insert app
+/// data: the template's icon and mesh registries).
+pub(crate) fn launch_blueprint(lua: &Lua, bp_path: &str) -> LuaResult<Launchable> {
+    if let Some(b) = cached_launch_blueprint(lua, bp_path) {
+        return Ok(Ok(b));
+    }
+    let bp_id = bp_path.to_lowercase();
+    let bp = blueprint_table(lua, BlueprintKind::Projectile, &bp_id)?;
+    let template = template_of(lua, &bp_id, &bp)?;
+    let (module, class) = match script_of(&bp, &bp_id) {
+        Ok(s) => s,
+        Err(e) => return Ok(Err((bp_id, e))),
+    };
+    let category_index = crate::engine::api::categories::domain(lua)?.index_of(&bp_id);
+    let b = std::rc::Rc::new(LaunchBlueprint { bp_id, template, module, class, category_index, class_table: std::cell::RefCell::new(None) });
+    // (Made at start-up, `register`: never inserted here.)
+    if let Some(mut c) = lua.app_data_mut::<LaunchBlueprints>() {
+        c.0.insert(bp_path.to_owned(), b.clone());
+    }
+    Ok(Ok(b))
+}
+
+/// `import(module)[class]` for a launch's first use of its blueprint's
+/// class. A module already imported, defining the class, is read from
+/// `__modules` as FAF's `import` would return it, without calling into Lua:
+/// mlua's calls make objects, and a game loaded from a keyframe (whose
+/// cache starts empty) would make them where the saved game, its cache
+/// full, made none (`tests/keyframes.rs`).
+fn launch_class(lua: &Lua, module: &str, class: &str) -> LuaResult<LuaTable> {
+    let modules = lua.globals().raw_get::<Option<LuaTable>>("__modules")?;
+    let loaded = match &modules {
+        Some(m) => match m.raw_get::<Option<LuaTable>>(module)? {
+            Some(t) => Some(t),
+            None => m.raw_get::<Option<LuaTable>>(module.to_lowercase())?,
+        },
+        None => None,
+    };
+    // (Raw: a module's metatable reaches the globals, and mlua protects a
+    // `get` through one with a call.)
+    match loaded.map(|m| m.raw_get::<LuaValue>(class)).transpose()? {
+        Some(LuaValue::Table(t)) => Ok(t),
+        _ => script_class(lua, module, class),
+    }
+}
+
 /// A blueprint's offset from its creator: `Position*`, each axis spread by
 /// its `Position*Range` (`RProjectileBlueprint::GetPositionOffset`,
 /// MohoEngine.dll 0x10109f60).
-fn blueprint_offset(lua: &Lua, bp_path: &str) -> LuaResult<FxVec3> {
-    let bp_id = bp_path.to_lowercase();
-    let bp = blueprint_table(lua, BlueprintKind::Projectile, &bp_id)?;
-    let t = template_of(lua, &bp_id, &bp)?;
+pub(crate) fn blueprint_offset(lua: &Lua, bp_path: &str) -> LuaResult<FxVec3> {
+    let t = match launch_blueprint(lua, bp_path)? {
+        Ok(b) => b.template.clone(),
+        Err((bp_id, _)) => template_of(lua, &bp_id, &blueprint_table(lua, BlueprintKind::Projectile, &bp_id)?)?,
+    };
     let (p, r) = (t.position, t.position_range);
     Ok(FxVec3 { x: spread(lua, p.x, r.x), y: spread(lua, p.y, r.y), z: spread(lua, p.z, r.z) })
 }
@@ -308,10 +407,16 @@ fn blueprint_spin(lua: &Lua, template: &ProjectileTemplate) -> FxVec3 {
 /// Spawns a projectile from blueprint `bp_path` at `position`, launched by
 /// `launcher` (army, `GetLauncher`), and runs its `OnCreate(inWater)`.
 pub fn spawn_projectile(lua: &Lua, launcher: EntityId, bp_path: &str, position: FxVec3, launch: Launch) -> LuaResult<Obj<moho::Projectile>> {
+    spawn_launched(lua, launcher, launch_blueprint(lua, bp_path)?, position, launch)
+}
+
+/// [`spawn_projectile`] from its blueprint's launch data.
+pub(crate) fn spawn_launched(lua: &Lua, launcher: EntityId, b: Launchable, position: FxVec3, launch: Launch) -> LuaResult<Obj<moho::Projectile>> {
     let direction = launch.direction;
-    let bp_id = bp_path.to_lowercase();
-    let bp = blueprint_table(lua, BlueprintKind::Projectile, &bp_id)?;
-    let template = template_of(lua, &bp_id, &bp)?;
+    let template = match &b {
+        Ok(b) => b.template.clone(),
+        Err((bp_id, _)) => template_of(lua, bp_id, &blueprint_table(lua, BlueprintKind::Projectile, bp_id)?)?,
+    };
     let army = {
         let w = world(lua);
         w.get(launcher).ok_or_else(|| LuaError::runtime("CreateProjectile: launcher no longer exists"))?.army
@@ -325,11 +430,11 @@ pub fn spawn_projectile(lua: &Lua, launcher: EntityId, bp_path: &str, position: 
         .and_then(FxVec3::normalized)
         .unwrap_or(FxVec3 { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ONE });
     let orientation = FxQuat::look_along(dir);
-    let (module, class) = script_of(&bp, &bp_id)?;
-    let category_index = crate::engine::api::categories::domain(lua)?.index_of(&bp_id);
+    let b = b.map_err(|(_, e)| e)?;
+    let bp_id = &b.bp_id;
     let id = world(lua).spawn(EntityKind::Projectile, BlueprintKind::Projectile, bp_id.clone(), army, position, orientation);
     if let Some(e) = world(lua).get_mut(id) {
-        e.category_index = category_index;
+        e.category_index = b.category_index;
         e.cold.render_mesh = template.render_mesh;
         e.cold.strategic_icon = template.strategic_icon;
         e.cold.scale = template.draw_scale;
@@ -391,7 +496,16 @@ pub fn spawn_projectile(lua: &Lua, launcher: EntityId, bp_path: &str, position: 
         .app_data_ref::<crate::engine::sim::terrain::Terrain>()
         .and_then(|t| t.water_surface)
         .is_some_and(|w| position.y < w);
-    let obj = create_object(lua, id, &module, &class)?;
+    let class_table = b.class_table.borrow().clone();
+    let class_table = match class_table {
+        Some(t) => t,
+        None => {
+            let t = launch_class(lua, &b.module, &b.class)?;
+            *b.class_table.borrow_mut() = Some(t.clone());
+            t
+        }
+    };
+    let obj = instantiate(lua, id, &class_table)?;
     // A script-made projectile that can't live is destroyed at once, before
     // its `OnCreate` (FAF probe `probe_re3_wpn_b`, `OnDestroy` at tick+0 and
     // no `OnCreate`): one whose blueprint tracks a target (`TrackTarget`,
@@ -401,7 +515,7 @@ pub fn spawn_projectile(lua: &Lua, launcher: EntityId, bp_path: &str, position: 
         crate::engine::api::entity::destroy(lua, &Obj::new(obj.clone()))?;
         return Ok(Obj::new(obj));
     }
-    ProjectileCallbacks::on_create(lua, &Obj::<moho::Projectile>::new(obj.clone()), &bp_id, in_water)?;
+    ProjectileCallbacks::on_create(lua, &Obj::<moho::Projectile>::new(obj.clone()), bp_id, in_water)?;
     // (Only a velocity the script changed: the launch one already has that
     // speed, and renormalizing it would only add rounding.)
     if let (true, Some(speed)) = (launch.rescale_after_create, launch.speed)
@@ -680,6 +794,7 @@ fn ask_collision(obj: &LuaTable, other: &LuaTable) -> LuaResult<bool> {
 
 pub fn register(lua: &Lua) -> LuaResult<()> {
     lua.set_app_data(Projectiles::default());
+    lua.set_app_data(LaunchBlueprints::default());
     lua_method!(lua, moho::Entity,
         /// At the entity's position plus the offset, both world space (not
         /// rotated by the entity: MohoEngine.dll 0x1026dc8c adds the offset to
