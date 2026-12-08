@@ -7,7 +7,9 @@
 pub struct Splat {
     pub position: [f64; 3],
     pub heading: f64,
-    pub texture: String,
+    /// Shared: tread marks lay ~20k a tick from a handful of textures
+    /// (serialised as a plain string).
+    pub texture: std::sync::Arc<str>,
     pub size: [f64; 2],
     pub lod: f64,
     /// Seconds; 0 = never expires.
