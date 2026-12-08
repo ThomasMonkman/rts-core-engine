@@ -786,8 +786,11 @@ fn start(lua: &Lua, builder: EntityId, order: BuildOrder, command: CommandId, gu
         BuildOrder::Mobile | BuildOrder::Upgrade => site,
         BuildOrder::Factory => factory_site(lua, builder)?,
     };
+    // (An upgrade must also be the builder's upgrade, as at issue,
+    // `command::issue`: this is the backstop.)
     let allowed = crate::engine::api::build::can_build(lua, builder, &bp)?
         && (order != BuildOrder::Mobile || crate::engine::api::build::can_build_at(lua, &bp, site)?)
+        && (order != BuildOrder::Upgrade || crate::engine::api::build::can_upgrade_now(lua, builder, &bp)?)
         && script_allows_build(lua, &builder_obj, order, &bp)?;
     if !allowed {
         UnitCallbacks::on_failed_to_build(lua, &builder_obj, "unit")?;

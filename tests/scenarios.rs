@@ -1032,6 +1032,11 @@ fn factory_upgrade() {
 }
 
 #[test]
+fn upgrade_checked() {
+    scenario("upgrade_checked", 2000);
+}
+
+#[test]
 fn shared_build() {
     scenario("shared_build", 700);
 }
