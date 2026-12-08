@@ -506,12 +506,22 @@ pub fn objects_table<C>(lua: &Lua, ids: &[EntityId]) -> LuaResult<shapes::List<O
 /// Instantiates `import(module)[class]` (FAF class factories create the
 /// instance table), binds it to entity `id` and registers it.
 pub(crate) fn create_object(lua: &Lua, id: EntityId, module: &str, class: &str) -> LuaResult<LuaTable> {
+    instantiate(lua, id, &script_class(lua, module, class)?)
+}
+
+/// `import(module)[class]`: a script class table.
+pub(crate) fn script_class(lua: &Lua, module: &str, class: &str) -> LuaResult<LuaTable> {
     let import: LuaFunction = lua.globals().get("import")?;
     let m: LuaTable = import.call(module)?;
-    let class_table: LuaTable = match m.get::<LuaValue>(class)? {
-        LuaValue::Table(t) => t,
-        _ => return Err(LuaError::runtime(format!("script class '{class}' not found in '{module}'"))),
-    };
+    match m.get::<LuaValue>(class)? {
+        LuaValue::Table(t) => Ok(t),
+        _ => Err(LuaError::runtime(format!("script class '{class}' not found in '{module}'"))),
+    }
+}
+
+/// An instance of script class `class_table` (FAF class factories create
+/// the instance table), bound to entity `id` and registered.
+pub(crate) fn instantiate(lua: &Lua, id: EntityId, class_table: &LuaTable) -> LuaResult<LuaTable> {
     let instance: LuaTable = class_table.call(())?;
     instance.raw_set(script_object::C_OBJECT, EntityHandle(id))?;
     objects(lua)?.raw_set(id, instance.clone())?;
