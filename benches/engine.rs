@@ -1553,6 +1553,9 @@ fn poses(c: &mut Criterion) {
     manips.add(mounted, ManipulatorKind::Aim(aim(turret_yaw, 0.0)));
     let e = world.get(mounted).unwrap();
     c.bench_function("pose/aim base turret on turret", |b| b.iter(|| black_box(pose::aim_base(e, 0, turret_yaw, Some(black_box(deepest)), Some(deepest), &manips, None, None))));
+    // Per shot (`Weapon:CreateProjectile`): the muzzle posed under both
+    // aims, each asked whether a builder arm hides it.
+    c.bench_function("pose/sim muzzle turret on turret", |b| b.iter(|| black_box(pose::bone_world(e, Some(black_box(deepest)), Some(&manips), None, None))));
     let _e = world.get(walker).unwrap();
     // Per tick: 100 entities attached to the animated walker's deepest bone
     // (cargo, beams, effect entities on posed bones: FA's tractor claw).

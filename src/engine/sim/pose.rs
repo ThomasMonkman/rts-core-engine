@@ -280,6 +280,10 @@ pub fn bone_world(e: &Entity, bone: Option<u32>, manips: Option<&Manipulators>, 
 /// Chains up to this long pose in a small scratch (see [`bone_world`]).
 const SHORT_CHAIN: usize = 8;
 
+/// An owner's manipulators [`bone_world`] lists on the stack (more are
+/// walked in [`Manipulators`]' index instead).
+const OWNED: usize = 32;
+
 /// `chain`'s bones as a [`Manipulators::bones_moved`] mask.
 fn chain_bones(chain: &[u32]) -> u64 {
     chain.iter().fold(0, |b, &c| b | Manipulators::bone_bit(c))
@@ -340,6 +344,22 @@ fn bone_world_in<const N: usize>(e: &Entity, sk: &Arc<crate::engine::assets::scm
             ManipulatorKind::Slave { dest, src } => src.is_some() && in_chain(*dest),
             _ => false,
         };
+        // The owner's manipulators, listed once (up to `OWNED`; more are
+        // walked in the index each time): both passes and every aim's
+        // `aim_hidden` read them, and each walk of the index looks every
+        // one up again (a weapon poses its muzzle per shot).
+        let mut buf: [Option<&crate::engine::sim::manipulator::Manipulator>; OWNED] = [None; OWNED];
+        let mut len = 0;
+        let listed = m.of(e.id).all(|man| {
+            let fits = len < OWNED;
+            if fits {
+                buf[len] = Some(man);
+                len += 1;
+            }
+            fits
+        });
+        let owned = || buf[..len].iter().flatten().copied();
+        let hidden = |man: &crate::engine::sim::manipulator::Manipulator| if listed { Manipulators::aim_hidden_among(man, owned()) } else { m.aim_hidden(man) };
         // Clips first, then the rest (as the renderer composes them); the
         // second pass only if the first saw something for it.
         let mut rest = false;
@@ -347,7 +367,15 @@ fn bone_world_in<const N: usize>(e: &Entity, sk: &Arc<crate::engine::assets::scm
             if !pass_clips && !rest {
                 break;
             }
-            for man in m.of(e.id).filter(|man| crate::engine::sim::manipulator::Manipulators::poses(man) && touches(man) && !m.aim_hidden(man)) {
+            let (mut from_list, mut from_index);
+            let all: &mut dyn Iterator<Item = &crate::engine::sim::manipulator::Manipulator> = if listed {
+                from_list = owned();
+                &mut from_list
+            } else {
+                from_index = m.of(e.id);
+                &mut from_index
+            };
+            for man in all.filter(|man| Manipulators::poses(man) && touches(man) && !hidden(man)) {
                 rest |= !matches!(man.kind, ManipulatorKind::Animator(_));
                 // A slave looks through the owner's manipulators: only for
                 // a bone in the chain, and only once (not in the clip pass).
