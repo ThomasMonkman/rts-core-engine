@@ -167,9 +167,10 @@ ForkThread(function()
     LOG('front stress: both sides ordered across at tick ', GetGameTick())
     while true do
         WaitSeconds(10)
-        local alive = {0, 0}
+        -- Counted by the engine (the generators aren't mobile).
+        local alive = {}
         for side = 1, 2 do
-            for _, e in units[side] do if not e[1].Dead then alive[side] = alive[side] + 1 end end
+            alive[side] = ArmyBrains[index[side]]:GetCurrentUnits(categories.MOBILE)
         end
         LOG('front stress: tick ', GetGameTick(), ' alive ', alive[1], ' vs ', alive[2])
     end
