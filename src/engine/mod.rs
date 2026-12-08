@@ -236,13 +236,14 @@ impl Engine {
         self.resume_at = resume_at;
     }
 
-    /// End of a tick: a keyframe if one is due, and the interface's saves
-    /// at a collection tick.
+    /// End of a tick: a replay's off-schedule collection (a save's), the
+    /// interface's saves, and a keyframe if one is due.
     fn after_step(&self) -> LuaResult<()> {
         let tick = api::sim_time::current_tick(&self.sim_lua);
-        if sim::gc::due(tick) {
-            self.serve_save_requests();
+        if self.sim_lua.app_data_ref::<api::replay::Collections>().is_some_and(|c| c.0.contains(&tick)) {
+            sim::gc::collect(&self.sim_lua)?;
         }
+        self.serve_save_requests();
         match &self.keyframes {
             Some(k) => k.after_tick(&self.sim_lua, tick),
             None => Ok(()),
@@ -318,8 +319,9 @@ impl Engine {
 
     /// The game as it is now, as a save game named `name`: the end of a
     /// tick. Off a collection tick the heap is collected first (a keyframe
-    /// holds only live objects; collecting changes when weak tables empty,
-    /// which only this game sees).
+    /// holds only live objects), and the recording notes it
+    /// (`replay::COLLECT`): collecting changes when weak tables empty, so
+    /// its replay collects there too.
     pub fn capture_save(&self, name: &str) -> Result<save::SaveGame, String> {
         if let Some(why) = self.save_refusal() {
             return Err(why.to_string());
@@ -328,6 +330,7 @@ impl Engine {
         let _s = crate::prof_span!("save game");
         if !sim::gc::due(tick) {
             sim::gc::collect(&self.sim_lua).map_err(|e| e.to_string())?;
+            api::replay::write_line(&self.sim_lua, &format!("{}{tick}", replay::COLLECT));
         }
         let keyframe = keyframe::save(&self.sim_lua, tick).map_err(|e| e.to_string())?;
         let session = self.session.clone().map(|s| session::SessionConfig { ticks: None, ..s }).unwrap_or_default();
@@ -340,7 +343,7 @@ impl Engine {
     }
 
     /// The interface's waiting saves, if it asked for any: the game is
-    /// saved now (the end of a collection tick, or paused), and each file
+    /// saved now (the end of this tick, or paused), and each file
     /// compressed and written on a thread of its own, which reports how it
     /// went (`save::finish`).
     fn serve_save_requests(&self) {
@@ -835,6 +838,7 @@ impl Engine {
             .collect::<Result<_, _>>()?;
         let n = commands.len();
         let timeline = replay::read_timeline(&text);
+        self.sim_lua.set_app_data(api::replay::Collections(replay::collections(&text)));
         if timeline.marked {
             self.sim_lua.set_app_data(api::replay::ReplayEnd(timeline.length));
         }

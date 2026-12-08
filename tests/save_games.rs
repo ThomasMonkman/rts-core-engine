@@ -20,8 +20,7 @@ fn tick_of(engine: &engine::Engine) -> u64 {
     engine::api::sim_time::current_tick(engine.sim_lua())
 }
 
-/// Ticks `engine` to the end of the next collection tick at or after `at`
-/// (where the interface's saves are taken).
+/// Ticks `engine` to the end of the next collection tick at or after `at`.
 fn to_collection_tick(engine: &mut engine::Engine, at: u64) {
     while tick_of(engine) < at || !sim::gc::due(tick_of(engine)) {
         engine.tick().expect("tick");
@@ -72,6 +71,81 @@ fn a_loaded_save_plays_on_as_the_original() {
         loaded.tick().expect("tick");
         assert_eq!(loaded.checksum(), original.checksum(), "checksums part at tick {}", tick_of(&original));
     }
+}
+
+/// A save the interface asks for is taken at the end of the very next
+/// tick, not the next collection tick; off the collection schedule it
+/// collects the heap, and the game's recording notes it (`# collect`) so
+/// its replay collects there too and plays on as the game did. The save
+/// loads at the tick it was asked for.
+#[test]
+fn a_save_is_taken_at_the_next_tick_and_its_replay_keeps_up() {
+    if !rts_core_engine::test_data::require_game("save games") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("rts-save-instant-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let recording = dir.join("game.rtsreplay");
+    let path = dir.join(format!("instant.{}", save::EXTENSION));
+    let mut original = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    original.record_commands(&recording).expect("record");
+    original.serve_saves();
+    original.start(&engine::session::SessionConfig { ticks: Some(0), ..Default::default() }).expect("session");
+    // A weakly held table only a collection takes away: what scripts see
+    // of when the heap was collected.
+    let weak = |e: &engine::Engine| {
+        e.sim_lua().load("__save_test_weak = setmetatable({}, { __mode = 'k' }); __save_test_weak[{}] = true").exec().expect("weak table");
+    };
+    let weak_left = |e: &engine::Engine| -> usize { e.sim_lua().load("local n = 0; for _ in __save_test_weak do n += 1 end; return n").eval().expect("count") };
+    while tick_of(&original) < 650 {
+        original.tick().expect("tick");
+    }
+    weak(&original);
+    let id = save::request(path.clone(), "instant".into());
+    original.tick().expect("tick");
+    let at = tick_of(&original);
+    assert!(!sim::gc::due(at), "tick {at} is off the collection schedule");
+    assert_eq!(weak_left(&original), 0, "the save collected the heap");
+    let outcome = (0..500)
+        .find_map(|_| {
+            let r = save::take_results(|i| i == id).pop();
+            if r.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            r
+        })
+        .expect("the save is written");
+    assert_eq!(outcome.1, Ok(()));
+    let mut checksums = Vec::new();
+    while tick_of(&original) < 1000 {
+        original.tick().expect("tick");
+        checksums.push((tick_of(&original), original.checksum()));
+    }
+    drop(original);
+    let text = std::fs::read_to_string(&recording).unwrap();
+    assert!(text.lines().any(|l| l == format!("# collect {at}")), "the recording notes the save's collection");
+
+    let loaded = load(INIT_LUA_PATH, &path, |_| {});
+    assert_eq!(tick_of(&loaded), at, "the save is of the tick after the request");
+    drop(loaded);
+
+    let mut replay = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let (_, header) = replay.replay_commands(&recording).expect("replay");
+    replay.start(&engine::session::SessionConfig { ticks: Some(0), ..header.session.expect("session") }).expect("session");
+    while tick_of(&replay) < 650 {
+        replay.tick().expect("tick");
+    }
+    weak(&replay);
+    while tick_of(&replay) < at {
+        replay.tick().expect("tick");
+    }
+    assert_eq!(weak_left(&replay), 0, "the replay collects where the save did");
+    for (tick, sum) in checksums {
+        replay.tick().expect("tick");
+        assert_eq!((tick_of(&replay), replay.checksum()), (tick, sum), "the replay parts from the game");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A save names what's wrong with a file the load dialog picks.

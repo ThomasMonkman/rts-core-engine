@@ -23,8 +23,9 @@
 //! <blueprint> <x> <y> <z>` (the sim's `Replay.AddEvent`: an ACU dying, an
 //! experimental finished, a nuke launched, or a mod's own), `# tick <n>`
 //! every [`TICK_MARK_EVERY`] ticks and `# end <n>` when the game ends, so
-//! the length is known even of a game closed abruptly. Older readers skip
-//! them as comments. The format is ours, not moho's
+//! the length is known even of a game closed abruptly, and `# collect <n>`
+//! when a save collected the sim's garbage off the schedule at the end of
+//! tick n ([`COLLECT`]). Older readers skip them as comments. The format is ours, not moho's
 //! `.SCFAReplay`: the extension and the first line (`# rts-core-engine replay`)
 //! say so, and the build line which engine recorded it.
 
@@ -125,6 +126,19 @@ pub const RELOADED: &str = "# reloaded ";
 /// The tick of a recording's first [`RELOADED`] line, if it has one.
 pub fn reloaded_at(text: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix(RELOADED)).map(|r| r.split_whitespace().next().and_then(|t| t.parse().ok()).unwrap_or(0))
+}
+
+/// The line a recording gets when a save game collected the sim's garbage
+/// at the end of a tick that isn't a collection tick (`sim::gc`): `# collect
+/// <tick>`. Collecting is visible to scripts (weak tables, finalizers), so
+/// the replay collects there too ([`collections`]), or it would drift from
+/// the game after the save.
+pub const COLLECT: &str = "# collect ";
+
+/// The ticks at whose end a recording's game collected off the schedule
+/// ([`COLLECT`]).
+pub fn collections(text: &str) -> std::collections::BTreeSet<u64> {
+    text.lines().filter_map(|l| l.strip_prefix(COLLECT)).filter_map(|t| t.trim().parse().ok()).collect()
 }
 
 /// Why a recording can't be played, if it can't: files were reloaded into
@@ -471,7 +485,8 @@ mod tests {
         assert_eq!(t.length, 950, "the last command");
         assert!(t.marked);
         assert!(!read_timeline("12 0 0 1 2 0 - - - 5 - 0 - - -\n").marked, "an older recording");
-        assert_eq!(read_timeline(&(text + "# tick 1000\n# end 1043\n")).length, 1043);
+        assert_eq!(read_timeline(&(text.clone() + "# tick 1000\n# end 1043\n")).length, 1043);
+        assert_eq!(collections(&(text + "# collect 512\n# collect bad\n# collect 77\n")), [77, 512].into());
     }
 
     #[test]

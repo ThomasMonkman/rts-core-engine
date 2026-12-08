@@ -129,8 +129,9 @@ Files live at `savegames/<profile>/<name>.rtssave` (`.rtscampaignsave` for the c
 `.SCFACampaignSave`: `SCFA` and the type's name, from the exe), and not in the real game's folder.
 
 - **Saving.** `InternalSaveGame(path, name, oncompletion)` queues a request (`save::request`); the
-  engine thread takes it at the end of the next collection tick (at once while paused, collecting
-  first), saves the keyframe there, and a thread of its own compresses it and writes it under a
+  engine thread takes it at the end of the next tick (at once while paused), collecting the heap
+  first when that isn't a collection tick and noting it in the game's recording (`# collect <tick>`,
+  so its replay collects there too: collecting is visible to scripts), saves the keyframe there, and a thread of its own compresses it and writes it under a
   temporary name renamed into place (an engine that ends waits for it). The interface's next frame
   calls `oncompletion(true)` or `oncompletion(false, why)`. A replay, a networked game or the main
   menu is refused the same way. About 7 MB and 50 ms to write for the first campaign operation.

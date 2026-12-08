@@ -21,8 +21,8 @@
 //! a temporary name and renamed, so a save never leaves half a file.
 //!
 //! The interface asks for a save (`InternalSaveGame`) through [`request`];
-//! the engine thread takes it at the end of the next collection tick
-//! (`sim::gc::EVERY`, when the heap holds only live objects), or at once
+//! the engine thread takes it at the end of the tick (collecting the heap
+//! first off a collection tick, so it holds only live objects), or at once
 //! while the game is paused, and the interface hears the outcome through
 //! [`take_results`].
 
