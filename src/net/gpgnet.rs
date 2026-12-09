@@ -143,6 +143,10 @@ pub fn decode(buf: &[u8]) -> Result<Option<(Message, usize)>, String> {
         *at += 4;
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
+    // The adapter's `FaDataOutputStream.writeString` writes the length in
+    // Java chars (UTF-16 units), not bytes: right for ASCII, which is all it
+    // sends in practice (commands, addresses, logins); a non-ASCII string
+    // from it would be misframed.
     let string = |at: &mut usize| -> Result<Option<String>, String> {
         let Some(len) = u32_at(at) else { return Ok(None) };
         let len = len as usize;
