@@ -97,6 +97,7 @@ pub(crate) fn view(texture: &wgpu::Texture, label: &str) -> wgpu::TextureView {
     texture.create_view(&wgpu::TextureViewDescriptor { label: Some(label), ..Default::default() })
 }
 
+pub mod bench;
 pub mod bloom;
 pub mod camera;
 pub mod command_graph;
@@ -191,6 +192,9 @@ pub struct Options {
     pub second_head: Option<state::SecondHeadSpec>,
     /// Where player orders go (the sim's command stream).
     pub orders: Option<crate::engine::sim::input::OrderSender>,
+    /// `--bench-window` without `--prefs`: vsync off, whatever the
+    /// options' defaults say.
+    pub bench_vsync_off: bool,
 }
 
 pub fn run(

@@ -186,6 +186,8 @@ pub struct PresentOut {
     /// here (not waiting on the swapchain).
     pub gpu_ms: f32,
     pub cpu_ms: f32,
+    /// The GPU time of the latest frame timed (not eased; 0: not measured).
+    pub gpu_last_ms: f32,
     /// This frame was saved (`Capture::Run`).
     pub captured: bool,
 }
@@ -217,6 +219,7 @@ pub struct Presenter {
     world_renderer: egui_wgpu::Renderer,
     gpu_prof: Option<super::gpu_prof::GpuProfiler>,
     gpu_ms: f32,
+    gpu_last_ms: f32,
     icon_cache: super::overlays::IconCache,
     /// The prepare's heavy part, running on the render pool since `early`.
     stage: Option<Receiver<Stage>>,
@@ -266,6 +269,7 @@ impl Presenter {
             world_renderer,
             gpu_prof,
             gpu_ms: 0.0,
+            gpu_last_ms: 0.0,
             icon_cache: Default::default(),
             stage: None,
             started: Instant::now(),
@@ -466,6 +470,7 @@ impl Presenter {
             g.collect(&self.device);
             if g.frame_ms > 0.0 {
                 self.gpu_ms += (g.frame_ms - self.gpu_ms) * if self.gpu_ms == 0.0 { 1.0 } else { 0.1 };
+                self.gpu_last_ms = g.frame_ms;
             }
             g.size = (self.config.width, self.config.height);
             g.begin_frame();
@@ -659,7 +664,7 @@ impl Presenter {
     }
 
     fn out(&self, results: Option<FrameResults>, icon_rects: Vec<(u32, [f32; 4])>, cpu_ms: f32) -> PresentOut {
-        PresentOut { results, icon_rects, mesh_bounds: Vec::new(), ui_draws: self.ui_renderer.draw_count(), gpu_ms: self.gpu_ms, cpu_ms, captured: false }
+        PresentOut { results, icon_rects, mesh_bounds: Vec::new(), ui_draws: self.ui_renderer.draw_count(), gpu_ms: self.gpu_ms, cpu_ms, gpu_last_ms: self.gpu_last_ms, captured: false }
     }
 
     /// Records a copy of `texture` (the frame as drawn so far) into a buffer

@@ -157,6 +157,12 @@ fn main() -> std::process::ExitCode {
         },
         None => None,
     };
+    // `--bench-window`: the render thread records each head's frames, and
+    // the report says the speed they were drawn at.
+    let bench_window = (bench.is_some() && cli.bench_window).then(|| {
+        engine::bench_frames::enable();
+        engine::snapshot::SimControl::label(cli.speed.unwrap_or(engine::snapshot::SimControl::MAX))
+    });
     // The in-game Logs window's events: INFO and up (the file log keeps
     // DEBUG), the last 20k. Unbounded at DEBUG it kept every doscript line
     // of the run, formatted on the sim thread as it logged.
@@ -382,7 +388,11 @@ fn main() -> std::process::ExitCode {
                 engine.serve_saves();
             }
             if let Some((name, warmup, ticks)) = &bench {
-                engine.set_bench(engine::bench::Recorder::new(name, *warmup, *ticks, process_start, bench_out.clone(), bench_graph.clone()));
+                let recorder = engine::bench::Recorder::new(name, *warmup, *ticks, process_start, bench_out.clone(), bench_graph.clone());
+                engine.set_bench(match &bench_window {
+                    Some(speed) => recorder.windowed(speed.clone()),
+                    None => recorder,
+                });
             }
             if let Some(config) = watchdog
                 && let Err(e) = engine.start_watchdog(config) {
@@ -598,7 +608,9 @@ fn main() -> std::process::ExitCode {
     let (snapshots, request, control) = snapshots.expect("windowed runs have a snapshot channel");
     // The player's Forged Alliance settings: what ours lacks of them (key
     // bindings, interface options, UI mods in the --vault) comes over.
-    let prefs = rts_core_engine::install::choose_prefs(cli.prefs.clone(), cli.screenshot.is_some());
+    // (A screenshot or `--bench-window` run reads none unless given
+    // `--prefs`: it looks, and draws, the same on every machine.)
+    let prefs = rts_core_engine::install::choose_prefs(cli.prefs.clone(), cli.screenshot.is_some() || cli.bench_window);
     if let (Some(faf), Some(own)) = (&prefs.import, &prefs.load) {
         let ui_mods = cli.vault.as_deref().map(rts_core_engine::ui::prefs::ui_mods_in).unwrap_or_default();
         match rts_core_engine::ui::prefs::import_faf_file(own, faf, &ui_mods) {
@@ -639,6 +651,7 @@ fn main() -> std::process::ExitCode {
             spec
         }),
         orders,
+        bench_vsync_off: cli.bench_window && cli.prefs.is_none(),
     };
     render::run(collector, debug_ui, snapshots, request, control, options);
     close_gpgnet();
