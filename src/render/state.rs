@@ -98,6 +98,9 @@ pub struct RenderState {
     /// Timed camera moves the interface asked for, under way, at most one
     /// per camera.
     pub camera_moves: Vec<(String, super::camera::CameraMove)>,
+    /// The game clock, seconds (`frame::advance_game_clock`): what cameras
+    /// on `UseGameClock` time their moves by.
+    pub game_time: f64,
     /// Camera requests for a camera not made yet, and the frames each has
     /// waited.
     pub camera_waiting: Vec<(u32, rts_core_engine::ui::CameraRequest)>,
@@ -547,6 +550,7 @@ impl RenderState {
             tracks: Vec::new(),
             projectile_follows: Vec::new(),
             camera_moves: Vec::new(),
+            game_time: 0.0,
             camera_waiting: Vec::new(),
             ui_resized: false,
             scale_factor,

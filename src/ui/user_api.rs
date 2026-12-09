@@ -186,7 +186,6 @@ pub const USER_GLOBALS: &[&str] = &[
     "InternalCreateText",
     "InternalCreateWldUIProvider",
     "InternalCreateWorldMesh",
-    "InternalSaveGame",
     "IsKeyDown",
     "IsObserver",
     "IssueBlueprintCommand",
@@ -200,7 +199,6 @@ pub const USER_GLOBALS: &[&str] = &[
     "LaunchGPGNet",
     "LaunchReplaySession",
     "LaunchSinglePlayerSession",
-    "LoadSavedGame",
     "MapBorderAdd",
     "MapBorderClear",
     "OpenURL",
@@ -355,27 +353,21 @@ pub const CORE_GLOBALS: &[&str] = &[
     "exists",
 ];
 
-/// Where moho keeps its saves: the game's folder under Documents (the
-/// layout is inferred; docs/research/verifying-against-the-binary.md). Saves aren't
-/// supported yet, so this is only a name.
-fn saves_dir() -> String {
-    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
-    format!("{home}/Documents/My Games/Gas Powered Games/Supreme Commander Forged Alliance/savegames/").replace('\\', "/")
-}
-
 /// moho's special file types: their folder (`/`-terminated, with a folder
-/// per profile in it) and extension. Replays are our recordings
-/// (`engine::replay`: our own format, in the engine's replays folder), not
-/// moho's `.SCFAReplay`s. `None` for an unknown type.
+/// per profile in it) and extension. Replays and saves are ours
+/// (`engine::replay`, `engine::save`: our own formats, in the engine's
+/// folders), not moho's `.SCFAReplay`, `.SCFASaveGame` and
+/// `.SCFACampaignSave` (moho's extension is `SCFA` and the type's name;
+/// both kinds of save share its `savegames` folder, as ours do). `None`
+/// for an unknown type.
 fn special_folder(kind: &str) -> Option<(String, &'static str)> {
-    match kind {
-        "SaveGame" | "CampaignSave" => Some((saves_dir(), "SCFAsave")),
-        "Replay" => {
-            let root = crate::install::replays_dir()?;
-            Some((format!("{}/", root.to_string_lossy().replace('\\', "/").trim_end_matches('/')), crate::engine::replay::EXTENSION))
-        }
-        _ => None,
-    }
+    let (root, ext) = match kind {
+        "SaveGame" => (crate::install::saves_dir()?, crate::engine::save::EXTENSION),
+        "CampaignSave" => (crate::install::saves_dir()?, crate::engine::save::CAMPAIGN_EXTENSION),
+        "Replay" => (crate::install::replays_dir()?, crate::engine::replay::EXTENSION),
+        _ => return None,
+    };
+    Some((format!("{}/", root.to_string_lossy().replace('\\', "/").trim_end_matches('/')), ext))
 }
 
 /// moho `GetSpecialFilePath(profile, basename, type)`: where a save or
@@ -389,13 +381,10 @@ fn special_file_path(profile: &str, name: &str, kind: &str) -> Option<String> {
 /// moho `GetSpecialFiles(type)`: `{directory, extension, files = {[profile]
 /// = {basename, ...}}}` (FAF's file picker builds a file's path as
 /// `directory .. profile .. '/' .. name .. '.' .. extension`). Profiles and
-/// names in sorted order. No saves are listed (not supported).
+/// names in sorted order.
 fn special_files(lua: &Lua, kind: &str) -> LuaResult<Option<Shaped<SpecialFiles>>> {
     let Some((dir, ext)) = special_folder(kind) else { return Ok(None) };
-    let listed = match kind {
-        "Replay" => crate::install::replays_dir().map(|root| crate::engine::replay::list(&root)).unwrap_or_default(),
-        _ => Default::default(),
-    };
+    let listed = crate::engine::replay::list_files(std::path::Path::new(&dir), ext);
     let files = lua.create_table_with_capacity(0, listed.len())?;
     for (profile, names) in listed {
         files.raw_set(profile, lua.create_sequence_from(names)?)?;
@@ -442,6 +431,89 @@ static FRONT_END_DATA: std::sync::Mutex<BTreeMap<String, crate::engine::sim::lua
 
 fn front_end_data() -> std::sync::MutexGuard<'static, BTreeMap<String, crate::engine::sim::lua_data::LuaData>> {
     FRONT_END_DATA.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The interface's save requests waiting for their outcome: id to the
+/// `oncompletion` function (`InternalSaveGame`).
+const SAVE_CALLBACKS: &str = "user.save_callbacks";
+
+/// A networked game: no saving or loading in it.
+fn networked() -> bool {
+    crate::net::core::current().is_some_and(|n| !n.session_clients().is_empty())
+}
+
+/// moho `InternalSaveGame(filename, friendlyname, oncompletion)`.
+fn internal_save_game(lua: &Lua, filename: String, name: String, done: LuaFunction) -> LuaResult<()> {
+    let refusal = if crate::ui::session::state(lua).ui_state != UiState::Game {
+        Some("No game is running.")
+    } else if lua.globals().raw_get::<Option<bool>>("__engine_replay")?.unwrap_or(false) {
+        Some("A replay can't be saved.")
+    } else if networked() {
+        Some("A multiplayer game can't be saved.")
+    } else {
+        None
+    };
+    let id = match refusal {
+        Some(why) => {
+            tracing::warn!(target: "lua", filename, "InternalSaveGame: {why}");
+            crate::engine::save::refuse(why)
+        }
+        None => crate::engine::save::request(crate::engine::replay::find_file(filename.as_ref()), name),
+    };
+    let waiting = match lua.named_registry_value::<Option<LuaTable>>(SAVE_CALLBACKS)? {
+        Some(t) => t,
+        None => {
+            let t = lua.create_table()?;
+            lua.set_named_registry_value(SAVE_CALLBACKS, &t)?;
+            t
+        }
+    };
+    waiting.raw_set(id, done)
+}
+
+/// Calls the `oncompletion` of each of this interface's saves that's done:
+/// `(true)` or `(false, why)`. Each frame.
+pub(crate) fn deliver_save_results(lua: &Lua) -> LuaResult<()> {
+    let Some(waiting) = lua.named_registry_value::<Option<LuaTable>>(SAVE_CALLBACKS)? else { return Ok(()) };
+    let done = crate::engine::save::take_results(|id| waiting.raw_get::<Option<LuaFunction>>(id).ok().flatten().is_some());
+    for (id, outcome) in done {
+        let Some(f) = waiting.raw_get::<Option<LuaFunction>>(id)? else { continue };
+        waiting.raw_set(id, LuaNil)?;
+        let called = match outcome {
+            Ok(()) => f.call::<()>(true),
+            Err(why) => f.call::<()>((false, why)),
+        };
+        if let Err(e) = called {
+            tracing::warn!(target: "lua", "InternalSaveGame's oncompletion: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// moho `LoadSavedGame(filename)`: checks the save (read whole, so a bad one
+/// is reported here, not by a session that won't start) and leaves it for
+/// the renderer to launch (`__engine_load_save`).
+fn load_saved_game(lua: &Lua, filename: &str) -> LuaResult<(bool, Option<String>, Option<String>)> {
+    if networked() {
+        return Ok((false, Some("InternalError".into()), Some("a networked game can't load a save".into())));
+    }
+    let path = crate::engine::replay::find_file(filename.as_ref());
+    match crate::engine::save::SaveGame::read(&path) {
+        Ok(_) => {
+            lua.globals().raw_set("__engine_load_save", path.to_string_lossy())?;
+            Ok((true, None, None))
+        }
+        Err(e) => {
+            // No file there is an answer, not a fault (the quick load key
+            // with no quick save yet): the interface reports it.
+            if matches!(e, crate::engine::save::LoadError::CantOpen(_)) {
+                tracing::info!(target: "lua", filename, "LoadSavedGame: {e}");
+            } else {
+                tracing::warn!(target: "lua", filename, "LoadSavedGame: {e}");
+            }
+            Ok((false, Some(e.code().into()), Some(e.detail().into())))
+        }
+    }
 }
 
 /// moho `LaunchReplaySession(filename)`: from the main menu, leaves the
@@ -851,7 +923,35 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             }
             Ok(())
         })?;
+    lua_fn!(lua, global,
+        /// The economy overlay: each of the player's units shows its net mass
+        /// and energy a second over it (`UserVm::econ_overlay`). Turned on, it
+        /// reads its look from `/lua/ui/game/econoverlayparams.lua`'s
+        /// `EconOverlayParams` (moho reads that table when the overlay is
+        /// first drawn).
+        RenderOverlayEconomy = |lua, render: bool| {
+            if render && lua.named_registry_value::<Option<LuaTable>>("user.econ_params")?.is_none() {
+                let import: LuaFunction = lua.globals().get("import")?;
+                match import.call::<LuaTable>("/lua/ui/game/econoverlayparams.lua").and_then(|m| m.get::<LuaTable>("EconOverlayParams")) {
+                    Ok(params) => lua.set_named_registry_value("user.econ_params", params)?,
+                    Err(e) => tracing::warn!(target: "lua", "RenderOverlayEconomy: no EconOverlayParams: {e}"),
+                }
+            }
+            lua.set_named_registry_value("user.econ_overlay", render)
+        })?;
     lua_fn!(lua, global, LaunchReplaySession = |lua, filename: String| launch_replay_session(lua, &filename))?;
+    lua_fn!(lua, global,
+        /// Starts a game with no lobby (the campaign's operations and
+        /// tutorial, FAF's command-line skirmish) from the main menu, from
+        /// the session info `/lua/SinglePlayerLaunch.lua` makes: it becomes
+        /// the launch a lobby leaves (`single_player.lua`).
+        LaunchSinglePlayerSession = |lua, session_info: LuaTable| {
+            if crate::ui::session::state(lua).ui_state != UiState::Frontend {
+                tracing::warn!(target: "lua", "LaunchSinglePlayerSession: only from the main menu for now");
+                return Ok(());
+            }
+            lua.load(include_str!("single_player.lua")).set_name("=[engine LaunchSinglePlayerSession]").call::<()>(session_info)
+        })?;
     lua_fn!(lua, global,
         /// Ours: starts the model viewer's session from the main menu (its
         /// Extras entry, `engine/model_viewer.rs`); false during a game.
@@ -880,9 +980,21 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             Ok(())
         })?;
     lua_fn!(lua, global,
-        /// Saved games aren't supported: every load fails as moho's does for a
-        /// file it can't open, which FAF reports in its own dialog.
-        LoadSavedGame = |_, _args: LuaMultiValue| Ok((false, "CantOpen")))?;
+        /// Loads a save game (`engine::save`) and plays on from it: true, or
+        /// false with moho's reason (`CantOpen`, `InvalidFormat`,
+        /// `WrongVersion`) and the detail. From the main menu or a game, not
+        /// a networked one. The renderer starts it
+        /// (`UserVm::take_load_request`); this interface makes way.
+        LoadSavedGame = |lua, filename: String| load_saved_game(lua, &filename))?;
+    lua_fn!(lua, global,
+        /// Saves the game to `filename` (where `GetSpecialFilePath` says; an
+        /// `engine::save` file): the sim saves at the end of its next
+        /// collection tick (at once while paused), and `oncompletion` is
+        /// called on a later frame with true, or false and why. Refused (false)
+        /// in a replay, a networked game or the main menu.
+        InternalSaveGame = |lua, (filename, friendlyname, oncompletion): (String, String, LuaFunction)| {
+            internal_save_game(lua, filename, friendlyname, oncompletion)
+        })?;
     lua_fn!(lua, global, WorldIsLoading = |_, ()| Ok(false))?;
     lua_fn!(lua, global,
         /// The modifier keys, by name or Windows virtual key (the renderer sets
@@ -977,6 +1089,17 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
                 Some(key) => preference.call(format!("{options}.{key}")),
                 None => preference.call((options, lua.create_table()?)),
             }
+        })?;
+    lua_fn!(lua, global,
+        /// The sim's playable area (`SetPlayableArea`: campaign operations
+        /// grow it as they go), as the user layer's camera bounds: the world
+        /// cameras keep over it rather than the whole map
+        /// (`UserVm::playable_rect`). `region` is `{x0, y0, x1, y1}` in
+        /// world units, y along the map's z.
+        SyncPlayableRect = |lua, region: crate::lua_api::shapes::Rect| {
+            let t = region.0;
+            let rect = lua.create_sequence_from([t.get::<f64>("x0")?, t.get::<f64>("y0")?, t.get::<f64>("x1")?, t.get::<f64>("y1")?])?;
+            lua.set_named_registry_value("user.playable_rect", rect)
         })?;
     lua.set_named_registry_value("user.focus_army", -1)?;
     lua_fn!(lua, global,
@@ -1165,6 +1288,40 @@ mod special_file_tests {
         assert!(launch_replay_session(&lua, &ours).unwrap());
         assert_eq!(lua.globals().raw_get::<String>("__engine_launch_replay").unwrap(), ours);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `LaunchSinglePlayerSession`'s session info (the retail campaign's
+    /// `SetupCampaignSession`) becomes a single-player launch: the options as
+    /// given, each army's player as given (no owner, as the real game's
+    /// ArmySetup: `probe_sp_launch`), the mods, and the scenario info's other
+    /// fields, its `file` among them.
+    #[test]
+    fn single_player_session_becomes_a_launch() {
+        let lua = Lua::new();
+        let info: LuaTable = lua
+            .load(
+                r#"return {
+                    scenarioInfo = { file = '/maps/X1CA_001/X1CA_001_scenario.lua', name = 'Op 1',
+                        Options = { Difficulty = 3, FACampaignFaction = 'aeon' },
+                        campaignInfo = { opKey = 'X1CA_001' }, tutorial = false },
+                    teamInfo = { { PlayerName = 'Me', Human = true, Faction = 2 }, { PlayerName = 'Seraphim', Human = false, Faction = 1 } },
+                    scenarioMods = { { uid = 'abc' } },
+                }"#,
+            )
+            .eval()
+            .unwrap();
+        lua.load(include_str!("single_player.lua")).call::<()>(info).unwrap();
+        let report: String = lua
+            .load(
+                r#"local r = __engine_launch_request
+                local c = r.Config
+                return table.concat({ r.LocalID, tostring(r.SinglePlayer), tostring(c.GameOptions.ScenarioFile), tostring(c.GameOptions.Difficulty),
+                    tostring(c.PlayerOptions[1].Human), tostring(c.PlayerOptions[1].OwnerID), c.GameMods[1].uid,
+                    c.ScenarioInfo.campaignInfo.opKey, tostring(c.ScenarioInfo.tutorial), tostring(c.ScenarioInfo.file) }, ' ')"#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(report, "0 true nil 3 true nil abc X1CA_001 false /maps/X1CA_001/X1CA_001_scenario.lua");
     }
 }
 

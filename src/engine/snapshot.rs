@@ -691,6 +691,9 @@ pub struct DebugRequest {
     /// Answered in [`Snapshot::placement`], in order (a read-only query: the
     /// sim's `CanBuildStructureAt` rules). Empty: no query.
     pub placement: Vec<(String, [f32; 3])>,
+    /// The interface's economy overlay is on (`RenderOverlayEconomy`): each
+    /// unit's net economy comes back in [`DebugData::unit_econ`].
+    pub econ_overlay: bool,
 }
 
 pub type SharedDebugRequest = Arc<std::sync::Mutex<DebugRequest>>;
@@ -846,6 +849,11 @@ pub struct DebugData {
     pub queued_builds: Vec<QueuedBuild>,
     /// The selected units' state for the interface.
     pub units: Vec<UnitDetail>,
+    /// With [`DebugRequest::econ_overlay`]: (unit, net mass a second, net
+    /// energy a second) of every unit whose orders the player sees (moho's
+    /// economy overlay shows them), produced less consumed; units with
+    /// neither left out.
+    pub unit_econ: Vec<(u32, [f32; 2])>,
     /// (unit, remaining waypoints from its position).
     pub paths: Vec<(u32, Vec<[f32; 3]>)>,
     /// (unit, max range) per weapon.
@@ -2628,6 +2636,22 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
                     assisting.entry(t).or_default().push(u);
                 }
             }
+        }
+        if req.econ_overlay {
+            let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
+            out.unit_econ = world
+                .units()
+                .filter(|e| !e.destroyed && !e.cold.killed && orders_visible(e.army))
+                .filter_map(|e| {
+                    let u = e.unit.as_deref()?;
+                    // As the interface's `GetEconData`: consumption as served.
+                    let served = f(u.resource_consumed);
+                    let (cm, ce) = if u.consumption_active { (f(u.consumption_mass) * served, f(u.consumption_energy) * served) } else { (0.0, 0.0) };
+                    let (pm, pe) = if u.production_active { (f(u.production_mass), f(u.production_energy)) } else { (0.0, 0.0) };
+                    let net = [pm - cm, pe - ce];
+                    (net != [0.0, 0.0]).then_some((e.id, net))
+                })
+                .collect();
         }
         let queue_factory = req.queue_factory.filter(|f| req.selection.binary_search(f).is_err());
         out.units = req

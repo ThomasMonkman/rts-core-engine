@@ -171,7 +171,7 @@ impl Driver {
         let states: Vec<rts_core_engine::ui::CameraState> = w
             .cameras
             .iter()
-            .map(|(name, c)| rts_core_engine::ui::CameraState { name: name.to_owned(), focus: c.target.into(), zoom: c.zoom, min: c.min_zoom, max: c.max_zoom, pitch: c.pitch(), heading: c.heading })
+            .map(|(name, c)| rts_core_engine::ui::CameraState { name: name.to_owned(), focus: c.target.into(), zoom: c.zoom, min: c.min_zoom, max: c.max_zoom, pitch: c.pitch(), heading: c.heading, moving: false })
             .collect();
         let _ = vm.set_camera_states(&states);
         let _ = vm.take_camera_requests();

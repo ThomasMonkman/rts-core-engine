@@ -37,7 +37,8 @@ and units are in a frame, `start_hud()` (`src/ui/hud.lua`) starts the game inter
 `UserSync.lua`, `uimain.SetupUI()`, FAF's world UI provider, `CreateGameInterface(false)` (FAF's
 whole `gamemain.CreateUI`) and `StopLoadingDialog()`.
 
-Restarting or leaving a session: [replays.md](replays.md#recordings).
+Restarting or leaving a session: [replays.md](replays.md#recordings). Saving and loading games
+(`InternalSaveGame`, `LoadSavedGame`): [replays.md](replays.md#save-games).
 
 **Without a window** (`--headless-with-ui`), `render::headless_ui` boots it the same way and runs it in
 lockstep with the sim: one beat and one frame per tick

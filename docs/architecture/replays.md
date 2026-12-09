@@ -108,6 +108,53 @@ Clicking the bar seeks there; clicking a marker seeks to 10 s before it with the
 (`Replay.Seek(tick, focus)`, below). The Interface option `replay_timeline` (Off / Main Screen /
 Second Screen) picks where it shows.
 
+## Save games
+
+A save game is the session (the replay header's `# session` line) and one keyframe
+(`engine::save`, `src/engine/save.rs`):
+
+```text
+# rts-core-engine save 1
+# build 0.1.0+b0eaef28, FAF 3839, Lua 251ef597
+# session <hex: the session config, as a replay's>
+# name <the name the player gave it>
+# tick <the tick it was saved at>
+# keyframe <bytes>
+<the keyframe: postcard, zstd>
+```
+
+Files live at `savegames/<profile>/<name>.rtssave` (`.rtscampaignsave` for the campaign's
+`CampaignSave` type; `install::saves_dir`), so the Save and Load dialogs list them through
+`GetSpecialFiles` / `GetSpecialFileInfo`. They're ours, not moho's (`.SCFASaveGame`,
+`.SCFACampaignSave`: `SCFA` and the type's name, from the exe), and not in the real game's folder.
+
+- **Saving.** `InternalSaveGame(path, name, oncompletion)` queues a request (`save::request`); the
+  engine thread takes it at the end of the next tick (at once while paused), collecting the heap
+  first when that isn't a collection tick and noting it in the game's recording (`# collect <tick>`,
+  so its replay collects there too: collecting is visible to scripts), saves the keyframe there, and a thread of its own compresses it and writes it under a
+  temporary name renamed into place (an engine that ends waits for it). The interface's next frame
+  calls `oncompletion(true)` or `oncompletion(false, why)`. A replay, a networked game or the main
+  menu is refused the same way. About 7 MB and 50 ms to write for the first campaign operation.
+- **Loading.** `LoadSavedGame(path)` reads the whole file: `CantOpen` (unreadable), `InvalidFormat`
+  (not ours, cut short, a bad keyframe) or `WrongVersion` (another build: a keyframe holds that
+  build's start-up), with the detail; else the renderer launches it (`Launch::Save`, from the main
+  menu or a game). The engine starts the saved session to its base, loads the keyframe and does what
+  moho does after a load (exe 0x74bd00): `SimSync.lua`'s `SyncPlayableRect` with the playable area,
+  then `OnPostLoad()` (a failure is logged, "OnPostLoad() failed"). The game then plays on live; it
+  isn't recorded (its commands from the start aren't in the save). `--load <file>` does the same from
+  the command line. A save whose session starts up differently here (other mods, vault or game files)
+  fails to start.
+- **The interface after a load.** `OnPostLoad` re-sends what the game code keeps for the interface:
+  objectives (`SimObjectives`), unit data and `IsSavedGame` (`SimSync`), transmissions and
+  `CampaignMode` (`SimUIState`). The campaign flag is also kept in the keyframe
+  (`sync::CampaignMode`), so the game interface is built as the campaign's from the start. On the
+  retail Lua, `OnSync` stops at `SetAlliedVictory` (its `diplomacy.lua` fails to import:
+  `parent.Items` with `parent = false`), before `IsSavedGame`, so `gamemain.IsSavedGame` stays false.
+- **Checked by** `tests/save_games.rs`: a skirmish saved and loaded plays on with the original's
+  checksum every tick (only the checksum: `OnPostLoad` may make objects the original doesn't, so
+  the gcids and heap needn't match), and the first campaign operation saved by its interface and loaded with
+  `--load` has its objectives and the campaign flag again.
+
 ## Replays: seeking and playing ahead
 
 A replay's keyframes live in a folder per replay under

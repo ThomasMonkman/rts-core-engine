@@ -8,6 +8,7 @@ tests/golden/**/*.diff.png
 /dist
 .claude
 /replays
+/savegames
 /screenshots
 
 # Generated Lua API types (`cargo run -- --dump-api docs/api`)

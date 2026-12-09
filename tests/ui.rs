@@ -14,12 +14,26 @@ const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
 const FA_PATH: &str = "../Supreme Commander Forged Alliance";
 
 fn vm() -> Option<UserVm> {
-    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_max_level(tracing::Level::WARN).try_init();
     // Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
     if !rts_core_engine::test_data::require_game("UI tests") {
         return None;
     }
-    let engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    Some(vm_on(INIT_LUA_PATH))
+}
+
+/// The retail game's own Lua (its `bin/SupComDataPath.lua`, as the
+/// campaign runs), or `None` without the retail install.
+fn retail_vm() -> Option<UserVm> {
+    let init = format!("{FA_PATH}/bin/SupComDataPath.lua");
+    if !rts_core_engine::test_data::require("retail UI tests", &[init.as_str(), FA_PATH]) {
+        return None;
+    }
+    Some(vm_on(&init))
+}
+
+fn vm_on(init: &str) -> UserVm {
+    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_max_level(tracing::Level::WARN).try_init();
+    let engine = engine::Engine::new(init, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
     let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
     vm.init().expect("userInit.lua");
     // A session always has a map and an army: FAF's game start
@@ -37,7 +51,7 @@ fn vm() -> Option<UserVm> {
     ]))
     .expect("scenario");
     vm.set_armies(&[rts_core_engine::engine::snapshot::ArmyInfo { index: 1, name: "ARMY_1".into(), nickname: "Player".into(), faction: 1, human: true, civilian: false }]).expect("armies");
-    Some(vm)
+    vm
 }
 
 #[test]
@@ -719,7 +733,7 @@ fn camera_api_drives_the_camera() {
     vm.start_hud().expect("game interface");
     // The first frame unlocks input (FAF's OnFirstUpdate ends the start-up input lock).
     vm.frame(1.0 / 60.0).unwrap();
-    vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 60f32.to_radians(), heading: std::f32::consts::PI }]).unwrap();
+    vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 60f32.to_radians(), heading: std::f32::consts::PI, moving: false }]).unwrap();
     // FAF's world view asks for its zoom-out room (gamemain.defaultZoom);
     // the minimap's requests are its own camera's (it registers with 1.4
     // too, then sets 1.0 a frame in), never the main camera's.
@@ -743,6 +757,15 @@ fn camera_api_drives_the_camera() {
     vm.lua().load("UIZoomTo({ GetUnitById('3') }, 0)").exec().unwrap();
     let r = vm.take_camera_requests().unwrap();
     assert_eq!(r.last().and_then(|r| r.focus).map(|f| (f[0], f[2])), Some((300.0, 700.0)));
+    // The units' box widened 20 each way (the real game's, probe_select_zoom).
+    assert_eq!(r.last().and_then(|r| r.zoom), Some(40.0));
+    // UISelectAndZoomTo (the avatars): selects the unit and frames it as UIZoomTo does.
+    let zoom_to = r.last().and_then(|r| r.zoom);
+    vm.lua().load("SelectUnits(nil); UISelectAndZoomTo(GetUnitById('3'), 1)").exec().unwrap();
+    let r = vm.take_camera_requests().unwrap();
+    assert_eq!(r.last().map(|r| (r.focus.map(|f| (f[0], f[2])), r.zoom, r.seconds)), Some((Some((300.0, 700.0)), zoom_to, 1.0)));
+    let selected: String = vm.lua().load("local s = GetSelectedUnits(); return s and s[1]:GetEntityId() or 'none'").eval().unwrap();
+    assert_eq!(selected, "3");
     // TrackEntities takes user units or the sim's entity ids
     // (`usercamera.lua`'s CAMERA_TRACK_ENTITIES), for any named camera.
     // (A world view makes its camera, as moho's do.)
@@ -758,6 +781,42 @@ fn camera_api_drives_the_camera() {
     assert_eq!(vm.take_console().unwrap(), vec!["cam_ZoomAmount 0.5".to_string()]);
 }
 
+/// `WaitFor(camera)` waits for the camera's timed move (UserCamera.lua's
+/// `WaitForCamera`, whose end tells the sim's cinematic to go on): while the
+/// move waits for the renderer and while the renderer has it under way, not
+/// at once.
+#[test]
+fn wait_for_a_camera_waits_for_its_move() {
+    let Some(vm) = vm() else { return };
+    vm.set_focus_army(1).unwrap();
+    vm.start_hud().expect("game interface");
+    vm.frame(1.0 / 60.0).unwrap();
+    let state = |moving| rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 1.2, heading: std::f32::consts::PI, moving };
+    vm.set_camera_states(&[state(false)]).unwrap();
+    vm.take_camera_requests().unwrap();
+    vm.lua()
+        .load("__wait_test = 'waiting'; ForkThread(function() local c = GetCamera('WorldCamera'); c:MoveTo({ 300, 0, 300 }, { 0, 1, 0 }, 50, 2); WaitFor(c); __wait_test = 'done' end)")
+        .exec()
+        .unwrap();
+    let progress = || vm.lua().load("return __wait_test").eval::<String>().unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    assert_eq!(progress(), "waiting", "the move hasn't reached the renderer");
+    assert!(vm.take_camera_requests().unwrap().iter().any(|r| r.seconds == 2.0), "the move reaches the renderer");
+    vm.set_camera_states(&[state(true)]).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    assert_eq!(progress(), "waiting", "the move is under way");
+    vm.set_camera_states(&[state(false)]).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    assert_eq!(progress(), "done", "the move ended");
+    // A snap has nothing to wait for.
+    vm.lua().load("__wait_test = 'waiting'; ForkThread(function() local c = GetCamera('WorldCamera'); c:SnapTo({ 1, 0, 1 }, { 0, 1, 0 }, 50); WaitFor(c); __wait_test = 'done' end)").exec().unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    assert_eq!(progress(), "done");
+}
+
 /// `SnapTo` / `MoveTo` hand the camera their orientation (heading, pitch,
 /// radians; the roll is unused), as FAF's camera markers, zoom pop and
 /// `RestoreCameraPosition` give it, and `SaveSettings` reads the pitch back
@@ -769,7 +828,7 @@ fn camera_orientation_reaches_the_camera() {
     vm.set_focus_army(1).unwrap();
     vm.start_hud().expect("game interface");
     vm.frame(1.0 / 60.0).unwrap();
-    vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 1.2, heading: std::f32::consts::PI }]).unwrap();
+    vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 1.2, heading: std::f32::consts::PI, moving: false }]).unwrap();
     vm.take_camera_requests().unwrap();
     // A table (a marker's orientation) or a Vector (FAF's zoom pop).
     vm.lua().load("GetCamera('WorldCamera'):SnapTo({ 386, 21, 700 }, { 1.5, 0.2, 0 }, 18)").exec().unwrap();
@@ -2819,6 +2878,24 @@ fn game_over_reaches_the_interface() {
     assert!(vm.take_menu_request().unwrap());
     assert!(!vm.take_menu_request().unwrap(), "taken once");
     assert!(!vm.exit_requested().unwrap(), "ExitGame returns to the menu, not out of the engine");
+}
+
+/// The retail game's score screen reads `scoreaccum.scoreData` (it has no
+/// FAF `hotstats.lua`): `SessionEndGame` fills that one, without importing
+/// a file the retail game doesn't have (the campaign's end screen called
+/// it and stopped there).
+#[test]
+fn session_end_fills_the_retail_score_data() {
+    let Some(vm) = retail_vm() else { return };
+    vm.set_screen(1280.0, 720.0).unwrap();
+    vm.set_focus_army(1).unwrap();
+    vm.lua().load("SessionEndGame()").exec().expect("SessionEndGame on the retail Lua");
+    let score: f64 = vm
+        .lua()
+        .load("return import('/lua/ui/game/scoreaccum.lua').scoreData.current[1].general.score")
+        .eval()
+        .expect("the retail score data");
+    assert_eq!(score, 0.0);
 }
 
 /// Ending a session with no game over (FAF's `/end-mission`, quitting):

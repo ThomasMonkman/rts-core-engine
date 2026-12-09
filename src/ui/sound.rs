@@ -189,10 +189,12 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             audio(lua).send(Command::SetLanguage(language.clone()));
             set_language.call::<()>(language)
         })?;
-    // `WaitFor` on a cue yields a frame at a time until it finishes; on
-    // anything else it returns at once (the user layer has no manipulators).
+    // `WaitFor` on a cue or a camera (`camera.lua`'s
+    // `__engine_camera_busy`: its timed move) yields a frame at a time until
+    // it finishes; on anything else it returns at once (the user layer has
+    // no manipulators).
     let wait_for: LuaFunction = lua
-        .load("local busy, yield = ... return function(obj) while busy(obj) do yield(1) end end")
+        .load("local busy, yield = ... local function camera(obj) local f = rawget(_G, '__engine_camera_busy') return f ~= nil and f(obj) end return function(obj) while busy(obj) or camera(obj) do yield(1) end end")
         .set_name("=[engine user WaitFor]")
         .call((g.get::<LuaFunction>("__engine_cue_busy")?, g.get::<LuaTable>("coroutine")?.get::<LuaFunction>("yield")?))?;
     g.set("WaitFor", wait_for)?;

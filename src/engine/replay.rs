@@ -23,8 +23,9 @@
 //! <blueprint> <x> <y> <z>` (the sim's `Replay.AddEvent`: an ACU dying, an
 //! experimental finished, a nuke launched, or a mod's own), `# tick <n>`
 //! every [`TICK_MARK_EVERY`] ticks and `# end <n>` when the game ends, so
-//! the length is known even of a game closed abruptly. Older readers skip
-//! them as comments. The format is ours, not moho's
+//! the length is known even of a game closed abruptly, and `# collect <n>`
+//! when a save collected the sim's garbage off the schedule at the end of
+//! tick n ([`COLLECT`]). Older readers skip them as comments. The format is ours, not moho's
 //! `.SCFAReplay`: the extension and the first line (`# rts-core-engine replay`)
 //! say so, and the build line which engine recorded it.
 
@@ -127,6 +128,19 @@ pub fn reloaded_at(text: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix(RELOADED)).map(|r| r.split_whitespace().next().and_then(|t| t.parse().ok()).unwrap_or(0))
 }
 
+/// The line a recording gets when a save game collected the sim's garbage
+/// at the end of a tick that isn't a collection tick (`sim::gc`): `# collect
+/// <tick>`. Collecting is visible to scripts (weak tables, finalizers), so
+/// the replay collects there too ([`collections`]), or it would drift from
+/// the game after the save.
+pub const COLLECT: &str = "# collect ";
+
+/// The ticks at whose end a recording's game collected off the schedule
+/// ([`COLLECT`]).
+pub fn collections(text: &str) -> std::collections::BTreeSet<u64> {
+    text.lines().filter_map(|l| l.strip_prefix(COLLECT)).filter_map(|t| t.trim().parse().ok()).collect()
+}
+
 /// Why a recording can't be played, if it can't: files were reloaded into
 /// it mid-game.
 pub fn unplayable(text: &str) -> Option<String> {
@@ -179,6 +193,12 @@ pub fn find_file(path: &Path) -> PathBuf {
 /// The recordings in `root` by profile folder (`GetSpecialFiles`): each
 /// profile's base names, sorted (a stable order for the interface).
 pub fn list(root: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
+    list_files(root, EXTENSION)
+}
+
+/// The files with extension `ext` in `root`'s profile folders (recordings,
+/// save games), as [`list`].
+pub fn list_files(root: &Path, ext: &str) -> std::collections::BTreeMap<String, Vec<String>> {
     let mut out = std::collections::BTreeMap::new();
     let Ok(profiles) = std::fs::read_dir(root) else { return out };
     for profile in profiles.flatten().filter(|e| e.path().is_dir()) {
@@ -186,7 +206,7 @@ pub fn list(root: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
         let mut names: Vec<String> = files
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == EXTENSION))
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == ext))
             .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
             .collect();
         names.sort();
@@ -196,9 +216,21 @@ pub fn list(root: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
 }
 /// The header lines for a game of `session` played by `build`.
 pub fn header(build: &str, session: &SessionConfig) -> String {
+    format!("{MAGIC}\n# build {build}\n# session {}\n", session_hex(session))
+}
+
+/// The session as a header's `# session` line holds it (save games' too).
+pub fn session_hex(session: &SessionConfig) -> String {
     let mut bytes = Vec::new();
     encode_session(session).encode(&mut bytes);
-    format!("{MAGIC}\n# build {build}\n# session {}\n", data_encoding::HEXLOWER.encode(&bytes))
+    data_encoding::HEXLOWER.encode(&bytes)
+}
+
+/// The session from a `# session` line's hex ([`session_hex`]).
+pub fn parse_session_hex(hex: &str) -> Result<SessionConfig, String> {
+    let bytes = data_encoding::HEXLOWER.decode(hex.trim().as_bytes()).map_err(|e| format!("session header: {e}"))?;
+    let data = LuaData::decode(&mut bytes.as_slice())?;
+    decode_session(&data)
 }
 
 /// Writes the header to `out`, flushed (commands flush as they're written,
@@ -223,9 +255,7 @@ pub fn read_header(text: &str) -> Result<Header, String> {
         if let Some(b) = line.strip_prefix("# build ") {
             h.build = Some(b.trim().to_string());
         } else if let Some(hex) = line.strip_prefix("# session ") {
-            let bytes = data_encoding::HEXLOWER.decode(hex.trim().as_bytes()).map_err(|e| format!("session header: {e}"))?;
-            let data = LuaData::decode(&mut bytes.as_slice())?;
-            h.session = Some(decode_session(&data)?);
+            h.session = Some(parse_session_hex(hex)?);
         }
     }
     Ok(h)
@@ -281,7 +311,7 @@ fn session_map(session: &SessionConfig) -> String {
         .launch
         .as_ref()
         .and_then(|l| field(l, "Config"))
-        .and_then(|c| field(c, "ScenarioFile"))
+        .and_then(|c| field(c, "ScenarioFile").or_else(|| field(c, "GameOptions").and_then(|o| field(o, "ScenarioFile"))).or_else(|| field(c, "ScenarioInfo").and_then(|i| field(i, "file"))))
         .and_then(|s| match s {
             LuaData::String(b) => Some(String::from_utf8_lossy(b).into_owned()),
             _ => None,
@@ -369,6 +399,7 @@ fn encode_session(c: &SessionConfig) -> LuaData {
         (s("auto_teams"), opt_s(&auto)),
         (s("fog_of_war"), opt_s(&c.fog_of_war)),
         (s("victory"), opt_s(&c.victory)),
+        (s("difficulty"), c.difficulty.map_or(LuaData::Nil, |d| int(d.into()))),
         (s("mods"), string_list(&c.mods)),
         (s("ai_choice"), string_list(&c.ai_choice.values())),
         (s("factions"), string_list(&c.factions.values())),
@@ -422,6 +453,7 @@ fn decode_session(t: &LuaData) -> Result<SessionConfig, String> {
         net_bot: false,
         fog_of_war: text("fog_of_war"),
         victory: text("victory"),
+        difficulty: int("difficulty")?.map(|d| d as u32),
         mods: decode_list(get("mods")),
         ai_choice: AiChoice::parse(&decode_list(get("ai_choice"))).map_err(|e| format!("session ai_choice: {e}"))?,
         factions: AiChoice::parse_flag("--faction", "faction", &decode_list(get("factions"))).map_err(|e| format!("session factions: {e}"))?,
@@ -453,7 +485,8 @@ mod tests {
         assert_eq!(t.length, 950, "the last command");
         assert!(t.marked);
         assert!(!read_timeline("12 0 0 1 2 0 - - - 5 - 0 - - -\n").marked, "an older recording");
-        assert_eq!(read_timeline(&(text + "# tick 1000\n# end 1043\n")).length, 1043);
+        assert_eq!(read_timeline(&(text.clone() + "# tick 1000\n# end 1043\n")).length, 1043);
+        assert_eq!(collections(&(text + "# collect 512\n# collect bad\n# collect 77\n")), [77, 512].into());
     }
 
     #[test]
@@ -476,6 +509,7 @@ mod tests {
             net_bot: false,
             fog_of_war: Some("explored".into()),
             victory: None,
+            difficulty: Some(3),
             mods: vec!["74A9EAB2-E851-11DB-A1F1-F2C755D89593".into()],
             ai_choice: AiChoice { default: Some("RNGStandard".into()), armies: vec![(2, "adaptive".into())] },
             factions: AiChoice { default: Some("nomads".into()), armies: vec![(3, "uef".into())] },

@@ -51,6 +51,11 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
 #[derive(Clone, Copy, Debug)]
 pub struct ReplayEnd(pub u64);
 
+/// The ticks at whose end the replayed game collected off the schedule (a
+/// save's, `replay::COLLECT`): the replay collects there too.
+#[derive(Clone, Debug, Default)]
+pub struct Collections(pub std::collections::BTreeSet<u64>);
+
 /// Writes a line to the recording, if there is one (flushed: a game closed
 /// abruptly keeps it).
 pub fn write_line(lua: &Lua, line: &str) {

@@ -237,6 +237,23 @@ build plays the same game. A replay from another build is warned about and may p
 and a map from a vault needs the same `--vault`. File format and internals:
 [replays.md](../architecture/replays.md#recordings).
 
+## Save games
+
+The in-game **Save** dialog and the quick save key write a save game to
+`savegames/<profile>/<name>.rtssave` (`.rtscampaignsave` for a campaign operation; in the working
+directory for a source checkout, else in the settings folder). The **Load** dialog (main menu or in
+game) loads one. From the command line:
+
+```sh
+cargo run -- --load savegames/Player/QuickSave.rtssave                       # play on from a save
+cargo run -- --headless-with-ui --load <file> --ticks 600                     # 600 more ticks, headless
+```
+
+A save holds its session, so `--load` needs no `--map` and ignores one; the init file (`--fa`),
+`--vault` and game data must be as when it was saved, and only the build that saved it loads it.
+A game carried on from a save isn't recorded. Format and internals:
+[replays.md](../architecture/replays.md#save-games).
+
 ## Options
 
 `cargo run -- --help` has the full list. The ones you'll use most:
@@ -261,11 +278,13 @@ and a map from a vault needs the same `--vault`. File format and internals:
 | `--prebuilt` | FAF's PrebuiltUnits option: each army starts with a small base | off |
 | `--fog <none\|explored\|unexplored>` | the FogOfWar option | explored |
 | `--victory <condition>` | the Victory option: `sandbox` (never ends), `demoralization`, `domination`, `eradication`, `decapitation` | sandbox |
+| `--difficulty <1-3>` | the Difficulty option: 1 easy, 2 normal, 3 hard (campaign operations read it; recorded in the replay) | 2 |
 | `--mod <uid>` | run a mod as if the lobby had it on (repeatable; recorded in the replay) | none |
 | `--vault <dir>` | mount a FAF vault folder's `maps/` and `mods/` (either may be missing: a folder with only `mods/` works), e.g. `--vault ../faf-vault` | none |
 | `--log <file>` | log file; give runs in parallel separate files | `game.log` |
 | `--record <file>` / `--no-record` | record to this file / don't record | windowed: `replays/` |
 | `--replay <file>` | play a recording (headless too; `--ticks` still applies) | off |
+| `--load <file>` | play on from a save game (headless too; `--ticks` runs that many more) | off |
 | `--stall-timeout <secs>` | seconds without a tick before the watchdog reports a stall; 0 = off | 30 |
 | `--tracy-level <1-3>` | how much a `--features tracy` build sends to Tracy: [levels](#profiling-with-tracy) | 1 |
 | `--lua-debug [port]` | serve the Lua debugger (Debug Adapter Protocol) on `127.0.0.1:port` for VS Code: [debugging-lua.md](debugging-lua.md) | off; 4711 |
@@ -477,6 +496,28 @@ slot; it's saved with the replay.
 
 LOUD's AI logs a lot when asked: set `ScenarioInfo.EngineerDialog`, `PriorityDialog`,
 `DisplayFactoryBuilds`, `PlatoonDialog` or `InstanceDialog` to `true` in a `--script`.
+
+## Campaign
+
+FAF turns the campaign off, so the Forged Alliance campaign runs on the retail game's own Lua: its
+`bin/SupComDataPath.lua` init file. A `--map` whose scenario is `type = 'campaign'` is set up as
+the retail front end's `SetupCampaignSession` does: the first army (`Player`) is yours, every
+other army is the operation's (scripted, no AI personality), and the options are the campaign's
+(`Difficulty`, `FACampaignFaction`). `--faction` picks your faction (default UEF), `--difficulty`
+the difficulty.
+
+```sh
+# the first operation, on hard, as Aeon
+cargo run -- --fa "<FA>/bin/SupComDataPath.lua" --game-dir "<FA>" \
+  --map /maps/X1CA_001/X1CA_001_scenario.lua --difficulty 3 --faction aeon
+```
+
+The operations are `/maps/X1CA_001/X1CA_001_scenario.lua` to `X1CA_006`, and the tutorial
+`/maps/X1CA_TUT/x1ca_tut_scenario.lua`. The first operation asks for your faction in a dialog
+after its opening. The cinematics wait on the interface (camera moves, movies), so a headless
+run needs `--headless-with-ui` to get past them; the faction dialog and the tutorial's tasks need a
+player (or a `--script` answering them: `import('/lua/ScenarioFramework.lua').OnFactionSelect({
+Faction = 'uef' })`).
 
 ## Model viewer
 

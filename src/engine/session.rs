@@ -54,6 +54,9 @@ pub struct SessionConfig {
     /// The game's `Victory` option, replacing the launch's (`'sandbox'`
     /// without a lobby). `None` keeps the launch's.
     pub victory: Option<String>,
+    /// The game's `Difficulty` option (1..3), replacing the launch's (2
+    /// without a lobby). `None` keeps the launch's.
+    pub difficulty: Option<u32>,
     /// Mods (uids) to run besides a launch's `GameMods` (`--mod`): sim mods
     /// in the sim, UI-only ones in the interface (`engine::mods`).
     pub mods: Vec<String>,
@@ -184,6 +187,7 @@ impl Default for SessionConfig {
             net_bot: false,
             fog_of_war: None,
             victory: None,
+            difficulty: None,
             mods: Vec::new(),
             ai_choice: AiChoice::default(),
             factions: AiChoice::default(),
@@ -260,6 +264,10 @@ pub fn setup(lua: &Lua, cfg: &SessionConfig) -> LuaResult<()> {
     if let Some(victory) = &cfg.victory {
         let options: LuaTable = lua.globals().get::<LuaTable>("ScenarioInfo")?.get("Options")?;
         options.set("Victory", victory.as_str())?;
+    }
+    if let Some(difficulty) = cfg.difficulty {
+        let options: LuaTable = lua.globals().get::<LuaTable>("ScenarioInfo")?.get("Options")?;
+        options.set("Difficulty", difficulty)?;
     }
     // Moho takes CheatsEnabled from the launch options ('true' or true).
     let cheats = lua
@@ -342,12 +350,17 @@ fn initialize_prebuilt_units(lua: &Lua) -> LuaResult<()> {
 }
 
 /// The session's scenario file as a VFS path: the lobby launch's
-/// `ScenarioFile`, else the configured one.
+/// `ScenarioFile`, a single-player launch's scenario info `file`
+/// (`LaunchSinglePlayerSession`), else the configured one.
 fn scenario_file(lua: &Lua, launch: Option<&LuaValue>, cfg: &SessionConfig) -> LuaResult<String> {
     let scenario = match launch {
         Some(LuaValue::Table(l)) => {
-            let options: LuaTable = l.get::<LuaTable>("Config")?.get("GameOptions")?;
-            options.get::<String>("ScenarioFile")?
+            let config: LuaTable = l.get("Config")?;
+            let options: LuaTable = config.get("GameOptions")?;
+            match options.get::<Option<String>>("ScenarioFile")? {
+                Some(file) => file,
+                None => config.get::<LuaTable>("ScenarioInfo")?.get::<String>("file")?,
+            }
         }
         _ => cfg.scenario.clone(),
     };
@@ -466,4 +479,8 @@ pub enum Launch {
     /// keyframe at or before this tick (a replay seek; from the start
     /// without one).
     Seek(u64),
+    /// A save game (`LoadSavedGame`, `--load`): its file. Its session starts
+    /// to the base, loads the save's keyframe and plays on live
+    /// (`engine::save`).
+    Save(std::path::PathBuf),
 }

@@ -336,8 +336,24 @@ struct FrameRate {
 #[derive(Default)]
 struct PredictedOrders(std::collections::BTreeMap<u32, f64>);
 
-/// A camera move the interface asked for.
+/// How the economy overlay looks (the game's `EconOverlayParams`).
 #[derive(Clone, Debug, PartialEq)]
+pub struct EconOverlay {
+    /// Text colours for a gain and a drain.
+    pub positive: [f32; 4],
+    pub negative: [f32; 4],
+    /// The backing's left, middle (stretched) and right pieces.
+    pub textures: [Option<String>; 3],
+    pub font: String,
+    /// Interface pixels.
+    pub font_size: f32,
+    /// The mass and energy lines' tops, from the backing's top.
+    pub mass_top: f32,
+    pub energy_top: f32,
+}
+
+/// A camera move the interface asked for.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CameraRequest {
     /// The camera it is for (`None`: the main one, `WorldCamera`).
     pub camera: Option<String>,
@@ -362,6 +378,13 @@ pub struct CameraRequest {
     /// `SnapTo` / `MoveTo` / `RestoreSettings`' orientation: heading and
     /// pitch, radians (moho's camera holds them from then on).
     pub rotation: Option<(f32, f32)>,
+    /// `UseGameClock` (true) / `UseSystemClock` (false): the clock the
+    /// camera times its moves and spin on.
+    pub game_clock: Option<bool>,
+    /// `EnableEaseInOut` (true) / `DisableEaseInOut` (false).
+    pub ease: Option<bool>,
+    /// `Spin(headingRate, zoomRate)`: turns a second, zoom a second.
+    pub spin: Option<(f32, f32)>,
 }
 
 /// A world camera as the interface reads it (`GetCamera(name)`'s zoom,
@@ -377,6 +400,9 @@ pub struct CameraState {
     pub pitch: f32,
     /// Radians about the vertical: pi faces north (moho's `Heading`).
     pub heading: f32,
+    /// A timed move is under way or waiting to start (`WaitFor(camera)`
+    /// waits for it to end).
+    pub moving: bool,
 }
 
 /// An active range overlay filter (`SetOverlayFilter` / `SetOverlayFilters`,
@@ -1431,6 +1457,7 @@ impl UserVm {
             t.raw_set("max", c.max)?;
             t.raw_set("pitch", c.pitch)?;
             t.raw_set("heading", c.heading)?;
+            t.raw_set("moving", c.moving)?;
             all.raw_set(c.name.as_str(), t)?;
         }
         self.lua.globals().raw_set("__engine_cameras", all)
@@ -1464,6 +1491,9 @@ impl UserVm {
                     (Some(h), Some(p)) => Some((h, p)),
                     _ => None,
                 },
+                game_clock: r.raw_get("game_clock")?,
+                ease: r.raw_get("ease")?,
+                spin: r.raw_get::<Option<f32>>("spin_heading")?.map(|h| Ok::<_, LuaError>((h, r.raw_get::<Option<f32>>("spin_zoom")?.unwrap_or(0.0)))).transpose()?,
             });
         }
         Ok(out)
@@ -1487,6 +1517,17 @@ impl UserVm {
         let g = self.lua.globals();
         let request: Option<String> = g.raw_get("__engine_launch_replay")?;
         g.raw_set("__engine_launch_replay", LuaNil)?;
+        Ok(request.map(std::path::PathBuf::from))
+    }
+
+    /// A save game the Load dialog picked (`LoadSavedGame`): its file,
+    /// taken once.
+    pub fn take_load_request(&self) -> LuaResult<Option<std::path::PathBuf>> {
+        let g = self.lua.globals();
+        let request: Option<String> = g.raw_get("__engine_load_save")?;
+        if request.is_some() {
+            g.raw_set("__engine_load_save", LuaNil)?;
+        }
         Ok(request.map(std::path::PathBuf::from))
     }
 
@@ -1956,6 +1997,36 @@ impl UserVm {
         user_api::request_focus_army(&self.lua, index)
     }
 
+    /// The economy overlay's look while it is on (`RenderOverlayEconomy`),
+    /// from the game's `EconOverlayParams`; `None` while it is off.
+    pub fn econ_overlay(&self) -> Option<EconOverlay> {
+        if !self.lua.named_registry_value::<Option<bool>>("user.econ_overlay").ok().flatten().unwrap_or(false) {
+            return None;
+        }
+        let p = self.lua.named_registry_value::<Option<LuaTable>>("user.econ_params").ok().flatten();
+        let text = |k: &str| p.as_ref().and_then(|p| p.get::<Option<String>>(k).ok().flatten());
+        let num = |k: &str, d: f32| p.as_ref().and_then(|p| p.get::<Option<f32>>(k).ok().flatten()).unwrap_or(d);
+        let color = |k: &str, d: [f32; 4]| text(k).as_deref().and_then(controls::parse_color).unwrap_or(d);
+        Some(EconOverlay {
+            positive: color("positiveColor", [0.0, 0.816, 0.0, 1.0]),
+            negative: color("negativeColor", [1.0, 0.0, 0.0, 1.0]),
+            textures: [text("leftTexture"), text("midTexture"), text("rightTexture")],
+            font: text("fontName").unwrap_or_else(|| "Arial".into()),
+            font_size: num("fontSize", 9.0),
+            mass_top: num("massTopOffset", 1.0),
+            energy_top: num("energyTopOffset", 13.0),
+        })
+    }
+
+    /// The playable area the sim last synced (`SyncPlayableRect`) as
+    /// `[x0, z0, x1, z1]`, if any: the cameras keep over it.
+    pub fn playable_rect(&self) -> Option<[f32; 4]> {
+        let t = self.lua.named_registry_value::<Option<LuaTable>>("user.playable_rect").ok().flatten()?;
+        let v: Vec<f32> = t.sequence_values::<f32>().collect::<LuaResult<_>>().ok()?;
+        let [x0, z0, x1, z1] = v[..] else { return None };
+        Some([x0.min(x1), z0.min(z1), x0.max(x1), z0.max(z1)])
+    }
+
     /// The army the UI shows as, if any (observers: `None`): moho's sound
     /// listener army.
     pub fn focus_army(&self) -> Option<u32> {
@@ -1997,6 +2068,7 @@ impl UserVm {
         self.lua.set_app_data(world_draw::FrameDelta(dt));
         controls::on_frame(&self.lua, dt)?;
         movie::tick(&self.lua, dt)?;
+        user_api::deliver_save_results(&self.lua)?;
         self.update_frame_rate(dt)?;
         engine_stats::update_cursor(&self.lua)?;
         engine_stats::update_lua_tasks(&self.lua)?;
