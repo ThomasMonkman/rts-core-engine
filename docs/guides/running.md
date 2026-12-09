@@ -291,6 +291,7 @@ and `--parent-pid` ([replays.md](../architecture/replays.md)). Networked games u
 | `--window-size WxH` | the window's size in pixels, whatever the display (profile at another machine's resolution) |
 | `--ui-scale N` | the interface's scale (pixels per interface pixel), whatever the display's: `--ui-scale 1 --window-size 2560x1440` draws as a 2560x1440 screen at scale 1 does, for comparing screenshots with the real game's |
 | `--second-head <windowed\|offscreen\|w,h,hz>` | FAF's second head: a second window, drawn offscreen, or borderless on another monitor |
+| `--bench-window` | with `--bench`: run the case in this window and record each head's FPS and frame time, resolution and the graphics settings ([benchmarks.md](benchmarks.md#whole-game-benchmark---bench)) |
 | `--no-aa` | start with anti-aliasing off |
 | `--gpu-passes` | log each render pass's GPU time every 120 frames ([rendering.md](../architecture/rendering.md#gpu-time-per-pass---gpu-passes)) |
 | `--no-audio` | no sound output (use it for test runs); headless runs never open a device |
