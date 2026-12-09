@@ -1007,14 +1007,8 @@ impl NetCore {
             (Kind::Incoming, Msg::Hello { protocol, build, name, uid, listen_port, peer_id, iroh }) => {
                 // An iroh peer is reached where it called from.
                 let listen = if transport::is_iroh(from) { from } else { SocketAddr::new(from.ip(), listen_port) };
-                if protocol != PROTOCOL {
-                    return self.refuse(s, from, "IncompatibleVersion");
-                }
-                if build != build_id() {
-                    // FAF's lobby shows this text in its "Connection failed" dialog.
-                    let ours = build_id();
-                    tracing::warn!(name, theirs = build, ours, "network: peer runs another build");
-                    return self.refuse(s, from, &mismatch(&ours, &build));
+                if let Some(reason) = self.incompatible(protocol, &build, &name, true) {
+                    return self.refuse(s, from, &reason);
                 }
                 let id = match peer_id {
                     // A member completing the mesh.
@@ -1099,7 +1093,18 @@ impl NetCore {
                     self.flush(s, target);
                 }
             }
-            (Kind::Mesh(id), Msg::Hello { name, uid, iroh, .. }) => self.admit(s, from, id, name, uid, from, iroh),
+            // Checked as a joiner's is: under the FAF client both ends dial
+            // (`JoinGame` / `ConnectToPeer`), so this may be the only check.
+            (Kind::Mesh(id), Msg::Hello { protocol, build, name, uid, iroh, .. }) => {
+                let they_host = s.host_id == Some(id) && !s.hosting;
+                match self.incompatible(protocol, &build, &name, !they_host) {
+                    Some(reason) => self.refuse(s, from, &reason),
+                    None => self.admit(s, from, id, name, uid, from, iroh),
+                }
+            }
+            // They refused us: as a timeout, but now and with their reason
+            // (the host's is a failed join).
+            (Kind::Mesh(_), Msg::Reject { reason }) => self.drop_conn(s, from, &reason),
             (_, Msg::Bye) => self.drop_conn(s, from, "Left"),
             (_, other) => tracing::warn!(%from, ?other, "network: unexpected message during handshake"),
         }
@@ -1143,15 +1148,31 @@ impl NetCore {
         }
     }
 
+    /// Why a peer saying hello with `protocol` and `build` can't play with
+    /// us (`None`: it can). The text is FAF's lobby's "Connection failed"
+    /// dialog's, written for the joiner: "this game" is the host's build,
+    /// ours when `we_host_it`.
+    fn incompatible(&self, protocol: u32, build: &str, name: &str, we_host_it: bool) -> Option<String> {
+        if protocol != PROTOCOL {
+            return Some("IncompatibleVersion".to_owned());
+        }
+        let ours = build_id();
+        if build == ours {
+            return None;
+        }
+        tracing::warn!(name, theirs = build, ours, "network: peer runs another build");
+        Some(if we_host_it { mismatch(&ours, build) } else { mismatch(build, &ours) })
+    }
+
+    /// Tells the far end why it's refused and drops the connection (a
+    /// connection we made counts as failed: [`Self::drop_conn`]).
     fn refuse(&self, s: &mut State, from: SocketAddr, reason: &str) {
         tracing::warn!(%from, reason, "network: refused a connection");
         if let Some(c) = s.conns.get_mut(&from) {
             c.link.queue(&Msg::Reject { reason: reason.to_owned() }.encode());
         }
         self.flush(s, from);
-        if let Some(c) = s.conns.remove(&from) {
-            s.closed_addrs.insert(from, (c.their_nonce, Instant::now()));
-        }
+        self.drop_conn(s, from, reason);
     }
 
     /// Resends, keepalives, timeouts.
@@ -1333,6 +1354,72 @@ mod tests {
         for n in all {
             n.close();
         }
+    }
+
+    /// A peer driven by hand over a raw socket: says what a test tells it to.
+    struct FakePeer {
+        socket: UdpSocket,
+        link: Link,
+        nonce: u32,
+    }
+
+    impl FakePeer {
+        fn new(nonce: u32) -> FakePeer {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            FakePeer { socket, link: Link::new(Instant::now()), nonce }
+        }
+
+        fn addr(&self) -> String {
+            self.socket.local_addr().unwrap().to_string()
+        }
+
+        fn hello(id: u32, build: String) -> Msg {
+            Msg::Hello { protocol: PROTOCOL, build, name: "fake".into(), uid: String::new(), listen_port: 0, peer_id: Some(id), iroh: String::new() }
+        }
+
+        fn send(&mut self, to: &NetCore, msg: &Msg) {
+            self.link.queue(&msg.encode());
+            let to = SocketAddr::from(([127, 0, 0, 1], to.port()));
+            for p in self.link.transmit(self.nonce, Instant::now()) {
+                self.socket.send_to(&p, to).unwrap();
+            }
+        }
+    }
+
+    /// The first event `f` picks out, waiting for it.
+    fn wait_for<T>(net: &NetCore, what: &str, mut f: impl FnMut(&Event) -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(t) = net.poll().iter().find_map(&mut f) {
+                return t;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Under the FAF client the host's connection is one we dial
+    /// (`JoinGame`): a host on another build fails the join with the
+    /// mismatch, as a refusal from it does, rather than meshing.
+    #[test]
+    fn faf_client_join_checks_the_hosts_build() {
+        let a = NetCore::open_with_id(0, "a", 7).unwrap();
+        let mut host = FakePeer::new(11);
+        a.join_peer(&host.addr(), "host", 42);
+        host.send(&a, &FakePeer::hello(42, "another build".into()));
+        let reason = wait_for(&a, "the failed join", |e| if let Event::JoinFailed { reason } = e { Some(reason.clone()) } else { None });
+        assert!(reason.contains("This game runs another build"), "{reason}");
+        assert!(a.peers().is_empty());
+        a.close();
+
+        let a = NetCore::open_with_id(0, "a", 7).unwrap();
+        let mut host = FakePeer::new(13);
+        a.join_peer(&host.addr(), "host", 42);
+        host.send(&a, &Msg::Reject { reason: "Different versions.".into() });
+        let reason = wait_for(&a, "the failed join", |e| if let Event::JoinFailed { reason } = e { Some(reason.clone()) } else { None });
+        assert_eq!(reason, "Different versions.");
+        a.close();
     }
 
     /// A LAN-style join request (no id) is refused by a FAF client's lobby.
