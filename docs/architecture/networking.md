@@ -11,7 +11,7 @@ and `src/ui/net_lobby.rs` + `src/ui/lobby.lua` (FAF's lobby natives).
 | Link | `net/link.rs` | Reliable, ordered byte channel to one peer over UDP: numbered 1100-byte chunks, cumulative ack + 64-bit selective ack in every packet, RTT-based resend (`srtt + 4*rttvar`, doubling, 30 ms..2 s), keepalive every 250 ms. RTT is measured from every packet, keepalives included (as moho's `CNetUDPConnection`: a ring of sent-packet times matched by echoed serial, MohoEngine.dll 0x10080f00): each header carries the sender's clock, the last stamp it got and how long it held it, so an idle lobby's `ping` stays current. Pure state machine (tested under 30% loss + reordering). |
 | Conditioner | `net/conditioner.rs` | Testing: latency, jitter, spikes and loss on this client's packets each way, set from the stats bar's network panel or `RTS_NET_LAG`. |
 | Transport | `net/transport.rs` | Where packets go: the UDP socket, or an [iroh](https://iroh.computer) endpoint beside it for peers joined by internet join code (below). |
-| Mesh | `net/core.rs` | One UDP socket per client (listens and connects). Host = member 1; a joiner gets an id and the other members' addresses (`Welcome`) and connects to each: full mesh, no relay. Events (`Event`) queue for the lobby UI, then the lockstep. `Established` gossip feeds FAF's `establishedPeers`. Peers silent 20 s are lost; `Bye` on close is immediate. |
+| Mesh | `net/core.rs` | One UDP socket per client (listens and connects). Host = member 1; a joiner gets an id and the other members' addresses (`Welcome`) and connects to each: full mesh, no relay. Events (`Event`) queue for the lobby UI, then the lockstep. `Established` gossip feeds FAF's `establishedPeers`. Peers silent 20 s are lost (not under the FAF client); `Bye` on close is immediate. |
 | Wire | `net/wire.rs` | Frames: `u32` length + tag. Lua tables as `LuaData` (canonical key order); commands as replay lines (`sim::input::encode`, exact fixed-point bits). |
 | Discovery | `net/discovery.rs` | Host beacon every 1 s (FAF's `GameConfigRequested` table + port) to each interface's subnet broadcast, 255.255.255.255 and multicast 239.255.77.77, port 16000. Listener (SO_REUSEADDR/PORT, several local clients) fills `Address` from the sender. |
 | Lockstep | `net/lockstep.rs` | Turns, input delay, speed, catch-up, desync detection, dropped players (below). |
@@ -113,6 +113,11 @@ links are unchanged. What differs (`NetCore::create_with_id`):
   `DisconnectFromPeer` ends it. FAF's lobby disconnects a peer just before connecting it through the
   relay (`ConnectToPeer`); that disconnect waits a frame (`ui/lobby.lua`), and a connection that is
   up at the same address is kept.
+- A member that goes quiet isn't dropped after 20 s either: the adapter reconnects a lost ICE link by
+  itself on the same port, and the server never sends `ConnectToPeer` again, so the link resumes where
+  it stopped. Meanwhile the game waits on its turns and FAF's disconnect dialog offers Eject.
+- Both ends dial, so a connection we made checks the far end's protocol and build as a join does, and
+  takes its `Reject` (the host's fails the join).
 - No iroh, no LAN beacons, no join codes.
 
 **The replay** (`--save-replay`): from the session's start the recording also goes over TCP to the

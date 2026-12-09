@@ -21,7 +21,8 @@
 //! [`NetCore::join_peer`], [`NetCore::connect_peer`]), at loopback addresses
 //! its ICE adapter relays. Nobody hands out ids or addresses, there is no
 //! iroh, and a connection still being made waits for as long as the client
-//! wants it (ICE can take a while); `DisconnectFromPeer` ends it.
+//! wants it (ICE can take a while), as does a member gone quiet (the
+//! adapter reconnects ICE by itself); `DisconnectFromPeer` ends it.
 //!
 //! Packets go over UDP or, for peers joined by internet join code, over
 //! iroh ([`Transport`]); the mesh doesn't distinguish them beyond member
@@ -44,7 +45,8 @@ pub const DEFAULT_PORT: u16 = 16010;
 /// How many ports up from the default to try when it's taken (several
 /// clients on one machine).
 const PORT_TRIES: u16 = 64;
-/// A peer not heard from for this long is gone.
+/// A peer not heard from for this long is gone (not under the FAF client:
+/// [`NetCore::service`]).
 const LOST_AFTER: Duration = Duration::from_secs(20);
 /// A connection that hasn't finished its handshake by now is dropped.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1220,8 +1222,14 @@ impl NetCore {
             let silent = now.duration_since(c.link.last_heard);
             let handshaking = !matches!(c.role, Role::Member(_));
             let handshake_timeout = if transport::is_iroh(addr) { IROH_HANDSHAKE_TIMEOUT } else { HANDSHAKE_TIMEOUT };
-            // The FAF client's connections wait until it gives up on them.
-            let waits = self.fixed_id.is_some() && matches!(c.role, Role::Mesh { .. });
+            // The FAF client's connections wait until it gives up on them
+            // (`DisconnectFromPeer`), members too: its ICE adapter
+            // reconnects a lost link by itself, on the same port, and the
+            // server never says to connect again, so a member dropped (and
+            // its address closed) would be lost for good. Meanwhile the game
+            // waits on its turns, and FAF's disconnect dialog offers to
+            // eject it, as for any player gone quiet.
+            let waits = self.fixed_id.is_some() && matches!(c.role, Role::Mesh { .. } | Role::Member(_));
             if !waits && (silent > LOST_AFTER || (handshaking && now.duration_since(c.opened) > handshake_timeout)) {
                 let reason = if handshaking { "TimedOut" } else { "TimedOutToHost" };
                 self.drop_conn(&mut s, addr, reason);
@@ -1471,6 +1479,53 @@ mod tests {
         wait_until("the next player", || !a.peers().is_empty());
         assert_eq!(a.peers().iter().map(|p| p.id).collect::<Vec<_>>(), [6]);
         a.close();
+    }
+
+    /// Makes every connection of `net` look silent for longer than [`LOST_AFTER`].
+    fn go_quiet(net: &NetCore) {
+        let long_ago = Instant::now().checked_sub(LOST_AFTER + Duration::from_secs(1)).expect("an instant that long ago");
+        for c in net.state.lock().unwrap().conns.values_mut() {
+            c.link.last_heard = long_ago;
+        }
+    }
+
+    /// A member gone quiet is dropped on a LAN, but not under the FAF client
+    /// (its adapter reconnects ICE on the same port): when it's heard again
+    /// the link carries on.
+    #[test]
+    fn faf_client_members_outlast_a_quiet_spell() {
+        let host = NetCore::open(0, "host", "u1").unwrap();
+        host.host();
+        let a = NetCore::open(0, "a", "u2").unwrap();
+        a.join(&format!("127.0.0.1:{}", host.port()));
+        wait_until("a to join", || host.peers().len() == 1);
+        // Paused so the far end's keepalives don't arrive first.
+        host.stop.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(100));
+        go_quiet(&a);
+        wait_until("the LAN host lost", || a.peers().is_empty());
+        a.close();
+
+        let host = NetCore::open_with_id(0, "host", 42).unwrap();
+        host.host();
+        let a = NetCore::open_with_id(0, "a", 7).unwrap();
+        let at = |n: &NetCore| format!("127.0.0.1:{}", n.port());
+        a.join_peer(&at(&host), "host", 42);
+        host.connect_peer(&at(&a), "a", 7);
+        wait_until("the pair", || host.peers().len() == 1 && a.peers().len() == 1);
+        go_quiet(&a);
+        go_quiet(&host);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(a.peers().len(), 1, "still a member");
+        a.broadcast(&Msg::Data(crate::engine::sim::lua_data::LuaData::number(1.0)));
+        let mut got = Vec::new();
+        wait_until("data after the quiet spell", || {
+            messages(&host, &mut got);
+            got.iter().any(|(from, m)| *from == 7 && matches!(m, Msg::Data(_)))
+        });
+        for n in [&host, &a] {
+            n.close();
+        }
     }
 
     /// A LAN-style join request (no id) is refused by a FAF client's lobby.
