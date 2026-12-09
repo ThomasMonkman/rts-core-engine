@@ -355,6 +355,10 @@ pub fn apply_profile(s: &mut RenderState) {
     if let Some(mode) = read("primary_adapter").filter(|m| m != DEFAULT_ADAPTER && s.screenshot.is_none()) {
         lines.push(format!("SC_PrimaryAdapter {mode}"));
     }
+    // `--bench-window`: the frame rate the machine makes, not its display's.
+    if s.bench_vsync_off {
+        lines.push("SC_VerticalSync 0".into());
+    }
     for line in lines {
         run(s, &line);
     }

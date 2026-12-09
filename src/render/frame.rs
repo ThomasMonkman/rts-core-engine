@@ -2194,6 +2194,7 @@ pub fn second_frame(s: &mut RenderState) {
         world.set_icon_rects(1, out.icon_rects);
         world.add_mesh_bounds(&out.mesh_bounds);
         h.cpu_ms = out.cpu_ms;
+        h.gpu_ms = out.gpu_last_ms;
         h.captured |= out.captured;
     }
     let mut frame = frame_input.clone();
@@ -2225,6 +2226,7 @@ pub fn second_frame(s: &mut RenderState) {
         capture,
     });
     h.main_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+    crate::render::bench::record_second(h, world.tick, real);
     crate::engine::tracy::head2_frame_mark();
 }
 
@@ -2728,6 +2730,7 @@ pub fn render_frame(s: &mut RenderState) {
     let cpu = frame_start.elapsed().as_secs_f32() * 1000.0;
     s.cpu_frame_ms += (cpu - s.cpu_frame_ms) * 0.1;
     s.cpu_times.push(cpu);
+    crate::render::bench::record_main(s, real, cpu);
     crate::engine::tracy::frame_mark();
 }
 

@@ -16,6 +16,9 @@
 //! entity count, cores busy and memory) as
 //! a self-contained HTML page (`write_graph`, `bench_graph.html`).
 //!
+//! `--bench-window` runs the case in a window: the report then also has
+//! each head's frames (`bench_frames`), recorded by the render thread.
+//!
 //! Wall time only, for the report: nothing here reaches sim state. Only a
 //! `--bench` run has a recorder, so other runs pay nothing.
 
@@ -114,6 +117,9 @@ pub struct Recorder {
     out: Option<PathBuf>,
     graph: Option<PathBuf>,
     progress: bool,
+    /// `--bench-window`: the game speed, for the report (the frames are
+    /// `bench_frames`').
+    window: Option<String>,
 }
 
 /// The map and the armies a run played (read from the sim's `ScenarioInfo`
@@ -226,6 +232,10 @@ pub struct Report {
     pub wall_ms: Vec<f32>,
     pub rss_mb: Vec<f32>,
     pub lua_mb: Vec<f32>,
+    /// `--bench-window`: the speed, the graphics settings and each head's
+    /// frames (absent from a headless run's JSON).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<super::bench_frames::WindowReport>,
 }
 
 #[derive(Serialize)]
@@ -307,7 +317,15 @@ impl Recorder {
             out,
             graph,
             progress: std::io::stderr().is_terminal(),
+            window: None,
         }
+    }
+
+    /// `--bench-window` at game speed `speed` (`max`, `2x`): the report
+    /// takes the frames `bench_frames` recorded.
+    pub fn windowed(mut self, speed: String) -> Self {
+        self.window = Some(speed);
+        self
     }
 
     /// Before tick `tick` runs.
@@ -423,6 +441,10 @@ impl Recorder {
             wall_ms: self.wall_ms,
             rss_mb: self.rss_mb,
             lua_mb: self.lua_mb,
+            window: self.window.map(|speed| {
+                let log = super::bench_frames::take().unwrap_or_default();
+                super::bench_frames::summarise(log, speed, first_tick, self.warmup)
+            }),
         };
         println!("{}", report.text());
         if let Some(path) = &self.out {
@@ -490,7 +512,7 @@ impl Report {
             self.startup_s, self.wall_s,
             self.checksum,
             m.cpu, m.threads, m.ram_text(), m.gpu.as_ref().map_or_else(String::new, |g| format!("GPU {g}, ")), m.os, m.arch, m.build,
-        )
+        ) + &self.window.as_ref().map_or_else(String::new, super::bench_frames::WindowReport::text)
     }
 }
 

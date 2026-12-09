@@ -5,8 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Benchmark</title>
 <!-- `--bench-graph`'s page (src/engine/bench.rs, write_graph): each case's
-     ms per tick, entity count, cores busy and memory. The reports are the
-     JSON in #data. -->
+     ms per tick, entity count, cores busy and memory, and with
+     `--bench-window` each head's frames (src/engine/bench_frames.rs). The
+     reports are the JSON in #data. -->
 <style>
 .viz-root {
   color-scheme: light;
@@ -166,6 +167,25 @@ function bucket(ms, ents, groups, kinds, use) {
   return out;
 }
 
+// `--bench-window`: a head's shown frames gathered into the tick buckets
+// `bs` (each frame in the bucket of the tick it drew): frames a second over
+// the time between them, the mean and slowest gap, the mean time to make
+// one. null where no frame drew a tick of the bucket.
+function frameBuckets(h, bs, perBucket) {
+  const acc = bs.map(() => ({ count: 0, sum: 0, max: 0, made: 0 }));
+  const ticks = h.frame_tick || [], ms = h.frame_ms || [], bound = h.bound || "";
+  for (let i = 0; i < ticks.length; i++) {
+    if (bound[i] === "h") continue;
+    const a = acc[Math.min(bs.length - 1, Math.max(0, Math.floor((ticks[i] - 1) / perBucket)))];
+    a.count++; a.sum += ms[i]; if (ms[i] > a.max) a.max = ms[i];
+    a.made += Math.max(h.main_ms[i] || 0, h.render_ms[i] || 0, h.gpu_ms[i] || 0);
+  }
+  return acc.map(a => a.count ? { frames: a.count, fps: a.sum > 0 ? a.count * 1000 / a.sum : null, ms: a.sum / a.count, max: a.max, made: a.made / a.count } : null);
+}
+
+// A path through `pts` ([x, y], y null for none) broken at the gaps.
+const gapPath = pts => { let d = "", pen = false; for (const [px, py] of pts) { if (py == null) { pen = false; continue; } d += `${pen ? "L" : "M"}${px.toFixed(1)},${py.toFixed(1)}`; pen = true; } return d; };
+
 function chart(height, n, yMax, yTicks, yLabel) {
   const svg = el("svg:svg", { viewBox: `0 0 ${W} ${height}`, role: "img" });
   const iw = W - PAD.l - PAD.r, ih = height - PAD.t - PAD.b;
@@ -217,6 +237,28 @@ function renderCase(r) {
     stat(`${int(r.rss_peak_mb)} MiB`, `memory at most (Lua heap ${int(r.lua_peak_mb)})`);
   }
   sec.append(stats);
+  // `--bench-window`: the speed, the adapter and settings, then each head.
+  const win = r.window, heads = (win && win.heads) || [];
+  if (win) {
+    const a = win.adapter;
+    sec.append(el("p", { class: "meta" }, `In a window at speed ${win.speed}${a ? ` · ${a.name} (${a.backend}, ${a.kind}${a.driver ? `, ${a.driver}` : ""})` : ""}${(win.graphics || []).length ? ` · ${win.graphics.map(([k, v]) => `${k} ${v}`).join(", ")}` : ""}`));
+    for (const h of heads) {
+      const c = h.config;
+      const how = c ? `${c.width}×${c.height} @${+c.scale.toFixed(2)}x ${c.mode}${c.refresh_hz ? ` ${Math.round(c.refresh_hz)} Hz` : ""}${c.mode === "offscreen" ? "" : `, ${c.present_mode} (vsync ${c.vsync ? "on" : "off"})`}${c.monitor ? `, ${c.monitor}` : ""}` : "";
+      const hidden = h.hidden_frames ? ` · ${int(h.hidden_frames)} frames left out: the window was hidden` : "";
+      sec.append(el("p", { class: "game" }, `Head ${h.head}: ${how}${hidden}`));
+      const hs = el("div", { class: "stats" });
+      const hstat = (v, k) => { const s = el("div", { class: "stat" }); s.append(el("div", { class: "v" }, v), el("div", { class: "k" }, k)); hs.append(s); };
+      hstat(fmt(h.fps_mean, 1), `fps mean (${int(h.frames)} frames)`);
+      hstat(`${fmt(h.p50_ms, 1)} ms`, "p50 between frames");
+      hstat(`${fmt(h.p95_ms, 1)} ms`, "p95");
+      hstat(`${fmt(h.p99_ms, 1)} ms`, "p99");
+      hstat(`${fmt(h.worst_ms, 1)} ms`, `worst (tick ${int(h.worst_tick)})`);
+      hstat(`${fmt(h.made_p50_ms, 1)} ms`, `to make, p50 (p95 ${fmt(h.made_p95_ms, 1)})`);
+      hstat(`${fmt(100 * h.gpu_bound, 0)} / ${fmt(100 * h.cpu_bound, 0)} / ${fmt(100 * h.wait_bound, 0)}%`, "gpu / cpu / wait bound");
+      sec.append(hs);
+    }
+  }
 
   if (n === 0) { sec.append(el("p", { class: "meta" }, "No ticks recorded.")); return sec; }
   // Each stage group's ms in every tick.
@@ -354,11 +396,56 @@ function renderCase(r) {
     { label: "resident (the whole process)", color: "var(--s2)", value: b => b.rss },
     { label: "Lua heap", color: "var(--s3)", value: b => b.lua },
   ], 170, 1, v => int(v)) : null;
-  const caption = el("p", { class: "meta" }, `x axis: sim tick (10 a second; ${gameTime(n)} of game time).`);
+  // `--bench-window`: frames a second, every head on one chart; then each
+  // head's time between frames and to make one.
+  const HEAD_COLORS = ["var(--series-1)", "var(--s2)"];
+  const fb = heads.map(h => frameBuckets(h, bs, perBucket));
+  const headCharts = [];
+  const frameChart = (title, series, height, yLabel, ref) => {
+    const t = el("div", { class: "chart-title" }, title);
+    const lg = el("div", { class: "legend" });
+    for (const s of series) {
+      const sp = el("span"), k = el("svg:svg", { width: 18, height: 10, viewBox: "0 0 18 10" });
+      k.append(el("svg:line", { x1: 1, x2: 17, y1: 5, y2: 5, stroke: s.color, "stroke-width": 2, "stroke-linecap": "round", "stroke-dasharray": s.dash || "" }));
+      sp.append(k, document.createTextNode(s.label)); lg.append(sp);
+    }
+    if (ref) {
+      const sp = el("span"), k = el("svg:svg", { width: 18, height: 10, viewBox: "0 0 18 10" });
+      k.append(el("svg:line", { x1: 1, x2: 17, y1: 5, y2: 5, stroke: "var(--ref)", "stroke-width": 1, "stroke-dasharray": "3 3" }));
+      sp.append(k, document.createTextNode(ref.label)); lg.append(sp);
+    }
+    t.append(lg); sec.append(t);
+    const top = Math.max(1, ...series.flatMap(s => bs.map((b, i) => s.value(i) || 0)));
+    const yTicks = niceTicks(top, 4);
+    const c = chart(height, n, yTicks[yTicks.length - 1], yTicks, yLabel);
+    if (warmup > 0) c.svg.append(el("svg:rect", { x: x(1), y: PAD.t, width: Math.max(0, x(warmup + 0.5) - x(1)), height: c.ih, fill: "var(--warmup)" }));
+    if (ref && ref.value > 0 && ref.value <= yTicks[yTicks.length - 1]) {
+      const ry = c.y(ref.value);
+      c.svg.append(el("svg:line", { x1: PAD.l, x2: W - PAD.r, y1: ry, y2: ry, stroke: "var(--ref)", "stroke-width": 1, "stroke-dasharray": "3 3", opacity: 0.7 }));
+    }
+    for (const s of series) {
+      c.svg.append(el("svg:path", { d: gapPath(bs.map((b, i) => [bx(b), s.value(i) == null ? null : c.y(s.value(i))])), fill: "none", stroke: s.color, "stroke-width": s.width || 2, "stroke-dasharray": s.dash || "", "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    }
+    const p = el("div", { class: "plot" }); p.append(c.svg); sec.append(p);
+    headCharts.push(c);
+    return c;
+  };
+  if (heads.length) {
+    frameChart("Frames per second (each head's frames over the time between them)",
+      heads.map((h, hi) => ({ label: `head ${h.head}`, color: HEAD_COLORS[hi % 2], value: i => fb[hi][i] && fb[hi][i].fps })), 170, v => int(v));
+    heads.forEach((h, hi) => {
+      frameChart(`Head ${h.head}: frame time (ms)`, [
+        { label: "between frames (mean)", color: HEAD_COLORS[hi % 2], value: i => fb[hi][i] && fb[hi][i].ms },
+        { label: "slowest", color: HEAD_COLORS[hi % 2], width: 1, dash: "2 3", value: i => fb[hi][i] && fb[hi][i].max },
+        { label: "to make (mean: the slowest of main thread, render thread and GPU)", color: "var(--s3)", value: i => fb[hi][i] && fb[hi][i].made },
+      ], 200, v => `${+v.toFixed(1)}`, { value: h.p95_ms, label: `p95 ${fmt(h.p95_ms, 1)}` });
+    });
+  }
+  const caption = el("p", { class: "meta" }, `x axis: sim tick (10 a second; ${gameTime(n)} of game time)${heads.length ? "; a frame counts at the tick it drew" : ""}.`);
   sec.append(caption);
 
   // The crosshair: one hairline through both charts, one readout.
-  const charts = [c1, c3, c4, c2, c5, c6].filter(Boolean);
+  const charts = [c1, c3, c4, c2, c5, c6, ...headCharts].filter(Boolean);
   const plots = [...sec.querySelectorAll(".plot")];
   const lines = charts.map(c => { const l = el("svg:line", { class: "cross", y1: PAD.t, y2: PAD.t + c.ih, visibility: "hidden" }); c.svg.append(l); return l; });
   const dots = [c1, c2].filter(Boolean).map(c => { const d = el("svg:circle", { r: 4, fill: "var(--series-1)", stroke: "var(--surface-1)", "stroke-width": 2, visibility: "hidden" }); c.svg.append(d); return d; });
@@ -404,6 +491,14 @@ function renderCase(r) {
       tip.append(row(`${int(b.rss)} MiB`, `resident${most}`, true, "var(--s2)"));
       tip.append(row(`${int(b.lua)} MiB`, `Lua heap${most}`, true, "var(--s3)"));
     }
+    heads.forEach((h, hi) => {
+      const f = fb[hi][i];
+      tip.append(el("div", { class: "h" }, `head ${h.head}`));
+      if (!f) { tip.append(row("–", "no shown frame drew these ticks", false)); return; }
+      tip.append(row(`${fmt(f.fps, 1)} fps`, `${int(f.frames)} frames`, true, HEAD_COLORS[hi % 2]));
+      tip.append(row(`${fmt(f.ms, 1)} ms`, `between (slowest ${fmt(f.max, 1)})`, false));
+      tip.append(row(`${fmt(f.made, 1)} ms`, "to make", true, "var(--s3)"));
+    });
     tip.style.display = "block";
     const pr = p1.getBoundingClientRect(), left = cx * rect.width / W;
     tip.style.left = `${left + 14 + tip.offsetWidth > pr.width ? left - 14 - tip.offsetWidth : left + 14}px`;

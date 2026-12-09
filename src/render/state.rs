@@ -253,6 +253,12 @@ pub struct RenderState {
     pub visibility: Visibility,
     /// Present threads ask for frames through it.
     pub proxy: winit::event_loop::EventLoopProxy<super::app::UserEvent>,
+    /// `--bench-window` without `--prefs`: vsync goes off as the
+    /// interface starts (`console::apply_profile`).
+    pub bench_vsync_off: bool,
+    /// When `--bench-window`'s record of the heads' configuration was last
+    /// refreshed (`render::bench`).
+    pub bench_refreshed: Option<std::time::Instant>,
 }
 
 /// What the main window's GPU setup leaves for a second head.
@@ -325,6 +331,10 @@ pub struct SecondHead {
     /// thread's (`second_frame`).
     pub cpu_ms: f32,
     pub main_ms: f32,
+    /// Its latest timed frame's GPU time (ms; 0: not measured).
+    pub gpu_ms: f32,
+    /// Its surface's present mode (as last set).
+    pub present_mode: wgpu::PresentMode,
     /// The time between its frames (s), eased, for its FPS readout.
     pub frame_interval: f32,
     /// Its FPS readout's egui (no input: nothing on it is clicked).
@@ -600,6 +610,8 @@ impl RenderState {
             wayland,
             visibility: Visibility::default(),
             proxy,
+            bench_vsync_off: options.bench_vsync_off,
+            bench_refreshed: None,
         }
     }
 
@@ -624,6 +636,9 @@ impl RenderState {
             self.vsync = on;
             self.surface_config.present_mode = mode;
             self.command_heads(|| super::present::Command::PresentMode { mode, vsync: on });
+            if let Some(h) = &mut self.second {
+                h.present_mode = mode;
+            }
             self.pace_main();
         }
     }
@@ -871,6 +886,8 @@ impl RenderState {
             paced,
             cpu_ms: 0.0,
             main_ms: 0.0,
+            gpu_ms: 0.0,
+            present_mode: mode,
             frame_interval: 1.0 / 60.0,
             egui_ctx: egui::Context::default(),
             last_frame: std::time::Instant::now(),

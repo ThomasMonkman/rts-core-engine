@@ -1,5 +1,6 @@
 pub mod api;
 pub mod bench;
+pub mod bench_frames;
 pub mod assets;
 pub mod keyframe;
 pub mod replay;

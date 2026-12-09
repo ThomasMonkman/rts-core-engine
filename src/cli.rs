@@ -405,6 +405,16 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "CASE", conflicts_with_all = ["script", "teams", "no_ai", "faction", "mods", "replay", "net_host", "net_join", "audit_table", "audit_test", "dump_api"])]
     pub bench: Option<crate::bench::BenchCase>,
 
+    /// With --bench: run the case in a window rather than headless, and
+    /// record each head's frames (FPS, frame time, what limits it) with its
+    /// resolution, mode and the graphics settings. The speed defaults to max
+    /// and the camera to a wide shot of the case's battle (--speed and
+    /// --camera change them); the saved preferences are only read from
+    /// --prefs, and without it vsync is off. Combines with --second-head and
+    /// --window-size.
+    #[arg(long, requires = "bench", conflicts_with = "headless")]
+    pub bench_window: bool,
+
     /// With --bench: also write the summary as JSON to this file (`all`: an
     /// array of every case's).
     #[arg(long, value_name = "FILE", requires = "bench")]

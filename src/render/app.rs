@@ -68,6 +68,11 @@ impl ApplicationHandler<UserEvent> for App {
             attributes = attributes.with_position(crate::render::state::centred(&m, size));
         }
         let window = Arc::new(event_loop.create_window(attributes).expect("failed to create window"));
+        // `--bench-window`: in front, so it isn't drawn at a hidden window's
+        // rate (its frames wouldn't count).
+        if rts_core_engine::engine::bench_frames::enabled() {
+            window.focus_window();
+        }
         let Some(snapshots) = self.snapshots.take() else { return };
         let state = pollster::block_on(RenderState::new(
             window,
