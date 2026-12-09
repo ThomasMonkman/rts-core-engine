@@ -474,8 +474,15 @@ impl NetCore {
         };
         let hello = self.hello(Some(local)).encode();
         let Ok(mut s) = self.state.lock() else { return };
-        if s.members.get(&id).is_some_and(|m| m.addr == target) || s.conns.get(&target).is_some_and(|c| !matches!(c.role, Role::Incoming)) {
+        // Already connected or connecting to it there. A connection still
+        // being made there to someone else is over: the adapter has given
+        // that player's port to this one.
+        let other_pending = s.conns.get(&target).is_some_and(|c| matches!(c.role, Role::Mesh { id: other, .. } if other != id));
+        if s.members.get(&id).is_some_and(|m| m.addr == target) || (!other_pending && s.conns.get(&target).is_some_and(|c| !matches!(c.role, Role::Incoming))) {
             return;
+        }
+        if other_pending {
+            self.forget_pending(&mut s, target);
         }
         let mut conn = Conn { link: Link::new(Instant::now()), their_nonce: 0, role: Role::Mesh { id, name: name.to_owned() }, opened: Instant::now(), send_failing: false };
         conn.link.queue(&hello);
@@ -526,9 +533,17 @@ impl NetCore {
 
     /// Drops one member (`DisconnectFromPeer`); with a reason it is told
     /// first (`EjectPeer`).
+    /// A connection to it still being made (the FAF client's player who
+    /// left before ICE connected) is given up.
     pub fn disconnect(&self, id: u32, eject: Option<&str>) {
         let Ok(mut s) = self.state.lock() else { return };
-        let Some(addr) = s.members.get(&id).map(|m| m.addr) else { return };
+        let Some(addr) = s.members.get(&id).map(|m| m.addr) else {
+            let pending: Vec<SocketAddr> = s.conns.iter().filter(|(_, c)| matches!(c.role, Role::Mesh { id: other, .. } if other == id)).map(|(&a, _)| a).collect();
+            for addr in pending {
+                self.forget_pending(&mut s, addr);
+            }
+            return;
+        };
         let bye = match eject {
             Some(reason) => Msg::Eject { reason: reason.to_owned() },
             None => Msg::Bye,
@@ -885,6 +900,20 @@ impl NetCore {
         }
     }
 
+    /// Gives up a connection still being made, without keeping its address
+    /// closed (the FAF client's adapter may give that port to someone
+    /// else). Waiting on it to join, the join fails.
+    fn forget_pending(&self, s: &mut State, addr: SocketAddr) {
+        let Some(c) = s.conns.remove(&addr) else { return };
+        tracing::info!(%addr, "network: stopped connecting");
+        if let Role::Mesh { id, .. } = c.role
+            && s.awaiting_host
+            && s.host_id == Some(id) {
+            s.awaiting_host = false;
+            self.push(Event::JoinFailed { reason: "Disconnected".to_owned() });
+        }
+    }
+
     fn drop_conn(&self, s: &mut State, addr: SocketAddr, reason: &str) {
         let Some(c) = s.conns.remove(&addr) else { return };
         s.closed_addrs.insert(addr, (c.their_nonce, Instant::now()));
@@ -1095,8 +1124,14 @@ impl NetCore {
             }
             // Checked as a joiner's is: under the FAF client both ends dial
             // (`JoinGame` / `ConnectToPeer`), so this may be the only check.
-            (Kind::Mesh(id), Msg::Hello { protocol, build, name, uid, iroh, .. }) => {
+            (Kind::Mesh(id), Msg::Hello { protocol, build, name, uid, iroh, peer_id, .. }) => {
                 let they_host = s.host_id == Some(id) && !s.hosting;
+                // Under the FAF client, whoever answers must be who we were
+                // told is there.
+                if self.fixed_id.is_some() && peer_id.is_some_and(|p| p != id) {
+                    tracing::warn!(%from, expected = id, ?peer_id, "network: another player answered");
+                    return self.refuse(s, from, "WrongPeer");
+                }
                 match self.incompatible(protocol, &build, &name, !they_host) {
                     Some(reason) => self.refuse(s, from, &reason),
                     None => self.admit(s, from, id, name, uid, from, iroh),
@@ -1419,6 +1454,22 @@ mod tests {
         host.send(&a, &Msg::Reject { reason: "Different versions.".into() });
         let reason = wait_for(&a, "the failed join", |e| if let Event::JoinFailed { reason } = e { Some(reason.clone()) } else { None });
         assert_eq!(reason, "Different versions.");
+        a.close();
+    }
+
+    /// `DisconnectFromPeer` for a player whose connection is still being
+    /// made gives it up, so the adapter's port can go to the next player,
+    /// who is then admitted under their own id (not the one who left).
+    #[test]
+    fn faf_client_disconnect_gives_up_a_pending_connection() {
+        let a = NetCore::open_with_id(0, "a", 7).unwrap();
+        let mut port = FakePeer::new(17);
+        a.connect_peer(&port.addr(), "left", 5);
+        a.disconnect(5, None);
+        a.connect_peer(&port.addr(), "next", 6);
+        port.send(&a, &FakePeer::hello(6, build_id()));
+        wait_until("the next player", || !a.peers().is_empty());
+        assert_eq!(a.peers().iter().map(|p| p.id).collect::<Vec<_>>(), [6]);
         a.close();
     }
 
