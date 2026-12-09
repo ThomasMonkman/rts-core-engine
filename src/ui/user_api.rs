@@ -597,10 +597,10 @@ pub fn register_stubs(lua: &Lua) -> LuaResult<()> {
     Ok(())
 }
 
-/// The ones implemented (simple ones here; controls, prefs in their modules).
-/// The values after option `name` (`/nomusic`, also `--nomusic`) on the
-/// process command line, up to the next option; `None` when it isn't there.
-/// `GpgNetSend`'s arguments as GPGNet values.
+/// `GpgNetSend`'s arguments as GPGNet values. A boolean goes as the int
+/// `0`/`1`, as moho sends it: FAF's lobby sends
+/// `GpgNetSend('GameOption', 'RestrictedCategories', false)` and the server
+/// takes anything but int `0` there for unit restrictions (an unranked game).
 fn gpgnet_args(args: &[LuaValue]) -> LuaResult<Vec<crate::net::gpgnet::Value>> {
     use crate::net::gpgnet::Value;
     let mut out = Vec::with_capacity(args.len());
@@ -610,13 +610,15 @@ fn gpgnet_args(args: &[LuaValue]) -> LuaResult<Vec<crate::net::gpgnet::Value>> {
             LuaValue::Integer(i) => Value::Int(*i),
             LuaValue::Number(n) => Value::Int(n.trunc().clamp(i32::MIN as f64, i32::MAX as f64) as i32),
             LuaValue::String(s) => Value::Str(s.to_string_lossy()),
-            LuaValue::Boolean(b) => Value::Str(b.to_string()),
+            LuaValue::Boolean(b) => Value::Int(i32::from(*b)),
             other => Value::Str(other.to_string()?),
         });
     }
     Ok(out)
 }
 
+/// The values after option `name` (`/nomusic`, also `--nomusic`) on the
+/// process command line, up to the next option; `None` when it isn't there.
 fn command_line_arg(name: &str) -> Option<Vec<String>> {
     command_line_arg_in(&std::env::args().skip(1).collect::<Vec<_>>(), name)
 }
@@ -1263,6 +1265,29 @@ fn has_method(class: &LuaTable, name: &str) -> LuaResult<bool> {
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod gpgnet_args_tests {
+    use super::*;
+    use crate::net::gpgnet::Value;
+
+    #[test]
+    fn booleans_go_as_ints() {
+        let lua = Lua::new();
+        let args = [
+            LuaValue::String(lua.create_string("GameOption").unwrap()),
+            LuaValue::String(lua.create_string("RestrictedCategories").unwrap()),
+            LuaValue::Boolean(false),
+            LuaValue::Boolean(true),
+            LuaNil,
+            LuaValue::Number(3.7),
+        ];
+        assert_eq!(
+            gpgnet_args(&args).unwrap(),
+            vec![Value::Str("GameOption".into()), Value::Str("RestrictedCategories".into()), Value::Int(0), Value::Int(1), Value::Int(3)]
+        );
+    }
 }
 
 #[cfg(test)]
