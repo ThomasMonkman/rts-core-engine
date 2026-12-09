@@ -9,20 +9,61 @@
 //! up to the zero), then the replay. The replay is ours (`engine::replay`),
 //! not moho's `.SCFAreplay`.
 //!
-//! The socket has its own thread: writing never waits on the network.
-//! Dropping the stream ends it once what's queued is sent (waiting a moment
-//! for that), and closing the connection tells the client the replay is
-//! complete.
+//! The socket has its own thread: writing never waits on the network, and
+//! neither does dropping the stream (on the sim thread): its thread sends
+//! what's queued and closes the connection, which tells the client the
+//! replay is complete. A process about to exit gives those threads a
+//! moment first ([`finish`]).
 
 use std::io::Write;
 use std::net::TcpStream;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long to keep trying to reach the client's replay server.
 const CONNECT_FOR: Duration = Duration::from_secs(30);
-/// How long dropping the stream waits for the rest to be sent.
-const DRAIN_FOR: Duration = Duration::from_secs(5);
+/// A write that takes longer than this (a replay server that never reads)
+/// ends the stream.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Streams dropped whose thread is still sending.
+static SENDING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Waits up to `within` for every stream dropped so far to finish sending
+/// (the process is about to exit, which would cut them off). One still
+/// open isn't waited for: nothing more is coming to it.
+pub fn finish(within: Duration) {
+    let (count, done) = &SENDING;
+    let Ok(n) = count.lock() else { return };
+    match done.wait_timeout_while(n, within, |n| *n > 0) {
+        Ok((n, t)) if t.timed_out() => tracing::warn!(streams = *n, "replay stream: not finished sending at exit"),
+        _ => {}
+    }
+}
+
+/// A stream's (dropped, thread ended): it counts in [`SENDING`] between
+/// the two.
+type Phase = std::sync::Arc<Mutex<(bool, bool)>>;
+
+fn dropped(phase: &Phase) {
+    if let Ok(mut p) = phase.lock() {
+        p.0 = true;
+        if !p.1 && let Ok(mut n) = SENDING.0.lock() {
+            *n += 1;
+        }
+    }
+}
+
+fn ended(phase: &Phase) {
+    if let Ok(mut p) = phase.lock() {
+        p.1 = true;
+        if p.0 && let Ok(mut n) = SENDING.0.lock() {
+            *n -= 1;
+        }
+    }
+    SENDING.1.notify_all();
+}
 
 /// `gpgnet://host:port/rest` as (`host:port`, `/rest`).
 pub fn parse(url: &str) -> Option<(String, String)> {
@@ -45,7 +86,7 @@ pub fn request(path: &str) -> Vec<u8> {
 
 pub struct ReplayStream {
     tx: Option<Sender<Vec<u8>>>,
-    done: Receiver<()>,
+    phase: Phase,
 }
 
 impl ReplayStream {
@@ -53,15 +94,16 @@ impl ReplayStream {
     pub fn open(url: &str) -> Result<Self, String> {
         let (addr, path) = parse(url).ok_or_else(|| format!("not a gpgnet:// replay address: {url}"))?;
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        let (done_tx, done) = std::sync::mpsc::channel();
+        let phase = Phase::default();
+        let theirs = phase.clone();
         std::thread::Builder::new()
             .name("replay-stream".into())
             .spawn(move || {
                 send_all(&addr, &path, rx);
-                let _ = done_tx.send(());
+                ended(&theirs);
             })
             .map_err(|e| e.to_string())?;
-        Ok(ReplayStream { tx: Some(tx), done })
+        Ok(ReplayStream { tx: Some(tx), phase })
     }
 }
 
@@ -81,6 +123,7 @@ fn send_all(addr: &str, path: &str, rx: Receiver<Vec<u8>>) {
         }
     };
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     tracing::info!(addr, path, "replay stream: connected");
     // The request line goes with the first data (the client looks for it
     // in the first read).
@@ -106,8 +149,8 @@ fn send_all(addr: &str, path: &str, rx: Receiver<Vec<u8>>) {
 
 impl Write for ReplayStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // A stream that has failed just stops taking data.
         if let Some(tx) = &self.tx {
-            // A stream that has failed just stops taking data.
             let _ = tx.send(buf.to_vec());
         }
         Ok(buf.len())
@@ -119,9 +162,10 @@ impl Write for ReplayStream {
 }
 
 impl Drop for ReplayStream {
+    /// Ends the stream without waiting: its thread sends the rest.
     fn drop(&mut self) {
         self.tx = None;
-        let _ = self.done.recv_timeout(DRAIN_FOR);
+        dropped(&self.phase);
     }
 }
 
@@ -154,5 +198,19 @@ mod tests {
         });
         drop(s);
         assert_eq!(reader.join().unwrap(), b"P/7/Ann.SCFAreplay\0# rts-core-engine replay 1\n1 2 3\n");
+    }
+
+    /// Dropping a stream the client's replay server hasn't taken (still
+    /// connecting, here: nothing listens) doesn't wait on it; `finish` waits
+    /// only as long as it's given.
+    #[test]
+    fn dropping_never_waits_on_the_network() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut s = ReplayStream::open(&format!("gpgnet://127.0.0.1:{port}/7/Ann.SCFAreplay")).unwrap();
+        s.write_all(b"1 2 3\n").unwrap();
+        let start = Instant::now();
+        drop(s);
+        finish(Duration::from_millis(200));
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
     }
 }

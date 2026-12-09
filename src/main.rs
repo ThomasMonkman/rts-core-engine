@@ -652,8 +652,10 @@ fn moho_players() -> Option<u32> {
     args.get(at + 1)?.parse().ok()
 }
 
-/// The game is closing: the FAF client hears `GameState Ended`.
+/// The game is closing: the replay stream gets a moment to send its tail,
+/// and the FAF client hears `GameState Ended`.
 fn close_gpgnet() {
+    rts_core_engine::net::replay_stream::finish(std::time::Duration::from_millis(1500));
     if let Some(g) = rts_core_engine::net::gpgnet::current() {
         g.close();
     }
