@@ -35,6 +35,34 @@ use std::path::{Path, PathBuf};
 use crate::engine::session::{AiChoice, AutoTeams, SessionConfig};
 use crate::engine::sim::lua_data::LuaData;
 
+/// Where a recording goes: its file, the FAF client's live replay stream
+/// (`/savereplay`, [`crate::net::replay_stream`]), or both. Written a line
+/// at a time and flushed after each.
+#[derive(Default)]
+pub struct ReplayOut {
+    pub file: Option<std::fs::File>,
+    pub stream: Option<crate::net::replay_stream::ReplayStream>,
+}
+
+impl Write for ReplayOut {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(f) = &mut self.file {
+            f.write_all(buf)?;
+        }
+        if let Some(s) = &mut self.stream {
+            s.write_all(buf)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match &mut self.file {
+            Some(f) => f.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Default recordings kept in the replays folder (oldest removed first).
 pub const KEEP_REPLAYS: usize = 100;
 

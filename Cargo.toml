@@ -216,6 +216,11 @@ ash = { version = "0.38", default-features = false }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
+[target.'cfg(windows)'.build-dependencies]
+# The exe's version resource (`build.rs`): the FAF client reads its
+# ProductName to tell a rebuilt engine from moho's exe.
+winresource = "0.1"
+
 # Luau with moho-compat VM patches (see vendor/luau0-src/MOHO_PATCHES.md).
 [patch.crates-io]
 luau0-src = { path = "vendor/luau0-src" }

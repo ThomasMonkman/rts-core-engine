@@ -350,6 +350,18 @@ pub struct Cli {
     #[arg(long, value_name = "NAME", default_value = "Player")]
     pub net_name: String,
 
+    /// Launched by the FAF client: talk to it (GPGNet) at `host:port`, and
+    /// play the lobby it asks for (moho's `/gpgnet`). See
+    /// docs/architecture/networking.md. Headless, the lobby is a test
+    /// harness that launches once `/players` (default 2) are connected.
+    #[arg(long, value_name = "ADDR")]
+    pub gpgnet: Option<String>,
+
+    /// Stream the game's replay live to the FAF client
+    /// (`gpgnet://host:port/<game id>/<name>.SCFAreplay`, moho's `/savereplay`).
+    #[arg(long, value_name = "URL")]
+    pub save_replay: Option<String>,
+
     /// In a network game, let a bot play the local army (random move
     /// orders every 3 s): test traffic.
     #[arg(long)]
@@ -455,6 +467,8 @@ pub struct Cli {
 ///   "LOUD\bin\LOUD.log"` (from the working directory; older versions pass
 ///   `..\LOUD\bin\LOUD.log`, from `bin/`).
 /// - `/EnableDiskWatch` becomes `--enable-disk-watch`.
+/// - `/gpgnet <host:port>` becomes `--gpgnet`, `/savereplay <url>`
+///   `--save-replay` (the FAF client's launch).
 /// - Any other `/switch` (one word after the slash, so
 ///   `/maps/x/x_scenario.lua` stays a value) is dropped with the values
 ///   after it, as moho ignores switches it doesn't read.
@@ -465,7 +479,8 @@ pub fn moho_args(args: Vec<OsString>, exe_dir: Option<&Path>) -> (Vec<OsString>,
         let a = a.to_string_lossy();
         a.strip_prefix('/').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
     };
-    let is_value = |a: &OsString| !is_switch(a) && !a.to_string_lossy().starts_with('-');
+    // A path (`/x/init.lua`) or a negative number is a value; `-x` isn't.
+    let is_value = |a: &OsString| !is_switch(a) && !(a.to_string_lossy().starts_with('-') && is_option_name(&a.to_string_lossy()));
     // `exists` says whether a candidate is the one meant; with neither, the
     // folder moho reads it from (so an error names the path it would have).
     let resolve = |p: &OsString, exists: fn(&Path) -> bool, from_exe: bool| -> OsString {
@@ -497,15 +512,19 @@ pub fn moho_args(args: Vec<OsString>, exe_dir: Option<&Path>) -> (Vec<OsString>,
             out.push("--enable-disk-watch".into());
             continue;
         }
+        let kept: fn(&Path) -> bool = |_| true;
         let ours = match name.as_str() {
             "/init" => Some(("--fa", is_file, true)),
             "/log" => Some(("--log", in_a_folder, false)),
+            "/gpgnet" => Some(("--gpgnet", kept, false)),
+            "/savereplay" => Some(("--save-replay", kept, false)),
             _ => None,
         };
         match (ours, it.next_if(is_value)) {
             (Some((flag, exists, from_exe)), Some(value)) => {
                 out.push(flag.into());
-                out.push(resolve(&value, exists, from_exe));
+                // Only paths are resolved.
+                out.push(if matches!(flag, "--fa" | "--log") { resolve(&value, exists, from_exe) } else { value });
             }
             (_, value) => {
                 ignored.push(arg.to_string_lossy().into_owned());
@@ -517,6 +536,19 @@ pub fn moho_args(args: Vec<OsString>, exe_dir: Option<&Path>) -> (Vec<OsString>,
         }
     }
     (out, ignored)
+}
+
+/// Whether a command-line word is an option's name (`/name`, `-n`,
+/// `--name`) rather than a value. A negative number (`/mean -120.5`, as the
+/// FAF client can pass a rating) is a value.
+pub fn is_option_name(a: &str) -> bool {
+    if a.starts_with('/') {
+        return true;
+    }
+    match a.strip_prefix('-') {
+        Some(rest) => !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.'),
+        None => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -804,6 +836,29 @@ mod tests {
         assert!(!menu(&["--auto-teams", "north-south"]));
     }
 
+    /// The FAF client's launch (`LaunchCommandBuilder.java`): `/gpgnet` and
+    /// `/savereplay` are ours, a negative rating is a value, the rest (read by
+    /// FAF's Lua through `GetCommandLineArg`) drops with its values.
+    #[test]
+    fn takes_the_faf_clients_command_line() {
+        let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        let launch = args(&[
+            "exe", "/init", "init.lua", "/nobugreport", "/uef", "/log", "game.log", "/gpgnet", "127.0.0.1:7237", "/mean", "-120.5", "/deviation", "250.0",
+            "/division", "bronze", "/subdivision", "II", "/savereplay", "gpgnet://127.0.0.1:15000/12345/Ann.SCFAreplay", "/country", "GB", "/clan", "ABC",
+            "/replayid", "12345", "/numgames", "7", "/team", "2", "/players", "2", "/startspot", "1", "/map", "scmp_009", "/gameoptions", "Share:FullShare", "UnitCap:1000",
+        ]);
+        let (out, ignored) = moho_args(launch, Some(Path::new("bin")));
+        let c = Cli::try_parse_from(out).unwrap();
+        assert_eq!(c.gpgnet.as_deref(), Some("127.0.0.1:7237"));
+        assert_eq!(c.save_replay.as_deref(), Some("gpgnet://127.0.0.1:15000/12345/Ann.SCFAreplay"));
+        assert!(!c.session, "the FAF client's lobby, not a skirmish");
+        assert_eq!(c.map, "/maps/scmp_009/scmp_009_scenario.lua", "moho's /map isn't ours");
+        assert!(ignored.starts_with(&["/nobugreport".into(), "/uef".into(), "/mean".into(), "-120.5".into()]), "{ignored:?}");
+        assert!(ignored.ends_with(&["/gameoptions".into(), "Share:FullShare".into(), "UnitCap:1000".into()]), "{ignored:?}");
+        assert!(is_option_name("/x") && is_option_name("--x") && is_option_name("-x"));
+        assert!(!is_option_name("-120.5") && !is_option_name("-.5") && !is_option_name("12"));
+    }
+
     /// LOUD's launcher command line: `/init` and `/log` map to ours, `/init`
     /// read from the program's folder and `/log` from the working directory
     /// (each from the other when only that one exists); other switches drop with their values;
@@ -812,12 +867,12 @@ mod tests {
     fn translates_the_real_games_command_line() {
         let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
         let bin = Path::new("C:/FA/bin");
-        let (out, ignored) = moho_args(args(&["exe", "/log", "..\\LOUD\\bin\\LOUD.log", "/init", "..\\LOUD\\bin\\LoudDataPath.lua", "/nobugreport", "/gpgnet", "127.0.0.1:1", "--map", "/maps/x/x_scenario.lua"]), Some(bin));
+        let (out, ignored) = moho_args(args(&["exe", "/log", "..\\LOUD\\bin\\LOUD.log", "/init", "..\\LOUD\\bin\\LoudDataPath.lua", "/nobugreport", "/country", "GB", "--map", "/maps/x/x_scenario.lua"]), Some(bin));
         assert_eq!(
             out,
             args(&["exe", "--log", "..\\LOUD\\bin\\LOUD.log"]).into_iter().chain(["--fa".into(), bin.join("..\\LOUD\\bin\\LoudDataPath.lua").into_os_string(), "--map".into(), "/maps/x/x_scenario.lua".into()]).collect::<Vec<_>>()
         );
-        assert_eq!(ignored, ["/nobugreport", "/gpgnet", "127.0.0.1:1"]);
+        assert_eq!(ignored, ["/nobugreport", "/country", "GB"]);
         let abs = if cfg!(windows) { "C:\\x\\init.lua" } else { "/x/init.lua" };
         assert_eq!(moho_args(args(&["exe", "/INIT", abs]), Some(bin)).0, args(&["exe", "--fa", abs]));
         let c = Cli::try_parse_from(moho_args(args(&["exe", "/init", "a.lua", "/log", "b.log"]), Some(bin)).0).unwrap();

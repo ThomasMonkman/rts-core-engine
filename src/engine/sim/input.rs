@@ -279,8 +279,9 @@ pub fn channel() -> (OrderSender, InputLink) {
     (OrderSender { tx, sent: Default::default() }, InputLink { rx, next_seq: 0, received: 0, scheduled: Default::default(), acked: 0 })
 }
 
-/// Records applied commands as replay lines (`--record`).
-pub struct Recorder(pub std::io::BufWriter<std::fs::File>);
+/// Records applied commands as replay lines (`--record`, the default
+/// recording, the FAF client's live stream).
+pub struct Recorder(pub std::io::BufWriter<crate::engine::replay::ReplayOut>);
 
 /// One replay line: `tick client seq army kind queue formation facing target
 /// units blueprint count toggle script callback category retarget spawn` (`-` for none;

@@ -293,7 +293,9 @@ A game carried on from a save isn't recorded. Format and internals:
 
 The run-ahead process for replay seeking uses `--keyframes-out`, `--keyframe-every`, `--background`
 and `--parent-pid` ([replays.md](../architecture/replays.md)). Networked games use `--net-host`,
-`--net-join` and friends ([networking.md](../architecture/networking.md#running)).
+`--net-join` and friends ([networking.md](../architecture/networking.md#running)). The FAF client's
+launch uses `--gpgnet` and `--save-replay` (moho's `/gpgnet`, `/savereplay`), and reads its other
+switches through `GetCommandLineArg` ([networking.md](../architecture/networking.md#the-faf-client-gpgnet)).
 
 ### Window
 

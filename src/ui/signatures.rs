@@ -120,7 +120,6 @@ signatures! {
         GetScriptBit(unit: Obj<moho::UserUnit>, bit: f64) -> bool;
         GetUnitById(id: String) -> Option<Obj<moho::UserUnit>>;
         GetUnitCommandDataOfUnit(unit: Obj<moho::UserUnit>) -> (Vec<String>, Vec<String>, EntityCategory);
-        GpgNetSend(command: String, rest: mlua::Variadic<LuaValue>);
         /// Key name to action (a name, or a table with an `action`).
         /// The table given to `IN_AddKeyMapTable`.
         IncreaseBuildCountInQueue(queue_index: f64, count: f64);

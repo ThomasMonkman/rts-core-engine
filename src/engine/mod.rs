@@ -47,6 +47,9 @@ pub struct Engine {
     /// Record the game into a new file in this folder when the session
     /// starts (`record_into`: the default recording).
     record_dir: Option<std::path::PathBuf>,
+    /// Stream the recording to the FAF client when the session starts
+    /// (`stream_replay`).
+    replay_stream: Option<String>,
     /// Keyframes written as the game plays (`set_keyframes`).
     keyframes: Option<keyframe::recorder::Recorder>,
     /// Carry on from the latest keyframe at or before this tick once
@@ -140,6 +143,7 @@ impl Engine {
             vfs,
             control: None,
             record_dir: None,
+            replay_stream: None,
             pace: None,
             watchdog,
             keyframes: None,
@@ -771,8 +775,15 @@ impl Engine {
     /// header naming this build and the session, written as it starts.
     pub fn record_commands(&mut self, path: &Path) -> std::io::Result<()> {
         let f = std::fs::File::create(path)?;
-        self.sim_lua.set_app_data(sim::input::Recorder(std::io::BufWriter::new(f)));
+        self.sim_lua.set_app_data(sim::input::Recorder(std::io::BufWriter::new(replay::ReplayOut { file: Some(f), stream: None })));
         Ok(())
+    }
+
+    /// Streams the recording live to the FAF client's replay server
+    /// (`/savereplay gpgnet://host:port/<game id>/<name>.SCFAreplay`) from
+    /// when the session starts, beside any file it goes to.
+    pub fn stream_replay(&mut self, url: &str) {
+        self.replay_stream = Some(url.to_owned());
     }
 
     /// Records the game into a new file in `dir` once the session starts,
@@ -792,6 +803,22 @@ impl Engine {
                     replay::prune(&dir, replay::KEEP_REPLAYS);
                 }
                 Err(e) => tracing::warn!(path = %path.display(), "not recording the game: {e}"),
+            }
+        }
+        if let Some(url) = self.replay_stream.take() {
+            match crate::net::replay_stream::ReplayStream::open(&url) {
+                Ok(stream) => {
+                    info!(url, "streaming the replay to the FAF client");
+                    let has_file = self.sim_lua.app_data_ref::<sim::input::Recorder>().is_some();
+                    if has_file {
+                        if let Some(mut r) = self.sim_lua.app_data_mut::<sim::input::Recorder>() {
+                            r.0.get_mut().stream = Some(stream);
+                        }
+                    } else {
+                        self.sim_lua.set_app_data(sim::input::Recorder(std::io::BufWriter::new(replay::ReplayOut { file: None, stream: Some(stream) })));
+                    }
+                }
+                Err(e) => tracing::warn!("--save-replay: {e}"),
             }
         }
         if let Some(mut r) = self.sim_lua.app_data_mut::<sim::input::Recorder>()

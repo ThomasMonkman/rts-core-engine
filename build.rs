@@ -4,6 +4,8 @@
 //!
 //! Also builds pl_mpeg (`vendor/pl_mpeg`, plain C), the movie decoder, and
 //! sets `RTS_BUILD_ID` (the git commit) for the network version check.
+//!
+//! On Windows it also gives the exe its version resource.
 
 use std::path::Path;
 
@@ -14,6 +16,7 @@ const ROOTS: &[&str] = &["bloom", "command_graph", "debug_lines", "lab", "models
 
 fn main() {
     build_id();
+    version_info();
     println!("cargo::rerun-if-changed=vendor/pl_mpeg");
     cc::Build::new().file("vendor/pl_mpeg/plm_rs.c").include("vendor/pl_mpeg").opt_level(3).warnings(false).compile("pl_mpeg");
     let dir = Path::new("src/render/shaders");
@@ -47,5 +50,22 @@ fn build_id() {
     // CI checkout is shallow and detached, with no packed-refs.
     for path in watch.into_iter().flatten().filter(|p| Path::new(p).exists()) {
         println!("cargo::rerun-if-changed={path}");
+    }
+}
+
+/// Windows: the exe's version resource, with `ProductName` set to
+/// `rts-core-engine`. Run by the FAF client as `bin/ForgedAlliance.exe`, the
+/// client reads it to tell this engine from moho's exe (which it patches;
+/// patching ours would break it). Nothing on other targets.
+fn version_info() {
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut res = winresource::WindowsResource::new();
+        res.set("ProductName", "rts-core-engine");
+        res.set("FileDescription", "rts-core-engine: a Supreme Commander: Forged Alliance engine");
+        res.set("InternalName", "rts-core-engine");
+        if let Err(e) = res.compile() {
+            println!("cargo::warning=no Windows version resource (is the Windows SDK's rc.exe installed?): {e}");
+        }
     }
 }

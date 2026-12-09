@@ -12,6 +12,8 @@
 //! - [`wire`]: the messages.
 //! - [`map_download`]: a host's map the player doesn't have, from FAF's
 //!   vault.
+//! - [`gpgnet`]: the FAF client's control connection (`/gpgnet`), and
+//!   [`replay_stream`] its live replay (`/savereplay`).
 //!
 //! The interface's lobby (`ui::net_lobby`) drives `core`; a launched game
 //! hands the same connection to the sim thread's `Lockstep`.
@@ -20,10 +22,12 @@ pub mod core;
 pub mod bot;
 pub mod conditioner;
 pub mod discovery;
+pub mod gpgnet;
 pub mod harness;
 pub mod link;
 pub mod lockstep;
 pub mod map_download;
+pub mod replay_stream;
 pub mod transport;
 pub mod wire;
 

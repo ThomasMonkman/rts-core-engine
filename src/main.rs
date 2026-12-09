@@ -233,6 +233,11 @@ fn main() -> std::process::ExitCode {
     if !cli.ignored_moho_args.is_empty() {
         tracing::info!("ignored the game's command-line switches: {}", cli.ignored_moho_args.join(" "));
     }
+    // Launched by the FAF client: its control connection, from the start
+    // (moho says `GameState Idle` as it comes up).
+    if let Some(addr) = &cli.gpgnet {
+        rts_core_engine::net::gpgnet::start(addr);
+    }
 
     // FAF's Lua and the game's data: found, or (windowed) asked for.
     let overrides = install::Overrides { fa: cli.fa.clone(), game: cli.game_dir.clone() };
@@ -335,6 +340,10 @@ fn main() -> std::process::ExitCode {
     // ones, which go where asked), into the player's profile folder.
     let record_root = (!headless && !cli.no_record && !cli.model_viewer && record.is_none() && replay.is_none()).then(rts_core_engine::install::replays_dir).flatten();
     let (net_host, net_join, net_port, net_name) = (cli.net_host, cli.net_join.clone(), cli.net_port, cli.net_name.clone());
+    // Headless under the FAF client (or its test harness): the lobby is the
+    // GPGNet harness, launching once `/players` (FAF's, default 2) are in.
+    let gpgnet_players = (headless && cli.gpgnet.is_some()).then(|| moho_players().unwrap_or(2));
+    let mut save_replay = cli.save_replay.clone();
     // A window runs in real time at --speed (normal by default), --ticks or
     // not. A headless run goes flat out unless given a --speed.
     let pace = cli.pace(headless);
@@ -492,6 +501,11 @@ fn main() -> std::process::ExitCode {
             if replay_file.is_none_or(|p| run_ahead.as_ref().is_some_and(|r| r.replay != p)) {
                 run_ahead = None;
             }
+            // The FAF client's live replay: the first game played.
+            if replay_file.is_none() && (headless || matches!(launched, Some(engine::session::Launch::Game { .. })))
+                && let Some(url) = save_replay.take() {
+                engine.stream_replay(&url);
+            }
             last = launched;
             // A game carried on from a save isn't recorded: its commands
             // from the start aren't in the save.
@@ -500,6 +514,13 @@ fn main() -> std::process::ExitCode {
             }
             // Headless network test: the lobby is the harness.
             let session = match (&net_host, &net_join) {
+                _ if gpgnet_players.is_some() => match rts_core_engine::net::harness::gpgnet(gpgnet_players.unwrap_or(2), &session) {
+                    Ok(launch) => engine::session::SessionConfig { launch: Some(launch), ..session },
+                    Err(e) => {
+                        tracing::error!("--gpgnet: {e}");
+                        return false;
+                    }
+                },
                 (Some(players), _) => match rts_core_engine::net::harness::host(*players, net_port, &net_name, &session) {
                     Ok(launch) => engine::session::SessionConfig { launch: Some(launch), ..session },
                     Err(e) => {
@@ -544,13 +565,17 @@ fn main() -> std::process::ExitCode {
         engine::tracy::name_thread("interface");
         let options = render::headless_ui::Options { prefs: cli.prefs.clone(), ui_lua: cli.ui_lua.clone(), player: cli.player.filter(|&a| a > 0) };
         render::headless_ui::run(rx, handled, orders, options);
-        return if sim.join().unwrap_or(false) { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
+        let ok = sim.join().unwrap_or(false);
+        close_gpgnet();
+        return if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
     }
     // `--headless`: run the engine to completion without opening a window
     // (used for the scripted run → fix missing API loop).
     if headless {
         engine::tracy::name_thread("sim");
-        return if run_engine() { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
+        let ok = run_engine();
+        close_gpgnet();
+        return if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
     }
 
     // Windowed, the engine runs beside the window: a failed start ends the
@@ -616,7 +641,24 @@ fn main() -> std::process::ExitCode {
         orders,
     };
     render::run(collector, debug_ui, snapshots, request, control, options);
+    close_gpgnet();
     std::process::ExitCode::SUCCESS
+}
+
+/// The FAF client's `/players` (how many players its lobby waits for).
+fn moho_players() -> Option<u32> {
+    let args: Vec<String> = std::env::args().collect();
+    let at = args.iter().position(|a| a.eq_ignore_ascii_case("/players"))?;
+    args.get(at + 1)?.parse().ok()
+}
+
+/// The game is closing: the replay stream gets a moment to send its tail,
+/// and the FAF client hears `GameState Ended`.
+fn close_gpgnet() {
+    rts_core_engine::net::replay_stream::finish(std::time::Duration::from_millis(1500));
+    if let Some(g) = rts_core_engine::net::gpgnet::current() {
+        g.close();
+    }
 }
 
 /// The process playing a watched replay ahead, writing its keyframes

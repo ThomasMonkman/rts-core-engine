@@ -597,7 +597,26 @@ pub fn register_stubs(lua: &Lua) -> LuaResult<()> {
     Ok(())
 }
 
-/// The ones implemented (simple ones here; controls, prefs in their modules).
+/// `GpgNetSend`'s arguments as GPGNet values. A boolean goes as the int
+/// `0`/`1`, as moho sends it: FAF's lobby sends
+/// `GpgNetSend('GameOption', 'RestrictedCategories', false)` and the server
+/// takes anything but int `0` there for unit restrictions (an unranked game).
+fn gpgnet_args(args: &[LuaValue]) -> LuaResult<Vec<crate::net::gpgnet::Value>> {
+    use crate::net::gpgnet::Value;
+    let mut out = Vec::with_capacity(args.len());
+    for a in args {
+        out.push(match a {
+            LuaNil => continue,
+            LuaValue::Integer(i) => Value::Int(*i),
+            LuaValue::Number(n) => Value::Int(n.trunc().clamp(i32::MIN as f64, i32::MAX as f64) as i32),
+            LuaValue::String(s) => Value::Str(s.to_string_lossy()),
+            LuaValue::Boolean(b) => Value::Int(i32::from(*b)),
+            other => Value::Str(other.to_string()?),
+        });
+    }
+    Ok(out)
+}
+
 /// The values after option `name` (`/nomusic`, also `--nomusic`) on the
 /// process command line, up to the next option; `None` when it isn't there.
 fn command_line_arg(name: &str) -> Option<Vec<String>> {
@@ -606,7 +625,7 @@ fn command_line_arg(name: &str) -> Option<Vec<String>> {
 
 fn command_line_arg_in(args: &[String], name: &str) -> Option<Vec<String>> {
     let bare = name.trim_start_matches(['/', '-']).to_lowercase();
-    let is_option = |a: &str| a.starts_with('/') || a.starts_with('-');
+    let is_option = |a: &str| a.starts_with('/') || a.strip_prefix('-').is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit() || c == '.'));
     let at = args.iter().position(|a| is_option(a) && a.trim_start_matches(['/', '-']).eq_ignore_ascii_case(&bare))?;
     Some(args[at + 1..].iter().take_while(|a| !is_option(a)).cloned().collect())
 }
@@ -890,8 +909,20 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             }))
         })?;
     lua_fn!(lua, global, CopyToClipboard = |_, text: LuaString| Ok(crate::ui::clipboard::set(&text.to_string_lossy())))?;
-    lua_fn!(lua, global, GpgNetActive = |_, ()| Ok(false))?;
-    lua_fn!(lua, global, GpgNetSend = |_, _args: LuaMultiValue| Ok(()))?;
+    lua_fn!(lua, global,
+        /// Whether the game was started by the FAF client (`/gpgnet
+        /// host:port`) and talks to it (`net::gpgnet`).
+        GpgNetActive = |_, ()| Ok(crate::net::gpgnet::active()))?;
+    lua_fn!(lua, global,
+        /// Sends `command` and its arguments to the FAF client (nothing
+        /// without `/gpgnet`). Numbers go as 32-bit integers (a fraction is
+        /// dropped), strings as strings; anything else as its `tostring`
+        /// (`true`, `false`), and nil is left out.
+        GpgNetSend = |_, (command, rest): (String, mlua::Variadic<LuaValue>)| {
+            let Some(net) = crate::net::gpgnet::current() else { return Ok(()) };
+            net.send(&command, gpgnet_args(&rest)?);
+            Ok(())
+        })?;
     lua_fn!(lua, global,
         /// Whether moho's command line (`/nomusic`, `/faction 2`, ...: the
         /// process arguments, `/name` or `--name`) has the option.
@@ -1237,6 +1268,29 @@ fn has_method(class: &LuaTable, name: &str) -> LuaResult<bool> {
 }
 
 #[cfg(test)]
+mod gpgnet_args_tests {
+    use super::*;
+    use crate::net::gpgnet::Value;
+
+    #[test]
+    fn booleans_go_as_ints() {
+        let lua = Lua::new();
+        let args = [
+            LuaValue::String(lua.create_string("GameOption").unwrap()),
+            LuaValue::String(lua.create_string("RestrictedCategories").unwrap()),
+            LuaValue::Boolean(false),
+            LuaValue::Boolean(true),
+            LuaNil,
+            LuaValue::Number(3.7),
+        ];
+        assert_eq!(
+            gpgnet_args(&args).unwrap(),
+            vec![Value::Str("GameOption".into()), Value::Str("RestrictedCategories".into()), Value::Int(0), Value::Int(1), Value::Int(3)]
+        );
+    }
+}
+
+#[cfg(test)]
 mod command_line_tests {
     use super::command_line_arg_in;
 
@@ -1247,6 +1301,11 @@ mod command_line_tests {
         assert_eq!(command_line_arg_in(&args, "/victory"), Some(vec!["demoralization".to_string()]));
         assert_eq!(command_line_arg_in(&args, "/nomusic"), Some(vec![]));
         assert_eq!(command_line_arg_in(&args, "/nofog"), None);
+        // The FAF client's: a negative rating is a value (lobby.lua reads
+        // `/mean`), `/gameoptions` takes every word after it.
+        let args: Vec<String> = ["/mean", "-120.5", "/deviation", "250", "/gameoptions", "Share:FullShare", "UnitCap:1000"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(command_line_arg_in(&args, "/mean"), Some(vec!["-120.5".to_string()]));
+        assert_eq!(command_line_arg_in(&args, "/gameoptions").map(|v| v.len()), Some(2));
     }
 }
 

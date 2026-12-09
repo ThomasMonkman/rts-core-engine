@@ -1255,12 +1255,14 @@ user __engine_unit luau
 user __engine_unit_setting native
 user __engine_wld_provider native
 user __forin luau
+user __gpgnet_poll native
 user __map_download native
 user __net_beacon native
 user __net_broadcast native
 user __net_chat_poll native
 user __net_chat_send native
 user __net_close native
+user __net_connect native
 user __net_create native
 user __net_desync_poll native
 user __net_disconnect native

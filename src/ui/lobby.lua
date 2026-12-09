@@ -38,13 +38,20 @@ local function launch(self, config, seed, delay)
         return
     end
     s.launched = true
-    rawset(_G, '__engine_launch_request', {
+    local request = {
         Config = config,
         LocalID = s.net and __net_local_id() or LOCAL_ID,
         Seed = seed,
         Delay = delay,
-    })
-    later(function() self:GameLaunched() end)
+    }
+    -- FAF's GameLaunched (on a later frame, as moho calls it) runs before
+    -- the request is left for the renderer, which ends this interface: it
+    -- tells the FAF client `GameState Launching`.
+    later(function()
+        local ok, err = pcall(self.GameLaunched, self)
+        if not ok then WARN('lobby: GameLaunched failed: ' .. tostring(err)) end
+        rawset(_G, '__engine_launch_request', request)
+    end)
 end
 
 -- The host's internet join code, in the lobby chat and on the clipboard:
@@ -218,8 +225,8 @@ local function pump(self)
             end
         end
         -- Hosts announce the game on the LAN (the engine sends at most one
-        -- beacon a second).
-        if s.host and not s.destroyed and CurrentTime() >= nextBeacon then
+        -- beacon a second); not a FAF client's game, which its server lists.
+        if s.host and not s.destroyed and not GpgNetActive() and CurrentTime() >= nextBeacon then
             nextBeacon = CurrentTime() + 1
             local ok, info = pcall(self.GameConfigRequested, self)
             if ok and type(info) == 'table' then
@@ -274,11 +281,35 @@ end
 methods.SendData = function(self, peerId, data)
     if state(self).net then __net_send(tostring(peerId), data) end
 end
--- The engine connects the mesh itself (the host tells joiners about the
--- other members), as moho does on a LAN.
-methods.ConnectToPeer = function(self, address, name, peerId) end
+-- On a LAN the engine connects the mesh itself (the host tells joiners
+-- about the other members); launched by the FAF client, the client says who
+-- to connect to (its `ConnectToPeer`, which FAF's lobby passes on here).
+methods.ConnectToPeer = function(self, address, name, peerId)
+    local s = state(self)
+    if not s.net then return end
+    if s.disconnecting then s.disconnecting[tostring(peerId)] = nil end
+    __net_connect(tostring(address), tostring(name or ''), peerId)
+end
 methods.DisconnectFromPeer = function(self, peerId)
-    if state(self).net then __net_disconnect(tostring(peerId)) end
+    local s = state(self)
+    if not s.net then return end
+    local id = tostring(peerId)
+    if not GpgNetActive() then
+        __net_disconnect(id)
+        return
+    end
+    -- Under the FAF client, FAF's lobby disconnects a peer just before
+    -- connecting it through the client's relay (its ConnectToPeer): the
+    -- disconnect waits a frame, and a connection made again meanwhile
+    -- stands (one already up at that address is kept).
+    s.disconnecting = s.disconnecting or {}
+    s.disconnecting[id] = true
+    later(function()
+        if s.disconnecting[id] and not s.destroyed then
+            s.disconnecting[id] = nil
+            __net_disconnect(id)
+        end
+    end)
 end
 methods.EjectPeer = function(self, peerId, reason)
     if state(self).net then __net_disconnect(tostring(peerId), reason or 'KickedByHost') end
@@ -307,7 +338,8 @@ end
 methods.JoinGame = function(self, address, remotePlayerName, remotePlayerPeerId)
     local s = state(self)
     if s.net then
-        __net_join(tostring(address))
+        -- The FAF client's JoinGame names the host (its name and id).
+        __net_join(tostring(address), remotePlayerName and tostring(remotePlayerName) or nil, remotePlayerPeerId)
         return
     end
     later(function()
