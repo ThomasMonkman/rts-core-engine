@@ -59,6 +59,10 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
     let networked = take_networked_input(lua, now);
     let Some(due) = take_due(lua, now, networked) else { return Ok(()) };
     for s in due {
+        // Every command the sim runs, on the tick it runs (the replay line):
+        // when two runs' checksums differ, diffing these says whether input
+        // did it (`grep "command applied"`).
+        tracing::info!(tick = now, line = %crate::engine::sim::input::encode(&s), "command applied");
         if let Some(mut r) = lua.app_data_mut::<Recorder>() {
             use std::io::Write;
             let _ = writeln!(r.0, "{}", crate::engine::sim::input::encode(&s));
