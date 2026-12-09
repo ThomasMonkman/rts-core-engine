@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -198,6 +199,12 @@ pub struct PresentOut {
 /// spinning a core).
 pub const OFFSCREEN_FRAME: Duration = Duration::from_millis(16);
 pub const HIDDEN_FRAME: Duration = Duration::from_millis(100);
+/// The most frames a head has with the GPU (submitted, not yet finished)
+/// when it starts another: see [`Presenter::wait_for_gpu`].
+const MAX_FRAMES_IN_FLIGHT: u64 = 2;
+/// The longest a frame waits for the GPU to finish an earlier one (a lost
+/// device never finishes it).
+const GPU_WAIT_LIMIT: Duration = Duration::from_secs(1);
 /// How long before a drawable is due a paced head asks for it
 /// ([`Presenter::pace`]): its slack for a late estimate.
 const PACE_MARGIN: Duration = Duration::from_millis(2);
@@ -248,6 +255,10 @@ pub struct Presenter {
     share: Option<super::texture_load::Cache>,
     /// `Dump_Frame`s whose readback hasn't finished.
     saves: Vec<PendingSave>,
+    /// The frames submitted, and how many of them the GPU has finished
+    /// (counted by each one's `on_submitted_work_done`).
+    frames_submitted: u64,
+    frames_done: Arc<AtomicU64>,
 }
 
 impl Presenter {
@@ -284,6 +295,8 @@ impl Presenter {
             screenshot_run,
             share: None,
             saves: Vec::new(),
+            frames_submitted: 0,
+            frames_done: Arc::default(),
         }
     }
 
@@ -415,6 +428,7 @@ impl Presenter {
         // A frame to save from a surface that can't be copied from (no
         // COPY_SRC) is drawn offscreen; the window keeps the last one.
         let unreadable = late.capture.is_some() && !self.config.usage.contains(wgpu::TextureUsages::COPY_SRC);
+        self.wait_for_gpu();
         let current = match &self.surface {
             Some(s) if self.hidden.is_none() && !unreadable => {
                 self.pace();
@@ -568,6 +582,11 @@ impl Presenter {
                 .collect()
         });
         self.queue.submit(world_cmd_bufs.into_iter().chain(extra_cmd_bufs).chain(finished));
+        self.frames_submitted += 1;
+        let done = self.frames_done.clone();
+        self.queue.on_submitted_work_done(move || {
+            done.fetch_add(1, Ordering::Release);
+        });
         if let Some(g) = self.gpu_prof.as_mut() {
             g.after_submit();
         }
@@ -648,6 +667,36 @@ impl Presenter {
         if due > now {
             let _s = rts_core_engine::prof_span!("pace (vsync)");
             std::thread::sleep(due - now);
+        }
+    }
+
+    /// The frames submitted that the GPU hasn't finished.
+    fn frames_in_flight(&self) -> u64 {
+        self.frames_submitted - self.frames_done.load(Ordering::Acquire)
+    }
+
+    /// Holds a frame back while [`MAX_FRAMES_IN_FLIGHT`] earlier ones are
+    /// still with the GPU. Nothing else ties submitting to the GPU keeping
+    /// up when no display paces the frames (vsync off, a display that's
+    /// asleep, offscreen frames): a GPU slower than the frames are made
+    /// then queues them without bound, each holding its command buffers and
+    /// their memory (Metal: up to wgpu's 4096 command buffers, gigabytes),
+    /// and the picture runs that many frames late. A poll each turn rather
+    /// than one wait in wgpu, which would hold the device's fence lock and
+    /// with it the other head's submits (as in [`Self::pace`]).
+    fn wait_for_gpu(&self) {
+        if self.frames_in_flight() < MAX_FRAMES_IN_FLIGHT {
+            return;
+        }
+        let _s = rts_core_engine::prof_span!("wait (gpu behind)");
+        let start = Instant::now();
+        loop {
+            // Runs the finished submissions' callbacks.
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            if self.frames_in_flight() < MAX_FRAMES_IN_FLIGHT || start.elapsed() >= GPU_WAIT_LIMIT {
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(250));
         }
     }
 

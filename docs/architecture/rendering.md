@@ -33,7 +33,7 @@
 
 ## Sim/render separation
 - Sim runs at default 10Hz tick rate
-- Render runs at its own rate: with Vertical Sync on (FAF's default) at the display's refresh rate (`Fifo`, `Mailbox` on Wayland); with it off, no faster than FAF's Frametime option allows (`sc_FrameTimeClamp`, 2-16 ms a frame, 8 by default: ~125 fps), or uncapped if that's unset. A hidden window and offscreen runs are paced slower
+- Render runs at its own rate: with Vertical Sync on (FAF's default) at the display's refresh rate (`Fifo`, `Mailbox` on Wayland); with it off, no faster than FAF's Frametime option allows (`sc_FrameTimeClamp`, 2-16 ms a frame, 8 by default: ~125 fps), or uncapped if that's unset. A hidden window and offscreen runs are paced slower A head never has more than two frames with the GPU: with nothing pacing the frames to the display (vsync off, a display that's asleep), a GPU slower than they are made would otherwise queue them without bound, each holding its command buffers' memory (`Presenter::wait_for_gpu`).
 - Render thread holds a **snapshot** of sim state; never writes back
 - Entity positions are interpolated/extrapolated between sim ticks on the render side
 
