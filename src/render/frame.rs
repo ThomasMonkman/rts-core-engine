@@ -1687,9 +1687,9 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             tracing::warn!("UI frame: {e}");
         }
     }
-    // The interface (its minimap expanded into the map image, unit dots and
-    // the camera's view); the strategic icons go under it once the frame's
-    // positions are known (`overlays::icon_items`).
+    // The interface (its minimap expanded into the map image and the
+    // markers for what the GPU draws on it); the strategic icons go under
+    // it from the entity table (`frame_compute.rs`).
     let mut items = Vec::new();
     let Some(vm) = &s.ui else { return };
     let draw_list_span = rts_core_engine::prof_span!("interface draw list");

@@ -437,6 +437,17 @@ impl RenderState {
         // For bug reports: the GPU and driver, and every graphics error
         // (logged, not a crash: wgpu's default would abort the game).
         let info = adapter.get_info();
+        // (And the limits the entity table's passes depend on: an adapter
+        // offering fewer storage buffers than they bind can't run them.)
+        let (limits, offered) = (device.limits(), adapter.limits());
+        tracing::info!(
+            storage_buffers_per_stage = limits.max_storage_buffers_per_shader_stage,
+            offered_storage_buffers_per_stage = offered.max_storage_buffers_per_shader_stage,
+            sampled_textures_per_stage = limits.max_sampled_textures_per_shader_stage,
+            storage_binding_mb = limits.max_storage_buffer_binding_size / (1 << 20),
+            indirect_first_instance = adapter.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
+            "graphics limits"
+        );
         tracing::info!(
             gpu = %info.name,
             kind = ?info.device_type,

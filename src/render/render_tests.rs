@@ -3467,6 +3467,72 @@ fn minimap_layers_draw_fog_rings_icons_and_outline() {
     assert_eq!(tinted(1), 0, "an enemy out of sight has no icon");
 }
 
+/// The main thread picks strategic icons on demand (`World::icons_at`): the
+/// tick's cell grid gives the entities near the cursor, and the rule the
+/// GPU lists them by says whose icon is there. In a world view and on the
+/// minimap.
+#[test]
+fn icons_are_picked_on_demand_through_the_cell_grid() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let ids: mlua::Table = h
+        .engine
+        .sim_lua()
+        .load(
+            r#"
+            local a = CreateUnitHPR('uel0201', 'ARMY_1', 300, GetTerrainHeight(300, 700), 700, 0, 0, 0)
+            local b = CreateUnitHPR('uel0201', 'ARMY_2', 800, GetTerrainHeight(800, 200), 200, 0, 0, 0)
+            local c = CreateUnitHPR('uea0102', 'ARMY_1', 300, GetTerrainHeight(300, 700) + 12, 700, 0, 0, 0)
+            return { tonumber(a:GetEntityId()), tonumber(b:GetEntityId()), tonumber(c:GetEntityId()) }
+            "#,
+        )
+        .eval()
+        .expect("spawn");
+    let ids: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
+    h.ticks(3);
+    let at = |h: &Harness, id: u32| Vec3::from_array(h.world.entities().iter().find(|e| e.id == id).expect("drawn").position);
+    for zoom in [60.0f32, 900.0] {
+        if let Some(c) = h.world.camera_mut() {
+            c.target = Vec3::new(512.0, 18.0, 512.0);
+            c.zoom = zoom;
+        }
+        h.frame();
+        h.frame();
+        let (view, cam) = (h.world.views()[0].clone(), *h.world.camera().expect("camera"));
+        let pixel = |h: &Harness, id: u32| view.project(&cam, at(h, id));
+        if zoom < 130.0 {
+            if let Some([x, y]) = pixel(&h, ids[0]) {
+                assert!(h.world.icons_at(x, y).is_empty(), "zoomed in: meshes, no icons");
+            }
+            continue;
+        }
+        let [x, y] = pixel(&h, ids[1]).expect("in view");
+        assert_eq!(h.world.icons_at(x + 3.0, y - 2.0), [ids[1]], "the far tank's icon");
+        assert_eq!(h.world.icon_over(x, y), Some(ids[1]));
+        assert!(h.world.icons_at(x + 30.0, y).is_empty(), "off its icon");
+        // The fighter over the first tank: the aircraft's layer is on top;
+        // selected, the tank's is.
+        let [x, y] = pixel(&h, ids[0]).expect("in view");
+        assert_eq!(h.world.icons_at(x, y), [ids[2], ids[0]], "topmost first");
+        h.world.icon_rules.selection = vec![ids[0]];
+        h.frame();
+        assert_eq!(h.world.icons_at(x, y), [ids[0], ids[2]], "a selected unit's icon is on the top layer");
+        h.world.icon_rules.selection.clear();
+    }
+    // On the minimap: its camera, every unit at any zoom.
+    let map = h.scene.map_size.expect("map");
+    let rect = [400.0, 20.0, 600.0, 220.0];
+    let mut camera = super::minimap::MinimapCamera::default();
+    camera.fit([200.0, 200.0], map);
+    h.world.minimap = Some(super::minimap::MinimapPointer { rect, camera, map });
+    h.frame();
+    let p = at(&h, ids[1]);
+    let [x, y] = camera.to_screen(rect, [p.x, p.z]);
+    assert_eq!(h.world.icons_at(x, y), [ids[1]], "the tank under the cursor on the minimap");
+    assert_eq!(h.world.pick(x, y), Some(ids[1]), "rolled over through the minimap");
+    assert_eq!(h.world.icon_over(x, y), None, "the minimap's icons have no `_over` state");
+    assert_eq!(h.world.pick(x + 40.0, y + 40.0), None, "open ground on the minimap picks nothing (never the world under it)");
+}
+
 /// The lists the GPU's passes make of what each view shows
 /// (`frame_compute.wesl`) hold exactly the icons the CPU's rule gives
 /// (`overlays::icon_shown`, which the picks use), in draw order: the layers
