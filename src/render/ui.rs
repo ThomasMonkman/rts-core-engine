@@ -13,6 +13,9 @@
 //! room for the rest) get a texture of their own; the quads are drawn in
 //! order, one draw call per run that uses the same texture. Movies draw
 //! from their own YCbCr plane textures with a second pipeline (`fs_movie`).
+//! Strategic icons (the world's, `Icons`, and the minimap's
+//! `DrawItem::Icon`) are instances of a third (`vs_icon` / `fs_icon`): one
+//! small instance per icon instead of six vertices, in the same order.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -33,9 +36,39 @@ struct Vertex {
     pos: [f32; 2],
     uv: [f32; 2],
     color: [f32; 4],
-    /// 0: a plain quad (texel x colour, both sRGB). 1: a strategic icon
-    /// (`DrawItem::Icon`, `fs` in `ui.wesl`).
-    icon: f32,
+}
+
+/// A strategic icon on the GPU (`vs_icon` in `ui.wesl`): one instance per
+/// icon, its quad made in the vertex shader. Its pixel rectangle, the
+/// atlas rectangle over it, its colour.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct IconInstance {
+    rect: [f32; 4],
+    uv: [f32; 4],
+    color: [f32; 4],
+}
+
+/// A strategic icon to draw (`overlays::icon_items`): its pixel rectangle
+/// (whole pixels, clipped to its view), the part of its texture over that
+/// (0-1), its colour (the fill's tint; alpha: its fade) and its texture (an
+/// index into [`Icons::textures`]). Drawn as a `DrawItem::Icon` would be.
+#[derive(Clone, Copy, Debug)]
+pub struct IconDraw {
+    pub rect: [f32; 4],
+    pub uv: [f32; 4],
+    pub color: [f32; 4],
+    pub texture: u32,
+}
+
+/// The strategic icons drawn with the interface, under `items[at..]` (the
+/// world's icons go under the interface): one instanced draw per run of
+/// icons in one texture, each texture's slot looked up once a frame.
+#[derive(Clone, Copy, Default)]
+pub struct Icons<'a> {
+    pub draws: &'a [IconDraw],
+    pub textures: &'a [Arc<str>],
+    pub at: usize,
 }
 
 /// Where an image sits in the atlas (texels) and, for glyphs, how to place it.
@@ -106,7 +139,10 @@ pub struct UiRenderer {
     atlas: wgpu::Texture,
     vertices: wgpu::Buffer,
     vertex_capacity: usize,
-    vertex_count: u32,
+    /// The strategic icons' instances (`IconInstance`) and pipeline.
+    icon_pipeline: wgpu::RenderPipeline,
+    instances: wgpu::Buffer,
+    instance_capacity: usize,
     packer: Packer,
     slots: HashMap<Key, Option<Slot>>,
     fonts: Option<Fonts>,
@@ -122,9 +158,9 @@ pub struct UiRenderer {
     /// kept when the atlas is regenerated.
     own: Vec<Option<OwnTexture>>,
     own_by_path: HashMap<String, usize>,
-    /// This frame's draw calls in order: the vertices of each, and its
-    /// texture.
-    batches: Vec<(Tex, std::ops::Range<u32>)>,
+    /// This frame's draw calls in order: each one's texture, what it draws
+    /// and its vertices (quads) or instances (icons).
+    batches: Vec<(Tex, Kind, std::ops::Range<u32>)>,
     /// Movies: YCbCr planes converted in the shader (`fs_movie`).
     movie_pipeline: wgpu::RenderPipeline,
     movie_layout: wgpu::BindGroupLayout,
@@ -142,6 +178,31 @@ enum Tex {
     Own(usize),
     /// A movie control's frame (`UiRenderer::movies`).
     Movie(ControlId),
+}
+
+/// A strategic icon's instance at slot `s` (`uv`: the part of its image
+/// over `rect`), joining the last draw call if that draws icons from the
+/// same texture.
+fn push_icon(batches: &mut Vec<(Tex, Kind, std::ops::Range<u32>)>, out: &mut Vec<IconInstance>, s: Slot, rect: [f32; 4], uv: [f32; 4], color: [f32; 4]) {
+    // Point sampled (the shader loads the texel under each pixel's centre):
+    // the rectangle spans the whole texels.
+    let a = ATLAS as f32;
+    let (tw, th) = if s.own.is_some() { (s.w as f32, s.h as f32) } else { (a, a) };
+    let (x0, y0, sw, sh) = (s.x as f32, s.y as f32, s.w as f32, s.h as f32);
+    let tuv = [(x0 + uv[0] * sw) / tw, (y0 + uv[1] * sh) / th, (x0 + uv[2] * sw) / tw, (y0 + uv[3] * sh) / th];
+    let tex = s.own.map_or(Tex::Atlas, Tex::Own);
+    if batches.last().is_none_or(|&(b, k, _)| (b, k) != (tex, Kind::Icons)) {
+        batches.push((tex, Kind::Icons, out.len() as u32..out.len() as u32));
+    }
+    out.push(IconInstance { rect, uv: tuv, color });
+}
+
+/// What a draw call draws: quads (six vertices each), or strategic icons
+/// (an instance each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Quads,
+    Icons,
 }
 
 /// A movie's planes on the GPU (R8: luma, then the half-size chroma
@@ -226,9 +287,21 @@ impl UiRenderer {
             ],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("interface: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let pipeline = Self::pipeline(device, &shader, &layout, "interface", "fs", format);
-        let movie_pipeline = Self::pipeline(device, &shader, &movie_layout, "interface: movies", "fs_movie", format);
+        let quads = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4],
+        };
+        let icons = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<IconInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
+        };
+        let pipeline = Self::pipeline(device, &shader, &layout, "interface", ("vs", "fs"), format, quads.clone());
+        let movie_pipeline = Self::pipeline(device, &shader, &movie_layout, "interface: movies", ("vs", "fs_movie"), format, quads);
+        let icon_pipeline = Self::pipeline(device, &shader, &layout, "interface: strategic icons", ("vs_icon", "fs_icon"), format, icons);
         let vertices = device.create_buffer(&wgpu::BufferDescriptor { label: Some("interface: vertices"), size: 6 * 1024 * std::mem::size_of::<Vertex>() as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let instances = device.create_buffer(&wgpu::BufferDescriptor { label: Some("interface: strategic icons"), size: 1024 * std::mem::size_of::<IconInstance>() as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         Self {
             pipeline,
             gamma_view,
@@ -239,7 +312,9 @@ impl UiRenderer {
             atlas,
             vertices,
             vertex_capacity: 6 * 1024,
-            vertex_count: 0,
+            icon_pipeline,
+            instances,
+            instance_capacity: 1024,
             packer: Packer::default(),
             slots: HashMap::new(),
             fonts: None,
@@ -275,21 +350,18 @@ impl UiRenderer {
         }
     }
 
-    /// The interface's pipeline over `layout`, with fragment shader `fs`.
-    fn pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout, label: &str, fs: &str, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+    /// The interface's pipeline over `layout`, with shaders `vs` and `fs`
+    /// reading `buffer`.
+    fn pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout, label: &str, (vs, fs): (&str, &str), format: wgpu::TextureFormat, buffer: wgpu::VertexBufferLayout<'_>) -> wgpu::RenderPipeline {
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(layout)], immediate_size: 0 });
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&pl),
             vertex: wgpu::VertexState {
                 module: shader,
-                entry_point: Some("vs"),
+                entry_point: Some(vs),
                 compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32],
-                }],
+                buffers: &[buffer],
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
@@ -547,25 +619,29 @@ impl UiRenderer {
         Some(s)
     }
 
-    /// Builds this frame's vertices from the draw list (`screen` in pixels).
     /// The advance of `text` in `family` at `size` (physical pixels), as a
     /// text item draws it; 0 before the game's files are known.
     pub fn measure(&mut self, family: &str, size: f32, text: &str) -> f32 {
         self.fonts.as_mut().map_or(0.0, |f| f.measure(family, size, text).advance)
     }
 
-    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[DrawItem], screen: [f32; 2]) {
+    /// Builds this frame's vertices from the draw list and its instances
+    /// from the strategic icons, drawn under `items[icons.at..]` (`screen`
+    /// in pixels).
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[DrawItem], icons: Icons, screen: [f32; 2]) {
         self.reload_changed();
         queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&[screen[0], screen[1], if self.gamma_view { 0.0 } else { 1.0 }, 0.0]));
         let mut verts = Vec::with_capacity(items.len() * 6);
+        let mut instances = Vec::with_capacity(icons.draws.len());
         for m in self.movies.values_mut() {
             m.used = false;
         }
         for attempt in 0..2 {
             verts.clear();
+            instances.clear();
             let mut full = false;
             self.batches.clear();
-            self.build(device, queue, items, &mut verts, &mut full);
+            self.build(device, queue, items, icons, &mut verts, &mut instances, &mut full);
             if !full || attempt == 1 {
                 break;
             }
@@ -581,22 +657,48 @@ impl UiRenderer {
             self.vertices = device.create_buffer(&wgpu::BufferDescriptor { label: Some("interface: vertices"), size: (self.vertex_capacity * std::mem::size_of::<Vertex>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         }
         queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(&verts));
-        self.vertex_count = verts.len() as u32;
+        if instances.len() > self.instance_capacity {
+            self.instance_capacity = instances.len().next_power_of_two();
+            self.instances = device.create_buffer(&wgpu::BufferDescriptor { label: Some("interface: strategic icons"), size: (self.instance_capacity * std::mem::size_of::<IconInstance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        }
+        if !instances.is_empty() {
+            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&instances));
+        }
     }
 
-    fn build(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[DrawItem], out: &mut Vec<Vertex>, full: &mut bool) {
+    /// The strategic icons' instances, each texture's slot looked up once
+    /// (`memo`, by texture index).
+    fn build_icons(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, icons: Icons, out: &mut Vec<IconInstance>, full: &mut bool) {
+        let _s = rts_core_engine::prof_span!("strategic icon instances");
+        let mut memo: Vec<Option<Option<Slot>>> = vec![None; icons.textures.len()];
+        for d in icons.draws {
+            let Some(cell) = memo.get_mut(d.texture as usize) else { continue };
+            let slot = match *cell {
+                Some(s) => s,
+                None => {
+                    let s = self.slot(device, queue, &Key::Texture(icons.textures[d.texture as usize].to_string()), full);
+                    memo[d.texture as usize] = Some(s);
+                    s
+                }
+            };
+            let Some(s) = slot else { continue };
+            push_icon(&mut self.batches, out, s, d.rect, d.uv, d.color);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[DrawItem], icons: Icons, out: &mut Vec<Vertex>, instances: &mut Vec<IconInstance>, full: &mut bool) {
         let a = ATLAS as f32;
         // Vertices so far go to the current draw call; a quad from another
-        // texture starts the next.
-        let batch = |batches: &mut Vec<(Tex, std::ops::Range<u32>)>, own: Tex, at: usize| {
-            if batches.last().is_none_or(|(b, _)| *b != own) {
-                batches.push((own, at as u32..at as u32));
+        // texture (or after icons) starts the next.
+        let batch = |batches: &mut Vec<(Tex, Kind, std::ops::Range<u32>)>, own: Tex, at: usize| {
+            if batches.last().is_none_or(|&(b, k, _)| (b, k) != (own, Kind::Quads)) {
+                batches.push((own, Kind::Quads, at as u32..at as u32));
             }
         };
         // `turned`: the texture a quarter anticlockwise in `r` (vertical text).
-        // `icon`: 1 for a strategic icon.
-        let quad = |out: &mut Vec<Vertex>, r: [f32; 4], uv: [f32; 4], c: [f32; 4], turned: bool, icon: f32| {
-            let v = |x: f32, y: f32, u: f32, w: f32| Vertex { pos: [x, y], uv: [u, w], color: c, icon };
+        let quad = |out: &mut Vec<Vertex>, r: [f32; 4], uv: [f32; 4], c: [f32; 4], turned: bool| {
+            let v = |x: f32, y: f32, u: f32, w: f32| Vertex { pos: [x, y], uv: [u, w], color: c };
             // Each corner's texture coordinate: top left, top right, bottom
             // left, bottom right.
             let [tl, tr, bl, br] = if turned {
@@ -607,7 +709,11 @@ impl UiRenderer {
             out.extend_from_slice(&[v(r[0], r[1], tl.0, tl.1), v(r[2], r[1], tr.0, tr.1), v(r[0], r[3], bl.0, bl.1), v(r[0], r[3], bl.0, bl.1), v(r[2], r[1], tr.0, tr.1), v(r[2], r[3], br.0, br.1)]);
         };
         let mut memo: HashMap<&str, Option<Slot>> = HashMap::new();
-        for item in items {
+        let mut icon_memo: Vec<(usize, Option<Slot>)> = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            if i == icons.at {
+                self.build_icons(device, queue, icons, instances, full);
+            }
             match item {
                 // Expanded into quads by the frame (`frame::minimap_items`);
                 // world views are the scene's.
@@ -638,25 +744,23 @@ impl UiRenderer {
                     let (tw, th) = if s.own.is_some() { (s.w as f32, s.h as f32) } else { (a, a) };
                     let tuv = [(x0 + uv[0] * sw) / tw, (y0 + uv[1] * sh) / th, (x0 + uv[2] * sw) / tw, (y0 + uv[3] * sh) / th];
                     batch(&mut self.batches, s.own.map_or(Tex::Atlas, Tex::Own), out.len());
-                    quad(out, *rect, tuv, *color, false, 0.0);
+                    quad(out, *rect, tuv, *color, false);
                 }
+                // (The minimap's: instanced as the world's, each texture
+                // looked up by its path's address: a frame's icons share a
+                // few dozen, so a short list beats hashing.)
                 DrawItem::Icon { rect, texture, uv, color } => {
-                    let slot = match memo.get(&**texture) {
-                        Some(&s) => s,
+                    let key = Arc::as_ptr(texture) as *const u8 as usize;
+                    let slot = match icon_memo.iter().find(|m| m.0 == key) {
+                        Some(&(_, s)) => s,
                         None => {
                             let s = self.slot(device, queue, &Key::Texture(texture.to_string()), full);
-                            memo.insert(&**texture, s);
+                            icon_memo.push((key, s));
                             s
                         }
                     };
                     let Some(s) = slot else { continue };
-                    // Point sampled (the shader loads the texel under each
-                    // pixel's centre): the rectangle spans the whole texels.
-                    let (tw, th) = if s.own.is_some() { (s.w as f32, s.h as f32) } else { (a, a) };
-                    let (x0, y0, sw, sh) = (s.x as f32, s.y as f32, s.w as f32, s.h as f32);
-                    let tuv = [(x0 + uv[0] * sw) / tw, (y0 + uv[1] * sh) / th, (x0 + uv[2] * sw) / tw, (y0 + uv[3] * sh) / th];
-                    batch(&mut self.batches, s.own.map_or(Tex::Atlas, Tex::Own), out.len());
-                    quad(out, *rect, tuv, *color, false, 1.0);
+                    push_icon(&mut self.batches, instances, s, *rect, *uv, *color);
                 }
                 DrawItem::Text { rect, text, family, size, color, shadow, vertical } => {
                     // Laid out as moho measures: whole-pixel advances, no
@@ -731,7 +835,7 @@ impl UiRenderer {
                             let r = [r[0] + dx, r[1] + dx, r[2] + dx, r[3] + dx];
                             let uv = [s.x as f32 / a, s.y as f32 / a, (s.x + s.w) as f32 / a, (s.y + s.h) as f32 / a];
                             batch(&mut self.batches, Tex::Atlas, out.len());
-                            quad(out, r, uv, c, *vertical, 0.0);
+                            quad(out, r, uv, c, *vertical);
                         }
                     }
                 }
@@ -744,14 +848,20 @@ impl UiRenderer {
                     // The picture, without the planes' macroblock padding.
                     let uv = [0.0, 0.0, f.planes.width as f32 / f.planes.plane_width as f32, f.planes.height as f32 / f.planes.plane_height as f32];
                     batch(&mut self.batches, Tex::Movie(*movie), out.len());
-                    quad(out, *rect, uv, *color, false, 0.0);
+                    quad(out, *rect, uv, *color, false);
                 }
             }
         }
-        // Each draw call runs to the next one's start.
-        let ends: Vec<u32> = self.batches.iter().skip(1).map(|(_, r)| r.start).chain(std::iter::once(out.len() as u32)).collect();
-        for ((_, range), end) in self.batches.iter_mut().zip(ends) {
-            range.end = end;
+        if icons.at >= items.len() {
+            self.build_icons(device, queue, icons, instances, full);
+        }
+        // Each draw call runs to the start of the next of its kind (or the
+        // end of its buffer).
+        let mut ends = [out.len() as u32, instances.len() as u32];
+        for (_, kind, range) in self.batches.iter_mut().rev() {
+            let end = &mut ends[*kind as usize];
+            range.end = *end;
+            *end = range.start;
         }
     }
 
@@ -759,7 +869,7 @@ impl UiRenderer {
     /// `new`): a draw call per run of quads from one texture (the atlas, or
     /// an image's own).
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Texture) {
-        if self.vertex_count == 0 {
+        if self.batches.is_empty() {
             return;
         }
         let format = if self.gamma_view { target.format().remove_srgb_suffix() } else { target.format() };
@@ -772,9 +882,9 @@ impl UiRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_vertex_buffer(0, self.vertices.slice(..));
-        let mut movie_pipeline = None;
-        for (tex, range) in &self.batches {
+        // (Quads, movies, icons.)
+        let mut pipeline = None;
+        for (tex, kind, range) in &self.batches {
             let (bind_group, movie) = match tex {
                 Tex::Own(i) => match &self.own[*i] {
                     Some(t) => (&t.bind_group, false),
@@ -786,12 +896,19 @@ impl UiRenderer {
                     None => continue,
                 },
             };
-            if movie_pipeline != Some(movie) {
-                pass.set_pipeline(if movie { &self.movie_pipeline } else { &self.pipeline });
-                movie_pipeline = Some(movie);
+            let which = if *kind == Kind::Icons { 2 } else { movie as u8 };
+            if pipeline != Some(which) {
+                pass.set_pipeline([&self.pipeline, &self.movie_pipeline, &self.icon_pipeline][which as usize]);
+                if pipeline.is_none_or(|p| (p == 2) != (which == 2)) {
+                    pass.set_vertex_buffer(0, if which == 2 { self.instances.slice(..) } else { self.vertices.slice(..) });
+                }
+                pipeline = Some(which);
             }
             pass.set_bind_group(0, bind_group, &[]);
-            pass.draw(range.clone(), 0..1);
+            match kind {
+                Kind::Quads => pass.draw(range.clone(), 0..1),
+                Kind::Icons => pass.draw(0..6, range.clone()),
+            }
         }
     }
 }

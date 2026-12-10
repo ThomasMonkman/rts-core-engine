@@ -3194,7 +3194,7 @@ fn strategic_icon_transparent_texels_draw_nothing() {
     let item = rts_core_engine::ui::controls::DrawItem::Quad { rect: [16.0, 16.0, 48.0, 48.0], texture: Some(icon.into()), uv: [0.0, 0.0, 1.0, 1.0], color: [0.1, 0.3, 0.9, 1.0], tiled: false };
     // And a half-transparent black panel in a corner (see below).
     let panel = rts_core_engine::ui::controls::DrawItem::Quad { rect: [0.0, 48.0, 16.0, 64.0], texture: None, uv: [0.0, 0.0, 1.0, 1.0], color: [0.0, 0.0, 0.0, 0.5], tiled: false };
-    ui.prepare(&h.device, &h.queue, &[item, panel], [w as f32, ht as f32]);
+    ui.prepare(&h.device, &h.queue, &[item, panel], super::ui::Icons::default(), [w as f32, ht as f32]);
     let target = h.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("icon test"),
         size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
@@ -3249,6 +3249,59 @@ fn strategic_icon_transparent_texels_draw_nothing() {
     for c in 0..3 {
         assert!((under[c] as i32 - ground[c] as i32 / 2).abs() <= 2, "half-transparent black over {ground:?} gave {under:?}");
     }
+}
+
+/// The world's strategic icons (`ui::Icons`, instanced) draw between the
+/// interface items before `at` and those after: over a quad before it
+/// (seen through the icon's transparent texels), under one after it, their
+/// grey fill replaced by the tint.
+#[test]
+fn instanced_strategic_icons_draw_between_the_items() {
+    use rts_core_engine::ui::controls::DrawItem;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.frame();
+    let vfs = h.world.models_vfs().expect("vfs");
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut ui = super::ui::UiRenderer::new(&h.device, format, &super::ui::target_view_formats(format));
+    ui.set_vfs(vfs);
+    let (w, ht) = (64u32, 64u32);
+    let textures: Vec<std::sync::Arc<str>> = vec!["/textures/ui/common/game/strategicicons/icon_land1_directfire_rest.dds".into()];
+    let quad = |rect: [f32; 4], color: [f32; 4]| DrawItem::Quad { rect, texture: None, uv: [0.0, 0.0, 1.0, 1.0], color, tiled: false };
+    // A black quad under the icon, a white one over its top right corner.
+    let items = [quad([16.0, 16.0, 48.0, 48.0], [0.0, 0.0, 0.0, 1.0]), quad([40.0, 16.0, 48.0, 24.0], [1.0; 4])];
+    let draws = [super::ui::IconDraw { rect: [16.0, 16.0, 48.0, 48.0], uv: [0.0, 0.0, 1.0, 1.0], color: [0.0, 0.0, 1.0, 1.0], texture: 0 }];
+    ui.prepare(&h.device, &h.queue, &items, super::ui::Icons { draws: &draws, textures: &textures, at: 1 }, [w as f32, ht as f32]);
+    let target = h.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("icon test"),
+        size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &super::ui::target_view_formats(format),
+    });
+    let view = target.create_view(&Default::default());
+    let mut enc = h.device.create_command_encoder(&Default::default());
+    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.2, g: 0.3, b: 0.1, a: 1.0 }), store: wgpu::StoreOp::Store } })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    ui.draw(&mut enc, &target);
+    h.queue.submit([enc.finish()]);
+    let data = texture_levels(&h, &view).remove(0);
+    let px = |x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * w + x) * 4) as usize;
+        [data[i + 2], data[i + 1], data[i]]
+    };
+    assert_eq!(px(17, 17), [0, 0, 0], "the quad before the icons shows through its transparent texel (0, 0)");
+    assert_eq!(px(45, 19), [255, 255, 255], "the quad after the icons is over them");
+    let tinted = (16..48).flat_map(|y| (16..48).map(move |x| (x, y))).filter(|&(x, y)| px(x, y) == [0, 0, 255]).count();
+    assert!(tinted > 16, "the icon's grey fill takes the tint ({tinted} pixels)");
 }
 
 /// Every mip level of `view`'s texture, read back from the GPU.
