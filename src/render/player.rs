@@ -367,8 +367,9 @@ impl PlayerControl {
         if v & 0x80 != 0 && e.build < 1.0 { 6 } else { (v & 0x7f).max(1) }
     }
 
-    fn view(scene: &World, id: u32) -> Option<&EntityView> {
-        scene.entities().binary_search_by_key(&id, |e| e.id).ok().map(|i| &scene.entities()[i])
+    /// Entity `id` as this frame draws it.
+    fn view(scene: &World, id: u32) -> Option<EntityView> {
+        scene.entity(id)
     }
 
     /// Can the player give orders to `e`?
@@ -379,7 +380,7 @@ impl PlayerControl {
     /// Can the player give orders to unit `id` (an ally's waypoints show,
     /// but aren't the player's to drag)?
     pub fn commands(&self, scene: &World, id: u32) -> bool {
-        Self::view(scene, id).is_some_and(|e| self.commandable(e))
+        Self::view(scene, id).is_some_and(|e| self.commandable(&e))
     }
 
     /// Structure `from` finished upgrading into `to`: selected or grouped,
@@ -397,7 +398,7 @@ impl PlayerControl {
     /// units still being built in a factory (however they got there: the
     /// interface's `SelectUnits`, a hotkey, a control group).
     pub fn prune(&mut self, scene: &World) {
-        if scene.entities().is_empty() {
+        if scene.latest_entities().is_empty() {
             return;
         }
         // (A killed unit still falling or sinking is gone too.)
@@ -523,7 +524,7 @@ impl PlayerControl {
 
     fn click_select(&mut self, scene: &World, at: (f64, f64), add: bool) {
         let picked = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id)).filter(|e| matches!(e.kind, ViewKind::Unit | ViewKind::Structure));
-        let Some(e) = picked.copied() else {
+        let Some(e) = picked else {
             if !add {
                 self.selection.clear();
             }
@@ -550,9 +551,9 @@ impl PlayerControl {
 
     /// Entities whose position projects inside the world view at window
     /// point `at`.
-    fn on_screen<'a>(&'a self, scene: &'a World, at: (f64, f64)) -> impl Iterator<Item = &'a EntityView> + 'a {
+    fn on_screen<'a>(&'a self, scene: &'a World, at: (f64, f64)) -> impl Iterator<Item = EntityView> + 'a {
         let view = scene.view_at(at.0 as f32, at.1 as f32);
-        scene.entities().iter().filter(move |e| {
+        scene.drawn().filter(move |e| {
             view.and_then(|(v, c)| Some((v, v.project(c, Vec3::from_array(e.position))?))).is_some_and(|(v, [x, y])| x >= v.rect[0] && y >= v.rect[1] && x <= v.rect[2] && y <= v.rect[3])
         })
     }
@@ -579,9 +580,8 @@ impl PlayerControl {
         let ((nx0, ny0), (nx1, ny1)) = (ndc(lx0, ly0), ndc(lx1, ly1));
         let volume = rect_volume(cam.view_proj().inverse(), [nx0, ny0, nx1, ny1]);
         let picks = scene.blueprint_pick.as_deref();
-        let inside: Vec<&EntityView> = scene
-            .entities()
-            .iter()
+        let inside: Vec<EntityView> = scene
+            .drawn()
             .filter(|e| self.commandable(e) && !scene.unselectable(e))
             .filter(|e| {
                 let bounds = scene.mesh_bounds.get(e.mesh as usize).copied().flatten();
@@ -613,8 +613,8 @@ impl PlayerControl {
     /// the entity there if any selected unit would give one, else the first
     /// unit's order to the ground.
     pub fn right_click_order(&self, scene: &World, at: (f64, f64)) -> Option<CommandKind> {
-        let target = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id)).copied();
-        let units: Vec<EntityView> = self.selection.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(e)).copied().collect();
+        let target = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id));
+        let units: Vec<EntityView> = self.selection.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(e)).collect();
         let held = self.right_pressed_at.is_some_and(|t| t.elapsed() >= FORMATION_PREVIEW_DELAY);
         self.selection_order(scene, &units, target.as_ref(), held).map(|o| o.0)
     }
@@ -776,8 +776,8 @@ impl PlayerControl {
 
     fn order_at(&mut self, scene: &World, at: (f64, f64), facing: Option<i32>, forced: Option<CommandKind>, queue: bool, held: bool) {
         let Some(ground) = scene.ground_at(at.0 as f32, at.1 as f32) else { return };
-        let target_view = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id)).copied();
-        let units: Vec<EntityView> = self.selection.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(e)).copied().collect();
+        let target_view = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id));
+        let units: Vec<EntityView> = self.selection.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(e)).collect();
         if units.is_empty() {
             return;
         }
@@ -873,7 +873,7 @@ impl PlayerControl {
     pub fn issue_dock(&mut self, scene: &World, units: Option<&[u32]>, queue: bool) {
         use crate::engine::snapshot::order_categories as oc;
         let Some(player) = self.player else { return };
-        let units: Vec<&EntityView> = units
+        let units: Vec<EntityView> = units
             .unwrap_or(&self.selection)
             .iter()
             .filter_map(|&id| Self::view(scene, id))
@@ -885,8 +885,7 @@ impl PlayerControl {
         let n = units.len() as f32;
         let (cx, cz) = units.iter().fold((0.0, 0.0), |(x, z), e| (x + e.position[0] / n, z + e.position[2] / n));
         let platform = scene
-            .entities()
-            .iter()
+            .drawn()
             .filter(|p| p.army == player && matches!(p.kind, ViewKind::Unit | ViewKind::Structure) && p.build >= 1.0 && p.health > 0.0 && Self::order_categories(scene, p) & oc::AIRSTAGINGPLATFORM != 0)
             .map(|p| ((p.position[0] - cx).powi(2) + (p.position[2] - cz).powi(2), p.id))
             .fold(None, |best: Option<(f32, u32)>, c| if best.is_none_or(|b| c.0 < b.0) { Some(c) } else { best });
@@ -967,7 +966,7 @@ impl PlayerControl {
             Some(fp) => snap_to_footprint(scene, ground, fp),
             None => ground,
         };
-        let under = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id)).copied();
+        let under = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id));
         let takes_entity = matches!(
             kind,
             CommandKind::Attack | CommandKind::Guard | CommandKind::Repair | CommandKind::Reclaim | CommandKind::Capture | CommandKind::TransportLoadUnits | CommandKind::TransportReverseLoadUnits
@@ -982,7 +981,7 @@ impl PlayerControl {
         // The attack mode on the ground splits the selection (moho's
         // attack command mode: [`Self::attack_mode`]).
         if kind == CommandKind::Attack && matches!(target, CommandTarget::Ground(_)) {
-            let units: Vec<EntityView> = ids.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(e)).copied().collect();
+            let units: Vec<EntityView> = ids.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(e)).collect();
             let formation = FORMATIONS[self.formation].map(String::from);
             self.attack_mode(scene, &units, None, ground, queue, formation, None);
             return;
@@ -1088,7 +1087,7 @@ mod tests {
         let mut w = World::new(64, 64);
         w.blueprint_caps = Some(std::sync::Arc::new(vec![caps::MOVE | caps::DOCK, caps::MOVE, caps::STOP]));
         w.blueprint_order_categories = Some(std::sync::Arc::new(vec![oc::AIR, 0, oc::AIRSTAGINGPLATFORM]));
-        w.frame.entities = std::sync::Arc::new(vec![
+        w.set_entities(vec![
             view(1, 1, 0.0, 0, 1.0),
             view(2, 1, 20.0, 0, 1.0),
             view(3, 1, 10.0, 1, 1.0),
@@ -1117,7 +1116,7 @@ mod tests {
         w.blueprint_caps = Some(std::sync::Arc::new(vec![caps::MOVE | caps::ATTACK, caps::STOP, 0]));
         w.blueprint_order_categories = Some(std::sync::Arc::new(vec![0, oc::FACTORY, 0]));
         let (tank, fac, tree) = (view(1, ViewKind::Unit, 0.0, 0), view(2, ViewKind::Structure, 10.0, 1), EntityView { army: 0, ..view(3, ViewKind::Prop, 20.0, 2) });
-        w.frame.entities = std::sync::Arc::new(vec![tank, fac, tree]);
+        w.set_entities(vec![tank, fac, tree]);
         let (tx, rx) = std::sync::mpsc::channel();
         let mut p = PlayerControl::new(Some(1), vec![1, 2], Some(tx.into()));
         let ground = Vec3::new(20.0, 0.0, 0.0);
@@ -1142,7 +1141,7 @@ mod tests {
         w.map_size = Some(map);
         w.blueprint_caps = Some(std::sync::Arc::new(vec![caps::MOVE]));
         w.blueprint_order_categories = Some(std::sync::Arc::new(vec![0]));
-        w.frame.entities = std::sync::Arc::new(vec![tank]);
+        w.set_entities(vec![tank]);
         let mut camera = crate::render::minimap::MinimapCamera::default();
         camera.fit([200.0, 200.0], map);
         w.minimap = Some(crate::render::minimap::MinimapPointer { rect: [400.0, 0.0, 600.0, 200.0], camera, map });

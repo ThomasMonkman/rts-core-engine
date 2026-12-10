@@ -134,6 +134,74 @@ impl EntityView {
     pub fn is_interface_unit(&self) -> bool {
         self.kind.is_unit() && self.sighting != Sighting::Blip
     }
+
+    /// This view (the latest snapshot's) as a frame `alpha` (0..1) of the
+    /// way from the last snapshot draws it: from `before` (its view then),
+    /// or, launched since, from `launched` (where it was fired from).
+    /// Position and rotation; the rest is the latest's.
+    pub fn blended(mut self, before: Option<&EntityView>, launched: Option<[f32; 3]>, alpha: f32) -> EntityView {
+        let lerp = |a: [f32; 3], b: [f32; 3]| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * alpha);
+        if let Some(p) = before {
+            self.position = lerp(p.position, self.position);
+            self.rotation = glam::Quat::from_array(p.rotation).slerp(glam::Quat::from_array(self.rotation), alpha).to_array();
+        } else if let Some(from) = launched {
+            // Launched this tick: it already flew a tick, so lerp it from
+            // its muzzle.
+            self.position = lerp(from, self.position);
+        }
+        self
+    }
+}
+
+/// The views of `latest` (id order) each with its view in `previous` (id
+/// order), if it had one: one walk over both.
+pub fn paired<'a>(latest: &'a [EntityView], previous: &'a [EntityView]) -> impl Iterator<Item = (&'a EntityView, Option<&'a EntityView>)> + 'a {
+    let mut j = 0;
+    latest.iter().map(move |e| {
+        while j < previous.len() && previous[j].id < e.id {
+            j += 1;
+        }
+        (e, previous.get(j).filter(|p| p.id == e.id))
+    })
+}
+
+/// A copy of the props by id ([`apply_props`]): changes are many a tick in
+/// a battle (wrecks, crushed trees) to tens of thousands of props, which a
+/// sorted list would shift its tail for, each.
+pub type Props = std::collections::BTreeMap<u32, EntityView>;
+
+/// `entities` (a snapshot's, id order) and `props` (a copy of the props) as
+/// one list in id order; an id in both is the snapshot's view (a posed
+/// prop, sent with its pose ops).
+pub fn with_props<'a>(entities: &'a [EntityView], props: &'a Props) -> impl Iterator<Item = &'a EntityView> + 'a {
+    let (mut a, mut b) = (entities.iter().peekable(), props.values().peekable());
+    std::iter::from_fn(move || match (a.peek(), b.peek()) {
+        (Some(e), Some(p)) if p.id < e.id => b.next(),
+        (Some(e), Some(p)) => {
+            if p.id == e.id {
+                b.next();
+            }
+            a.next()
+        }
+        (Some(_), None) => a.next(),
+        (None, _) => b.next(),
+    })
+}
+
+/// Brings a copy of the props up to date with `snap`: every prop in a
+/// session's first snapshot, then the changes. Each side of the renderer
+/// keeps its own copy, so a snapshot carries props only as they change
+/// (see [`Snapshot::props`]).
+pub fn apply_props(props: &mut Props, snap: &Snapshot) {
+    if let Some(all) = &snap.props {
+        *props = all.iter().map(|e| (e.id, *e)).collect();
+    }
+    for &(id, view) in &snap.prop_changes {
+        match view {
+            Some(v) => drop(props.insert(id, v)),
+            None => drop(props.remove(&id)),
+        }
+    }
 }
 
 /// A jammer's fake radar contact as the view army sees it.
@@ -924,8 +992,9 @@ pub struct Snapshot {
     pub decals: Option<Arc<Vec<crate::engine::assets::scmap::Decal>>>,
     /// Every live prop's view (id order), in the first snapshot: ~85% of a
     /// map's entities are static props, so `entities` leaves them out
-    /// (except props with pose ops or hidden bones) and the renderer keeps
-    /// its own copy, merged back in by id.
+    /// (except props with pose ops or hidden bones) and each side of the
+    /// renderer keeps its own copy ([`apply_props`]), apart from the
+    /// entities ([`with_props`] walks both).
     pub props: Option<Arc<Vec<EntityView>>>,
     /// Props changed since the last snapshot (id order): the new view, or
     /// `None` for one gone. Applied to the renderer's copy.
@@ -3754,5 +3823,60 @@ mod parallel_build_tests {
         let (a, b) = (build(true), build(false));
         assert!(a.len() > 100_000, "a real build");
         assert!(a == b, "parallel entity side differs from the serial build");
+    }
+}
+
+#[cfg(test)]
+mod prop_list_tests {
+    use super::*;
+
+    fn view(id: u32, kind: ViewKind, x: f32) -> EntityView {
+        EntityView { id, kind, army: 0, position: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 1.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 }
+    }
+
+    fn ids(v: &[EntityView]) -> Vec<u32> {
+        v.iter().map(|e| e.id).collect()
+    }
+
+    /// The first snapshot's props, then changes: views changed, props gone
+    /// and new ones.
+    #[test]
+    fn prop_changes_keep_the_copy_in_id_order() {
+        let mut props = Props::new();
+        let first = Snapshot { props: Some(Arc::new([2, 4, 6, 8, 10].map(|id| view(id, ViewKind::Prop, 0.0)).to_vec())), ..Default::default() };
+        apply_props(&mut props, &first);
+        let list = |p: &Props| p.values().copied().collect::<Vec<_>>();
+        assert_eq!(ids(&list(&props)), [2, 4, 6, 8, 10]);
+        let changes = Snapshot {
+            prop_changes: vec![(1, Some(view(1, ViewKind::Prop, 0.0))), (4, None), (6, Some(view(6, ViewKind::Prop, 9.0))), (7, Some(view(7, ViewKind::Prop, 0.0))), (10, None), (11, None), (12, Some(view(12, ViewKind::Prop, 0.0)))],
+            ..Default::default()
+        };
+        apply_props(&mut props, &changes);
+        assert_eq!(ids(&list(&props)), [1, 2, 6, 7, 8, 12]);
+        assert_eq!(props[&6].position[0], 9.0);
+    }
+
+    /// The props with a snapshot's entities: one id-ordered list, a posed
+    /// prop (in both) once, as the snapshot has it.
+    #[test]
+    fn with_props_merges_by_id_the_snapshot_winning() {
+        let entities = [view(3, ViewKind::Unit, 0.0), view(5, ViewKind::Prop, 1.0), view(9, ViewKind::Unit, 0.0)];
+        let props: Props = [view(1, ViewKind::Prop, 0.0), view(5, ViewKind::Prop, 0.0), view(7, ViewKind::Prop, 0.0), view(12, ViewKind::Prop, 0.0)].map(|p| (p.id, p)).into();
+        let all: Vec<EntityView> = with_props(&entities, &props).copied().collect();
+        assert_eq!(ids(&all), [1, 3, 5, 7, 9, 12]);
+        assert_eq!(all[2].position[0], 1.0);
+    }
+
+    /// Each view with its last-tick self, blended as a frame draws it; a
+    /// projectile fired since from its muzzle.
+    #[test]
+    fn views_pair_and_blend() {
+        let previous = [view(2, ViewKind::Unit, 0.0), view(4, ViewKind::Unit, 10.0)];
+        let latest = [view(1, ViewKind::Unit, 5.0), view(4, ViewKind::Unit, 20.0), view(6, ViewKind::Projectile, 8.0)];
+        let pairs: Vec<(u32, Option<u32>)> = paired(&latest, &previous).map(|(e, p)| (e.id, p.map(|p| p.id))).collect();
+        assert_eq!(pairs, [(1, None), (4, Some(4)), (6, None)]);
+        assert_eq!(latest[1].blended(Some(&previous[1]), None, 0.25).position[0], 12.5);
+        assert_eq!(latest[2].blended(None, Some([4.0, 0.0, 0.0]), 0.5).position[0], 6.0);
+        assert_eq!(latest[0].blended(None, None, 0.5).position[0], 5.0);
     }
 }

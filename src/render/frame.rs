@@ -224,7 +224,7 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
         if let Some(i) = follows.iter().position(|f| f.camera.eq_ignore_ascii_case(name)) {
             // (Not pruned: the projectile shows in the frame a tick after
             // the launch reaches us.)
-            let alive = ids.iter().any(|i| s.world.entities().binary_search_by_key(i, |e| e.id).is_ok());
+            let alive = ids.iter().any(|&i| s.world.entity(i).is_some());
             match follows[i].step(ids, alive, dt) {
                 FollowStep::Following => {}
                 FollowStep::Waiting | FollowStep::Holding => return true,
@@ -633,7 +633,7 @@ fn update_command_drag(s: &mut RenderState) {
         let (px, py) = (x as f32, y as f32);
         drag.to = match (drag.marker.target, &drag.marker.blueprint) {
             (Some(target), _) => {
-                let view = |id: u32| s.world.entities().binary_search_by_key(&id, |e| e.id).ok().map(|i| &s.world.entities()[i]);
+                let view = |id: u32| s.world.entity(id);
                 let army = view(target).map(|e| e.army);
                 s.world.pick(px, py).and_then(view).filter(|e| e.kind.is_unit() && Some(e.army) == army).map(|e| (CommandTarget::Entity(e.id), glam::Vec3::from_array(e.position)))
             }
@@ -1057,7 +1057,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         let (Some(armies), Some(scenario)) = (s.world.armies.clone(), s.world.scenario.clone()) else { return };
         // And once the armies' units are in the frame (or a second in, for
         // a game without any): FAF's first update zooms to the ACU.
-        if s.world.tick < 10 && !s.world.entities().iter().any(|e| e.army != 0) {
+        if s.world.tick < 10 && !s.world.latest_entities().iter().any(|e| e.army != 0) {
             return;
         }
         let Some(vm) = s.ui_booting.take() else { return };
@@ -1627,32 +1627,24 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     // A new sim tick: the UI's beat.
     if s.world.tick != s.ui_tick {
         let _s = rts_core_engine::prof_span!("interface beat");
-        // Every unit of the frame, for GetUnitById; units the interface
-        // holds beyond the selection are refreshed, and gone ones dropped.
+        // The snapshots, for GetUnitById and the selection queries (a
+        // unit's data is made when Lua asks); units the interface holds
+        // beyond the selection that are gone are dropped.
         let world_span = rts_core_engine::prof_span!("beat: world units");
-        vm.set_world(
-            s.world
-                .entities()
-                .iter()
-                // Blips and dying units aren't units to the interface.
-                .filter(|e| e.army != 0 && e.is_interface_unit())
-                .map(|e| rts_core_engine::ui::UnitInfo::from_view(e, s.world.blueprint_name(e.blueprint)))
-                .collect(),
-        );
-        vm.set_busy(s.world.latest.as_ref().map_or(&[][..], |l| l.busy.as_slice()));
+        vm.set_world(s.world.ui_world());
         if let Some(l) = &s.world.latest
             && let Err(e) = vm.set_engine_counts(&l.engine_counts)
         {
             tracing::warn!("UI engine stats: {e}");
         }
-        vm.set_unselectable(s.world.entities().iter().filter(|e| e.attached || e.in_builder || s.world.unselectable(e)).map(|e| e.id).collect());
         if let Some(d) = &s.world.deposits {
             vm.set_deposits(d.clone());
         }
         drop(world_span);
         let known_span = rts_core_engine::prof_span!("beat: held units refresh");
-        let _ = vm.refresh_held_units(&s.ui_selection, |others| s.world.interface_units(others));
+        let _ = vm.refresh_held_units(&s.ui_selection);
         drop(known_span);
+
         {
             let _s = rts_core_engine::prof_span!("beat: selection refresh");
             // Their command data changed: OnSelectionChanged again, paced
@@ -1817,10 +1809,7 @@ fn lost_only(old: &[u32], new: &[u32], live: impl Fn(u32) -> bool) -> bool {
 
 /// Is `id` a selectable unit in the scene (see [`lost_only`])?
 fn selectable_unit(scene: &crate::render::world::World, id: u32) -> bool {
-    scene.entities().binary_search_by_key(&id, |e| e.id).is_ok_and(|i| {
-        let e = &scene.entities()[i];
-        e.kind.is_unit() && !e.in_builder
-    })
+    scene.entity(id).is_some_and(|e| e.kind.is_unit() && !e.in_builder)
 }
 
 /// The minimap's pictures of the map, made once a session: the
@@ -2035,8 +2024,9 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
         let icons = s.world.projectile_icons.clone();
         let vfs = s.world.models_vfs();
         let px = s.ui_scale();
-        for e in s.world.entities().iter().filter(|e| e.kind == crate::engine::snapshot::ViewKind::Projectile) {
+        for (e, position) in s.world.drawn_projectiles() {
             let Some(Some(icon)) = icons.get(e.blueprint as usize) else { continue };
+
             let (w, h, texture, color) = match &icon.texture {
                 Some(path) => {
                     let (w, h) = *s.minimap.projectile_sizes.entry(path.clone()).or_insert_with(|| crate::render::overlays::dds_size(vfs.as_ref(), path).unwrap_or((0, 0)));
@@ -2048,7 +2038,7 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
             if w <= 0.0 {
                 continue;
             }
-            let [x, y] = to_mini(e.position[0], e.position[2]);
+            let [x, y] = to_mini(position[0], position[2]);
             let (x, y) = (x.round(), y.round());
             if let Some((r, uv)) = crate::render::overlays::clip_quad([x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0], map) {
                 out.push(quad(r, texture, uv, color));
@@ -2504,7 +2494,7 @@ pub fn render_frame(s: &mut RenderState) {
         let issued = std::mem::take(&mut s.player.issued);
         // Drawn at once, ahead of the sim (`pending_orders`).
         for o in &issued {
-            s.pending_orders.add(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.sent, s.world.blueprints.as_deref().map(|b| b.as_slice()), s.world.blueprint_skirts.as_deref().map(|b| b.as_slice()), s.world.entities());
+            s.pending_orders.add(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.sent, s.world.blueprints.as_deref().map(|b| b.as_slice()), s.world.blueprint_skirts.as_deref().map(|b| b.as_slice()), |id| s.world.drawn_position(id));
         }
         if let Some(vm) = &s.ui {
             for o in issued {
@@ -2580,17 +2570,17 @@ pub fn render_frame(s: &mut RenderState) {
         gpu_ms: s.gpu_frame_ms,
         ram: s.memory.ram,
         vram: s.memory.vram,
-        model_draws: s.world.frame.model_draws,
-        particle_draws: s.world.frame.particle_draws,
+        model_draws: s.world.frame().model_draws,
+        particle_draws: s.world.frame().particle_draws,
         ui_draws: s.present_out.ui_draws,
         tick_ms: s.world.tick_ms,
         tick_p50: s.tick_times.get(0.5),
         tick_p99: s.tick_times.get(0.99),
         tick_rate: s.world.tick_rate(),
         tick: s.world.tick,
-        entity_counts: s.world.entity_counts,
+        entity_counts: s.world.frame().entity_counts,
         effects: s.world.effect_count(),
-        particles: s.world.frame.particles,
+        particles: s.world.frame().particles,
         log_lines: s.collector.len(),
         frame_history: s.frame_times.samples().collect(),
         // The last 10 game seconds, about the span of the frame graph (all 300
@@ -2711,7 +2701,7 @@ pub fn render_frame(s: &mut RenderState) {
 /// cell grid (picking, selection, the interface's units), its timings.
 fn take_present_out(s: &mut RenderState, mut out: crate::render::present::PresentOut) {
     if let Some(r) = out.results.take() {
-        s.world.frame = r;
+        s.world.set_frame(r);
     }
     s.world.add_mesh_bounds(&std::mem::take(&mut out.mesh_bounds));
     s.gpu_frame_ms = out.gpu_ms;

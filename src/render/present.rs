@@ -648,7 +648,7 @@ impl Presenter {
                 // A run waits for its file: the process may exit next.
                 Capture::Run { path, exit } => {
                     let r = results.clone().unwrap_or_default();
-                    tracing::info!(draws_models = r.model_draws, draws_particles = r.particle_draws, draws_ui = self.ui_renderer.draw_count(), particles = r.particles, entities = r.entities.len(), gpu_ms = self.gpu_ms, "screenshot frame");
+                    tracing::info!(draws_models = r.model_draws, draws_particles = r.particle_draws, draws_ui = self.ui_renderer.draw_count(), particles = r.particles, entities = r.grid_of.as_ref().map_or(0, |s| s.entities.len()), gpu_ms = self.gpu_ms, "screenshot frame");
                     let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
                     let saved = readback.rgba().and_then(|rgba| std::fs::File::create(&path).map_err(|e| e.to_string()).and_then(|f| readback.write_png(f, &rgba)));
                     match &saved {

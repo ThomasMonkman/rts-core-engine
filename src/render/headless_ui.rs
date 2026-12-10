@@ -20,8 +20,8 @@
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
-use rts_core_engine::engine::snapshot::{Snapshot, ViewKind};
-use rts_core_engine::ui::{UnitInfo, UserVm};
+use rts_core_engine::engine::snapshot::Snapshot;
+use rts_core_engine::ui::UserVm;
 
 use super::player::PlayerControl;
 use super::world::World;
@@ -63,8 +63,12 @@ struct Driver {
 /// on `orders` (with the count of commands sent so far).
 pub fn run(rx: Receiver<Snapshot>, handled: Sender<rts_core_engine::engine::snapshot::Handled>, orders: crate::engine::sim::input::OrderSender, options: Options) {
     let sent = orders.clone();
+    // The interface's units are the snapshot's as they are (a window's are
+    // blended between two).
+    let mut world = World::new(SCREEN.0, SCREEN.1);
+    world.fixed_blend = Some(1.0);
     let mut d = Driver {
-        world: World::new(SCREEN.0, SCREEN.1),
+        world,
         player: PlayerControl::new(options.player, Vec::new(), Some(orders)),
         vm: None,
         booting: None,
@@ -85,11 +89,6 @@ pub fn run(rx: Receiver<Snapshot>, handled: Sender<rts_core_engine::engine::snap
         let started = std::time::Instant::now();
         let _ = one_tx.send(snap);
         drop(d.world.receive(&one, SCREEN.0 as f32 / SCREEN.1 as f32));
-        // The interface's units are the snapshot's (a window's are
-        // interpolated between two); props aren't units.
-        if let Some(latest) = &d.world.latest {
-            d.world.frame.entities = Arc::new(latest.entities.iter().filter(|e| e.kind != ViewKind::Prop).copied().collect());
-        }
         if !d.failed {
             d.update();
         }
@@ -134,7 +133,7 @@ impl Driver {
         }
         let w = &self.world;
         let (Some(armies), Some(scenario)) = (w.armies.clone(), w.scenario.clone()) else { return };
-        if w.tick < 10 && !w.entities().iter().any(|e| e.army != 0) {
+        if w.tick < 10 && !w.latest_entities().iter().any(|e| e.army != 0) {
             return;
         }
         let Some(vm) = self.booting.take() else { return };
@@ -233,13 +232,12 @@ impl Driver {
             self.selection = self.player.selection.clone();
         }
         if w.tick != self.ui_tick {
-            vm.set_world(w.entities().iter().filter(|e| e.army != 0 && e.is_interface_unit()).map(|e| UnitInfo::from_view(e, w.blueprint_name(e.blueprint))).collect());
-            vm.set_busy(w.latest.as_ref().map_or(&[][..], |l| l.busy.as_slice()));
-            vm.set_unselectable(w.entities().iter().filter(|e| e.attached || e.in_builder || w.unselectable(e)).map(|e| e.id).collect());
+            vm.set_world(w.ui_world());
             if let Some(d) = &w.deposits {
                 vm.set_deposits(d.clone());
             }
-            let _ = vm.refresh_held_units(&self.selection, |others| w.interface_units(others));
+            let _ = vm.refresh_held_units(&self.selection);
+
             if vm.update_units(&w.interface_units(&self.selection)).unwrap_or(false)
                 && let Err(e) = vm.refresh_selection()
             {

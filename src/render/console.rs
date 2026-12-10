@@ -563,8 +563,7 @@ fn dump_frame(s: &mut RenderState, folder: &str) {
 fn own_units(s: &RenderState, army: Option<u32>) -> Vec<(u32, String, [f32; 3])> {
     let Some(blueprints) = s.world.blueprints.as_ref() else { return Vec::new() };
     s.world
-        .entities()
-        .iter()
+        .drawn()
         .filter(|e| matches!(e.kind, ViewKind::Unit | ViewKind::Structure) && !e.attached && !e.in_builder)
         .filter(|e| army.is_none_or(|a| a == e.army))
         .filter_map(|e| Some((e.id, blueprints.get(e.blueprint as usize)?.clone(), e.position)))

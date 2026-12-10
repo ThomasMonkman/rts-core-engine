@@ -300,12 +300,20 @@ pub struct Tick {
     /// The ring, with the first tick and whenever its buffers were remade
     /// larger (consumers bind them again).
     pub ring: Option<Ring>,
+    /// The snapshot's entities with the props (id order): what the CPU's
+    /// mesh prepare walks (`Stage::run`).
+    pub entities: Arc<Vec<EntityView>>,
+    /// Units, structures, projectiles and props in it (the status bar's).
+    pub counts: [usize; 4],
 }
 
 /// A tick's job: the table goes with it to the pool and comes back.
 pub struct TickJob {
     pub table: Box<Table>,
     pub snapshot: Arc<Snapshot>,
+    /// The scene's props as of the snapshot (`snapshot::apply_props`):
+    /// let go before the job returns, so the scene changes them in place.
+    pub props: Arc<rts_core_engine::engine::snapshot::Props>,
     /// Each blueprint's strategic icon name (empty: none).
     pub icon_names: Option<Arc<Vec<String>>>,
     pub map: Option<(f32, f32)>,
@@ -316,9 +324,18 @@ pub struct TickJob {
 impl TickJob {
     pub fn run(mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> (Box<Table>, Tick) {
         let _s = rts_core_engine::prof_span!("tick job");
-        let tick = self.table.run(device, queue, self.snapshot, self.icon_names.as_deref().map_or(&[], |n| n.as_slice()), self.map, self.fog);
+        let mut tick = self.table.run(device, queue, self.snapshot, self.icon_names.as_deref().map_or(&[], |n| n.as_slice()), self.map, self.fog);
+        let _p = rts_core_engine::prof_span!("tick job: with props");
+        let mut all = std::mem::take(&mut self.table.spare_entities);
+        all.clear();
+        all.extend(rts_core_engine::engine::snapshot::with_props(&tick.snapshot.entities, &self.props).copied());
+        // (The props the snapshot doesn't carry: posed ones are counted.)
+        tick.counts[3] += all.len() - tick.snapshot.entities.len();
+        tick.entities = Arc::new(all);
+        drop(self.props);
         (self.table, tick)
     }
+
 }
 
 /// Entities from which packing rows splits across the pool's threads
@@ -380,6 +397,8 @@ pub struct Table {
     pairs: Vec<VisionPair>,
     cells: Vec<(u16, u32)>,
     spare_ids: Vec<(u32, u32)>,
+    /// A list [`Tick::entities`] gave back ([`Self::recycle_entities`]).
+    spare_entities: Vec<EntityView>,
     group: super::ranges::Group,
     /// The ring has gone out with a tick (the first carries it).
     announced: bool,
@@ -408,6 +427,7 @@ impl Table {
             pairs: Vec::new(),
             cells: Vec::new(),
             spare_ids: Vec::new(),
+            spare_entities: Vec::new(),
             group: Default::default(),
             announced: false,
         }
@@ -427,6 +447,13 @@ impl Table {
 
     fn vision_ring(device: &wgpu::Device, pairs: usize) -> [wgpu::Buffer; 3] {
         ring(device, "entity table: vision circle pairs", (pairs * std::mem::size_of::<VisionPair>()) as u64)
+    }
+
+    /// A tick's [`Tick::entities`], no longer read, back for reuse.
+    pub fn recycle_entities(&mut self, entities: Arc<Vec<EntityView>>) {
+        if let Ok(v) = Arc::try_unwrap(entities) {
+            self.spare_entities = v;
+        }
     }
 
     /// A list for the next tick's ids, once the frames have let go of it
@@ -539,6 +566,7 @@ impl Table {
         let mut cells = std::mem::take(&mut self.cells);
         let mut grid = CellGrid { cell: map.map_or([f32::MAX; 2], |(w, h)| [w / GRID_CELLS as f32, h / GRID_CELLS as f32]), heights: [f32::MAX, f32::MIN], starts: Vec::new(), items: Vec::new() };
         let mut new_blueprints = Vec::new();
+        let mut counts = [0usize; 4];
         {
             let _s = rts_core_engine::prof_span!("tick job: store rows");
             order.clear();
@@ -558,6 +586,13 @@ impl Table {
                     row.mesh_tick = if old.mesh == row.mesh { old.mesh_tick } else { snap.sim_tick as u32 };
                 }
                 self.store(slot, *row);
+                match e.kind {
+                    ViewKind::Unit => counts[0] += 1,
+                    ViewKind::Structure => counts[1] += 1,
+                    ViewKind::Projectile => counts[2] += 1,
+                    ViewKind::Prop => counts[3] += 1,
+                    ViewKind::Dying | ViewKind::Other => {}
+                }
                 if row.flags & flags::NAMED != 0 && in_icon_order(e, true) {
                     order.push(slot);
                     let bp = e.blueprint as usize;
@@ -657,7 +692,7 @@ impl Table {
         let mut ids = std::mem::take(&mut self.spare_ids);
         ids.clear();
         ids.extend_from_slice(&next);
-        let tick = Tick { seq, slots: self.mirror.len() as u32, icons: order.len() as u32, vision, grid: Arc::new(grid), ids, new_blueprints, ring: (grown || !std::mem::replace(&mut self.announced, true)).then(|| self.ring.clone()), snapshot: snapshot.clone() };
+        let tick = Tick { seq, slots: self.mirror.len() as u32, icons: order.len() as u32, vision, grid: Arc::new(grid), ids, new_blueprints, ring: (grown || !std::mem::replace(&mut self.announced, true)).then(|| self.ring.clone()), snapshot: snapshot.clone(), entities: Arc::default(), counts };
         self.free.append(&mut self.freed);
         (self.ids, self.next_ids, self.fresh, self.packed, self.order, self.pairs, self.cells) = (next, last, fresh, packed, order, pairs, cells);
         tick

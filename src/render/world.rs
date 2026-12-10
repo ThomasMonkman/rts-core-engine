@@ -222,19 +222,21 @@ impl Default for FrameInput {
     }
 }
 
-/// What a frame worked out that the main thread reads: the interpolated
-/// entities (picking, selection, lifebars, the minimap), the tick's cell
-/// grid over them, and counts for the status bar.
+/// What a frame worked out that the main thread reads: the cell grid of
+/// the tick it drew (picks), and counts for the status bar. The entities
+/// themselves the main thread reads from the snapshots ([`World::entity`]).
 #[derive(Clone, Default)]
 pub struct FrameResults {
-    pub entities: Arc<Vec<EntityView>>,
-    /// The cell grid of the tick `entities` were blended to (its indices
-    /// are into `entities`): what is near a point without a walk over them
-    /// all.
+    /// What is near a point without a walk over every entity: the cell
+    /// grid of the tick drawn, its indices into `grid_of`'s entities.
     pub grid: Arc<super::table::CellGrid>,
+    pub grid_of: Option<Arc<Snapshot>>,
     pub model_draws: usize,
     pub particle_draws: usize,
     pub particles: usize,
+    /// Units, structures, projectiles and props in the tick drawn
+    /// (`Tick::counts`).
+    pub entity_counts: [usize; 4],
 }
 
 /// One head's (window's) world views.
@@ -259,6 +261,9 @@ pub struct IconRules {
     pub always: bool,
     pub force_lod: bool,
 }
+
+/// The last `icons_at`: (pixel, tick, blend bits, frame, result).
+type IconsCache = ([f32; 2], u64, u32, u64, Vec<u32>);
 
 /// Each blueprint's strategic icon's sizes for picks, read once from the
 /// textures' headers: its resting and selected states', and its contact
@@ -305,8 +310,8 @@ pub struct World {
     pub terrain_top: f32,
     vfs: Option<Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>,
     pub blueprints: Option<Arc<Vec<String>>>,
-    /// The same names shared out one by one (`blueprint_name`), for the
-    /// interface's unit records.
+    /// The same names shared out one by one, for the interface's unit
+    /// data (`UiWorld::names`).
     pub blueprint_names: Option<Arc<Vec<Arc<str>>>>,
     /// Command caps per blueprint (`snapshot::caps`), same index.
     pub blueprint_caps: Option<Arc<Vec<u16>>>,
@@ -342,11 +347,10 @@ pub struct World {
     pub placement: Vec<(String, [f32; 3], Option<[f32; 4]>, bool)>,
     /// The sim's compiled-script cache, for the interface's VM.
     pub script_cache: Option<Arc<crate::engine::lua::script_cache::ScriptCache>>,
-    /// The latest prop views (`Snapshot::props`), merged into every
-    /// snapshot's entities on arrival.
-    prop_views: Vec<EntityView>,
-    /// Units, structures, projectiles and props in the latest snapshot.
-    pub entity_counts: [usize; 4],
+    /// The props by id, kept apart from the snapshots' entities: every one
+    /// in a session's first snapshot, then the changes
+    /// (`snapshot::apply_props`).
+    pub props: rts_core_engine::engine::snapshot::Props,
     /// The sim thread has gone (its snapshot channel closed).
     pub sim_ended: bool,
     pub tick: u64,
@@ -364,6 +368,12 @@ pub struct World {
     /// Sim time per tick (ms, smoothed) and recent snapshot arrivals.
     pub tick_ms: f32,
     arrivals: std::collections::VecDeque<(Instant, u64)>,
+    /// How far between the last two snapshots this frame's lookups blend
+    /// ([`Self::alpha`]), taken once a frame when the snapshots are
+    /// received; and a fixed one in its place (the headless interface's
+    /// 1: the latest snapshot as it is).
+    alpha: f32,
+    pub fixed_blend: Option<f32>,
     pub armies: Option<Arc<Vec<crate::engine::snapshot::ArmyInfo>>>,
     pub local_army: Option<u32>,
     pub focus_army_changed: Option<i32>,
@@ -379,17 +389,19 @@ pub struct World {
     pub projectile_icons: Arc<Vec<Option<crate::engine::sim::projectile::ProjectileIcon>>>,
     pub alliances: Option<Arc<Vec<(u32, u32, crate::engine::sim::army::Alliance)>>>,
     pub scenario: Option<Arc<crate::engine::sync::SyncValue>>,
-    /// The renderer's latest frame.
-    pub frame: FrameResults,
+    /// The renderer's latest frame ([`Self::set_frame`]), and how many it
+    /// has handed over.
+    frame: FrameResults,
+    frames: u64,
     /// The last `pick`: (pixel, tick, view-projection, result).
     pick_cache: std::cell::Cell<Option<([f32; 2], u64, Mat4, Option<u32>)>>,
     /// What decides the strategic icons shown (`icons_at`), each mesh's last
     /// LOD cutoff (by mesh index), the icons' sizes, and the last
-    /// `icons_at`: (pixel, the frame's entities, result).
+    /// `icons_at`.
     pub icon_rules: IconRules,
     mesh_cutoffs: Vec<f32>,
     icon_sizes: std::cell::RefCell<IconSizes>,
-    icons_cache: std::cell::RefCell<Option<([f32; 2], usize, Vec<u32>)>>,
+    icons_cache: std::cell::RefCell<Option<IconsCache>>,
     /// Sessions started (`Snapshot::new_session` seen): which session the
     /// world shows.
     pub session: u64,
@@ -432,8 +444,7 @@ impl World {
             deposits: None,
             placement: Vec::new(),
             script_cache: None,
-            prop_views: Vec::new(),
-            entity_counts: [0; 4],
+            props: Default::default(),
             sim_ended: false,
             tick: 0,
             sim_tick: 0,
@@ -445,6 +456,8 @@ impl World {
             listener: None,
             tick_ms: 0.0,
             arrivals: Default::default(),
+            alpha: 1.0,
+            fixed_blend: None,
             armies: None,
             local_army: None,
             focus_army_changed: None,
@@ -459,6 +472,7 @@ impl World {
             alliances: None,
             scenario: None,
             frame: FrameResults::default(),
+            frames: 0,
             pick_cache: std::cell::Cell::new(None),
             icon_rules: IconRules { icon_scale: 1.0, ui_scale: 1.0, ..Default::default() },
             mesh_cutoffs: Vec::new(),
@@ -480,6 +494,7 @@ impl World {
             team_colors: self.team_colors.take(),
             audio: self.audio.take(),
             session: self.session,
+            fixed_blend: self.fixed_blend,
             ..Self::new(1, 1)
         };
         *self = fresh;
@@ -650,9 +665,92 @@ impl World {
         move |p| views.iter().any(|(v, c)| v.project(c, p).is_some_and(|[x, y]| x >= v.rect[0] && y >= v.rect[1] && x <= v.rect[2] && y <= v.rect[3]))
     }
 
-    /// The interpolated entities last frame.
-    pub fn entities(&self) -> &[EntityView] {
-        &self.frame.entities
+    /// What the renderer's latest frame worked out (picks read its grid).
+    pub fn set_frame(&mut self, results: FrameResults) {
+        self.frame = results;
+        self.frames += 1;
+    }
+
+    /// What the renderer's latest frame worked out.
+    pub fn frame(&self) -> &FrameResults {
+        &self.frame
+    }
+
+    /// The latest snapshot's entities (id order) as the sim sent them, at
+    /// the tick's positions; props are apart ([`Self::props`]).
+    pub fn latest_entities(&self) -> &[EntityView] {
+        self.latest.as_ref().map_or(&[], |s| s.entities.as_slice())
+    }
+
+    /// `e` (of the latest snapshot) where this frame draws it, from
+    /// `before` (its view in the previous one).
+    fn blend_view(&self, e: &EntityView, before: Option<&EntityView>) -> EntityView {
+        let launched = || {
+            let l = &self.latest.as_ref()?.launches;
+            l.binary_search_by_key(&e.id, |l| l.0).ok().map(|i| l[i].1)
+        };
+        e.blended(before, if before.is_none() { launched() } else { None }, self.alpha)
+    }
+
+    /// Entity `id` as this frame draws it: between its views in the last
+    /// two snapshots (by [`Self::alpha`]), or the prop's view. `None` when
+    /// it is in neither the latest snapshot nor the props.
+    pub fn entity(&self, id: u32) -> Option<EntityView> {
+        let latest = self.latest_entities();
+        let Ok(i) = latest.binary_search_by_key(&id, |e| e.id) else {
+            return self.props.get(&id).copied();
+        };
+        let before = self.previous.as_ref().and_then(|p| p.entities.binary_search_by_key(&id, |e| e.id).ok().map(|j| &p.entities[j]));
+        Some(self.blend_view(&latest[i], before))
+    }
+
+    /// A latest snapshot of just `entities` (id order), its props apart
+    /// (tests).
+    #[cfg(test)]
+    pub fn set_entities(&mut self, entities: Vec<EntityView>) {
+        let (props, entities): (Vec<EntityView>, _) = entities.into_iter().partition(|e| e.kind == ViewKind::Prop);
+        self.props = props.into_iter().map(|p| (p.id, p)).collect();
+        self.latest = Some(Arc::new(Snapshot { entities, ..Default::default() }));
+        self.previous = None;
+    }
+
+    /// Every entity of the latest snapshot (id order, no props) as this
+    /// frame draws it.
+    pub fn drawn(&self) -> impl Iterator<Item = EntityView> + '_ {
+        let previous = self.previous.as_ref().map_or(&[][..], |p| p.entities.as_slice());
+        rts_core_engine::engine::snapshot::paired(self.latest_entities(), previous).map(|(e, before)| self.blend_view(e, before))
+    }
+
+    /// The projectiles of the latest snapshot (id order) and where this
+    /// frame draws them (their positions only: the minimap's weapon fire).
+    pub fn drawn_projectiles(&self) -> impl Iterator<Item = (&EntityView, [f32; 3])> + '_ {
+        let latest = self.latest.as_deref();
+        let previous = self.previous.as_ref().map_or(&[][..], |p| p.entities.as_slice());
+        let (alpha, mut j) = (self.alpha, 0);
+        self.latest_entities().iter().filter(|e| e.kind == ViewKind::Projectile).map(move |e| {
+            while j < previous.len() && previous[j].id < e.id {
+                j += 1;
+            }
+            let from = match previous.get(j).filter(|p| p.id == e.id) {
+                Some(p) => p.position,
+                // Launched since: from its muzzle.
+                None => latest.and_then(|l| l.launches.binary_search_by_key(&e.id, |l| l.0).ok().map(|i| l.launches[i].1)).unwrap_or(e.position),
+            };
+            (e, [0, 1, 2].map(|k| from[k] + (e.position[k] - from[k]) * alpha))
+        })
+    }
+
+    /// What the interface reads of the world this beat: the snapshots,
+    /// blended by this frame's [`Self::alpha`], and the blueprint tables it
+    /// makes unit data with when Lua asks.
+    pub fn ui_world(&self) -> rts_core_engine::ui::UiWorld {
+        rts_core_engine::ui::UiWorld {
+            latest: self.latest.clone(),
+            previous: self.previous.clone(),
+            alpha: self.alpha,
+            names: self.blueprint_names.clone(),
+            unselectable: self.blueprint_unselectable.clone(),
+        }
     }
 
     /// Tells the audio thread where the camera is (3D sounds), when it moved.
@@ -836,33 +934,9 @@ impl World {
             self.tick_ms = if self.tick_ms == 0.0 { snap.tick_ms } else { self.tick_ms * 0.9 + snap.tick_ms * 0.1 };
             let arrived = Instant::now();
             self.arrivals.push_back((arrived, snap.tick));
-            drop(_s);
-            let _s = rts_core_engine::prof_span!("snapshot: props");
-            if let Some(p) = snap.props.take() {
-                self.prop_views = p.as_ref().clone();
-            }
-            for (id, view) in snap.prop_changes.drain(..) {
-                match (self.prop_views.binary_search_by_key(&id, |v| v.id), view) {
-                    (Ok(i), Some(v)) => self.prop_views[i] = v,
-                    (Ok(i), None) => {
-                        self.prop_views.remove(i);
-                    }
-                    (Err(i), Some(v)) => self.prop_views.insert(i, v),
-                    (Err(_), None) => {}
-                }
-            }
-            merge_props(&mut snap.entities, &self.prop_views);
-            let mut counts = [0usize; 4];
-            for e in &snap.entities {
-                match e.kind {
-                    ViewKind::Unit => counts[0] += 1,
-                    ViewKind::Structure => counts[1] += 1,
-                    ViewKind::Projectile => counts[2] += 1,
-                    ViewKind::Prop => counts[3] += 1,
-                    ViewKind::Dying | ViewKind::Other => {}
-                }
-            }
-            self.entity_counts = counts;
+            // The props stay in the snapshot too: the heads' scenes keep
+            // their own copies from it.
+            rts_core_engine::engine::snapshot::apply_props(&mut self.props, &snap);
             drop(_s);
             match &snap.fog {
                 Some(crate::engine::snapshot::FogUpdate::Off) => self.fog_on = false,
@@ -896,6 +970,7 @@ impl World {
             self.previous = self.latest.replace(delta.snapshot.clone());
             out.push(delta);
         }
+        self.alpha = self.fixed_blend.unwrap_or_else(|| self.blend());
         out
     }
 
@@ -923,11 +998,6 @@ impl World {
         input.overlays.projectile_icons = self.projectile_icons.clone();
     }
 
-    /// Blueprint `index`'s name, shared (empty when unknown).
-    pub fn blueprint_name(&self, index: u32) -> Arc<str> {
-        self.blueprint_names.as_ref().and_then(|n| n.get(index as usize).cloned()).unwrap_or_else(|| Arc::from(""))
-    }
-
     /// How far the frame being drawn is between the last two snapshots
     /// (0..1), as the scene blends its entities (`Scene::prepare_begin`):
     /// the time since the latest arrived over the measured interval between
@@ -946,11 +1016,7 @@ impl World {
     /// (a camera following it from tick positions moves in steps while the
     /// entity glides: a jitter on anything fast).
     pub fn drawn_position(&self, id: u32) -> Option<[f32; 3]> {
-        let at = |snap: &Option<Arc<Snapshot>>| snap.as_ref().and_then(|s| s.entities.binary_search_by_key(&id, |e| e.id).ok().map(|i| s.entities[i].position));
-        let now = at(&self.latest)?;
-        let Some(before) = at(&self.previous) else { return Some(now) };
-        let t = self.blend();
-        Some([0, 1, 2].map(|i| before[i] + (now[i] - before[i]) * t))
+        self.entity(id).map(|e| e.position)
     }
 
     /// Sim ticks per second over the last second (10 = real time).
@@ -981,20 +1047,10 @@ impl World {
     }
 
     /// The interface's data of the units `ids` (sorted) that are interface
-    /// units now, with their details when the snapshot carries them. The
-    /// details are looked up by id (a selection of thousands has as many
-    /// details: a scan per unit was quadratic).
+    /// units now, with their details when the snapshot carries them
+    /// (`UiWorld::interface_units`).
     pub fn interface_units(&self, ids: &[u32]) -> Vec<rts_core_engine::ui::UnitInfo> {
-        let details: std::collections::BTreeMap<u32, &crate::engine::snapshot::UnitDetail> =
-            self.debug().map(|d| d.units.iter().map(|u| (u.id, u)).collect()).unwrap_or_default();
-        ids.iter()
-            .filter_map(|&id| self.entities().binary_search_by_key(&id, |e| e.id).ok().map(|i| &self.entities()[i]))
-            .filter(|e| e.is_interface_unit())
-            .map(|e| rts_core_engine::ui::UnitInfo {
-                detail: details.get(&e.id).map(|&d| d.clone()),
-                ..rts_core_engine::ui::UnitInfo::from_view(e, self.blueprint_name(e.blueprint))
-            })
-            .collect()
+        self.ui_world().interface_units(ids)
     }
 
     /// Sets the interface's team colours (`None`: the mode is off).
@@ -1039,7 +1095,8 @@ impl World {
     /// interface's unit panel can't show them (no `StrategicIconName`).
     pub fn pick(&self, px: f32, py: f32) -> Option<u32> {
         // A strategic icon covers its unit: the topmost under the point.
-        let selectable = |id: &u32| self.entities().binary_search_by_key(id, |e| e.id).is_ok_and(|i| !self.unselectable(&self.entities()[i]));
+        let selectable = |id: &u32| self.entity(*id).is_some_and(|e| !self.unselectable(&e));
+
         let icon = self.icons_at(px, py).into_iter().find(selectable);
         // Over the minimap: its icon under the point, never the world under it.
         if icon.is_some() || self.minimap_under(px, py).is_some() {
@@ -1091,27 +1148,29 @@ impl World {
 
     /// The units whose strategic icon is under window pixel (px, py) of the
     /// cursor's head, topmost first: on the minimap when the point is over
-    /// it, else in the world view there. Worked out on demand from last
-    /// frame's interpolated entities, by the rule the GPU lists a view's
-    /// icons with (`overlays::icon_shown`, `table.wesl`): the tick's cell
-    /// grid gives the entities near the point's ray, so a pick looks at a
-    /// few cells' entities, not at every icon on the map. Kept per point
-    /// and frame.
+    /// it, else in the world view there. Worked out on demand from the
+    /// entities as this frame draws them ([`Self::entity`]), by the rule the
+    /// GPU lists a view's icons with (`overlays::icon_shown`, `table.wesl`):
+    /// the drawn tick's cell grid gives the entities near the point's ray,
+    /// so a pick looks at a few cells' entities, not at every icon on the
+    /// map. Kept per point and frame.
     pub fn icons_at(&self, px: f32, py: f32) -> Vec<u32> {
         use super::overlays::{clip_quad, icon_half_size, icon_shown, pixel_rect, IconView};
-        let entities = &self.frame.entities;
-        let key = ([px, py], Arc::as_ptr(entities) as usize);
-        if let Some((at, frame, hits)) = &*self.icons_cache.borrow()
-            && (*at, *frame) == key {
+        let grid = &self.frame.grid;
+        let key = ([px, py], self.tick, self.alpha.to_bits(), self.frames);
+        if let Some((at, tick, alpha, of, hits)) = &*self.icons_cache.borrow()
+            && (*at, *tick, *alpha, *of) == key {
             return hits.clone();
         }
+        let gridded = self.frame.grid_of.as_ref().map_or(&[][..], |s| s.entities.as_slice());
         let rules = &self.icon_rules;
         // An icon's centre is at most this many pixels from a point in it.
         let reach = 40.0 * rules.ui_scale * rules.icon_scale;
         let mut hits: Vec<(u8, u32)> = Vec::new();
         let names = self.blueprint_icons.as_deref();
         let mut test = |index: u32, view: &IconView, clip: [f32; 4], project: &dyn Fn(Vec3) -> Option<[f32; 2]>| {
-            let Some(e) = entities.get(index as usize) else { return };
+            let Some(e) = gridded.get(index as usize).and_then(|e| self.entity(e.id)) else { return };
+            let e = &e;
             let named = names.and_then(|n| n.get(e.blueprint as usize)).is_some_and(|n| !n.is_empty());
             let layer = self.blueprint_icon_layer.as_ref().and_then(|l| l.get(e.blueprint as usize)).copied().unwrap_or(0);
             let fade = self.blueprint_icon_zoom.as_ref().and_then(|z| z.get(e.blueprint as usize)).copied();
@@ -1137,7 +1196,6 @@ impl World {
                 hits.push((shown.layer, e.id));
             }
         };
-        let grid = &self.frame.grid;
         if let Some(m) = self.minimap_under(px, py) {
             let view = IconView { zoom: m.camera.zoom, lod: None, always: false };
             let size = [m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]];
@@ -1167,7 +1225,7 @@ impl World {
         hits.sort_unstable_by(|a, b| b.cmp(a));
         hits.dedup();
         let hits: Vec<u32> = hits.into_iter().map(|(_, id)| id).collect();
-        *self.icons_cache.borrow_mut() = Some((key.0, key.1, hits.clone()));
+        *self.icons_cache.borrow_mut() = Some((key.0, key.1, key.2, key.3, hits.clone()));
         hits
     }
 
@@ -1206,13 +1264,28 @@ impl World {
         let dir = (far - near).normalize();
         let picks = self.blueprint_pick.as_deref();
         let mut best: Option<(bool, f32, u32)> = None;
-        for e in self.entities() {
+        // The latest snapshot's entities with their last-tick views (blended
+        // as drawn), then the props it doesn't carry (a posed prop is in
+        // both: the snapshot's view).
+        let latest = self.latest_entities();
+        let previous = self.previous.as_ref().map_or(&[][..], |p| p.entities.as_slice());
+        let mut j = 0;
+        let props = self.props.values().filter(|p| {
+            while j < latest.len() && latest[j].id < p.id {
+                j += 1;
+            }
+            latest.get(j).is_none_or(|e| e.id != p.id)
+        });
+        let alpha = self.alpha;
+        for (e, before) in rts_core_engine::engine::snapshot::paired(latest, previous).chain(props.map(|p| (p, None))) {
             // A unit being built in a factory isn't picked: the click goes
             // through to the factory around it.
             if !matches!(e.kind, ViewKind::Unit | ViewKind::Structure | ViewKind::Prop) || e.half == [0.0; 3] || e.in_builder || self.unselectable(e) {
                 continue;
             }
             let prop = e.kind == ViewKind::Prop;
+            // Where it is drawn (its rotation only for those near the ray).
+            let position = before.map_or(e.position, |p| [0, 1, 2].map(|k| p.position[k] + (e.position[k] - p.position[k]) * alpha));
             let bounds = if prop { None } else { self.mesh_bounds.get(e.mesh as usize).copied().flatten() };
             // Off the ray by more than everything it can reach from its
             // position (padded): no hit (most entities, before the box is
@@ -1228,7 +1301,7 @@ impl World {
             let slack = if prop {
                 0.0
             } else {
-                let clip = view_proj * Vec3::from_array(e.position).extend(1.0);
+                let clip = view_proj * Vec3::from_array(position).extend(1.0);
                 if clip.w <= 0.0 {
                     continue;
                 }
@@ -1238,12 +1311,14 @@ impl World {
                 (b - a).length() * PICK_SLACK_PX
             };
             let reach = reach + slack;
-            let to_origin = Vec3::from_array(e.position) - near;
+            let to_origin = Vec3::from_array(position) - near;
             let along = to_origin.dot(dir);
             if (to_origin - dir * along).length_squared() > reach * reach {
                 continue;
             }
+            let e = &e.blended(before, None, alpha);
             let b = unit_box(e.position, e.rotation, e.scale, e.center, e.half, bounds);
+
             let (mut min, mut max) = pick_box(&b, pick);
             for k in [0, 2] {
                 let c = (min[k] + max[k]) * 0.5;
@@ -1371,26 +1446,6 @@ impl World {
     }
 }
 
-/// `entities` (id order, the snapshot's) with `props` (id order, the latest
-/// prop views) merged in; an id in both keeps the snapshot's view (a posed
-/// prop, sent with its pose ops).
-fn merge_props(entities: &mut Vec<EntityView>, props: &[EntityView]) {
-    if props.is_empty() {
-        return;
-    }
-    let dynamic = std::mem::take(entities);
-    let mut out = Vec::with_capacity(dynamic.len() + props.len());
-    let mut p = props.iter().peekable();
-    for d in dynamic {
-        while let Some(prop) = p.next_if(|prop| prop.id < d.id) {
-            out.push(*prop);
-        }
-        p.next_if(|prop| prop.id == d.id);
-        out.push(d);
-    }
-    out.extend(p.copied());
-    *entities = out;
-}
 
 #[cfg(test)]
 mod pick_timing {
@@ -1405,7 +1460,7 @@ mod pick_timing {
         let units: Vec<EntityView> = (0..48_000u32)
             .map(|i| EntityView { id: i + 1, kind: ViewKind::Unit, army: 1, position: [(i % 220) as f32 * 4.0, 20.0, (i / 220) as f32 * 4.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0, 0.5, 0.0], half: [0.5, 0.5, 0.7], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: 0, mesh: i % 50, scale: [0.1; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 })
             .collect();
-        w.frame.entities = std::sync::Arc::new(units);
+        w.set_entities(units);
         w.add_mesh_bounds(&(0..50).map(|m| (m, [-5.0, 0.0, -7.0, 5.0, 8.0, 7.0])).collect::<Vec<_>>());
         let view_proj = glam::camera::rh::proj::directx::perspective(0.8, 16.0 / 9.0, 1.0, 2000.0) * glam::camera::rh::view::look_at_mat4(Vec3::new(440.0, 600.0, 0.0), Vec3::new(440.0, 20.0, 400.0), Vec3::Y);
         let mut best = std::time::Duration::MAX;

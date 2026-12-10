@@ -185,7 +185,9 @@ impl Harness {
         // Textures at the lowest detail: a test drawing pixels from them
         // asks for them whole (`full_detail`).
         scene.set_mip_skip(TEST_MIP_SKIP);
-        let world = super::world::World::new(640, 480);
+        let mut world = super::world::World::new(640, 480);
+        // (The scene's blend: the world's lookups draw entities where it does.)
+        world.fixed_blend = Some(1.0);
         let settings = super::world::RenderSettings { mip_skip: TEST_MIP_SKIP, ..Default::default() };
         Some(Self { engine, scene, world, input: Default::default(), settings, rx, request, device, queue, gpu_errors, _gpu: gpu })
     }
@@ -204,7 +206,7 @@ impl Harness {
         }
         self.sync();
         self.scene.prepare(&self.device, &self.queue);
-        self.world.frame = self.scene.results();
+        self.world.set_frame(self.scene.results());
         let bounds = self.scene.take_new_mesh_bounds();
         self.world.add_mesh_bounds(&bounds);
         self.gpu_errors.check();
@@ -629,7 +631,7 @@ fn box_select_takes_a_unit_the_box_only_partly_covers() {
     }
     h.settle();
     h.frame();
-    let e = *h.world.entities().iter().find(|e| e.id == id).expect("the factory");
+    let e = h.world.entity(id).expect("the factory");
     let bounds = h.world.mesh_bounds.get(e.mesh as usize).copied().flatten().expect("its mesh's bounds came back");
     let mesh_half = (bounds[3] - bounds[0]) * 0.5 * e.scale[0];
     assert!(mesh_half > 1.0, "a factory-sized mesh: {mesh_half}");
@@ -671,7 +673,7 @@ fn click_picks_a_naval_factory_by_its_top_only() {
     }
     h.settle();
     h.frame();
-    let e = *h.world.entities().iter().find(|e| e.id == id).expect("the factory");
+    let e = h.world.entity(id).expect("the factory");
     let b = h.world.mesh_bounds.get(e.mesh as usize).copied().flatten().expect("its mesh's bounds came back");
     let s = e.scale;
     let p = Vec3::from_array(e.position);
@@ -728,7 +730,7 @@ fn unselectable_build_bots_are_not_picked() {
     h.frame();
     let screen = [640.0, 480.0];
     let at = |h: &Harness, id: u32| -> (f32, f32) {
-        let e = h.world.entities().iter().find(|e| e.id == id).expect("on the map");
+        let e = h.world.entity(id).expect("on the map");
         let [x, y] = h.world.camera().unwrap().project(Vec3::from_array(e.position), screen).expect("on screen");
         (x, y)
     };
@@ -2800,10 +2802,9 @@ fn orders_draw_before_the_sim_has_them() {
     let at = |x: f64, z: f64| CommandTarget::Ground(crate::engine::sim::math::FxVec3::from_f64(x, 20.0, z));
     let sent = h.world.latest.as_ref().map_or(0, |l| l.local_acked) + 1;
     let (bps, skirts) = (h.world.blueprints.clone(), h.world.blueprint_skirts.clone());
-    let entities = h.world.entities().to_vec();
     let mut pending = crate::render::pending_orders::PendingOrders::default();
-    pending.add(CommandKind::BuildMobile, at(400.0, 610.0), false, Some("ueb1101"), &[id], sent, bps.as_deref().map(|b| b.as_slice()), skirts.as_deref().map(|b| b.as_slice()), &entities);
-    pending.add(CommandKind::Move, at(420.0, 640.0), true, None, &[id], sent, None, None, &entities);
+    pending.add(CommandKind::BuildMobile, at(400.0, 610.0), false, Some("ueb1101"), &[id], sent, bps.as_deref().map(|b| b.as_slice()), skirts.as_deref().map(|b| b.as_slice()), |id| h.world.drawn_position(id));
+    pending.add(CommandKind::Move, at(420.0, 640.0), true, None, &[id], sent, None, None, |id| h.world.drawn_position(id));
     h.input.pending_orders = pending;
     // A frame, no sim tick: the ghost shows; the move's waypoint only with
     // the graph shown.
@@ -3489,7 +3490,7 @@ fn icons_are_picked_on_demand_through_the_cell_grid() {
         .expect("spawn");
     let ids: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
     h.ticks(3);
-    let at = |h: &Harness, id: u32| Vec3::from_array(h.world.entities().iter().find(|e| e.id == id).expect("drawn").position);
+    let at = |h: &Harness, id: u32| Vec3::from_array(h.world.drawn_position(id).expect("drawn"));
     for zoom in [60.0f32, 900.0] {
         if let Some(c) = h.world.camera_mut() {
             c.target = Vec3::new(512.0, 18.0, 512.0);
@@ -3580,7 +3581,9 @@ fn gpu_icon_lists_match_the_cpu_rule() {
         let icon_view = IconView { zoom: cam.zoom, lod: Some(super::scene::CamView::of(&cam).lod_plane()), always: false };
         let latest = h.scene.latest.clone().expect("a tick");
         let mut expected: Vec<(u8, u32)> = Vec::new();
-        for (e, drawn) in latest.entities.iter().zip(&h.scene.frame_entities) {
+        for e in &latest.entities {
+            let all = &h.scene.frame_entities;
+            let drawn = &all[all.binary_search_by_key(&e.id, |d| d.id).expect("drawn")];
             let bp = e.blueprint as usize;
             let named = names.get(bp).is_some_and(|n| !n.is_empty());
             let selected = h.input.selection.contains(&e.id);
@@ -3601,10 +3604,12 @@ fn gpu_icon_lists_match_the_cpu_rule() {
             assert!(expected.len() >= 30, "zoomed out, every unit's icon: {}", expected.len());
             assert_eq!(expected.last(), Some(&units[7]), "the icon under the cursor is drawn last");
         }
-        // The blended instances: where the CPU's blend puts each entity.
-        assert_eq!(instances.len(), h.scene.frame_entities.len());
-        for ((id, rows), e) in instances.iter().zip(&h.scene.frame_entities) {
-            assert_eq!(*id, e.id);
+        // The blended instances: where the CPU's blend puts each entity
+        // (the snapshot's; the props are kept apart, with no rows).
+        assert_eq!(instances.len(), h.scene.latest.as_ref().expect("a tick").entities.len());
+        for (id, rows) in &instances {
+            let drawn = &h.scene.frame_entities;
+            let e = &drawn[drawn.binary_search_by_key(id, |e| e.id).expect("drawn")];
             let m = glam::Mat4::from_translation(Vec3::from_array(e.position)) * glam::Mat4::from_quat(glam::Quat::from_array(e.rotation).normalize()) * glam::Mat4::from_scale(Vec3::from_array(e.scale));
             for (r, row) in rows.iter().enumerate() {
                 let want = m.row(r).to_array();

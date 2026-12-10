@@ -1249,10 +1249,12 @@ user __engine_filter_category luau
 user __engine_find_unit native
 user __engine_idle_units native
 user __engine_predict_command luau
+user __engine_refresh_unit native
 user __engine_select_by_category native
 user __engine_toggle_ping_grid luau
 user __engine_unit luau
 user __engine_unit_setting native
+user __engine_units_beat luau
 user __engine_wld_provider native
 user __forin luau
 user __gpgnet_poll native

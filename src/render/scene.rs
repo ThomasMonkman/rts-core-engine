@@ -175,6 +175,9 @@ pub struct Stage {
     pub particles: Lent<super::particles::Particles>,
     latest: Option<Arc<Snapshot>>,
     previous: Option<Arc<Snapshot>>,
+    /// The latest's entities with the props (`Tick::entities`), for this
+    /// frame's run (let go when it starts).
+    latest_all: Option<Arc<Vec<EntityView>>>,
     alpha: f32,
     /// What each world view's camera sees, in view order (none before the
     /// world shows).
@@ -336,6 +339,13 @@ pub struct Scene {
     /// arrived.
     pub latest: Option<Arc<Snapshot>>,
     previous: Option<Arc<Snapshot>>,
+    /// The latest's entities with the props, in id order (its tick job
+    /// merged them: `Tick::entities`), what the CPU's mesh prepare walks.
+    latest_all: Option<Arc<Vec<EntityView>>>,
+    /// The props by id, kept apart from the snapshots' entities and
+    /// brought up to date as each snapshot is taken for a tick job
+    /// (`snapshot::apply_props`).
+    props: Arc<rts_core_engine::engine::snapshot::Props>,
     arrived: Instant,
     /// Snapshots taken and not yet committed, oldest first, with their
     /// arrival times.
@@ -351,8 +361,10 @@ pub struct Scene {
     pub wait_for_ticks: bool,
     /// The frame's compute passes over the table, and what they draw.
     pub compute: super::frame_compute::FrameCompute,
-    /// The committed tick's cell grid (picks).
+    /// The committed tick's cell grid (picks), and what kinds of entity
+    /// it has (`Tick::counts`).
     grid: Arc<super::table::CellGrid>,
+    counts: [usize; 4],
     /// What the table's mesh family and army tables were last written from.
     families_from: Option<(u64, Option<u8>, bool)>,
     armies_from: Option<Arc<Vec<[f32; 3]>>>,
@@ -673,6 +685,7 @@ impl Stage {
             particles: Lent::new(particles),
             latest: None,
             previous: None,
+            latest_all: None,
             alpha: 0.0,
             views: Vec::new(),
             army_rgb: Vec::new(),
@@ -972,7 +985,10 @@ impl Stage {
     /// built (sorted by draw order), the particles emitted and placed.
     /// Only the queue is touched (buffer writes): no interface state.
     pub fn run(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        // (Let go by the end of the run: the tick job reuses it.)
+        let all = self.latest_all.take();
         let Some(latest) = self.latest.clone() else { return };
+        let all: &[EntityView] = all.as_deref().map_or(&latest.entities, |a| a.as_slice());
         let previous = self.previous.clone();
         let alpha = self.alpha;
         // The LOD planes: moho measures detail by depth along the view, as
@@ -999,9 +1015,9 @@ impl Stage {
                     // merge.
                     let prev = previous.map(|p| p.entities.as_slice()).unwrap_or(&[]);
                     frame_entities.clear();
-                    frame_entities.extend_from_slice(&latest.entities);
+                    frame_entities.extend_from_slice(all);
                     frame_prev_pose.clear();
-                    frame_prev_pose.resize(latest.entities.len(), (0, 0));
+                    frame_prev_pose.resize(all.len(), (0, 0));
                     let interpolate = |v: &mut EntityView, pp: &mut (u32, u32)| {
                         if let Ok(j) = prev.binary_search_by_key(&v.id, |p| p.id) {
                             let p = &prev[j];
@@ -1017,7 +1033,7 @@ impl Stage {
                             v.position = [lerp(from[0], v.position[0]), lerp(from[1], v.position[1]), lerp(from[2], v.position[2])];
                         }
                     };
-                    if latest.entities.len() >= PARALLEL_MIN {
+                    if all.len() >= PARALLEL_MIN {
                         use rayon::prelude::*;
                         frame_entities.par_iter_mut().zip(frame_prev_pose.par_iter_mut()).with_min_len(1024).for_each(|(v, pp)| interpolate(v, pp));
                     } else {
@@ -1034,7 +1050,7 @@ impl Stage {
                     // `None` = beyond the last cutoff in every view.
                     frame_lod.clear();
                     let split = lod_planes.len() > 1 && !record_all_bones;
-                    for e in &latest.entities {
+                    for e in all {
                         let at = Vec3::from_array(e.position);
                         let lod = match e.mesh {
                             u32::MAX => Some(u32::MAX),
@@ -1061,10 +1077,10 @@ impl Stage {
                     // the loader takes requests in order, and at game start
                     // a map's hundreds of trees and rocks would otherwise
                     // hold back the commanders.
-                    for e in latest.entities.iter().filter(|e| e.kind != crate::engine::snapshot::ViewKind::Prop && e.mesh != u32::MAX) {
+                    for e in all.iter().filter(|e| e.kind != crate::engine::snapshot::ViewKind::Prop && e.mesh != u32::MAX) {
                         let _ = models.get(e.mesh);
                     }
-                    for (e, lod) in latest.entities.iter().zip(frame_lod.iter()) {
+                    for (e, lod) in all.iter().zip(frame_lod.iter()) {
                         let lod_mesh = lod.filter(|&l| l != u32::MAX && l != e.mesh);
                         if let Some(l) = lod_mesh {
                             // Load the level it should be drawn at (LOD0 stands in meanwhile).
@@ -1303,6 +1319,8 @@ impl Scene {
             smaa,
             latest: None,
             previous: None,
+            latest_all: None,
+            props: Arc::default(),
             arrived: Instant::now(),
             pending: Default::default(),
             table: Some(Box::new(super::table::Table::new(device))),
@@ -1310,6 +1328,7 @@ impl Scene {
             wait_for_ticks: false,
             compute: super::frame_compute::FrameCompute::new(device),
             grid: Default::default(),
+            counts: [0; 4],
             families_from: None,
             armies_from: None,
             map_size: None,
@@ -1497,8 +1516,12 @@ impl Scene {
                     self.rebind();
                 }
                 table.recycle(self.compute.commit(device, &mut tick));
+                if let Some(old) = self.latest_all.replace(std::mem::take(&mut tick.entities)) {
+                    table.recycle_entities(old);
+                }
                 self.table = Some(table);
                 self.grid = tick.grid;
+                self.counts = tick.counts;
                 let snap = tick.snapshot;
                 self.arrivals.push_back((arrived, snap.tick));
                 while self.arrivals.len() > 2 && arrived.duration_since(self.arrivals[0].0).as_secs_f32() > 1.0 {
@@ -1516,11 +1539,14 @@ impl Scene {
             // (Skipped snapshots' one-tick effects are carried.)
             while !wait && self.pending.len() > 1 {
                 let (old, _) = self.pending.pop_front().expect("checked");
+                rts_core_engine::engine::snapshot::apply_props(Arc::make_mut(&mut self.props), &old);
                 let next = self.pending[0].0.clone();
                 self.carry_effects(&old, &next);
             }
             let (snapshot, arrived) = self.pending.pop_front().expect("checked");
-            let job = super::table::TickJob { table: self.table.take().expect("checked"), snapshot, icon_names: self.input.blueprint_icons.clone(), map: self.map_size, fog: self.fog_extent.is_some() };
+            // (No job holds the props now: changed in place.)
+            rts_core_engine::engine::snapshot::apply_props(Arc::make_mut(&mut self.props), &snapshot);
+            let job = super::table::TickJob { table: self.table.take().expect("checked"), snapshot, props: self.props.clone(), icon_names: self.input.blueprint_icons.clone(), map: self.map_size, fog: self.fog_extent.is_some() };
             let (device_, queue_) = (device.clone(), queue.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             super::pool().spawn(move || {
@@ -1549,13 +1575,13 @@ impl Scene {
     }
 
     pub fn results(&self) -> super::world::FrameResults {
-        let _s = rts_core_engine::prof_span!("frame results");
         super::world::FrameResults {
-            entities: Arc::new(self.frame_entities.clone()),
             grid: self.grid.clone(),
+            grid_of: self.latest.clone(),
             model_draws: self.stage.models.draws.get() as usize,
             particle_draws: self.stage.particles.draws.get() as usize,
             particles: self.stage.particles.live(),
+            entity_counts: self.counts,
         }
     }
 
@@ -1597,7 +1623,9 @@ impl Scene {
             let stage = &mut *self.stage;
             stage.latest = self.latest.clone();
             stage.previous = self.previous.clone();
+            stage.latest_all = self.latest_all.clone();
             stage.alpha = alpha;
+
             // Last frame's views (the interface lays this frame's out while
             // the stage runs).
             stage.views.clear();
