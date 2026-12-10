@@ -147,6 +147,9 @@ pub struct RenderState {
     pub minimap_rect: Option<[f32; 4]>,
     /// Where the map itself is in the minimap (inside its black bars).
     pub minimap_map_rect: Option<[f32; 4]>,
+    /// What the GPU side draws of the minimap this frame (none: no minimap
+    /// shows): goes with the frame's input.
+    pub minimap_view: Option<super::minimap::MinimapView>,
     /// The minimap's pictures of the map, made once a session.
     pub minimap: super::frame::MinimapPreview,
     /// `--select`: re-applied once the interface is up (FAF's startup
@@ -426,13 +429,7 @@ impl RenderState {
                 label: Some("rts-core-engine"),
                 // BC sampling (when offered) lets unit textures upload as stored.
                 required_features: (adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC) | super::gpu_prof::features(&adapter, options.gpu_passes),
-                // The terrain shader samples 33 textures (FA's 10 albedo + 9
-                // normal strata, masks, water, ramp, waves, sky, the normal
-                // buffer, sun shadows, horizon): above the default 16.
-                required_limits: wgpu::Limits {
-                    max_sampled_textures_per_shader_stage: adapter.limits().max_sampled_textures_per_shader_stage.min(64),
-                    ..wgpu::Limits::default()
-                },
+                required_limits: super::required_limits(&adapter),
                 ..Default::default()
             })
             .await
@@ -571,6 +568,7 @@ impl RenderState {
             ui_items: Vec::new(),
             minimap_rect: None,
             minimap_map_rect: None,
+            minimap_view: None,
             minimap: Default::default(),
             pending_select: options.select,
             pending_ui_lua: options.ui_lua,

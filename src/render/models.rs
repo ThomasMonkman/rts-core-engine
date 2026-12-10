@@ -260,6 +260,8 @@ struct Loaded {
 
 pub struct Models {
     assets: Vec<Option<RenderAsset>>,
+    /// Counts the sim's meshes taken ([`Models::assets_version`]).
+    assets_version: u64,
     slots: Vec<Slot>,
     /// Meshes the interface draws by path (`AddCommandFeedbackBlip`,
     /// `WorldMesh`), indexed from [`INTERFACE_BASE`] so the sim's indices
@@ -755,6 +757,7 @@ impl Models {
             palette_group,
             failures: Vec::new(),
             assets: Vec::new(),
+            assets_version: 0,
             slots: Vec::new(),
             interface_assets: Vec::new(),
             interface_slots: Vec::new(),
@@ -868,7 +871,22 @@ impl Models {
                 self.slots.resize_with(i + 1, || Slot::Idle);
             }
             self.assets[i] = Some(asset);
+            self.assets_version += 1;
         }
+    }
+
+    /// Changes whenever the sim's mesh blueprints do (a new one, one
+    /// redefined): what's derived from them is then stale.
+    pub fn assets_version(&self) -> u64 {
+        self.assets_version
+    }
+
+    /// Each of the sim's meshes' last LOD cutoff, by index: past it along
+    /// the view the mesh isn't drawn ([`Models::lod`] gives `None`). Huge
+    /// for a mesh that always draws (no levels, `eng_ForceLOD`, `never`).
+    pub fn last_cutoffs(&self, never: bool) -> Vec<f32> {
+        let always = never || self.force_lod.is_some();
+        self.assets.iter().map(|a| a.as_ref().and_then(|a| a.lods.last()).filter(|_| !always).map_or(f32::MAX, |l| l.0)).collect()
     }
 
     /// Files changed on disk (`--enable-disk-watch`; lowercase VFS paths):

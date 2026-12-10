@@ -5,7 +5,7 @@
 //! (interpolation, posing, particles) runs beside the interface's Lua, and
 //! [`Late`] (the interface's draw list, ghosts, egui's output) once that is
 //! done. It hands back [`PresentOut`]: what the frame worked out (entities,
-//! icons' rectangles for picking) and its timings.
+//! cell grid for picking) and its timings.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
@@ -182,8 +182,6 @@ pub enum Command {
 pub struct PresentOut {
     /// `None`: nothing was prepared (no snapshot yet).
     pub results: Option<FrameResults>,
-    /// The strategic icons drawn, bottom to top: id and window rectangle.
-    pub icon_rects: Vec<(u32, [f32; 4])>,
     /// Bounds of meshes loaded since the last frame (`Models::take_new_bounds`).
     pub mesh_bounds: Vec<(u32, [f32; 6])>,
     pub ui_draws: u32,
@@ -274,6 +272,8 @@ impl Presenter {
         let egui_renderer = egui_wgpu::Renderer::new(&device, config.format, egui_wgpu::RendererOptions::default());
         let world_renderer = egui_wgpu::Renderer::new(&device, config.format, egui_wgpu::RendererOptions::default());
         let gpu_prof = super::gpu_prof::GpuProfiler::new(&device, &queue, gpu_passes);
+        let mut ui_renderer = ui_renderer;
+        ui_renderer.set_table_layout(&device, scene.compute.icon_layout());
         tracing::info!(gpu_timing = gpu_prof.is_some(), "graphics timing");
         Self {
             device,
@@ -381,13 +381,14 @@ impl Presenter {
         let _s = rts_core_engine::prof_span!("present: new session");
         let share = self.scene.stage.models.texture_share();
         self.scene = Scene::new(&self.device, &self.queue, self.config.format, self.config.width, self.config.height);
+        self.ui_renderer.set_table_layout(&self.device, self.scene.compute.icon_layout());
         if let Some(cache) = share {
             self.scene.stage.models.share_textures(cache);
         }
     }
 
     /// The frame's second half: the prepare finished with the interface's
-    /// input, the strategic icons and world overlays laid out at its
+    /// input, the world overlays laid out at its
     /// positions, then everything encoded, submitted and presented. Returns
     /// what the frame worked out and how long to wait before the next (the
     /// Frametime option's cap; offscreen frames' pacing). `prepared` runs
@@ -426,22 +427,24 @@ impl Presenter {
             prepared();
         }
         let screen = [self.config.width as f32, self.config.height as f32];
-        // The strategic icons at this frame's positions, under the interface.
-        let icon_rects = {
+        // The interface's vertices. The world views' strategic icons draw
+        // under it from the entity table (no vertices: `ui.rs`), over the
+        // projectiles' quads and under the econ labels.
+        {
             let _s = rts_core_engine::prof_span!("strategic icons");
+            self.scene.sync_icons(&self.device, &self.queue, &mut self.ui_renderer);
             let sources = super::overlays::Sources { scene: &self.scene, input: self.scene.input() };
-            // (The projectiles' quads, then the icons: instanced, under
-            // the econ labels and the interface.)
-            let (mut items, rects) = super::overlays::icon_items(&sources, &mut self.icon_cache);
+            let mut items = super::overlays::projectile_icon_items(&sources, &mut self.icon_cache);
             let at = items.len();
             items.extend(super::overlays::econ_items(&sources, &mut self.ui_renderer, &mut self.icon_cache));
             let _u = rts_core_engine::prof_span!("interface upload");
             self.ui_renderer.scale = late.ui_scale;
-            let icons = super::ui::Icons { draws: self.icon_cache.draws(), textures: self.icon_cache.textures(), at };
+            let icons = super::ui::WorldIcons { at, views: self.scene.input().views.len().min(super::scene::MAX_VIEWS) };
             // (The interface's list after them, drawn where it is.)
             self.ui_renderer.prepare(&self.device, &self.queue, &[&items, &late.ui_items], icons, screen);
-            rects
-        };
+            // (Where the icons' textures are in the atlas, when that changed.)
+            self.scene.compute.sync_entries(&self.device, &self.queue, &self.ui_renderer);
+        }
         // The world overlays, in their own egui context (logical points).
         let ppp = late.pixels_per_point;
         if self.world_ctx.pixels_per_point() != ppp {
@@ -479,7 +482,7 @@ impl Presenter {
                 if let Some(s) = &self.surface {
                     s.configure(&self.device, &self.config);
                 }
-                return (self.out(results, icon_rects, 0.0), Duration::from_millis(16));
+                return (self.out(results, 0.0), Duration::from_millis(16));
             }
             // Window hidden (or a transient timeout / validation error, or
             // `Command::Hidden`, which doesn't ask the surface): draw
@@ -562,7 +565,7 @@ impl Presenter {
         // The SupCom interface over the scene (under the debug windows).
         {
             let _s = rts_core_engine::prof_span!("encode interface");
-            self.ui_renderer.draw(&mut encoder, frame_texture);
+            self.ui_renderer.draw(&mut encoder, frame_texture, self.scene.compute.icon_pass().as_ref());
         }
         // `Dump_Frame`: the game's picture, before the debug windows.
         let mut readback = late.capture.as_ref().filter(|c| !c.with_debug_windows()).map(|_| self.copy_out(&mut encoder, frame_texture));
@@ -684,7 +687,7 @@ impl Presenter {
         } else {
             self.hidden.unwrap_or(HIDDEN_FRAME)
         };
-        let mut out = self.out(results, icon_rects, cpu);
+        let mut out = self.out(results, cpu);
         out.captured = captured;
         out.mesh_bounds = self.scene.take_new_mesh_bounds();
         (out, delay)
@@ -757,8 +760,8 @@ impl Presenter {
         }
     }
 
-    fn out(&self, results: Option<FrameResults>, icon_rects: Vec<(u32, [f32; 4])>, cpu_ms: f32) -> PresentOut {
-        PresentOut { results, icon_rects, mesh_bounds: Vec::new(), ui_draws: self.ui_renderer.draw_count(), gpu_ms: self.gpu_ms, cpu_ms, gpu_last_ms: self.gpu_last_ms, captured: false }
+    fn out(&self, results: Option<FrameResults>, cpu_ms: f32) -> PresentOut {
+        PresentOut { results, mesh_bounds: Vec::new(), ui_draws: self.ui_renderer.draw_count(), gpu_ms: self.gpu_ms, cpu_ms, gpu_last_ms: self.gpu_last_ms, captured: false }
     }
 
     /// Records a copy of `texture` (the frame as drawn so far) into a buffer

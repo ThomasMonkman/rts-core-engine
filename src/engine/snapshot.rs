@@ -187,32 +187,6 @@ pub struct VisionSource {
     pub radius: f32,
 }
 
-/// The vision circles a frame draws (presentation only): each of `latest`'s
-/// sources as `[x, z, radius]`, blended from its place and radius in
-/// `previous` (the same id) by `alpha`, as the units are, so the circles
-/// move with them (moho lerps its circles' previous and current position
-/// and radius by the frame's interpolant, MohoEngine.dll 0x103e4350). Those
-/// `keep` passes go into `out` (cleared first). Both lists are in id order:
-/// one walk.
-pub fn blend_vision(latest: &[VisionSource], previous: &[VisionSource], alpha: f32, mut keep: impl FnMut([f32; 3]) -> bool, out: &mut Vec<[f32; 3]>) {
-    out.clear();
-    out.reserve(latest.len());
-    let mut before = previous.iter().peekable();
-    for s in latest {
-        while before.next_if(|p| p.id < s.id).is_some() {}
-        let circle = match before.peek() {
-            Some(p) if p.id == s.id => {
-                let lerp = |a: f32, b: f32| a + (b - a) * alpha;
-                [lerp(p.position[0], s.position[0]), lerp(p.position[1], s.position[1]), lerp(p.radius, s.radius)]
-            }
-            _ => [s.position[0], s.position[1], s.radius],
-        };
-        if keep(circle) {
-            out.push(circle);
-        }
-    }
-}
-
 /// A timed splat for the renderer (see [`Snapshot::splats`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroundSplat {

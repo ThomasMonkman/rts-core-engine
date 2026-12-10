@@ -195,17 +195,37 @@ impl Default for MinimapCamera {
 }
 
 /// The minimap as the main thread's picks see it this frame: the control's
-/// rectangle (window pixels, head 0), its camera, the map's size and the
-/// icons drawn on it (bottom to top). A right click there orders at the
-/// ground it shows, and the cursor over an icon rolls over its unit (FAF
-/// probe `probe_gfx_minimapinput`: a move order at the clicked spot,
+/// rectangle (window pixels, head 0), its camera and the map's size. A
+/// right click there orders at the ground it shows, and the cursor over an
+/// icon rolls over its unit (`World::icons_at`; FAF probe
+/// `probe_gfx_minimapinput`: a move order at the clicked spot,
 /// `GetRolloverInfo` the tank under the cursor).
 #[derive(Clone, Debug, Default)]
 pub struct MinimapPointer {
     pub rect: [f32; 4],
     pub camera: MinimapCamera,
     pub map: (f32, f32),
-    pub icons: Vec<(u32, [f32; 4])>,
+}
+
+/// What the GPU side draws of the minimap this frame
+/// (`FrameInput::minimap`; the terrain image and the few deposit and
+/// projectile quads stay in the interface's draw list): the control's
+/// rectangle and the part of it the map covers (window pixels), its camera,
+/// and what shows over the terrain.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MinimapView {
+    pub rect: [f32; 4],
+    pub map: [f32; 4],
+    pub camera: MinimapCamera,
+    /// Fog of war is on: the ground outside the vision circles is darkened.
+    pub fog: bool,
+    /// The main views' range rings show on it too (`ren_MinimapRanges`),
+    /// under the icons.
+    pub ranges: bool,
+    /// The main view's corners on the ground (window pixels, in order
+    /// round it), outlined in yellow `line` pixels wide.
+    pub outline: Option<[[f32; 2]; 4]>,
+    pub line: f32,
 }
 
 impl MinimapPointer {

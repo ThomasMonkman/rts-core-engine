@@ -13,132 +13,182 @@
 //! alpha 0.33 over every pixel no volume holds. So the edge is per pixel and
 //! hard: a point of the frame is clear when its world xz lies in a circle.
 //!
-//! Here the shaders that fog the frame (`globals.wesl` `fog_factor`) test
-//! the point against the circles directly: the circles are binned each
-//! frame on the GPU into a grid over the ground they reach (the range
-//! overlays' binning, `ranges.rs`): a cell wholly inside a circle is clear
-//! throughout, an empty one fogged, and an edge cell lists the circles to
-//! test. Not matched: the volumes' 45-gon (ours round, at most 0.25% of the
-//! radius further out between its corners) and their height (moho's leave
-//! ground above y 256 fogged).
+//! Here the shaders that fog the frame (`globals.wesl` `fog_factor`, and the
+//! minimap's fog, `minimap.wesl`) test the point against the circles
+//! directly. Per tick the entity table's job pairs each source's circle
+//! with last tick's (`table::pair_vision`) and uploads the pairs; per frame
+//! the GPU blends them by the frame's fraction (`vision_blend.wesl`) and
+//! bins every circle into one grid over the ground they reach, the whole
+//! map's, not a view's (the range overlays' binning, `ranges.rs`): a cell
+//! wholly inside a circle is clear throughout, an empty one fogged, and an
+//! edge cell lists the circles to test. So every view and the minimap read
+//! the same grid, and the CPU does nothing per frame but write the
+//! fraction. Not matched: the volumes' 45-gon (ours round, at most 0.25% of
+//! the radius further out between its corners) and their height (moho's
+//! leave ground above y 256 fogged).
 //!
 //! Presentation only.
 
 use super::ranges::{self, Binner, Grid, Group, Ring, CELL_WORDS, MAX_LIST};
+use super::table::{VisionPair, VisionTick};
+
+const BLEND_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/vision_blend.wgsl"));
 
 /// Cells of the vision grid at most.
 const MAX_CELLS: usize = 1 << 18;
-/// The volumes' height (`vision.fx` cylinders span y -256 to 256): the
-/// circles are culled against the views with it.
+/// The volumes' height (`vision.fx` cylinders span y -256 to 256).
 pub const BAND: [f32; 2] = [-256.0, 256.0];
+
+/// The grid for a tick's circles (in the tick job): over every place the
+/// blend can put them between the two ticks.
+pub fn tick_grid(pairs: &[VisionPair], group: &mut Group) -> VisionTick {
+    if pairs.is_empty() {
+        return VisionTick::default();
+    }
+    group.rings.clear();
+    group.rings.extend(pairs.iter().map(|p| {
+        let (dx, dz) = (p.to[0] - p.from[0], p.to[1] - p.from[1]);
+        let reach = p.from[2].max(p.to[2]) + 0.5 * (dx * dx + dz * dz).sqrt();
+        Ring { center_band: [(p.from[0] + p.to[0]) * 0.5, (p.from[1] + p.to[1]) * 0.5, BAND[0], BAND[1]], radii: [reach, 0.0, 0.0, 0.0] }
+    }));
+    let (grids, cells, bound) = ranges::grids(&[&*group], MAX_CELLS);
+    VisionTick { count: pairs.len() as u32, grid: grids[0], cells: cells as u32, bound: bound.min(MAX_LIST) as u32 }
+}
 
 pub struct VisionCircles {
     binner: Binner,
+    blend_layout: wgpu::BindGroupLayout,
+    blend: wgpu::ComputePipeline,
+    /// x = the frame's blend fraction, y = circles.
+    blend_params: wgpu::Buffer,
     params: wgpu::Buffer,
     grid: wgpu::Buffer,
-    /// What group 0 binds for the shaders (`globals.wesl`).
+    /// What group 0 binds for the shaders (`globals.wesl`): the blended
+    /// circles, the grid's cells, their lists.
     pub rings: wgpu::Buffer,
     pub cells: wgpu::Buffer,
     pub lists: wgpu::Buffer,
     bin_bind: wgpu::BindGroup,
-    /// This frame's circles, `[x, z, radius]` (filled by the scene).
-    pub circles: Vec<[f32; 3]>,
-    /// Reused: the circles as rings.
-    group: Group,
-    /// This frame: rings binned and cell words to clear.
-    count: u32,
-    words: u32,
-    grid_now: Grid,
+    /// The table's ring of circle pairs, and a blend bind group per place.
+    pairs: Option<[wgpu::Buffer; 3]>,
+    blend_binds: Option<[wgpu::BindGroup; 3]>,
+    /// The committed tick's circles and the job that wrote them.
+    tick: VisionTick,
+    seq: u64,
 }
 
 impl VisionCircles {
     pub fn new(device: &wgpu::Device) -> Self {
         let binner = Binner::new(device, "vision: binning");
-        let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("vision: binning params"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let uniform = |label| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let (params, blend_params) = (uniform("vision: binning params"), uniform("vision: blend params"));
         let grid = ranges::storage(device, "vision: grid", std::mem::size_of::<Grid>() as u64);
         let (rings, cells, lists) = (ranges::storage(device, "vision: circles", 4096), ranges::storage(device, "vision: grid cells", 4096), ranges::storage(device, "vision: cell lists", 4096));
         let bin_bind = binner.bind(device, "vision: binning", &params, &rings, &grid, &cells, &lists);
-        Self { binner, params, grid, rings, cells, lists, bin_bind, circles: Vec::new(), group: Group::default(), count: 0, words: 0, grid_now: Grid { origin_cell: [0.0; 4], dims: [0; 4], rings: [0; 4] } }
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None };
+        let blend_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vision: blend"),
+            entries: &[entry(0, wgpu::BufferBindingType::Uniform), entry(1, wgpu::BufferBindingType::Storage { read_only: true }), entry(2, wgpu::BufferBindingType::Storage { read_only: false })],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("vision: blend"), source: wgpu::ShaderSource::Wgsl(BLEND_SHADER.into()) });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("vision: blend"), bind_group_layouts: &[Some(&blend_layout)], immediate_size: 0 });
+        let blend = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("vision: blend circles"), layout: Some(&layout), module: &shader, entry_point: Some("cs_blend"), compilation_options: Default::default(), cache: None });
+        Self { binner, blend_layout, blend, blend_params, params, grid, rings, cells, lists, bin_bind, pairs: None, blend_binds: None, tick: VisionTick::default(), seq: 0 }
     }
 
-    /// Uploads this frame's circles (`self.circles`) and their grid. True
-    /// when a buffer was remade (group 0 must be bound again).
-    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-        self.count = 0;
-        if self.circles.is_empty() {
+    /// A tick's circles are the frames' from now on: its grid, and buffers
+    /// big enough for its circles (`pairs`: the table's ring when its
+    /// buffers were remade). True when one of group 0's was remade (it
+    /// must be bound again).
+    pub fn commit(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pairs: Option<&super::table::Ring>, seq: u64, tick: VisionTick) -> bool {
+        (self.tick, self.seq) = (tick, seq);
+        if let Some(ring) = pairs {
+            self.pairs = Some(ring.vision.clone());
+            self.blend_binds = None;
+        }
+        if tick.count == 0 {
             return false;
         }
-        self.group.rings.clear();
-        self.group.rings.extend(self.circles.iter().map(|&[x, z, r]| Ring { center_band: [x, z, BAND[0], BAND[1]], radii: [r, 0.0, 0.0, 0.0] }));
-        let (grids, cells, bound) = ranges::grids(&[&self.group], MAX_CELLS);
-        let words = 1 + cells * CELL_WORDS;
-        let rings: &[Ring] = &self.group.rings;
-        let mut remade = ranges::fit(device, &mut self.rings, "vision: circles", std::mem::size_of_val(rings) as u64);
+        let words = 1 + tick.cells as usize * CELL_WORDS;
+        let mut remade = ranges::fit(device, &mut self.rings, "vision: circles", (tick.count as usize * std::mem::size_of::<Ring>()) as u64);
         remade |= ranges::fit(device, &mut self.cells, "vision: grid cells", (words * 4) as u64);
-        remade |= ranges::fit(device, &mut self.lists, "vision: cell lists", (bound.min(MAX_LIST) * 4) as u64);
+        remade |= ranges::fit(device, &mut self.lists, "vision: cell lists", tick.bound as u64 * 4);
         if remade {
             self.bin_bind = self.binner.bind(device, "vision: binning", &self.params, &self.rings, &self.grid, &self.cells, &self.lists);
+            self.blend_binds = None;
         }
-        queue.write_buffer(&self.rings, 0, bytemuck::cast_slice(rings));
-        queue.write_buffer(&self.grid, 0, bytemuck::cast_slice(&grids));
-        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&[rings.len() as u32, 1, cells as u32, (self.lists.size() / 4).min(MAX_LIST as u64) as u32]));
-        (self.count, self.words, self.grid_now) = (rings.len() as u32, words as u32, grids[0]);
+        if let (None, Some(pairs)) = (&self.blend_binds, &self.pairs) {
+            self.blend_binds = Some(std::array::from_fn(|i| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("vision: blend"),
+                    layout: &self.blend_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: self.blend_params.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: pairs[i].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: self.rings.as_entire_binding() },
+                    ],
+                })
+            }));
+        }
+        queue.write_buffer(&self.grid, 0, bytemuck::bytes_of(&tick.grid));
+        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&[tick.count, 1, tick.cells, (self.lists.size() / 4).min(MAX_LIST as u64) as u32]));
         remade
     }
 
-    /// Bins the frame's circles (before any pass that fogs).
-    pub fn bin(&self, encoder: &mut wgpu::CommandEncoder) {
-        if self.count > 0 {
-            self.binner.run(encoder, "vision: bin circles", &self.bin_bind, &self.cells, self.count, self.words);
+    /// The frame's blend fraction between the two ticks' circles.
+    pub fn prepare(&self, queue: &wgpu::Queue, alpha: f32) {
+        if self.tick.count > 0 {
+            queue.write_buffer(&self.blend_params, 0, bytemuck::cast_slice(&[alpha.to_bits(), self.tick.count, 0, 0]));
         }
+    }
+
+    /// Blends and bins the frame's circles (before any pass that fogs).
+    pub fn bin(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(binds) = self.blend_binds.as_ref().filter(|_| self.tick.count > 0) else { return };
+        {
+            let label = "vision: blend circles";
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: super::gpu_prof::compute_pass_writes(label) });
+            pass.set_pipeline(&self.blend);
+            pass.set_bind_group(0, &binds[(self.seq % 3) as usize], &[]);
+            pass.dispatch_workgroups(self.tick.count.div_ceil(64), 1, 1);
+        }
+        self.binner.run(encoder, "vision: bin circles", &self.bin_bind, &self.cells, self.tick.count, 1 + self.tick.cells * CELL_WORDS as u32);
     }
 
     /// The shaders' grid (`Globals::vision`, `vision_dims`): origin (world
     /// xz), cell size, circles (0: none, all fogged); cells across, down.
     pub fn globals(&self) -> ([f32; 4], [u32; 4]) {
-        let g = &self.grid_now;
-        ([g.origin_cell[0], g.origin_cell[1], g.origin_cell[2], self.count as f32], [g.dims[0], g.dims[1], 0, 0])
+        let g = &self.tick.grid;
+        ([g.origin_cell[0], g.origin_cell[1], g.origin_cell[2], self.tick.count as f32], [g.dims[0], g.dims[1], 0, 0])
     }
-}
 
-/// Could a circle `[x, z, radius]`'s volume (y over [`BAND`]) show in the
-/// view with these frustum planes (`(n, d)`, `n . p + d >= 0` inside)?
-pub fn circle_in_view(planes: &[glam::Vec4; 6], [x, z, r]: [f32; 3]) -> bool {
-    let centre = glam::Vec3::new(x, (BAND[0] + BAND[1]) * 0.5, z);
-    let half = glam::Vec3::new(r, (BAND[1] - BAND[0]) * 0.5, r);
-    planes.iter().all(|p| {
-        let n = p.truncate();
-        n.dot(centre) + p.w + n.abs().dot(half) >= 0.0
-    })
+    /// Circles in the committed tick.
+    pub fn count(&self) -> u32 {
+        self.tick.count
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Circles blend by id between snapshots; a new source shows where it
-    /// is, a gone one is dropped, `keep` filters.
+    /// The grid holds every circle wherever the blend puts it between the
+    /// two ticks.
     #[test]
-    fn circles_blend_between_snapshots() {
-        use crate::engine::snapshot::{blend_vision, VisionSource};
-        let s = |id, x: f32, r: f32| VisionSource { id, position: [x, 0.0], radius: r };
-        let previous = [s(1, 0.0, 20.0), s(2, 100.0, 20.0), s(4, 50.0, 10.0)];
-        let latest = [s(1, 10.0, 30.0), s(3, 200.0, 5.0), s(4, 60.0, 10.0)];
-        let mut out = Vec::new();
-        blend_vision(&latest, &previous, 0.5, |c| c[0] < 100.0, &mut out);
-        assert_eq!(out, vec![[5.0, 0.0, 25.0], [55.0, 0.0, 10.0]]);
-    }
-
-    /// A circle off to one side of a view is culled, one in front kept, one
-    /// reaching into it from outside kept.
-    #[test]
-    fn circles_cull_against_the_view() {
-        let view = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 1.0, 1000.0) * glam::camera::rh::view::look_at_mat4(glam::Vec3::new(0.0, 100.0, 0.0), glam::Vec3::new(0.0, 0.0, -100.0), glam::Vec3::Y);
-        let r = |i: usize| view.row(i);
-        let planes = [r(3) + r(0), r(3) - r(0), r(3) + r(1), r(3) - r(1), r(2), r(3) - r(2)].map(|p| p / p.truncate().length());
-        assert!(circle_in_view(&planes, [0.0, -100.0, 20.0]));
-        assert!(!circle_in_view(&planes, [2000.0, -100.0, 20.0]));
-        assert!(!circle_in_view(&planes, [0.0, 400.0, 20.0]), "behind the camera");
-        assert!(circle_in_view(&planes, [0.0, 400.0, 1000.0]), "a huge circle round the camera");
+    fn the_ticks_grid_covers_both_ends_of_every_pair() {
+        let pair = |a: [f32; 3], b: [f32; 3]| VisionPair { from: [a[0], a[1], a[2], 0.0], to: [b[0], b[1], b[2], 0.0] };
+        let pairs = [pair([100.0, 100.0, 20.0], [130.0, 100.0, 26.0]), pair([400.0, 300.0, 32.0], [400.0, 300.0, 32.0])];
+        let tick = tick_grid(&pairs, &mut Group::default());
+        assert_eq!(tick.count, 2);
+        let g = tick.grid;
+        let (lo, cell) = ([g.origin_cell[0], g.origin_cell[1]], g.origin_cell[2]);
+        let hi = [lo[0] + g.dims[0] as f32 * cell, lo[1] + g.dims[1] as f32 * cell];
+        for p in &pairs {
+            for c in [p.from, p.to] {
+                assert!(c[0] - c[2] >= lo[0] && c[0] + c[2] <= hi[0] && c[1] - c[2] >= lo[1] && c[1] + c[2] <= hi[1], "{c:?} outside {lo:?}..{hi:?}");
+            }
+        }
+        assert_eq!(tick.cells, g.dims[0] * g.dims[1]);
+        assert_eq!(tick_grid(&[], &mut Group::default()).count, 0, "no circles: nothing binned, all fogged");
     }
 }

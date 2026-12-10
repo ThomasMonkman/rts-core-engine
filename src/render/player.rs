@@ -1145,7 +1145,7 @@ mod tests {
         w.frame.entities = std::sync::Arc::new(vec![tank]);
         let mut camera = crate::render::minimap::MinimapCamera::default();
         camera.fit([200.0, 200.0], map);
-        w.minimap = Some(crate::render::minimap::MinimapPointer { rect: [400.0, 0.0, 600.0, 200.0], camera, map, icons: Vec::new() });
+        w.minimap = Some(crate::render::minimap::MinimapPointer { rect: [400.0, 0.0, 600.0, 200.0], camera, map });
         let (tx, rx) = std::sync::mpsc::channel();
         let mut p = PlayerControl::new(Some(1), vec![1], Some(tx.into()));
         p.handle(&mut w, Event::RightDown(450.0, 150.0), Mods::default(), None);

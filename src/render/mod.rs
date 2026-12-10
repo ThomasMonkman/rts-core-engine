@@ -105,6 +105,7 @@ pub mod command_graph;
 pub mod console;
 pub mod debug_lines;
 pub mod frame;
+pub mod frame_compute;
 pub mod globals;
 #[cfg(test)]
 mod gpu_budget;
@@ -135,12 +136,29 @@ pub mod sky;
 pub mod smaa;
 pub mod state;
 pub mod status_bar;
+pub mod table;
 pub mod techniques;
 pub mod terrain;
 pub mod texture_load;
 pub mod ui;
 pub mod vision;
 pub mod world;
+
+/// The device limits the renderer asks for, over wgpu's defaults:
+/// - sampled textures: the terrain shader samples 33 (FA's 10 albedo + 9
+///   normal strata, masks, water, ramp, waves, sky, the normal buffer, sun
+///   shadows, horizon), above the default 16;
+/// - storage buffers: the entity table's passes bind 11 in a stage
+///   (`frame_compute.rs`), above the default 8. Metal offers 31 buffers of
+///   all kinds, desktop Vulkan drivers far more.
+pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let offered = adapter.limits();
+    wgpu::Limits {
+        max_sampled_textures_per_shader_stage: offered.max_sampled_textures_per_shader_stage.min(64),
+        max_storage_buffers_per_shader_stage: offered.max_storage_buffers_per_shader_stage.min(16),
+        ..wgpu::Limits::default()
+    }
+}
 
 use crate::debug_ui::DebugUiState;
 use std::sync::{Arc, Mutex};

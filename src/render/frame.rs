@@ -561,7 +561,7 @@ fn to_physical(item: rts_core_engine::ui::controls::DrawItem, scale: f32) -> rts
         D::World { rect, camera, shapes } => D::World { rect: r(rect), camera, shapes },
         D::Text { rect, text, family, size, color, shadow, vertical } => D::Text { rect: r(rect), text, family, size: size * scale, color, shadow, vertical },
         D::Movie { rect, movie, frame, color } => D::Movie { rect: r(rect), movie, frame, color },
-        D::Icon { rect, texture, uv, color } => D::Icon { rect: r(rect), texture, uv, color },
+        D::MinimapLayers { over } => D::MinimapLayers { over },
     }
 }
 
@@ -1706,6 +1706,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     s.minimap_rect = None;
     s.minimap_map_rect = None;
     s.world.minimap = None;
+    s.minimap_view = None;
     // The world views the interface shows (back to front), drawn under it.
     let mut views = Vec::new();
     for item in ui {
@@ -1834,8 +1835,6 @@ pub struct MinimapPreview {
     /// The cartographic image's pixel rectangle and the world rectangle it
     /// shows, once drawn.
     pub drawn: Option<([f32; 4], [f32; 4])>,
-    /// Strategic icons' textures and sizes.
-    pub icons: std::collections::HashMap<String, crate::render::overlays::IconInfo>,
     /// The fog image's pixels, and the snapshot tick, pixel rectangle and
     /// world rectangle it was drawn for.
     fog: Vec<u8>,
@@ -1967,7 +1966,7 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
     out.push(quad(rect, None, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]));
     let Some(map) = cam.map_rect(rect, (mw, mh)) else {
         s.minimap_map_rect = None;
-        s.world.minimap = Some(crate::render::minimap::MinimapPointer { rect, camera: cam, map: (mw, mh), icons: Vec::new() });
+        s.world.minimap = Some(crate::render::minimap::MinimapPointer { rect, camera: cam, map: (mw, mh) });
         return out;
     };
     s.minimap_map_rect = Some(map);
@@ -2047,7 +2046,6 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
         }
     }
     let to_mini = |x: f32, z: f32| cam.to_screen(rect, [x, z]);
-    let mut icon_rects = Vec::new();
     // `EnableResourceRendering`: each deposit as the zoomed-out view's
     // icon (`mass_strategic` / `hydrocarbon_strategic` at half the
     // texture's size, centred on a whole pixel), under the units (FAF probe
@@ -2099,75 +2097,9 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
     }
     // The units as their strategic icons (the main view's: the texture at its
     // own size, its grey fill in the army's colour, `_selected` when selected;
-    // contacts as their grey generic shape), drawn in the icon layers' order.
-    {
-        let _i = rts_core_engine::prof_span!("minimap icons");
-        let names = s.world.blueprint_icons.clone();
-        let layers = s.world.blueprint_icon_layer.clone();
-        let vfs = s.world.models_vfs();
-        let (scale, icon_scale) = (s.ui_scale(), s.settings.icon_scale);
-        let mut selection = s.player.selection.clone();
-        selection.sort_unstable();
-        let layer_of = |bp: u32| layers.as_deref().and_then(|l| l.get(bp as usize).copied()).unwrap_or(0);
-        // Each blueprint's (and each contact shape's) icon is looked up once
-        // a frame: `slot` indexes `infos` (a big battle has tens of thousands
-        // of units and a few dozen icons).
-        const UNSEEN: u32 = u32::MAX;
-        const NONE: u32 = u32::MAX - 1;
-        let mut infos: Vec<crate::render::overlays::IconInfo> = Vec::new();
-        let mut by_blueprint: Vec<u32> = vec![UNSEEN; names.as_deref().map_or(0, |n| n.len())];
-        let mut by_contact = [UNSEEN; 2];
-        let mut slot = |cell: &mut u32, name: &str, icons: &mut std::collections::HashMap<String, crate::render::overlays::IconInfo>| {
-            if *cell == UNSEEN {
-                let info = crate::render::overlays::icon_info_of(icons, vfs.as_ref(), name);
-                *cell = if info.sizes[0].0 == 0 { NONE } else {
-                    infos.push(info.clone());
-                    infos.len() as u32 - 1
-                };
-            }
-            *cell
-        };
-        let mut laid: Vec<(u32, u32, [f32; 3], [f32; 2], bool)> = Vec::new();
-        let mut layer = Vec::new();
-        if let Some(names) = names.as_deref() {
-            for e in s.world.entities() {
-                use crate::engine::snapshot::{Sighting, ViewKind};
-                if e.army == 0 || !matches!(e.kind, ViewKind::Unit | ViewKind::Structure) {
-                    continue;
-                }
-                let Some(name) = names.get(e.blueprint as usize).filter(|n| !n.is_empty()) else { continue };
-                let (info, rgb) = if e.sighting == Sighting::Blip {
-                    let air = layer_of(e.blueprint) == crate::render::overlays::AIR_LAYER;
-                    (slot(&mut by_contact[air as usize], crate::render::overlays::unidentified_icon(name, air), &mut s.minimap.icons), crate::render::overlays::UNIDENTIFIED)
-                } else {
-                    (slot(&mut by_blueprint[e.blueprint as usize], name, &mut s.minimap.icons), crate::render::scene::army_color(&s.world.army_rgb, e.army))
-                };
-                if info == NONE {
-                    continue;
-                }
-                let selected = e.sighting != Sighting::Blip && selection.binary_search(&e.id).is_ok();
-                layer.push(if selected { crate::render::overlays::SELECTED_LAYER } else if e.sighting == Sighting::Blip { 0 } else { layer_of(e.blueprint) });
-                laid.push((e.id, info, rgb, to_mini(e.position[0], e.position[2]), selected));
-            }
-        }
-        let mut order = Vec::new();
-        crate::render::overlays::draw_order(&layer, &mut order);
-        out.reserve(order.len());
-        icon_rects.reserve(order.len());
-        for i in order {
-            let &(id, info, [r, g, b], [x, y], selected) = &laid[i as usize];
-            let info = &infos[info as usize];
-            let state = if selected { 2 } else { 0 };
-            let (iw, ih) = info.sizes[state];
-            if iw == 0 {
-                continue;
-            }
-            let (hw, hh) = crate::render::overlays::icon_half_size((iw, ih), icon_scale, scale);
-            let Some((rect, uv)) = crate::render::overlays::clip_quad(crate::render::overlays::pixel_rect(x, y, hw, hh), rect) else { continue };
-            icon_rects.push((id, rect));
-            out.push(DrawItem::Icon { rect, texture: info.paths[state].clone(), uv, color: [r, g, b, 1.0] });
-        }
-    }
+    // contacts as their grey generic shape), in the icon layers' order: drawn
+    // here from the entity table's minimap view (`frame_compute.rs`).
+    out.push(DrawItem::MinimapLayers { over: true });
     // What the main view sees: its corners' rays met with the level plane
     // through the camera's focus, outlined in yellow a pixel wide (a
     // trapezoid when the camera is tilted; the real game's top and bottom
@@ -2192,7 +2124,8 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
             }
         }
     }
-    s.world.minimap = Some(crate::render::minimap::MinimapPointer { rect, camera: cam, map: (mw, mh), icons: icon_rects });
+    s.world.minimap = Some(crate::render::minimap::MinimapPointer { rect, camera: cam, map: (mw, mh) });
+    s.minimap_view = Some(crate::render::minimap::MinimapView { rect, map, camera: cam, fog: false, ranges: false, outline: None, line: 1.0 });
     out
 }
 
@@ -2232,6 +2165,14 @@ fn fill_input(s: &mut RenderState) {
     let cursor = s.input.cursor.filter(|_| s.cursor_head == 0);
     input.cursor = cursor.map(|(x, y)| [x as f32, y as f32]);
     input.hovered = s.rollover;
+    // What decides the strategic icons the views show, for the picks; the
+    // icon under the cursor draws its `_over` state.
+    let rules = &mut s.world.icon_rules;
+    rules.selection.clone_from(&s.player.selection);
+    rules.selection.sort_unstable();
+    (rules.icon_scale, rules.ui_scale, rules.always, rules.force_lod) = (s.settings.icon_scale, s.scale_factor.max(0.25), s.settings.always_icons, s.settings.force_lod.is_some());
+    input.icon_hover = input.cursor.and_then(|[x, y]| s.world.icon_over(x, y));
+    input.minimap.clone_from(&s.minimap_view);
     input.ui_scale = s.scale_factor.max(0.25);
     input.selection.clone_from(&s.player.selection);
     input.show_orders = show_orders;
@@ -2267,13 +2208,14 @@ pub fn second_frame(s: &mut RenderState) {
     let RenderState { second, world, frame_input, cursor_head, input, player, show_status, .. } = s;
     let Some(h) = second.as_mut() else { return };
     if let Some(out) = h.presenter.take_out() {
-        world.set_icon_rects(1, out.icon_rects);
         world.add_mesh_bounds(&out.mesh_bounds);
         h.cpu_ms = out.cpu_ms;
         h.gpu_ms = out.gpu_last_ms;
         h.captured |= out.captured;
     }
     let mut frame = frame_input.clone();
+    // (The minimap draws on the main window only.)
+    frame.minimap = None;
     world.fill_input(1, &mut frame);
     frame.ui_scale = h.scale_factor.max(0.25);
     // The main frame's cursor and drags are its window's: on this one only
@@ -2815,13 +2757,12 @@ pub fn render_frame(s: &mut RenderState) {
     crate::engine::tracy::frame_mark();
 }
 
-/// What a frame worked out, for the main thread: its entities and icons'
-/// rectangles (picking, selection, the interface's units), its timings.
+/// What a frame worked out, for the main thread: its entities and their
+/// cell grid (picking, selection, the interface's units), its timings.
 fn take_present_out(s: &mut RenderState, mut out: crate::render::present::PresentOut) {
     if let Some(r) = out.results.take() {
         s.world.frame = r;
     }
-    s.world.set_icon_rects(0, std::mem::take(&mut out.icon_rects));
     s.world.add_mesh_bounds(&std::mem::take(&mut out.mesh_bounds));
     s.gpu_frame_ms = out.gpu_ms;
     s.present_out = out;

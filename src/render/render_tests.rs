@@ -39,7 +39,7 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue, GpuErrors)> {
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("render tests"),
                 required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
-                required_limits: wgpu::Limits { max_sampled_textures_per_shader_stage: adapter.limits().max_sampled_textures_per_shader_stage.min(64), ..wgpu::Limits::default() },
+                required_limits: super::required_limits(&adapter),
                 ..Default::default()
             })
             .await
@@ -255,6 +255,26 @@ impl Harness {
             assert!(start.elapsed() < Duration::from_secs(60), "assets still loading after 60 s");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+impl Harness {
+    /// An interface renderer wired to the scene's entity table, as the
+    /// presenter wires its own (the strategic icons draw in its pass).
+    fn icon_renderer(&self) -> super::ui::UiRenderer {
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let mut ui = super::ui::UiRenderer::new(&self.device, format, &super::ui::target_view_formats(format));
+        ui.set_vfs(self.world.models_vfs().expect("vfs"));
+        ui.set_table_layout(&self.device, self.scene.compute.icon_layout());
+        ui
+    }
+
+    /// The strategic icons each cull view shows this frame (entity ids in
+    /// draw order), read back from the lists the GPU's passes made.
+    fn shown_icons(&mut self) -> [Vec<u32>; super::frame_compute::VIEWS] {
+        let mut ui = self.icon_renderer();
+        self.scene.sync_icons(&self.device, &self.queue, &mut ui);
+        self.scene.compute.read_back(&self.device, &self.queue).0
     }
 }
 
@@ -2179,10 +2199,11 @@ fn split_view_draws_each_camera_in_its_half() {
     let gap = (0..ht).map(|y| &rgba[((y * w + 240) * 4) as usize..((y * w + 240) * 4 + 3) as usize]).filter(|p| p.iter().any(|&c| c > 8)).count();
     assert_eq!(gap, 0, "the gap between the views was drawn over");
     // Icons per view: the far camera's list, not the close one's.
-    assert_eq!(h.scene.icon_cameras, ["WorldCamera", "WorldCamera2"]);
-    let own = |l: &Vec<super::scene::Icon>| l.iter().filter(|i| i.2 == 1).count();
-    assert_eq!(own(&h.scene.icons[0]), 0, "the close view shows meshes, no icons");
-    assert!(own(&h.scene.icons[1]) >= 10, "the whole-map view shows the tanks' icons: {}", own(&h.scene.icons[1]));
+    let shown = h.shown_icons();
+    let own = |l: &Vec<u32>| l.iter().filter(|&&id| h.scene.frame_entities.iter().any(|e| e.id == id && e.army == 1)).count();
+    assert_eq!(own(&shown[0]), 0, "the close view shows meshes, no icons");
+    assert!(own(&shown[1]) >= 10, "the whole-map view shows the tanks' icons: {}", own(&shown[1]));
+    assert!(shown[2].is_empty() && shown[super::frame_compute::MINIMAP_VIEW].is_empty(), "no third view, no minimap");
     // Each half picks and finds the ground through its own camera.
     let tank = h.scene.frame_entities.iter().find(|e| e.army == 1 && e.kind == crate::engine::snapshot::ViewKind::Unit).copied().expect("a tank");
     for (v, cam) in views.iter().map(|v| (v, *h.world.cameras.get(&v.camera).unwrap())) {
@@ -3194,7 +3215,7 @@ fn strategic_icon_transparent_texels_draw_nothing() {
     let item = rts_core_engine::ui::controls::DrawItem::Quad { rect: [16.0, 16.0, 48.0, 48.0], texture: Some(icon.into()), uv: [0.0, 0.0, 1.0, 1.0], color: [0.1, 0.3, 0.9, 1.0], tiled: false };
     // And a half-transparent black panel in a corner (see below).
     let panel = rts_core_engine::ui::controls::DrawItem::Quad { rect: [0.0, 48.0, 16.0, 64.0], texture: None, uv: [0.0, 0.0, 1.0, 1.0], color: [0.0, 0.0, 0.0, 0.5], tiled: false };
-    ui.prepare(&h.device, &h.queue, &[&[item, panel]], super::ui::Icons::default(), [w as f32, ht as f32]);
+    ui.prepare(&h.device, &h.queue, &[&[item, panel]], super::ui::WorldIcons::default(), [w as f32, ht as f32]);
     let target = h.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("icon test"),
         size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
@@ -3218,7 +3239,7 @@ fn strategic_icon_transparent_texels_draw_nothing() {
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    ui.draw(&mut enc, &target);
+    ui.draw(&mut enc, &target, None);
     enc.copy_texture_to_buffer(
         target.as_image_copy(),
         wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(ht) } },
@@ -3251,26 +3272,33 @@ fn strategic_icon_transparent_texels_draw_nothing() {
     }
 }
 
-/// The world's strategic icons (`ui::Icons`, instanced) draw between the
-/// interface items before `at` and those after: over a quad before it
-/// (seen through the icon's transparent texels), under one after it, their
-/// grey fill replaced by the tint.
+/// The world views' strategic icons (the entity table's, `icons.wesl`) draw
+/// between the interface items before `at` and those after: over a quad
+/// before it (seen through the icon's transparent texels), under one after
+/// it, their grey fill replaced by the army's colour.
 #[test]
-fn instanced_strategic_icons_draw_between_the_items() {
+fn table_strategic_icons_draw_between_the_items() {
     use rts_core_engine::ui::controls::DrawItem;
     let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine.sim_lua().load("CreateUnitHPR('uel0201', 'ARMY_1', 512, GetTerrainHeight(512, 512), 512, 0, 0, 0)").exec().expect("spawn");
+    h.ticks(2);
+    if let Some(c) = h.world.camera_mut() {
+        c.target = Vec3::new(512.0, 18.0, 512.0);
+        c.zoom = 400.0;
+    }
     h.frame();
-    let vfs = h.world.models_vfs().expect("vfs");
     let format = wgpu::TextureFormat::Bgra8Unorm;
-    let mut ui = super::ui::UiRenderer::new(&h.device, format, &super::ui::target_view_formats(format));
-    ui.set_vfs(vfs);
-    let (w, ht) = (64u32, 64u32);
-    let textures: Vec<std::sync::Arc<str>> = vec!["/textures/ui/common/game/strategicicons/icon_land1_directfire_rest.dds".into()];
+    let mut ui = h.icon_renderer();
+    let (w, ht) = (640u32, 480u32);
     let quad = |rect: [f32; 4], color: [f32; 4]| DrawItem::Quad { rect, texture: None, uv: [0.0, 0.0, 1.0, 1.0], color, tiled: false };
-    // A black quad under the icon, a white one over its top right corner.
-    let items = [quad([16.0, 16.0, 48.0, 48.0], [0.0, 0.0, 0.0, 1.0]), quad([40.0, 16.0, 48.0, 24.0], [1.0; 4])];
-    let draws = [super::ui::IconDraw { rect: [16.0, 16.0, 48.0, 48.0], uv: [0.0, 0.0, 1.0, 1.0], color: [0.0, 0.0, 1.0, 1.0], texture: 0 }];
-    ui.prepare(&h.device, &h.queue, &[&items], super::ui::Icons { draws: &draws, textures: &textures, at: 1 }, [w as f32, ht as f32]);
+    // A black quad under the icons, a white one over the frame's right half
+    // (the tank's icon is at the middle: half under it).
+    let items = [quad([0.0, 0.0, 640.0, 480.0], [0.0, 0.0, 0.0, 1.0]), quad([320.0, 0.0, 640.0, 480.0], [1.0; 4])];
+    h.scene.sync_icons(&h.device, &h.queue, &mut ui);
+    ui.prepare(&h.device, &h.queue, &[&items], super::ui::WorldIcons { at: 1, views: 1 }, [w as f32, ht as f32]);
+    h.scene.compute.sync_entries(&h.device, &h.queue, &ui);
+    // (The frame's uniform has the atlas's size from the entries.)
+    h.frame();
     let target = h.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("icon test"),
         size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
@@ -3283,25 +3311,105 @@ fn instanced_strategic_icons_draw_between_the_items() {
     });
     let view = target.create_view(&Default::default());
     let mut enc = h.device.create_command_encoder(&Default::default());
-    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("clear"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.2, g: 0.3, b: 0.1, a: 1.0 }), store: wgpu::StoreOp::Store } })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    ui.draw(&mut enc, &target);
+    h.scene.compute.encode(&mut enc);
+    ui.draw(&mut enc, &target, h.scene.compute.icon_pass().as_ref());
     h.queue.submit([enc.finish()]);
     let data = texture_levels(&h, &view).remove(0);
     let px = |x: u32, y: u32| -> [u8; 3] {
         let i = ((y * w + x) * 4) as usize;
         [data[i + 2], data[i + 1], data[i]]
     };
-    assert_eq!(px(17, 17), [0, 0, 0], "the quad before the icons shows through its transparent texel (0, 0)");
-    assert_eq!(px(45, 19), [255, 255, 255], "the quad after the icons is over them");
-    let tinted = (16..48).flat_map(|y| (16..48).map(move |x| (x, y))).filter(|&(x, y)| px(x, y) == [0, 0, 255]).count();
-    assert!(tinted > 16, "the icon's grey fill takes the tint ({tinted} pixels)");
+    let army = h.input.army_rgb[0].map(|c| (c * 255.0).round() as u8);
+    let near = |p: [u8; 3]| p.iter().zip(&army).all(|(a, b)| a.abs_diff(*b) <= 1);
+    assert_eq!(px(100, 100), [0, 0, 0], "the quad before the icons, away from them");
+    let tinted = |xs: std::ops::Range<u32>| xs.flat_map(|x| (220..260).map(move |y| (x, y))).filter(|&(x, y)| near(px(x, y))).count();
+    assert!(tinted(300..320) > 8, "the icon's grey fill takes the army's colour {army:?} over the quad before it ({} pixels)", tinted(300..320));
+    assert_eq!(tinted(320..340), 0, "the quad after the icons is over them");
+    assert_eq!(px(325, 240), [255, 255, 255]);
+}
+
+/// The lists the GPU's passes make of what each view shows
+/// (`frame_compute.wesl`) hold exactly the icons the CPU's rule gives
+/// (`overlays::icon_shown`, which the picks use), in draw order: the layers
+/// bottom first, entity order within one, the icon under the cursor last.
+/// And the blend pass's instances are the entities where the CPU's blend
+/// puts them.
+#[test]
+fn gpu_icon_lists_match_the_cpu_rule() {
+    use super::overlays::{icon_shown, IconView, SELECTED_LAYER};
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local ids = {'uel0201', 'uea0102', 'ueb1101', 'uel0105', 'uel0001', 'uea0203'}
+            for i = 0, 29 do
+                local x, z = 600 + math.mod(i, 6) * 25, 330 + math.floor(i / 6) * 20
+                local u = CreateUnitHPR(ids[math.mod(i, 6) + 1], i < 18 and 'ARMY_1' or 'ARMY_2', x, GetTerrainHeight(x, z), z, 0, 0.3 * i, 0)
+                u:SetFireState(1)
+                if math.mod(i, 4) == 0 then IssueMove({ u }, Vector(x + 40, GetTerrainHeight(x + 40, z), z + 10)) end
+            end
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(3);
+    h.settle();
+    h.scene.record_all_bones = false;
+    h.scene.fixed_alpha = Some(0.4);
+    let units: Vec<u32> = h.scene.frame_entities.iter().filter(|e| e.kind.is_unit()).map(|e| e.id).collect();
+    assert!(units.len() >= 30);
+    // A selection and an icon under the cursor.
+    h.input.selection = vec![units[3], units[11]];
+    h.input.icon_hover = Some(units[7]);
+    h.ticks(2);
+    for zoom in [40.0f32, 135.0, 250.0, 900.0] {
+        if let Some(c) = h.world.camera_mut() {
+            c.target = Vec3::new(660.0, 18.0, 370.0);
+            c.zoom = zoom;
+        }
+        h.frame();
+        let (names, layers, fades) = (h.input.blueprint_icons.clone().expect("names"), h.input.blueprint_icon_layer.clone().expect("layers"), h.input.blueprint_icon_zoom.clone());
+        let cutoffs = h.scene.stage.models.last_cutoffs(false);
+        let (view, cam) = (h.world.views()[0].clone(), *h.world.camera().expect("camera"));
+        let icon_view = IconView { zoom: cam.zoom, lod: Some(super::scene::CamView::of(&cam).lod_plane()), always: false };
+        let latest = h.scene.latest.clone().expect("a tick");
+        let mut expected: Vec<(u8, u32)> = Vec::new();
+        for (e, drawn) in latest.entities.iter().zip(&h.scene.frame_entities) {
+            let bp = e.blueprint as usize;
+            let named = names.get(bp).is_some_and(|n| !n.is_empty());
+            let selected = h.input.selection.contains(&e.id);
+            let Some(shown) = icon_shown(e, named, layers.get(bp).copied().unwrap_or(0), fades.as_ref().and_then(|f| f.get(bp).copied()), cutoffs.get(e.mesh as usize).copied().unwrap_or(f32::MAX), &icon_view, selected) else { continue };
+            let Some([x, y]) = view.project(&cam, Vec3::from_array(drawn.position)) else { continue };
+            if x < view.rect[0] - 32.0 || y < view.rect[1] - 32.0 || x > view.rect[2] + 32.0 || y > view.rect[3] + 32.0 {
+                continue;
+            }
+            expected.push((if h.input.icon_hover == Some(e.id) { SELECTED_LAYER + 1 } else { shown.layer }, e.id));
+        }
+        expected.sort();
+        let expected: Vec<u32> = expected.into_iter().map(|(_, id)| id).collect();
+        let mut ui = h.icon_renderer();
+        h.scene.sync_icons(&h.device, &h.queue, &mut ui);
+        let (views, instances) = h.scene.compute.read_back(&h.device, &h.queue);
+        assert_eq!(views[0], expected, "zoom {zoom}: the view's icons in draw order");
+        if zoom == 900.0 {
+            assert!(expected.len() >= 30, "zoomed out, every unit's icon: {}", expected.len());
+            assert_eq!(expected.last(), Some(&units[7]), "the icon under the cursor is drawn last");
+        }
+        // The blended instances: where the CPU's blend puts each entity.
+        assert_eq!(instances.len(), h.scene.frame_entities.len());
+        for ((id, rows), e) in instances.iter().zip(&h.scene.frame_entities) {
+            assert_eq!(*id, e.id);
+            let m = glam::Mat4::from_translation(Vec3::from_array(e.position)) * glam::Mat4::from_quat(glam::Quat::from_array(e.rotation).normalize()) * glam::Mat4::from_scale(Vec3::from_array(e.scale));
+            for (r, row) in rows.iter().enumerate() {
+                let want = m.row(r).to_array();
+                for c in 0..4 {
+                    let tolerance = if c == 3 { 2e-3 } else { 2e-4 };
+                    assert!((row[c] - want[c]).abs() <= tolerance * want[c].abs().max(1.0), "entity {id} row {r}: {row:?} against {want:?}");
+                }
+            }
+        }
+    }
 }
 
 /// Every mip level of `view`'s texture, read back from the GPU.
@@ -3628,7 +3736,7 @@ fn terrain_changes_queued_behind_one_another_end_at_the_newest() {
 /// (probe_re3_intel); seen again, all of it comes back live.
 #[test]
 fn scouted_structure_keeps_its_last_seen_look_and_icon() {
-    use super::scene::{IconKind, shows_bar};
+    use super::scene::shows_bar;
     let Some(mut h) = Harness::new(None, false, None) else { return };
     let ids: mlua::Table = h
         .engine
@@ -3661,7 +3769,8 @@ fn scouted_structure_keeps_its_last_seen_look_and_icon() {
     assert_eq!(seen.sighting, crate::engine::snapshot::Sighting::Seen, "in the ACU's vision");
     assert!(shows_bar(&seen), "in sight, a bar");
     assert!(h.scene.mesh_drawn(factory), "in sight, the mesh draws");
-    assert_eq!(h.scene.icons.iter().flatten().filter(|i| i.0 == factory).map(|i| i.4).collect::<Vec<_>>(), vec![IconKind::Full], "in sight, the strategic icon in the army's colour");
+    let icons = |h: &mut Harness| h.shown_icons()[0].iter().filter(|&&id| id == factory).count();
+    assert_eq!(icons(&mut h), 1, "in sight and zoomed out, its strategic icon");
     // The ACU walks away; past its vision the factory becomes remembered.
     h.engine.sim_lua().load("IssueMove({ acu_harness_unit }, Vector(868, GetTerrainHeight(868, 366), 366))").exec().expect("move");
     let mut remembered = None;
@@ -3685,14 +3794,14 @@ fn scouted_structure_keeps_its_last_seen_look_and_icon() {
     assert!(!shows_bar(&out), "out of sight, no bar");
     assert!(!h.scene.bars.contains(&(index(&h) as u32)), "not among the posed bars");
     // Zoomed in: the building remains as last seen (the fog's factor greys
-    // it); zoomed out: its remembered icon. Never a live (Full) icon while
-    // it's out of sight.
+    // it), without an icon; zoomed out: its icon, by the zoom as any
+    // structure's (in its army's colour: it was scouted).
     inside(&mut h, 30.0);
     assert!(h.scene.mesh_drawn(factory), "the last-seen building still draws");
-    assert!(h.scene.icons.iter().flatten().all(|i| i.0 != factory || i.4 == IconKind::Remembered), "never a full icon while it's out of sight");
+    assert_eq!(icons(&mut h), 0, "zoomed in, no icon");
     inside(&mut h, 400.0);
     assert!(h.scene.mesh_drawn(factory), "the last-seen building still draws, zoomed out");
-    assert_eq!(h.scene.icons.iter().flatten().filter(|i| i.0 == factory).map(|i| i.4).collect::<Vec<_>>(), vec![IconKind::Remembered], "zoomed out, one remembered icon");
+    assert_eq!(icons(&mut h), 1, "zoomed out, its remembered icon");
     h.ticks(2);
     assert_eq!(at(&h).sighting, crate::engine::snapshot::Sighting::Remembered, "still there without a sighting");
 }

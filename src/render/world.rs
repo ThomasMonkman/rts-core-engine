@@ -130,6 +130,12 @@ pub struct FrameInput {
     /// The cursor (window pixels) and the unit under it.
     pub cursor: Option<[f32; 2]>,
     pub hovered: Option<u32>,
+    /// The unit whose strategic icon is under the cursor (it draws its
+    /// `_over` state, over every layer): [`World::icon_over`].
+    pub icon_hover: Option<u32>,
+    /// The minimap, while one shows on this head: what the GPU side draws
+    /// of it.
+    pub minimap: Option<super::minimap::MinimapView>,
     /// Physical pixels per interface pixel.
     pub ui_scale: f32,
     /// The player's selection (sorted): their brackets.
@@ -184,6 +190,8 @@ impl Default for FrameInput {
             views: Vec::new(),
             cursor: None,
             hovered: None,
+            icon_hover: None,
+            minimap: None,
             ui_scale: 1.0,
             selection: Vec::new(),
             show_orders: false,
@@ -215,11 +223,15 @@ impl Default for FrameInput {
 }
 
 /// What a frame worked out that the main thread reads: the interpolated
-/// entities (picking, selection, lifebars, the minimap), each view's
-/// strategic icons and order waypoints, and counts for the status bar.
+/// entities (picking, selection, lifebars, the minimap), the tick's cell
+/// grid over them, and counts for the status bar.
 #[derive(Clone, Default)]
 pub struct FrameResults {
     pub entities: Arc<Vec<EntityView>>,
+    /// The cell grid of the tick `entities` were blended to (its indices
+    /// are into `entities`): what is near a point without a walk over them
+    /// all.
+    pub grid: Arc<super::table::CellGrid>,
     pub model_draws: usize,
     pub particle_draws: usize,
     pub particles: usize,
@@ -231,14 +243,37 @@ struct Head {
     screen: [f32; 2],
     /// This frame's world views, drawn in order ([`World::set_head_views`]).
     views: Vec<View>,
-    /// The strategic icons drawn last frame, bottom to top: id and window
-    /// rectangle (clicks on an icon pick its unit).
-    icon_rects: Vec<(u32, [f32; 4])>,
+}
+
+/// What the main thread needs beside the world's own tables to know which
+/// strategic icons a view shows ([`World::icons_at`]), set once a frame.
+#[derive(Clone, Debug, Default)]
+pub struct IconRules {
+    /// The selection, sorted.
+    pub selection: Vec<u32>,
+    /// `ui_StrategicIconScale`, and physical pixels per interface pixel.
+    pub icon_scale: f32,
+    pub ui_scale: f32,
+    /// Always Show Strategic Icons; `eng_ForceLOD` (no mesh is ever past
+    /// its last cutoff).
+    pub always: bool,
+    pub force_lod: bool,
+}
+
+/// Each blueprint's strategic icon's sizes for picks, read once from the
+/// textures' headers: its resting and selected states', and its contact
+/// shape's.
+#[derive(Default)]
+struct IconSizes {
+    info: std::collections::HashMap<String, super::overlays::IconInfo>,
+    by_blueprint: Vec<Option<[(u32, u32); 3]>>,
+    /// The icon names' and layers' tables these were read for.
+    tables: (usize, usize),
 }
 
 impl Head {
     fn new(w: u32, h: u32) -> Self {
-        Self { screen: [w as f32, h as f32], views: vec![View::full(w as f32, h as f32)], icon_rects: Vec::new() }
+        Self { screen: [w as f32, h as f32], views: vec![View::full(w as f32, h as f32)] }
     }
 }
 
@@ -348,6 +383,13 @@ pub struct World {
     pub frame: FrameResults,
     /// The last `pick`: (pixel, tick, view-projection, result).
     pick_cache: std::cell::Cell<Option<([f32; 2], u64, Mat4, Option<u32>)>>,
+    /// What decides the strategic icons shown (`icons_at`), each mesh's last
+    /// LOD cutoff (by mesh index), the icons' sizes, and the last
+    /// `icons_at`: (pixel, the frame's entities, result).
+    pub icon_rules: IconRules,
+    mesh_cutoffs: Vec<f32>,
+    icon_sizes: std::cell::RefCell<IconSizes>,
+    icons_cache: std::cell::RefCell<Option<([f32; 2], usize, Vec<u32>)>>,
     /// Sessions started (`Snapshot::new_session` seen): which session the
     /// world shows.
     pub session: u64,
@@ -418,6 +460,10 @@ impl World {
             scenario: None,
             frame: FrameResults::default(),
             pick_cache: std::cell::Cell::new(None),
+            icon_rules: IconRules { icon_scale: 1.0, ui_scale: 1.0, ..Default::default() },
+            mesh_cutoffs: Vec::new(),
+            icon_sizes: Default::default(),
+            icons_cache: Default::default(),
             session: 0,
         }
     }
@@ -502,12 +548,6 @@ impl World {
             }
             self.mesh_bounds[i] = Some(b);
             self.mesh_reach[i] = Vec3::new(b[0].abs().max(b[3].abs()), b[1].abs().max(b[4].abs()), b[2].abs().max(b[5].abs())).length();
-        }
-    }
-
-    pub fn set_icon_rects(&mut self, head: usize, rects: Vec<(u32, [f32; 4])>) {
-        if let Some(h) = self.heads.get_mut(head) {
-            h.icon_rects = rects;
         }
     }
 
@@ -829,6 +869,14 @@ impl World {
                 Some(crate::engine::snapshot::FogUpdate::Grid { .. }) => self.fog_on = true,
                 None => {}
             }
+            // (Past a mesh's last LOD cutoff a view shows its icon alone.)
+            for (i, mesh) in &snap.new_meshes {
+                let i = *i as usize;
+                if self.mesh_cutoffs.len() <= i {
+                    self.mesh_cutoffs.resize(i + 1, f32::MAX);
+                }
+                self.mesh_cutoffs[i] = mesh.lods.last().map_or(f32::MAX, |l| l.0);
+            }
             let delta = SceneDelta {
                 arrived,
                 vfs: snap.vfs.take(),
@@ -991,13 +1039,11 @@ impl World {
     /// interface's unit panel can't show them (no `StrategicIconName`).
     pub fn pick(&self, px: f32, py: f32) -> Option<u32> {
         // A strategic icon covers its unit: the topmost under the point.
-        let selectable = |id: u32| self.entities().binary_search_by_key(&id, |e| e.id).is_ok_and(|i| !self.unselectable(&self.entities()[i]));
+        let selectable = |id: &u32| self.entities().binary_search_by_key(id, |e| e.id).is_ok_and(|i| !self.unselectable(&self.entities()[i]));
+        let icon = self.icons_at(px, py).into_iter().find(selectable);
         // Over the minimap: its icon under the point, never the world under it.
-        if let Some(m) = self.minimap_under(px, py) {
-            return m.icons.iter().rev().find(|&&(id, r)| px >= r[0] && px < r[2] && py >= r[1] && py < r[3] && selectable(id)).map(|&(id, _)| id);
-        }
-        if let Some(&(id, _)) = self.heads[self.active].icon_rects.iter().rev().find(|&&(id, r)| px >= r[0] && px < r[2] && py >= r[1] && py < r[3] && selectable(id)) {
-            return Some(id);
+        if icon.is_some() || self.minimap_under(px, py).is_some() {
+            return icon;
         }
         let (view, cam) = self.view_at(px, py)?;
         let view_proj = cam.view_proj();
@@ -1009,6 +1055,130 @@ impl World {
         let hit = self.pick_boxes(lx, ly, view.size(), view_proj);
         self.pick_cache.set(Some(([px, py], self.tick, view_proj, hit)));
         hit
+    }
+
+    /// Blueprint `bp`'s icon sizes (resting, selected, its contact
+    /// shape's resting; a width of 0: no icon), read once.
+    fn icon_sizes(&self, bp: u32) -> [(u32, u32); 3] {
+        const NONE: [(u32, u32); 3] = [(0, 0); 3];
+        let Some(names) = self.blueprint_icons.as_ref() else { return NONE };
+        let layers = self.blueprint_icon_layer.as_ref();
+        let mut sizes = self.icon_sizes.borrow_mut();
+        let tables = (Arc::as_ptr(names) as usize, layers.map_or(0, |l| Arc::as_ptr(l) as usize));
+        if sizes.tables != tables {
+            sizes.tables = tables;
+            sizes.by_blueprint.clear();
+            sizes.by_blueprint.resize(names.len(), None);
+        }
+        match sizes.by_blueprint.get(bp as usize) {
+            Some(Some(s)) => *s,
+            Some(None) => {
+                let s = match names.get(bp as usize).filter(|n| !n.is_empty()) {
+                    Some(name) => {
+                        let air = layers.and_then(|l| l.get(bp as usize)).copied() == Some(super::overlays::AIR_LAYER);
+                        let full = super::overlays::icon_info_of(&mut sizes.info, self.vfs.as_ref(), name).sizes;
+                        let contact = super::overlays::icon_info_of(&mut sizes.info, self.vfs.as_ref(), super::overlays::unidentified_icon(name, air)).sizes;
+                        [full[0], full[2], contact[0]]
+                    }
+                    None => NONE,
+                };
+                sizes.by_blueprint[bp as usize] = Some(s);
+                s
+            }
+            None => NONE,
+        }
+    }
+
+    /// The units whose strategic icon is under window pixel (px, py) of the
+    /// cursor's head, topmost first: on the minimap when the point is over
+    /// it, else in the world view there. Worked out on demand from last
+    /// frame's interpolated entities, by the rule the GPU lists a view's
+    /// icons with (`overlays::icon_shown`, `table.wesl`): the tick's cell
+    /// grid gives the entities near the point's ray, so a pick looks at a
+    /// few cells' entities, not at every icon on the map. Kept per point
+    /// and frame.
+    pub fn icons_at(&self, px: f32, py: f32) -> Vec<u32> {
+        use super::overlays::{clip_quad, icon_half_size, icon_shown, pixel_rect, IconView};
+        let entities = &self.frame.entities;
+        let key = ([px, py], Arc::as_ptr(entities) as usize);
+        if let Some((at, frame, hits)) = &*self.icons_cache.borrow()
+            && (*at, *frame) == key {
+            return hits.clone();
+        }
+        let rules = &self.icon_rules;
+        // An icon's centre is at most this many pixels from a point in it.
+        let reach = 40.0 * rules.ui_scale * rules.icon_scale;
+        let mut hits: Vec<(u8, u32)> = Vec::new();
+        let names = self.blueprint_icons.as_deref();
+        let mut test = |index: u32, view: &IconView, clip: [f32; 4], project: &dyn Fn(Vec3) -> Option<[f32; 2]>| {
+            let Some(e) = entities.get(index as usize) else { return };
+            let named = names.and_then(|n| n.get(e.blueprint as usize)).is_some_and(|n| !n.is_empty());
+            let layer = self.blueprint_icon_layer.as_ref().and_then(|l| l.get(e.blueprint as usize)).copied().unwrap_or(0);
+            let fade = self.blueprint_icon_zoom.as_ref().and_then(|z| z.get(e.blueprint as usize)).copied();
+            let cutoff = if rules.force_lod { f32::MAX } else { self.mesh_cutoffs.get(e.mesh as usize).copied().unwrap_or(f32::MAX) };
+            let selected = rules.selection.binary_search(&e.id).is_ok();
+            let Some(shown) = icon_shown(e, named, layer, fade, cutoff, view, selected) else { return };
+            let sizes = self.icon_sizes(e.blueprint);
+            let Some([x, y]) = project(Vec3::from_array(e.position)) else { return };
+            let rect = match (shown.contact, view.lod.is_some()) {
+                // A world view: the resting icon's rectangle.
+                (contact, true) => {
+                    let (hw, hh) = icon_half_size(sizes[if contact { 2 } else { 0 }], rules.icon_scale, rules.ui_scale);
+                    [x - hw, y - hh, x + hw, y + hh]
+                }
+                // The minimap: as drawn (the selected state's is bigger).
+                (contact, false) => {
+                    let (hw, hh) = icon_half_size(sizes[if contact { 2 } else if selected { 1 } else { 0 }], rules.icon_scale, rules.ui_scale);
+                    pixel_rect(x, y, hw, hh)
+                }
+            };
+            if let Some((r, _)) = clip_quad(rect, clip).filter(|_| rect[2] > rect[0])
+                && px >= r[0] && px < r[2] && py >= r[1] && py < r[3] {
+                hits.push((shown.layer, e.id));
+            }
+        };
+        let grid = &self.frame.grid;
+        if let Some(m) = self.minimap_under(px, py) {
+            let view = IconView { zoom: m.camera.zoom, lod: None, always: false };
+            let size = [m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]];
+            let [x, z] = m.camera.to_world(m.rect, [px, py]);
+            let r = reach / m.camera.scale(size).max(1e-6);
+            let (camera, rect) = (m.camera, m.rect);
+            grid.visit([x - r, z - r], [x + r, z + r], |i| test(i, &view, rect, &|p| Some(camera.to_screen(rect, [p.x, p.z]))));
+        } else if let Some((v, cam)) = self.view_at(px, py) {
+            let view = IconView { zoom: cam.zoom, lod: Some(super::scene::CamView::of(cam).lod_plane()), always: rules.always };
+            let projector = v.projector(cam);
+            // Where the cursor's ray, and one `reach` pixels off it, pass
+            // through the heights entities stand at: the icons under the
+            // cursor belong to entities in the rectangle around that.
+            let (lo, hi) = (grid.heights[0] - 1.0, grid.heights[1] + 1.0);
+            let span = |x: f32, y: f32| {
+                let (o, d) = Self::ray(v, cam, x, y);
+                let at = |h: f32| if d.y.abs() > 1e-5 { o + d * ((h - o.y) / d.y).max(0.0) } else { o + d * 1e5 };
+                [at(lo), at(hi)]
+            };
+            let (centre, off) = (span(px, py), span(px + reach, py + reach));
+            let r = (0..2).map(|k| (off[k] - centre[k]).length()).fold(0.0, f32::max);
+            let min = centre[0].min(centre[1]) - Vec3::splat(r);
+            let max = centre[0].max(centre[1]) + Vec3::splat(r);
+            let clip = v.rect;
+            grid.visit([min.x, min.z], [max.x, max.z], |i| test(i, &view, clip, &|p| projector.project(p)));
+        }
+        hits.sort_unstable_by(|a, b| b.cmp(a));
+        hits.dedup();
+        let hits: Vec<u32> = hits.into_iter().map(|(_, id)| id).collect();
+        *self.icons_cache.borrow_mut() = Some((key.0, key.1, hits.clone()));
+        hits
+    }
+
+    /// The unit whose strategic icon is under window pixel (px, py) in a
+    /// world view (it draws its `_over` state); none over the minimap,
+    /// whose icons have no such state.
+    pub fn icon_over(&self, px: f32, py: f32) -> Option<u32> {
+        if self.minimap_under(px, py).is_some() {
+            return None;
+        }
+        self.icons_at(px, py).first().copied()
     }
 
     /// Is `e` a unit of an `UNSELECTABLE` blueprint (never picked or

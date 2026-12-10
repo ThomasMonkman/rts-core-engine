@@ -120,25 +120,9 @@ impl CamView {
     }
 }
 
-/// A strategic icon this frame: entity, position, army, blueprint index,
-/// what it draws as, alpha.
-pub type Icon = (u32, [f32; 3], u32, u32, IconKind, f32);
-
-/// How an icon draws: at the unit, in its army's colour (`Full`); an
-/// unidentified radar / sonar contact (`Blip`: a generic shape, grey); or
-/// a scouted structure now out of sight (`Remembered`: its own icon in its
-/// army's colour, as the real game draws it after radar loss; the mesh
-/// keeps its last-seen look, darkened by the fog).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum IconKind {
-    Full,
-    Blip,
-    Remembered,
-}
-
-/// World views a frame poses for: past this many, a view shows meshes but no
-/// strategic icons (FAF makes at most three: split view's two, a second
-/// head's).
+/// World views a frame lists strategic icons for (the entity table's cull
+/// views, `frame_compute.rs`): past this many, a view shows meshes but no
+/// icons (FAF makes at most three: split view's two, a second head's).
 pub const MAX_VIEWS: usize = 4;
 
 /// A value lent to the prepare worker for part of the frame: taken out of
@@ -183,8 +167,8 @@ impl<T> std::ops::DerefMut for Lent<T> {
 
 /// The scene's per-frame work and the stores it needs (`Stage::run`),
 /// lent to a worker thread while the interface runs (`Scene::stage`). Its
-/// inputs are filled by `Scene::prepare_begin`; its entity and icon lists
-/// are this frame's, swapped with the scene's published ones (which the
+/// inputs are filled by `Scene::prepare_begin`; its entity list
+/// is this frame's, swapped with the scene's published one (which the
 /// interface reads meanwhile) by `Scene::prepare_finish`.
 pub struct Stage {
     pub models: super::models::Models,
@@ -195,29 +179,19 @@ pub struct Stage {
     /// What each world view's camera sees, in view order (none before the
     /// world shows).
     views: Vec<CamView>,
-    blueprint_icons: Option<Arc<Vec<String>>>,
-    blueprint_icon_zoom: Option<Arc<Vec<f32>>>,
     army_rgb: Vec<[f32; 3]>,
     /// Each army's Seraphim falloff ramp band (`FrameInput::army_ramp`).
     army_ramp: Vec<u32>,
     record_all_bones: bool,
-    always_icons: bool,
     terrain_view: Option<Arc<TerrainView>>,
     /// This frame's interpolated entities (swapped into the scene).
     pub frame_entities: Vec<EntityView>,
-    /// This frame's strategic icons per view, and each view's camera
-    /// (swapped into the scene).
-    pub icons: Vec<Vec<Icon>>,
-    icon_cameras: Vec<String>,
     /// Indices into `frame_entities` of the on-screen units and structures
     /// that show a health or build bar (swapped into the scene: the world
     /// overlays draw those rather than test every entity each frame).
     pub bars: Vec<u32>,
     frame_prev_pose: Vec<(u32, u32)>,
     frame_lod: Vec<Option<u32>>,
-    /// With more than one view: per frame entity, the views (bits) it is
-    /// past its mesh's last LOD cutoff in.
-    frame_past: Vec<u8>,
     model_list: Vec<(u32, super::models::MeshInstance)>,
     palette: Vec<[[f32; 4]; 4]>,
     /// The posed entities whose bones effects follow (all, when recording):
@@ -357,19 +331,27 @@ pub struct Scene {
     /// The frame and glow targets, and the bloom that finishes the frame.
     pub bloom: super::bloom::Bloom,
     smaa: super::smaa::Smaa,
-    /// Latest and previous snapshot, and when the latest arrived.
+    /// The committed pair of snapshots the frames draw between (the
+    /// latest's tick job is done: `commit_ticks`), and when the latest
+    /// arrived.
     pub latest: Option<Arc<Snapshot>>,
-    /// `latest` has been through `prepare` (its effects emitted). A
-    /// snapshot replaced before that (two taken in one slow frame) hands
-    /// the effects only it had to the particle system.
-    latest_prepared: bool,
     previous: Option<Arc<Snapshot>>,
     arrived: Instant,
+    /// Snapshots taken and not yet committed, oldest first, with their
+    /// arrival times.
+    pending: std::collections::VecDeque<(Arc<Snapshot>, Instant)>,
+    /// The entity table (`table.rs`): home, or away with the tick job on
+    /// the render pool, whose snapshot's arrival time is kept here.
+    table: Option<Box<super::table::Table>>,
+    tick_job: Option<(std::sync::mpsc::Receiver<(Box<super::table::Table>, super::table::Tick)>, Instant)>,
+    /// The frame's compute passes over the table, and what they draw.
+    pub compute: super::frame_compute::FrameCompute,
+    /// The committed tick's cell grid (picks).
+    grid: Arc<super::table::CellGrid>,
+    /// What the table's mesh family and army tables were last written from.
+    families_from: Option<(u64, Option<u8>, bool)>,
+    armies_from: Option<Arc<Vec<[f32; 3]>>>,
     pub map_size: Option<(f32, f32)>,
-    /// Units drawn as strategic icons this frame, per view, and the camera
-    /// each list is for (the views the frame posed for).
-    pub icons: Vec<Vec<Icon>>,
-    pub icon_cameras: Vec<String>,
     /// Interpolated entities this frame (for overlays / picking).
     pub frame_entities: Vec<EntityView>,
     /// See `Stage::bars`.
@@ -453,8 +435,6 @@ const POSE_GROUP: usize = 1024;
 enum What {
     #[default]
     Skip,
-    Blip,
-    Icon,
     Culled,
     Instance,
     Box,
@@ -474,20 +454,13 @@ struct Plan {
     bar: bool,
     /// A box: its model failed to load.
     failed: bool,
-    /// Its strategic icon shows too, per view, at this alpha (`NO_ICON`:
-    /// not in that view): that view's camera is zoomed out past the
-    /// blueprint's `IconFadeInZoom`, or past the mesh's last LOD cutoff.
-    icons: [f32; MAX_VIEWS],
 }
 
 impl Default for Plan {
     fn default() -> Self {
-        Self { what: What::Skip, mesh: 0, bones: 0, offset: 0, effect: false, timed: false, bar: false, failed: false, icons: [NO_ICON; MAX_VIEWS] }
+        Self { what: What::Skip, mesh: 0, bones: 0, offset: 0, effect: false, timed: false, bar: false, failed: false }
     }
 }
-
-/// `Plan::icons` for a view that shows none.
-const NO_ICON: f32 = -1.0;
 
 /// World units an entity may lie outside the view and still be drawn: its
 /// shadow (cast into view by the low sun) and interpolation slack.
@@ -697,20 +670,14 @@ impl Stage {
             previous: None,
             alpha: 0.0,
             views: Vec::new(),
-            blueprint_icons: None,
-            blueprint_icon_zoom: None,
             army_rgb: Vec::new(),
             army_ramp: Vec::new(),
-            always_icons: false,
             record_all_bones: false,
             terrain_view: None,
             frame_entities: Vec::new(),
-            icons: Vec::new(),
-            icon_cameras: Vec::new(),
             bars: Vec::new(),
             frame_prev_pose: Vec::new(),
             frame_lod: Vec::new(),
-            frame_past: Vec::new(),
             model_list: Vec::new(),
             palette: Vec::new(),
             frame_bones: Default::default(),
@@ -736,9 +703,6 @@ impl Stage {
         self.palette.clear();
         self.frame_bones.clear();
         self.boxed.clear();
-        for icons in &mut self.icons {
-            icons.clear();
-        }
         self.bars.clear();
         self.boxes.clear();
         // Entities that carry effects (their bones are recorded below).
@@ -753,62 +717,27 @@ impl Stage {
         let now = latest.sim_tick as f32 - 1.0 + alpha;
         let n = self.frame_entities.len();
         let models = self.models.view();
-        let views = &self.views[..self.views.len().min(MAX_VIEWS)];
         // 1. Plan (parallel): what each entity becomes and how many bone
         // matrices it needs. The model store is read through a shared view.
         {
-            let (effect_entities, blueprint_icons, icon_zoom, record_all_bones, always_icons) = (&self.effect_entities, self.blueprint_icons.as_deref(), self.blueprint_icon_zoom.as_deref(), self.record_all_bones, self.always_icons);
-            let plan_of = |e: &EntityView, lod: Option<u32>, past: u8| -> Plan {
+            let (effect_entities, record_all_bones) = (&self.effect_entities, self.record_all_bones);
+            // (The strategic icons, at any of this, are the entity table's:
+            // `frame_compute.rs`.)
+            let plan_of = |e: &EntityView, lod: Option<u32>| -> Plan {
                 let mut p = Plan::default();
-                // A radar / sonar contact: an unidentified strategic icon
-                // at any zoom, never the mesh.
-                if e.sighting == crate::engine::snapshot::Sighting::Blip {
-                    p.what = What::Blip;
-                    return p;
-                }
-                // A unit seen before, on radar now: its own icon in army
-                // colour at any zoom, no mesh (a structure shows as
-                // remembered, its icon in colour).
-                if e.sighting == crate::engine::snapshot::Sighting::Identified && e.kind != ViewKind::Structure {
-                    p.what = What::Icon;
+                // A radar / sonar contact, or a unit seen before and on radar
+                // now (a structure shows as remembered): never the mesh.
+                if e.sighting == crate::engine::snapshot::Sighting::Blip || (e.sighting == crate::engine::snapshot::Sighting::Identified && e.kind != ViewKind::Structure) {
                     return p;
                 }
                 let unit = matches!(e.kind, ViewKind::Unit | ViewKind::Structure);
-                // An upgrade being built inside its structure (no box) shows
-                // no icon of its own: the structure's stands for both.
-                let iconic = unit && e.army != 0 && e.half != [0.0; 3];
-                let has_icon = iconic && blueprint_icons.and_then(|i| i.get(e.blueprint as usize)).is_some_and(|n| !n.is_empty());
-                // Past its last LOD cutoff in every view the mesh isn't
-                // drawn: the icon stands alone, and a unit without one draws
-                // nothing (moho shows nothing there); props aren't
-                // drawn either.
                 // (A timed mesh ages whether or not it's drawn: moho times it
                 // from when the entity took the mesh.)
                 p.timed = e.mesh != u32::MAX && models.ready(e.mesh).is_some_and(|m| m.timed());
+                // Past its last LOD cutoff in every view the mesh isn't
+                // drawn (moho shows nothing there but the icon).
                 if lod.is_none() {
-                    p.what = if has_icon { What::Icon } else { What::Skip };
                     return p;
-                }
-                // Per view: past the mesh's last cutoff there (another view
-                // is near enough to draw it), the icon at full strength;
-                // zoomed out past the blueprint's `IconFadeInZoom` (130 for
-                // nearly every unit; the mesh's last LOD cutoff is further,
-                // 215 for most), the icon over the mesh, fading in over the
-                // next 15% of zoom (the width is inferred: moho fades, the
-                // wiki gives only where it begins); with Always Show
-                // Strategic Icons, over the mesh at any zoom.
-                if has_icon {
-                    let fade = icon_zoom.and_then(|z| z.get(e.blueprint as usize)).copied();
-                    for (v, c) in views.iter().enumerate() {
-                        p.icons[v] = if always_icons || past & (1 << v) != 0 {
-                            1.0
-                        } else {
-                            match fade {
-                                Some(fade) if c.zoom >= fade => ((c.zoom - fade) / (fade * 0.15).max(1.0)).clamp(0.0, 1.0),
-                                _ => NO_ICON,
-                            }
-                        };
-                    }
                 }
                 let mesh = lod.filter(|&l| l != u32::MAX && models.ready(l).is_some()).unwrap_or(e.mesh);
                 let model_ready = (e.mesh != u32::MAX).then(|| models.ready(mesh)).flatten();
@@ -843,44 +772,25 @@ impl Stage {
                 }
                 p
             };
-            // (One view: no per-view LOD flags.)
-            let past = |i: usize| self.frame_past.get(i).copied().unwrap_or(0);
             self.plans.clear();
             if n >= PARALLEL_MIN {
                 use rayon::prelude::*;
-                self.plans.par_extend(self.frame_entities.par_iter().zip(self.frame_lod.par_iter()).enumerate().with_min_len(1024).map(|(i, (e, &lod))| plan_of(e, lod, past(i))));
+                self.plans.par_extend(self.frame_entities.par_iter().zip(self.frame_lod.par_iter()).with_min_len(1024).map(|(e, &lod)| plan_of(e, lod)));
             } else {
-                self.plans.extend(self.frame_entities.iter().zip(&self.frame_lod).enumerate().map(|(i, (e, &lod))| plan_of(e, lod, past(i))));
+                self.plans.extend(self.frame_entities.iter().zip(&self.frame_lod).map(|(e, &lod)| plan_of(e, lod)));
             }
         }
         // 2. Slots (serial, in entity order): each drawn instance's place,
-        // each posed entity's run of the palette; the icons, boxes and bars
-        // (cheap) as they come.
+        // each posed entity's run of the palette; the boxes and bars (cheap)
+        // as they come.
         self.culled = 0;
         self.instance_entities.clear();
         self.posed.clear();
         self.bone_entities.clear();
         let mut palette_len = 0u32;
-        let n_views = views.len();
-        self.icons.resize_with(n_views, Vec::new);
         for (i, (p, e)) in self.plans.iter_mut().zip(&self.frame_entities).enumerate() {
             match p.what {
                 What::Skip => {}
-                // A blip: its generic shape, grey, at any zoom. The icon
-                // standing alone (past the mesh's last LOD cutoff, or a
-                // remembered scouted structure): its own icon in its army's
-                // colour.
-                What::Blip => {
-                    for icons in &mut self.icons {
-                        icons.push((e.id, e.position, e.army, e.blueprint, IconKind::Blip, 1.0));
-                    }
-                }
-                What::Icon => {
-                    let kind = if e.sighting == crate::engine::snapshot::Sighting::Remembered { IconKind::Remembered } else { IconKind::Full };
-                    for icons in &mut self.icons {
-                        icons.push((e.id, e.position, e.army, e.blueprint, kind, 1.0));
-                    }
-                }
                 What::Culled => self.culled += 1,
                 What::Instance => {
                     if p.bones > 0 {
@@ -907,13 +817,6 @@ impl Stage {
             }
             if p.bar {
                 self.bars.push(i as u32);
-            }
-            for (icons, &alpha) in self.icons.iter_mut().zip(&p.icons) {
-                if alpha != NO_ICON {
-                    // A remembered structure keeps its icon (army colour).
-                    let kind = if e.sighting == crate::engine::snapshot::Sighting::Remembered { IconKind::Remembered } else { IconKind::Full };
-                    icons.push((e.id, e.position, e.army, e.blueprint, kind, alpha));
-                }
             }
         }
         let (plans, entities, prev_pose, army_rgb, army_ramp, effect_ages) = (&self.plans, &self.frame_entities, &self.frame_prev_pose, &self.army_rgb, &self.army_ramp, &self.effect_ages);
@@ -1078,7 +981,7 @@ impl Stage {
         // along the view, for which the snapshot's position (a tick stale at
         // most) serves, so it reads that while the entities are blended.
         {
-            let (frame_entities, frame_prev_pose, frame_lod, frame_past, models) = (&mut self.frame_entities, &mut self.frame_prev_pose, &mut self.frame_lod, &mut self.frame_past, &mut self.models);
+            let (frame_entities, frame_prev_pose, frame_lod, models) = (&mut self.frame_entities, &mut self.frame_prev_pose, &mut self.frame_lod, &mut self.models);
             let (lod_planes, frustums) = (&lod_planes, &frustums);
             let record_all_bones = self.record_all_bones;
             let (latest, previous) = (&latest, previous.as_deref());
@@ -1123,10 +1026,8 @@ impl Stage {
                     let poses: &[crate::engine::snapshot::Pose] = &latest.poses;
                     // Level of detail per entity by view depth, the finest
                     // any view needs (tests that inspect bones keep LOD0):
-                    // `None` = beyond the last cutoff in every view. With
-                    // more views, which of them each is past it in.
+                    // `None` = beyond the last cutoff in every view.
                     frame_lod.clear();
-                    frame_past.clear();
                     let split = lod_planes.len() > 1 && !record_all_bones;
                     for e in &latest.entities {
                         let at = Vec3::from_array(e.position);
@@ -1150,10 +1051,6 @@ impl Stage {
                             }
                         };
                         frame_lod.push(lod);
-                        if split {
-                            let past = lod_planes.iter().take(MAX_VIEWS).enumerate().filter(|(_, p)| e.mesh != u32::MAX && models.lod(e.mesh, p.metric(at)).is_none()).fold(0u8, |bits, (v, _)| bits | 1 << v);
-                            frame_past.push(past);
-                        }
                     }
                     // Units and structures queue their loads ahead of props:
                     // the loader takes requests in order, and at game start
@@ -1375,7 +1272,6 @@ impl Scene {
             queued_ghost_models: Vec::new(),
             template_ghost_draws: Vec::new(),
             fixed_alpha: None,
-            latest_prepared: false,
             record_all_bones: false,
             bind_generation: 0,
             layout,
@@ -1403,9 +1299,14 @@ impl Scene {
             latest: None,
             previous: None,
             arrived: Instant::now(),
+            pending: Default::default(),
+            table: Some(Box::new(super::table::Table::new(device))),
+            tick_job: None,
+            compute: super::frame_compute::FrameCompute::new(device),
+            grid: Default::default(),
+            families_from: None,
+            armies_from: None,
             map_size: None,
-            icons: Vec::new(),
-            icon_cameras: Vec::new(),
             frame_entities: Vec::new(),
             bars: Vec::new(),
             arrivals: Default::default(),
@@ -1535,39 +1436,95 @@ impl Scene {
         if let Some(d) = delta.decals {
             self.map.set_script_decals(d);
         }
-        let snap = delta.snapshot;
-        // A snapshot never prepared (more than one taken this frame): the
-        // effects only it had (born and gone within it, such as a one-tick
-        // impact flash) would never emit, so the particle system emits them
-        // backdated.
-        if !self.latest_prepared
-            && let Some(old) = &self.latest {
-            let mut i = 0;
-            let mut only = Vec::new();
-            for e in &old.effects {
-                while i < snap.effects.len() && snap.effects[i].id < e.id {
-                    i += 1;
-                }
-                if i >= snap.effects.len() || snap.effects[i].id != e.id {
-                    only.push(*e);
-                }
+        // The snapshot itself waits for its tick job (`commit_ticks`).
+        self.pending.push_back((delta.snapshot, delta.arrived));
+    }
+
+    /// The effects only `old` had, for the particle system to emit
+    /// backdated: `old` is never drawn (the tick after it was taken before
+    /// its job could start), and an effect born and gone within it (a
+    /// one-tick impact flash) would otherwise never show.
+    fn carry_effects(&mut self, old: &Snapshot, next: &Snapshot) {
+        let mut i = 0;
+        let mut only = Vec::new();
+        for e in &old.effects {
+            while i < next.effects.len() && next.effects[i].id < e.id {
+                i += 1;
             }
-            if !only.is_empty() {
-                tracing::debug!(tick = old.tick, effects = only.len(), "snapshot never drawn: its effects carried");
-                self.stage.particles.carry_missed(&only, &old.effect_curves);
+            if i >= next.effects.len() || next.effects[i].id != e.id {
+                only.push(*e);
             }
         }
-        self.latest_prepared = false;
-        self.arrivals.push_back((delta.arrived, snap.tick));
-        while self.arrivals.len() > 2 && delta.arrived.duration_since(self.arrivals[0].0).as_secs_f32() > 1.0 {
-            self.arrivals.pop_front();
+        if !only.is_empty() {
+            tracing::debug!(tick = old.tick, effects = only.len(), "snapshot never drawn: its effects carried");
+            self.stage.particles.carry_missed(&only, &old.effect_curves);
         }
-        // Replacing drops the snapshot before the previous one: its entity,
-        // effect and projectile vectors.
-        let _s = rts_core_engine::prof_span!("snapshot: replace (drop old)");
-        self.previous = self.latest.replace(snap);
-        drop(_s);
-        self.arrived = delta.arrived;
+    }
+
+    /// Commits the tick whose job is done, and starts the next pending
+    /// snapshot's job on the render pool. A tick is drawn from the frame
+    /// after its job finishes: until then the frames keep the pair before
+    /// (blended to its end), so no frame waits for a tick's work. One job
+    /// runs at a time, each into the ring buffer no frame reads; when
+    /// snapshots come faster than jobs finish, the newest pending one is
+    /// next and the ones before it are never drawn. `wait` (tests, the
+    /// one-call `prepare`): every pending snapshot in order, each waited
+    /// for.
+    fn commit_ticks(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, wait: bool) {
+        loop {
+            if let Some((rx, arrived)) = self.tick_job.take() {
+                let done = if wait {
+                    Some(rx.recv().expect("tick job panicked"))
+                } else {
+                    match rx.try_recv() {
+                        Ok(done) => Some(done),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("tick job panicked"),
+                    }
+                };
+                let Some((mut table, mut tick)) = done else {
+                    self.tick_job = Some((rx, arrived));
+                    return;
+                };
+                let _s = rts_core_engine::prof_span!("commit tick");
+                if self.vision.commit(device, queue, tick.ring.as_ref(), tick.seq, tick.vision) {
+                    self.rebind();
+                }
+                table.recycle(self.compute.commit(device, &mut tick));
+                self.table = Some(table);
+                self.grid = tick.grid;
+                let snap = tick.snapshot;
+                self.arrivals.push_back((arrived, snap.tick));
+                while self.arrivals.len() > 2 && arrived.duration_since(self.arrivals[0].0).as_secs_f32() > 1.0 {
+                    self.arrivals.pop_front();
+                }
+                // Replacing drops the snapshot before the previous one: its
+                // entity, effect and projectile vectors.
+                let _d = rts_core_engine::prof_span!("snapshot: replace (drop old)");
+                self.previous = self.latest.replace(snap);
+                self.arrived = arrived;
+            }
+            if self.pending.is_empty() || self.table.is_none() {
+                return;
+            }
+            // (Skipped snapshots' one-tick effects are carried.)
+            while !wait && self.pending.len() > 1 {
+                let (old, _) = self.pending.pop_front().expect("checked");
+                let next = self.pending[0].0.clone();
+                self.carry_effects(&old, &next);
+            }
+            let (snapshot, arrived) = self.pending.pop_front().expect("checked");
+            let job = super::table::TickJob { table: self.table.take().expect("checked"), snapshot, icon_names: self.input.blueprint_icons.clone(), map: self.map_size, fog: self.fog_extent.is_some() };
+            let (device_, queue_) = (device.clone(), queue.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            super::pool().spawn(move || {
+                let _ = tx.send(job.run(&device_, &queue_));
+            });
+            self.tick_job = Some((rx, arrived));
+            if !wait {
+                return;
+            }
+        }
     }
 
     /// The input the frame is being drawn with.
@@ -1589,6 +1546,7 @@ impl Scene {
         let _s = rts_core_engine::prof_span!("frame results");
         super::world::FrameResults {
             entities: Arc::new(self.frame_entities.clone()),
+            grid: self.grid.clone(),
             model_draws: self.stage.models.draws.get() as usize,
             particle_draws: self.stage.particles.draws.get() as usize,
             particles: self.stage.particles.live(),
@@ -1614,8 +1572,8 @@ impl Scene {
         self.poll_terrain(device, queue);
         self.update_overlay(device, queue);
         self.update_fog(device, queue);
+        self.commit_ticks(device, queue, false);
         let Some(latest) = &self.latest else { return None };
-        self.latest_prepared = true;
         // Blend over the measured snapshot interval (shorter at higher game
         // speeds; 100 ms at 1x).
         let interval = match (self.arrivals.front(), self.arrivals.back()) {
@@ -1637,35 +1595,83 @@ impl Scene {
             // Last frame's views (the interface lays this frame's out while
             // the stage runs).
             stage.views.clear();
-            stage.icon_cameras.clear();
             for v in &self.input.views {
                 if let Some(c) = self.input.cameras.get(&v.camera) {
                     stage.views.push(CamView::of(c));
-                    stage.icon_cameras.push(v.camera.clone());
                 }
             }
-            stage.blueprint_icons = self.input.blueprint_icons.clone();
-            stage.blueprint_icon_zoom = self.input.blueprint_icon_zoom.clone();
             stage.army_rgb.clone_from(&*self.input.army_rgb);
             stage.army_ramp.clone_from(&*self.input.army_ramp);
             stage.record_all_bones = self.record_all_bones;
-            stage.always_icons = self.input.settings.always_icons;
             stage.models.force_lod = self.input.settings.force_lod;
             stage.terrain_view = self.terrain_view.clone();
         }
+        self.sync_tables(device, queue);
         Some(self.stage.take())
     }
 
     /// The whole prepare in one go (tests, headless): begin, run, finish.
     #[allow(dead_code)]
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.commit_ticks(device, queue, true);
         if let Some(mut stage) = self.prepare_begin(device, queue) {
             stage.run(device, queue);
             self.prepare_finish(stage, device, queue);
         }
     }
 
-    /// The worker's stage back, last frame's entity and icon lists
+    /// The tables beside the entity table that the models and the input
+    /// decide, written when those change: each mesh family's last LOD
+    /// cutoff (past it a view shows the icon alone) and the armies'
+    /// colours. Before the stage leaves (it has the models).
+    fn sync_tables(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let models = &self.stage.models;
+        let from = (models.assets_version(), models.force_lod, self.record_all_bones);
+        if self.families_from != Some(from) {
+            self.families_from = Some(from);
+            // (Tests that inspect bones keep every mesh: never past.)
+            let cutoffs = models.last_cutoffs(self.record_all_bones);
+            self.compute.set_families(device, queue, &cutoffs);
+        }
+        if !self.armies_from.as_ref().is_some_and(|a| Arc::ptr_eq(a, &self.input.army_rgb)) {
+            self.armies_from = Some(self.input.army_rgb.clone());
+            let colors: Vec<[f32; 4]> = (0..256).map(|army| {
+                let [r, g, b] = army_color(&self.input.army_rgb, army);
+                [r, g, b, 1.0]
+            }).collect();
+            self.compute.set_armies(device, queue, &colors);
+        }
+    }
+
+    /// The entity table's blueprint icons, when they are behind
+    /// (`FrameCompute::sync_icons`): their textures are the interface
+    /// atlas's.
+    pub fn sync_icons(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ui: &mut super::ui::UiRenderer) {
+        self.compute.sync_icons(device, queue, &self.input, ui);
+    }
+
+    /// The frame's cull views (the world views with a camera, then the
+    /// minimap) and the rest of what the compute passes take from the
+    /// input, which is final here (the interface has run).
+    fn prepare_compute(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        use super::frame_compute::{CullView, FrameParams, MINIMAP_VIEW, VIEWS};
+        let input = &self.input;
+        let margin = 32.0 * input.ui_scale * input.settings.icon_scale;
+        let mut views = [CullView::off(); VIEWS];
+        for (out, v) in views.iter_mut().zip(input.views.iter().take(MAX_VIEWS)) {
+            if let Some(c) = input.cameras.get(&v.camera) {
+                *out = CullView::world(c.view_proj(), v.rect, &CamView::of(c).lod_plane(), c.zoom, margin);
+            }
+        }
+        if let Some(m) = &input.minimap {
+            let size = [m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]];
+            views[MINIMAP_VIEW] = CullView::minimap(m.camera.view_proj(size), m.rect, m.camera.zoom, margin);
+        }
+        let params = FrameParams { alpha: self.stage.alpha, views, selection: &input.selection, hovered: input.icon_hover, icon_scale: input.settings.icon_scale, ui_scale: input.ui_scale, always_icons: input.settings.always_icons };
+        self.compute.prepare(device, queue, &params);
+    }
+
+    /// The worker's stage back, last frame's entity list
     /// replaced by this frame's, then what needs the interface's output
     /// (its meshes, the placement ghosts) and the cheap passes: instance
     /// uploads, map, command graph, overlays, shadows, globals.
@@ -1675,9 +1681,8 @@ impl Scene {
         // `LowFidelity` / `MedFidelity` / `HighFidelity`).
         self.stage.particles.fidelity = super::particles::Fidelity::of(self.input.settings.fidelity);
         std::mem::swap(&mut self.frame_entities, &mut self.stage.frame_entities);
-        std::mem::swap(&mut self.icons, &mut self.stage.icons);
-        std::mem::swap(&mut self.icon_cameras, &mut self.stage.icon_cameras);
         std::mem::swap(&mut self.bars, &mut self.stage.bars);
+        self.prepare_compute(device, queue);
         // The interface's meshes (order feedback, rally flags), by path.
         for m in &self.input.interface_meshes {
             use crate::engine::api::mesh::{technique_name, Shading};
@@ -1812,30 +1817,11 @@ impl Scene {
         }
         self.bloom.prepare(queue);
         self.smaa.prepare(queue);
-        self.prepare_vision(device, queue);
+        self.vision.prepare(queue, self.stage.alpha);
         for i in 0..self.input.views.len() {
             self.prepare_view(device, queue, i);
         }
         self.views_gpu.truncate(self.input.views.len());
-    }
-
-    /// This frame's vision circles while fog of war is on: the latest
-    /// snapshot's, blended from the one before as the units are, those that
-    /// can reach a view (rebinding group 0 when their buffers grow).
-    fn prepare_vision(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let _s = rts_core_engine::prof_span!("vision circles");
-        let planes: Vec<[glam::Vec4; 6]> = self.input.views.iter().filter_map(|v| self.input.cameras.get(&v.camera)).map(|c| frustum_planes(c.view_proj())).collect();
-        match self.latest.as_deref().filter(|_| self.fog_extent.is_some()) {
-            Some(latest) => {
-                let previous = self.previous.as_deref().map_or(&[][..], |p| p.vision.as_slice());
-                let keep = |c: [f32; 3]| planes.iter().any(|p| super::vision::circle_in_view(p, c));
-                crate::engine::snapshot::blend_vision(&latest.vision, previous, self.stage.alpha, keep, &mut self.vision.circles);
-            }
-            None => self.vision.circles.clear(),
-        }
-        if self.vision.prepare(device, queue) {
-            self.rebind();
-        }
     }
 
     /// Prepares world view `index` for drawing: all its camera decides (the
@@ -2418,8 +2404,12 @@ impl Scene {
 
     /// This frame's vision circles (`[x, z, radius]`; fog of war).
     #[allow(dead_code)]
-    pub fn vision_circles(&self) -> &[[f32; 3]] {
-        &self.vision.circles
+    pub fn vision_circles(&self) -> Vec<[f32; 3]> {
+        let Some(latest) = self.latest.as_deref().filter(|_| self.vision.count() > 0) else { return Vec::new() };
+        let mut pairs = Vec::new();
+        super::table::pair_vision(&latest.vision, self.previous.as_deref().map_or(&[], |p| p.vision.as_slice()), &mut pairs);
+        let lerp = |a: f32, b: f32| a + (b - a) * self.stage.alpha;
+        pairs.iter().map(|p| [lerp(p.from[0], p.to[0]), lerp(p.from[1], p.to[1]), lerp(p.from[2], p.to[2])]).collect()
     }
 
     /// How many instances the box pass draws this frame (render tests:
@@ -2452,10 +2442,13 @@ impl Scene {
         self.stage.particles.draws.set(0);
         let (mut timestamps, mut normal_timestamps) = (timestamps, normal_timestamps);
         let mut encoders = Vec::new();
-        // Fog of war's vision circles, binned before anything fogs.
-        let mut vision = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: vision circles") });
-        self.vision.bin(&mut vision);
-        encoders.push(vision);
+        // The entity table's passes (what each view shows this frame), and
+        // fog of war's vision circles, blended and binned, before anything
+        // draws from either.
+        let mut tables = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: entity table + vision circles") });
+        self.compute.encode(&mut tables);
+        self.vision.bin(&mut tables);
+        encoders.push(tables);
         for i in 0..self.input.views.len() {
             encoders.extend(self.draw_view(device, i, timestamps.take(), normal_timestamps.take()));
         }
