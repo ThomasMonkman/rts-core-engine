@@ -1,6 +1,12 @@
-//! A scripted camera (`--bench-window`'s): keyframes of where the main
-//! camera looks and how far out, keyed on the sim tick a frame draws, so
-//! every run (any FPS, any machine) shows each tick from the same view.
+//! A scripted camera (`--bench-window`'s): a loop of keyframes of where the
+//! main camera looks and how far out, keyed on the sim tick a frame draws,
+//! so every run (any FPS, any machine) shows each tick from the same view.
+//!
+//! The time is the drawn tick, fractional (the frame's blend between the
+//! last two snapshots, as the units are drawn), so the camera glides between
+//! ticks rather than stepping once a tick. Between keys it follows a smooth
+//! curve through them (a monotone cubic per coordinate: no stop at each key,
+//! no overshoot past one), the zoom on a log scale.
 //!
 //! Render only: the frame sets the camera from [`at`] in place of
 //! `--camera`'s fixed view (`frame::render_frame`); nothing reaches the sim.
@@ -21,83 +27,94 @@ pub const fn key(tick: u64, x: f32, z: f32, zoom: f32) -> Key {
     Key { tick, x, z, zoom }
 }
 
-/// The view at `tick` (x, z, zoom): the keys (in tick order) eased between
-/// (smoothstep, so pans start and stop gently), the zoom on a log scale (a
-/// zoom from 100 to 1600 passes 400 halfway, as a wheel zooms). Before the
-/// first key, the first; after the last, the last. `None` for no keys.
-pub fn at(keys: &[Key], tick: u64) -> Option<(f32, f32, f32)> {
+/// The view at `tick` (x, z, zoom) on the loop `keys`: in tick order from
+/// the first, the last the first's view again, played over and over (its
+/// period the last's tick less the first's). Before the first key, the
+/// first. `None` for no keys.
+pub fn at(keys: &[Key], tick: f64) -> Option<(f32, f32, f32)> {
     let first = keys.first()?;
-    let next = keys.iter().position(|k| k.tick > tick);
-    let (a, b) = match next {
-        None => {
-            let last = keys.last()?;
-            return Some((last.x, last.z, last.zoom));
-        }
-        Some(0) => return Some((first.x, first.z, first.zoom)),
-        Some(i) => (keys[i - 1], keys[i]),
-    };
-    if tick == a.tick {
-        return Some((a.x, a.z, a.zoom));
+    let last = keys.last()?;
+    let period = last.tick.saturating_sub(first.tick) as f64;
+    if keys.len() < 2 || period <= 0.0 || tick <= first.tick as f64 {
+        return Some((first.x, first.z, first.zoom));
     }
-    let t = (tick - a.tick) as f32 / (b.tick - a.tick) as f32;
-    let t = t * t * (3.0 - 2.0 * t);
-    let lerp = |p: f32, q: f32| p + (q - p) * t;
-    let zoom = a.zoom * (b.zoom / a.zoom).powf(t);
-    Some((lerp(a.x, b.x), lerp(a.z, b.z), zoom))
+    // The loop's points (the last is the first again) and their times.
+    let n = keys.len() - 1;
+    let t = (tick - first.tick as f64).rem_euclid(period);
+    let time = |i: isize| -> f64 {
+        let wraps = i.div_euclid(n as isize);
+        (keys[i.rem_euclid(n as isize) as usize].tick - first.tick) as f64 + wraps as f64 * period
+    };
+    let point = |i: isize| -> [f64; 3] {
+        let k = keys[i.rem_euclid(n as isize) as usize];
+        [k.x as f64, k.z as f64, (k.zoom.max(1e-3) as f64).ln()]
+    };
+    let i = (0..n).rfind(|&i| time(i as isize) <= t).unwrap_or(0) as isize;
+    let (t0, t1) = (time(i), time(i + 1));
+    let h = t1 - t0;
+    let s = (t - t0) / h;
+    let (p0, p1) = (point(i), point(i + 1));
+    let (pm, pp) = (point(i - 1), point(i + 2));
+    let (hm, hp) = (t0 - time(i - 1), time(i + 2) - t1);
+    let out: [f64; 3] = std::array::from_fn(|c| {
+        let d = (p1[c] - p0[c]) / h;
+        let m0 = slope((p0[c] - pm[c]) / hm, d, hm, h);
+        let m1 = slope(d, (pp[c] - p1[c]) / hp, h, hp);
+        hermite(p0[c], p1[c], m0 * h, m1 * h, s)
+    });
+    Some((out[0] as f32, out[1] as f32, out[2].exp() as f32))
 }
 
-/// `cycle` (its ticks from 0) played from tick `start` over and over until
-/// `until`: a long game's path from a few minutes of keys.
-pub fn repeat(cycle: &[Key], start: u64, until: u64) -> Vec<Key> {
-    let period = cycle.last().map_or(0, |k| k.tick);
-    let mut out = Vec::new();
-    if period == 0 {
-        return cycle.to_vec();
+/// A key's slope from the secants either side of it (`a` over `ha` ticks
+/// before, `b` over `hb` after): Fritsch-Carlson's weighted harmonic mean,
+/// zero where the path turns back or holds (so it never overshoots a key).
+fn slope(a: f64, b: f64, ha: f64, hb: f64) -> f64 {
+    if a * b <= 0.0 {
+        return 0.0;
     }
-    let mut from = start;
-    while from < until {
-        // A cycle's first key is the last one's view, so each repeat after
-        // the first skips it.
-        let skip = usize::from(!out.is_empty());
-        out.extend(cycle.iter().skip(skip).map(|k| Key { tick: from + k.tick, ..*k }));
-        from += period;
-    }
-    out
+    let (wa, wb) = (2.0 * hb + ha, hb + 2.0 * ha);
+    (wa + wb) / (wa / a + wb / b)
+}
+
+fn hermite(p0: f64, p1: f64, m0: f64, m1: f64, s: f64) -> f64 {
+    let (s2, s3) = (s * s, s * s * s);
+    (2.0 * s3 - 3.0 * s2 + 1.0) * p0 + (s3 - 2.0 * s2 + s) * m0 + (-2.0 * s3 + 3.0 * s2) * p1 + (s3 - s2) * m1
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const KEYS: [Key; 3] = [key(10, 0.0, 0.0, 100.0), key(20, 100.0, 50.0, 400.0), key(40, 100.0, 50.0, 400.0)];
+    const LOOP: [Key; 4] = [key(0, 0.0, 0.0, 100.0), key(10, 100.0, 50.0, 400.0), key(30, 100.0, 0.0, 400.0), key(40, 0.0, 0.0, 100.0)];
 
-    #[test]
-    fn holds_the_ends_and_hits_each_key() {
-        assert_eq!(at(&[], 5), None);
-        assert_eq!(at(&KEYS, 0), Some((0.0, 0.0, 100.0)));
-        assert_eq!(at(&KEYS, 10), Some((0.0, 0.0, 100.0)));
-        assert_eq!(at(&KEYS, 20), Some((100.0, 50.0, 400.0)));
-        assert_eq!(at(&KEYS, 30), Some((100.0, 50.0, 400.0)));
-        assert_eq!(at(&KEYS, 1000), Some((100.0, 50.0, 400.0)));
+    fn close(a: (f32, f32, f32), b: (f32, f32, f32)) -> bool {
+        (a.0 - b.0).abs() < 1e-2 && (a.1 - b.1).abs() < 1e-2 && (a.2 - b.2).abs() < 1e-2
     }
 
     #[test]
-    fn eases_and_zooms_on_a_log_scale() {
-        // Halfway: halfway across, and the zoom's geometric mean.
-        let (x, z, zoom) = at(&KEYS, 15).unwrap();
-        assert!((x - 50.0).abs() < 1e-3 && (z - 25.0).abs() < 1e-3);
-        assert!((zoom - 200.0).abs() < 1e-2, "{zoom}");
-        // Eased: a tenth of the time in is well under a tenth of the way.
-        let (x, ..) = at(&KEYS, 11).unwrap();
-        assert!(x > 0.0 && x < 5.0, "{x}");
+    fn hits_each_key_and_loops() {
+        assert_eq!(at(&[], 5.0), None);
+        for k in LOOP {
+            for lap in 0..3 {
+                let v = at(&LOOP, (k.tick + lap * 40) as f64).unwrap();
+                assert!(close(v, (k.x, k.z, k.zoom)), "{k:?} lap {lap}: {v:?}");
+            }
+        }
+        assert!(close(at(&LOOP, 13.5).unwrap(), at(&LOOP, 93.5).unwrap()));
     }
 
     #[test]
-    fn repeats_a_cycle() {
-        let cycle = [key(0, 0.0, 0.0, 100.0), key(10, 1.0, 0.0, 200.0), key(20, 0.0, 0.0, 100.0)];
-        let keys = repeat(&cycle, 5, 45);
-        let ticks: Vec<u64> = keys.iter().map(|k| k.tick).collect();
-        assert_eq!(ticks, [5, 15, 25, 35, 45]);
-        assert_eq!(at(&keys, 35), Some((1.0, 0.0, 200.0)));
+    fn moves_smoothly_through_keys() {
+        // No stop at key 10 on the way across: x still climbing either side
+        // of it, z (which turns back there) without overshooting it.
+        let x = |t: f64| at(&LOOP, t).unwrap().0;
+        assert!(x(9.9) < x(10.0) && x(10.0) <= x(10.1));
+        assert!((0..400).all(|i| at(&LOOP, i as f64 * 0.1).unwrap().1 <= 50.0 + 1e-3));
+        // Between ticks: the camera has moved, the step small.
+        let (a, b) = (x(4.0), x(4.5));
+        assert!(b > a && b - a < 10.0);
+        // The zoom halfway between 100 and 400 (log scale) is near 200.
+        let zoom = at(&LOOP, 35.0).unwrap().2;
+        assert!(zoom > 150.0 && zoom < 260.0, "{zoom}");
     }
 }

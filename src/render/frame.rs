@@ -2361,7 +2361,9 @@ pub fn render_frame(s: &mut RenderState) {
     // `--camera`, held through start-up, so the interface's opening camera
     // move (FAF restores its saved view) doesn't replace it; or the bench's
     // scripted camera, at the tick this frame draws, all the way through.
-    let view = super::camera_path::at(&s.camera_path, s.world.tick).or(s.camera_override.filter(|_| s.world.tick < CAMERA_OVERRIDE_TICKS));
+    // The drawn tick: between the last two snapshots, as the units are.
+    let drawn = (s.world.tick as f64 - 1.0 + f64::from(s.world.blend())).max(0.0);
+    let view = super::camera_path::at(&s.camera_path, drawn).or(s.camera_override.filter(|_| s.world.tick < CAMERA_OVERRIDE_TICKS));
     if let Some((x, z, d)) = view {
         let y = s.world.look_at_height(x, z);
         if let Some(cam) = s.world.camera_mut() {
