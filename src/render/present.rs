@@ -386,8 +386,10 @@ impl Presenter {
     /// input, the strategic icons and world overlays laid out at its
     /// positions, then everything encoded, submitted and presented. Returns
     /// what the frame worked out and how long to wait before the next (the
-    /// Frametime option's cap; offscreen frames' pacing).
-    pub fn late(&mut self, late: Late) -> (PresentOut, Duration) {
+    /// Frametime option's cap; offscreen frames' pacing). `prepared` runs
+    /// once the prepare is home (the rest of the frame no longer needs the
+    /// main thread's next one to wait: see [`run`]).
+    pub fn late(&mut self, late: Late, prepared: &mut dyn FnMut()) -> (PresentOut, Duration) {
         let _frame = rts_core_engine::prof_span!("present: late");
         let mut waited = Duration::ZERO;
         if let Some(input) = late.input {
@@ -403,9 +405,12 @@ impl Presenter {
                 rx.recv().expect("prepare worker panicked")
             };
             waited += wait.elapsed();
+            prepared();
             let _s = rts_core_engine::prof_span!("prepare scene");
             self.scene.prepare_finish(stage, &self.device, &self.queue);
             results = Some(self.scene.results());
+        } else {
+            prepared();
         }
         let screen = [self.config.width as f32, self.config.height as f32];
         // The strategic icons at this frame's positions, under the interface.
@@ -883,7 +888,8 @@ impl LastLate {
 trait Head {
     fn command(&mut self, c: Command);
     fn early(&mut self, e: Early);
-    fn late(&mut self, l: Late) -> (PresentOut, Duration);
+    /// Draws the frame, calling `prepared` once its prepare is home.
+    fn late(&mut self, l: Late, prepared: &mut dyn FnMut()) -> (PresentOut, Duration);
     fn absorb(&mut self, l: &mut Late);
     /// The input the scene has (for a frame drawn without a first half).
     fn input(&self) -> FrameInput;
@@ -896,8 +902,8 @@ impl Head for Presenter {
     fn early(&mut self, e: Early) {
         Presenter::early(self, e);
     }
-    fn late(&mut self, l: Late) -> (PresentOut, Duration) {
-        Presenter::late(self, l)
+    fn late(&mut self, l: Late, prepared: &mut dyn FnMut()) -> (PresentOut, Duration) {
+        Presenter::late(self, l, prepared)
     }
     fn absorb(&mut self, l: &mut Late) {
         Presenter::absorb(self, l);
@@ -911,14 +917,15 @@ impl Head for Presenter {
 /// first half (starting the prepare), then its second half, and draws;
 /// halves that don't come in time are the last frame's again.
 ///
-/// One frame is asked for at a time: the next only once the last one's
-/// second half is here, so the frame drawn is always the one just made.
-/// (A frame drawn again while the main thread was late used to ask for
-/// another, which the main thread then made straight after the late one.
-/// From then on each frame was already whole when this thread took it:
-/// drawn a frame late, its prepare waited out in full instead of running
-/// beside the interface's Lua, for as long as the main thread's frames were
-/// the quicker.)
+/// The next frame is asked for as soon as this one's second half is here
+/// and its prepare is home, so the main thread makes it while this one is
+/// laid out, encoded and presented (a frame's time is the slower thread's,
+/// not the two added). One frame is asked for at a time: never another
+/// until the last one's second half has come, so at most one frame waits
+/// ahead of the one drawn, made after that one's second half. (A frame
+/// drawn again while the main thread was late used to ask for another,
+/// which the main thread then made straight after the late one: from then
+/// on every frame was made a whole frame before it was drawn.)
 fn run<P: Head>(mut p: P, rx: Receiver<Message>, out: std::sync::Arc<std::sync::Mutex<Option<PresentOut>>>, ready: impl Fn()) {
     let mut last = LastLate::default();
     // A first half that came while the thread waited for a second.
@@ -969,7 +976,13 @@ fn run<P: Head>(mut p: P, rx: Receiver<Message>, out: std::sync::Arc<std::sync::
             Late { capture: late_capture, ..last.again() }
         };
         last.keep(&late);
-        let (o, delay) = p.late(late);
+        let mut prepared = || {
+            if !asked {
+                asked = true;
+                ready();
+            }
+        };
+        let (o, delay) = p.late(late, &mut prepared);
         if let Ok(mut slot) = out.lock() {
             // (Results not yet taken are kept if this frame prepared none.)
             let kept = slot.take();
@@ -1030,14 +1043,22 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Ev {
         Ready,
+        /// The main thread starts a frame, and has sent both its halves.
+        MainStart(u32),
+        MainDone(u32),
         Early(Option<u32>),
-        /// A second half drawn: its frame (`None`: the last one's again).
-        Drawn(Option<u32>),
+        /// A frame's drawing, by its second half's frame (`None`: the last
+        /// one's again).
+        DrawStart(Option<u32>),
+        DrawEnd(Option<u32>),
         Absorbed(Option<u32>),
     }
 
-    /// A [`Head`] that only logs what it's given (frames by `hovered`; a
-    /// frame drawn again has none).
+    /// How long the stand-in takes to draw a frame.
+    const DRAW: Duration = Duration::from_millis(30);
+
+    /// A [`Head`] that logs what it's given (frames by `hovered`; a frame
+    /// drawn again has none) and takes [`DRAW`] to draw.
     struct Fake {
         log: Arc<Mutex<Vec<Ev>>>,
     }
@@ -1047,8 +1068,12 @@ mod tests {
         fn early(&mut self, e: Early) {
             self.log.lock().unwrap().push(Ev::Early(e.input.hovered));
         }
-        fn late(&mut self, l: Late) -> (PresentOut, Duration) {
-            self.log.lock().unwrap().push(Ev::Drawn(l.input.and_then(|i| i.hovered)));
+        fn late(&mut self, l: Late, prepared: &mut dyn FnMut()) -> (PresentOut, Duration) {
+            let k = l.input.and_then(|i| i.hovered);
+            self.log.lock().unwrap().push(Ev::DrawStart(k));
+            prepared();
+            std::thread::sleep(DRAW);
+            self.log.lock().unwrap().push(Ev::DrawEnd(k));
             (PresentOut::default(), Duration::ZERO)
         }
         fn absorb(&mut self, l: &mut Late) {
@@ -1063,15 +1088,19 @@ mod tests {
         FrameInput { hovered: Some(k), ..Default::default() }
     }
 
-    /// A main thread late with a frame's second half (frame 1) or its
-    /// first (frame 3) doesn't leave the present thread a frame behind: it
-    /// asks for one frame at a time, so the frame it draws is the one just
-    /// made (never one already whole when it was asked for the next), and
-    /// every half comes through once, in order.
+    fn at(log: &[Ev], e: &Ev) -> usize {
+        log.iter().position(|x| x == e).unwrap_or_else(|| panic!("no {e:?}: {log:?}"))
+    }
+
+    /// The main thread makes the next frame while the present thread draws
+    /// this one, and is never more than that one frame ahead, even after it
+    /// was late with a frame's second half (frame 1) or its first (frame
+    /// 3): every half comes through once, in order.
     #[test]
-    fn a_late_half_leaves_one_frame_asked_for() {
+    fn frames_overlap_one_ahead_after_a_late_half() {
         const FRAMES: u32 = 6;
-        let late_by = MAIN_WAIT + Duration::from_millis(30);
+        // (Past the wait, which can start a drawing after the half was sent.)
+        let late_by = MAIN_WAIT + DRAW + Duration::from_millis(40);
         let log = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = std::sync::mpsc::channel();
         let (ask, asked) = std::sync::mpsc::channel();
@@ -1087,6 +1116,7 @@ mod tests {
         let present = std::thread::spawn(move || run(head, rx, out, ready));
         for k in 0..FRAMES {
             asked.recv_timeout(Duration::from_secs(5)).expect("asked for a frame");
+            log.lock().unwrap().push(Ev::MainStart(k));
             if k == 3 {
                 std::thread::sleep(late_by);
             }
@@ -1096,6 +1126,7 @@ mod tests {
             }
             let late = Late { input: Some(frame(k)), ui_items: Arc::default(), ui_scale: 1.0, egui: Arc::default(), egui_textures: Default::default(), pixels_per_point: 1.0, capture: None };
             tx.send(Message::Late(Box::new(late))).unwrap();
+            log.lock().unwrap().push(Ev::MainDone(k));
         }
         // The last frame drawn, then the thread ends with the channel.
         asked.recv_timeout(Duration::from_secs(5)).expect("asked after the last frame");
@@ -1103,24 +1134,35 @@ mod tests {
         present.join().unwrap();
         let log = std::mem::take(&mut *log.lock().unwrap());
 
-        // Never two frames asked for at once.
+        // Never two frames asked for at once: the main thread is at most
+        // one frame ahead of the second halves taken.
         let mut out = 0i32;
         for e in &log {
             match e {
                 Ev::Ready => out += 1,
-                Ev::Drawn(Some(_)) | Ev::Absorbed(Some(_)) => out -= 1,
+                Ev::DrawStart(Some(_)) | Ev::Absorbed(Some(_)) => out -= 1,
                 _ => {}
             }
             assert!((0..=1).contains(&out), "{out} frames asked for at once: {log:?}");
         }
         // Each frame's halves once, in order.
         let firsts: Vec<u32> = log.iter().filter_map(|e| if let Ev::Early(Some(k)) = e { Some(*k) } else { None }).collect();
-        let seconds: Vec<u32> = log.iter().filter_map(|e| if let Ev::Drawn(Some(k)) | Ev::Absorbed(Some(k)) = e { Some(*k) } else { None }).collect();
+        let seconds: Vec<u32> = log.iter().filter_map(|e| if let Ev::DrawStart(Some(k)) | Ev::Absorbed(Some(k)) = e { Some(*k) } else { None }).collect();
         assert_eq!(firsts, (0..FRAMES).collect::<Vec<_>>(), "{log:?}");
         assert_eq!(seconds, (0..FRAMES).collect::<Vec<_>>(), "{log:?}");
         // Frame 1's second half came after it was drawn again: taken in,
         // then drawn as the last frame's; every other frame drawn whole.
         assert!(log.contains(&Ev::Absorbed(Some(1))), "{log:?}");
-        assert_eq!(log.iter().filter(|e| matches!(e, Ev::Drawn(Some(_)))).count(), FRAMES as usize - 1, "{log:?}");
+        // The overlap: each frame drawn whole has the main thread start the
+        // next before it's done (not waiting for it to finish).
+        for k in (0..FRAMES - 1).filter(|&k| k != 1) {
+            assert!(at(&log, &Ev::MainStart(k + 1)) < at(&log, &Ev::DrawEnd(Some(k))), "frame {} waited for {k}'s drawing: {log:?}", k + 1);
+        }
+        // No lag: each frame is started only once the last one's second
+        // half is in.
+        for k in 1..FRAMES {
+            let taken = log.iter().position(|e| matches!(e, Ev::DrawStart(Some(j)) | Ev::Absorbed(Some(j)) if *j == k - 1)).unwrap();
+            assert!(taken < at(&log, &Ev::MainStart(k)), "frame {k} made before {}'s second half was taken: {log:?}", k - 1);
+        }
     }
 }
