@@ -321,8 +321,9 @@ pub struct SecondHead {
     /// Snapshots taken since its last frame: its scene takes every one.
     pub deltas: Vec<super::world::SceneDelta>,
     /// Root frame 1's draw list (physical pixels), made in the main
-    /// window's frame (the interface runs once per main frame).
-    pub ui_items: Vec<rts_core_engine::ui::controls::DrawItem>,
+    /// window's frame (the interface runs once per main frame); shared
+    /// with the frames that draw it.
+    pub ui_items: std::sync::Arc<Vec<rts_core_engine::ui::controls::DrawItem>>,
     /// `--screenshot`: saved here, before the main window's: asked for by
     /// the main frame, sent with this head's next frame, then saved.
     pub capture: Option<std::path::PathBuf>,
@@ -885,7 +886,7 @@ impl RenderState {
             size: (w, h),
             scale_factor: scale,
             deltas: std::mem::take(&mut self.second_stash),
-            ui_items: Vec::new(),
+            ui_items: Default::default(),
             capture,
             capture_requested: false,
             capture_sent: false,

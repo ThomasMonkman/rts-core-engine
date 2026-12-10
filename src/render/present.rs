@@ -27,13 +27,17 @@ pub struct Early {
 /// its meshes), the interface's draw list, egui's output, and whether to
 /// save this frame.
 pub struct Late {
-    pub input: FrameInput,
-    /// The interface's draw list (physical pixels) and its scale.
-    pub ui_items: Vec<rts_core_engine::ui::controls::DrawItem>,
+    /// `None`: the first half's (a head whose interface part was already in
+    /// it, or a frame drawn again).
+    pub input: Option<FrameInput>,
+    /// The interface's draw list (physical pixels) and its scale. Shared,
+    /// not copied: kept to draw again if the next frame is late, and a
+    /// second head sends the same list until the interface makes another.
+    pub ui_items: Arc<Vec<rts_core_engine::ui::controls::DrawItem>>,
     pub ui_scale: f32,
     /// egui's debug windows and status bar: tessellated, with their texture
     /// changes, at `pixels_per_point`.
-    pub egui: Vec<egui::ClippedPrimitive>,
+    pub egui: Arc<Vec<egui::ClippedPrimitive>>,
     pub egui_textures: egui::TexturesDelta,
     pub pixels_per_point: f32,
     /// Save this frame (`--screenshot`, `Dump_Frame`).
@@ -386,7 +390,9 @@ impl Presenter {
     pub fn late(&mut self, late: Late) -> (PresentOut, Duration) {
         let _frame = rts_core_engine::prof_span!("present: late");
         let mut waited = Duration::ZERO;
-        self.scene.set_input(&self.device, late.input);
+        if let Some(input) = late.input {
+            self.scene.set_input(&self.device, input);
+        }
         let mut results = None;
         if let Some(rx) = self.stage.take() {
             let wait = Instant::now();
@@ -401,22 +407,21 @@ impl Presenter {
             self.scene.prepare_finish(stage, &self.device, &self.queue);
             results = Some(self.scene.results());
         }
-        let input = self.scene.input().clone();
         let screen = [self.config.width as f32, self.config.height as f32];
         // The strategic icons at this frame's positions, under the interface.
         let icon_rects = {
             let _s = rts_core_engine::prof_span!("strategic icons");
-            let sources = super::overlays::Sources { scene: &self.scene, input: &input };
+            let sources = super::overlays::Sources { scene: &self.scene, input: self.scene.input() };
             // (The projectiles' quads, then the icons: instanced, under
             // the econ labels and the interface.)
             let (mut items, rects) = super::overlays::icon_items(&sources, &mut self.icon_cache);
             let at = items.len();
             items.extend(super::overlays::econ_items(&sources, &mut self.ui_renderer, &mut self.icon_cache));
-            items.extend(late.ui_items);
             let _u = rts_core_engine::prof_span!("interface upload");
             self.ui_renderer.scale = late.ui_scale;
             let icons = super::ui::Icons { draws: self.icon_cache.draws(), textures: self.icon_cache.textures(), at };
-            self.ui_renderer.prepare(&self.device, &self.queue, &items, icons, screen);
+            // (The interface's list after them, drawn where it is.)
+            self.ui_renderer.prepare(&self.device, &self.queue, &[&items, &late.ui_items], icons, screen);
             rects
         };
         // The world overlays, in their own egui context (logical points).
@@ -428,7 +433,7 @@ impl Presenter {
         let world_input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(points[0], points[1]))), ..Default::default() };
         let world_output = {
             let _s = rts_core_engine::prof_span!("world overlays");
-            let sources = super::overlays::Sources { scene: &self.scene, input: &input };
+            let sources = super::overlays::Sources { scene: &self.scene, input: self.scene.input() };
             self.world_ctx.run_ui(world_input, |ui| super::overlays::draw_world_overlays(ui.ctx(), &sources))
         };
         let world_primitives = self.world_ctx.tessellate(world_output.shapes, world_output.pixels_per_point);
@@ -721,8 +726,10 @@ impl Presenter {
 
     /// A second half that came too late to draw: its input and egui's
     /// texture changes still apply.
-    fn absorb(&mut self, late: &Late) {
-        self.scene.set_input(&self.device, late.input.clone());
+    fn absorb(&mut self, late: &mut Late) {
+        if let Some(input) = late.input.take() {
+            self.scene.set_input(&self.device, input);
+        }
         for (id, delta) in &late.egui_textures.set {
             self.egui_renderer.update_texture(&self.device, &self.queue, *id, delta);
         }
@@ -793,28 +800,25 @@ const MAIN_WAIT: Duration = Duration::from_millis(50);
 pub struct PresentThread {
     tx: std::sync::mpsc::Sender<Message>,
     out: std::sync::Arc<std::sync::Mutex<Option<PresentOut>>>,
-    /// A frame's "ready" is out and the main thread hasn't taken it.
-    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PresentThread {
     /// Starts `presenter` on its own thread, paced by its swapchain. `ready`
-    /// tells the main thread to make the next frame (each time the thread
-    /// starts one).
+    /// tells the main thread to make the next frame (one asked for at a
+    /// time: see [`run`]).
     pub fn spawn(presenter: Presenter, name: &str, ready: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let out = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (o, p) = (out.clone(), pending.clone());
+        let o = out.clone();
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
                 rts_core_engine::engine::tracy::name_current();
                 super::prioritise_render_thread();
-                run(presenter, rx, o, p, ready);
+                run(presenter, rx, o, ready);
             })
             .expect("present thread");
-        Self { tx, out, pending }
+        Self { tx, out }
     }
 
     pub fn command(&self, c: Command) {
@@ -829,10 +833,8 @@ impl PresentThread {
         let _ = self.tx.send(Message::Late(Box::new(l)));
     }
 
-    /// The latest frame's output, if one finished since the last call; the
-    /// main thread is making the frame its "ready" asked for.
+    /// The latest frame's output, if one finished since the last call.
     pub fn take_out(&self) -> Option<PresentOut> {
-        self.pending.store(false, std::sync::atomic::Ordering::Release);
         self.out.lock().ok()?.take()
     }
 }
@@ -845,26 +847,28 @@ enum Got {
     Closed,
 }
 
-/// The last frame's second half, drawn again when the main thread is late.
+/// The last frame's second half, drawn again when the main thread is late
+/// (shared with the frame it came in, not copied).
 #[derive(Default)]
 struct LastLate {
-    ui_items: Vec<rts_core_engine::ui::controls::DrawItem>,
+    ui_items: Arc<Vec<rts_core_engine::ui::controls::DrawItem>>,
     ui_scale: f32,
-    egui: Vec<egui::ClippedPrimitive>,
+    egui: Arc<Vec<egui::ClippedPrimitive>>,
     pixels_per_point: f32,
 }
 
 impl LastLate {
     fn keep(&mut self, l: &Late) {
-        self.ui_items.clone_from(&l.ui_items);
+        self.ui_items = l.ui_items.clone();
         self.ui_scale = l.ui_scale;
-        self.egui.clone_from(&l.egui);
+        self.egui = l.egui.clone();
         self.pixels_per_point = l.pixels_per_point;
     }
 
-    fn again(&self, input: FrameInput) -> Late {
+    /// The last frame's second half, over the input the scene has.
+    fn again(&self) -> Late {
         Late {
-            input,
+            input: None,
             ui_items: self.ui_items.clone(),
             ui_scale: self.ui_scale.max(0.25),
             egui: self.egui.clone(),
@@ -875,15 +879,55 @@ impl LastLate {
     }
 }
 
+/// What [`run`] drives: the [`Presenter`] (a stand-in in the tests).
+trait Head {
+    fn command(&mut self, c: Command);
+    fn early(&mut self, e: Early);
+    fn late(&mut self, l: Late) -> (PresentOut, Duration);
+    fn absorb(&mut self, l: &mut Late);
+    /// The input the scene has (for a frame drawn without a first half).
+    fn input(&self) -> FrameInput;
+}
+
+impl Head for Presenter {
+    fn command(&mut self, c: Command) {
+        Presenter::command(self, c);
+    }
+    fn early(&mut self, e: Early) {
+        Presenter::early(self, e);
+    }
+    fn late(&mut self, l: Late) -> (PresentOut, Duration) {
+        Presenter::late(self, l)
+    }
+    fn absorb(&mut self, l: &mut Late) {
+        Presenter::absorb(self, l);
+    }
+    fn input(&self) -> FrameInput {
+        self.scene.input().clone()
+    }
+}
+
 /// The present thread: each frame asks the main thread for it, takes its
 /// first half (starting the prepare), then its second half, and draws;
 /// halves that don't come in time are the last frame's again.
-fn run(mut p: Presenter, rx: Receiver<Message>, out: std::sync::Arc<std::sync::Mutex<Option<PresentOut>>>, pending: std::sync::Arc<std::sync::atomic::AtomicBool>, ready: impl Fn()) {
+///
+/// One frame is asked for at a time: the next only once the last one's
+/// second half is here, so the frame drawn is always the one just made.
+/// (A frame drawn again while the main thread was late used to ask for
+/// another, which the main thread then made straight after the late one.
+/// From then on each frame was already whole when this thread took it:
+/// drawn a frame late, its prepare waited out in full instead of running
+/// beside the interface's Lua, for as long as the main thread's frames were
+/// the quicker.)
+fn run<P: Head>(mut p: P, rx: Receiver<Message>, out: std::sync::Arc<std::sync::Mutex<Option<PresentOut>>>, ready: impl Fn()) {
     let mut last = LastLate::default();
     // A first half that came while the thread waited for a second.
     let mut early_next: Option<Early> = None;
+    // A frame is asked for and its second half hasn't come.
+    let mut asked = false;
     loop {
-        if !pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        if !asked {
+            asked = true;
             ready();
         }
         // The capture a late second half asked for: taken with this frame,
@@ -896,8 +940,9 @@ fn run(mut p: Presenter, rx: Receiver<Message>, out: std::sync::Arc<std::sync::M
         let early = match got {
             Got::Early(e) => Some(e),
             // A late second half: kept for the frames to come.
-            Got::Late(l) => {
-                p.absorb(&l);
+            Got::Late(mut l) => {
+                asked = false;
+                p.absorb(&mut l);
                 last.keep(&l);
                 late_capture = l.capture;
                 None
@@ -905,21 +950,23 @@ fn run(mut p: Presenter, rx: Receiver<Message>, out: std::sync::Arc<std::sync::M
             Got::Timeout => None,
             Got::Closed => return,
         };
-        let input = early.as_ref().map_or_else(|| p.scene.input().clone(), |e| e.input.clone());
         let fresh = early.is_some();
-        p.early(early.unwrap_or(Early { deltas: Vec::new(), input }));
+        p.early(early.unwrap_or_else(|| Early { deltas: Vec::new(), input: p.input() }));
         let late = if fresh {
             match wait(&rx, &mut p, Half::Second) {
-                Got::Late(l) => *l,
+                Got::Late(l) => {
+                    asked = false;
+                    *l
+                }
                 Got::Early(e) => {
                     early_next = Some(e);
-                    last.again(p.scene.input().clone())
+                    last.again()
                 }
-                Got::Timeout => last.again(p.scene.input().clone()),
+                Got::Timeout => last.again(),
                 Got::Closed => return,
             }
         } else {
-            Late { capture: late_capture, ..last.again(p.scene.input().clone()) }
+            Late { capture: late_capture, ..last.again() }
         };
         last.keep(&late);
         let (o, delay) = p.late(late);
@@ -948,13 +995,13 @@ enum Half {
 
 /// The next half of a frame, applying commands as they come; `Timeout`
 /// after [`MAIN_WAIT`].
-fn wait(rx: &Receiver<Message>, p: &mut Presenter, half: Half) -> Got {
+fn wait(rx: &Receiver<Message>, p: &mut impl Head, half: Half) -> Got {
     let deadline = Instant::now() + MAIN_WAIT;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         // The time blocked, not the commands' (a span per message). The
-        // second half's is ~0 when it was already queued: a frame the main
-        // thread made before this thread asked for it.
+        // second half's is ~0 when it was already queued: a frame made
+        // before this thread asked for it.
         let got = {
             let _w = match half {
                 Half::First => rts_core_engine::prof_span!("wait: first half"),
@@ -972,5 +1019,108 @@ fn wait(rx: &Receiver<Message>, p: &mut Presenter, half: Half) -> Got {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Got::Timeout,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Got::Closed,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Debug, PartialEq)]
+    enum Ev {
+        Ready,
+        Early(Option<u32>),
+        /// A second half drawn: its frame (`None`: the last one's again).
+        Drawn(Option<u32>),
+        Absorbed(Option<u32>),
+    }
+
+    /// A [`Head`] that only logs what it's given (frames by `hovered`; a
+    /// frame drawn again has none).
+    struct Fake {
+        log: Arc<Mutex<Vec<Ev>>>,
+    }
+
+    impl Head for Fake {
+        fn command(&mut self, _: Command) {}
+        fn early(&mut self, e: Early) {
+            self.log.lock().unwrap().push(Ev::Early(e.input.hovered));
+        }
+        fn late(&mut self, l: Late) -> (PresentOut, Duration) {
+            self.log.lock().unwrap().push(Ev::Drawn(l.input.and_then(|i| i.hovered)));
+            (PresentOut::default(), Duration::ZERO)
+        }
+        fn absorb(&mut self, l: &mut Late) {
+            self.log.lock().unwrap().push(Ev::Absorbed(l.input.take().and_then(|i| i.hovered)));
+        }
+        fn input(&self) -> FrameInput {
+            FrameInput::default()
+        }
+    }
+
+    fn frame(k: u32) -> FrameInput {
+        FrameInput { hovered: Some(k), ..Default::default() }
+    }
+
+    /// A main thread late with a frame's second half (frame 1) or its
+    /// first (frame 3) doesn't leave the present thread a frame behind: it
+    /// asks for one frame at a time, so the frame it draws is the one just
+    /// made (never one already whole when it was asked for the next), and
+    /// every half comes through once, in order.
+    #[test]
+    fn a_late_half_leaves_one_frame_asked_for() {
+        const FRAMES: u32 = 6;
+        let late_by = MAIN_WAIT + Duration::from_millis(30);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ask, asked) = std::sync::mpsc::channel();
+        let head = Fake { log: log.clone() };
+        let out = Arc::new(Mutex::new(None));
+        let ready = {
+            let log = log.clone();
+            move || {
+                log.lock().unwrap().push(Ev::Ready);
+                let _ = ask.send(());
+            }
+        };
+        let present = std::thread::spawn(move || run(head, rx, out, ready));
+        for k in 0..FRAMES {
+            asked.recv_timeout(Duration::from_secs(5)).expect("asked for a frame");
+            if k == 3 {
+                std::thread::sleep(late_by);
+            }
+            tx.send(Message::Early(Early { deltas: Vec::new(), input: frame(k) })).unwrap();
+            if k == 1 {
+                std::thread::sleep(late_by);
+            }
+            let late = Late { input: Some(frame(k)), ui_items: Arc::default(), ui_scale: 1.0, egui: Arc::default(), egui_textures: Default::default(), pixels_per_point: 1.0, capture: None };
+            tx.send(Message::Late(Box::new(late))).unwrap();
+        }
+        // The last frame drawn, then the thread ends with the channel.
+        asked.recv_timeout(Duration::from_secs(5)).expect("asked after the last frame");
+        drop(tx);
+        present.join().unwrap();
+        let log = std::mem::take(&mut *log.lock().unwrap());
+
+        // Never two frames asked for at once.
+        let mut out = 0i32;
+        for e in &log {
+            match e {
+                Ev::Ready => out += 1,
+                Ev::Drawn(Some(_)) | Ev::Absorbed(Some(_)) => out -= 1,
+                _ => {}
+            }
+            assert!((0..=1).contains(&out), "{out} frames asked for at once: {log:?}");
+        }
+        // Each frame's halves once, in order.
+        let firsts: Vec<u32> = log.iter().filter_map(|e| if let Ev::Early(Some(k)) = e { Some(*k) } else { None }).collect();
+        let seconds: Vec<u32> = log.iter().filter_map(|e| if let Ev::Drawn(Some(k)) | Ev::Absorbed(Some(k)) = e { Some(*k) } else { None }).collect();
+        assert_eq!(firsts, (0..FRAMES).collect::<Vec<_>>(), "{log:?}");
+        assert_eq!(seconds, (0..FRAMES).collect::<Vec<_>>(), "{log:?}");
+        // Frame 1's second half came after it was drawn again: taken in,
+        // then drawn as the last frame's; every other frame drawn whole.
+        assert!(log.contains(&Ev::Absorbed(Some(1))), "{log:?}");
+        assert_eq!(log.iter().filter(|e| matches!(e, Ev::Drawn(Some(_)))).count(), FRAMES as usize - 1, "{log:?}");
     }
 }

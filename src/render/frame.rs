@@ -1737,7 +1737,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         }
         s.world.set_head_views(1, views);
         if let Some(h) = s.second.as_mut() {
-            h.ui_items = items;
+            h.ui_items = std::sync::Arc::new(items);
         }
     }
     // The range overlays the interface has on, and each kind's own style.
@@ -2282,7 +2282,7 @@ pub fn second_frame(s: &mut RenderState) {
     frame.cursor = input.cursor.filter(|_| here).map(|(x, y)| [x as f32, y as f32]);
     frame.overlays.cursor = input.cursor.filter(|_| here);
     (frame.overlays.left_press, frame.overlays.right_press) = if here { (player.left_press, player.right_press) } else { (None, None) };
-    h.presenter.early(crate::render::present::Early { deltas: std::mem::take(&mut h.deltas), input: frame.clone() });
+    h.presenter.early(crate::render::present::Early { deltas: std::mem::take(&mut h.deltas), input: frame });
     // `--screenshot`: this head's frame first (the main window's exits).
     let capture = match &h.capture {
         Some(path) if h.capture_requested && !h.capture_sent => {
@@ -2292,11 +2292,12 @@ pub fn second_frame(s: &mut RenderState) {
         _ => None,
     };
     let (egui, egui_textures) = fps_readout(h, *show_status);
+    // (Its input is the first half's: the interface's part was in it.)
     h.presenter.late(crate::render::present::Late {
-        input: frame,
+        input: None,
         ui_items: h.ui_items.clone(),
         ui_scale: h.scale_factor.max(0.25),
-        egui,
+        egui: std::sync::Arc::new(egui),
         egui_textures,
         pixels_per_point: h.scale_factor.max(0.25),
         capture,
@@ -2798,10 +2799,10 @@ pub fn render_frame(s: &mut RenderState) {
     let capture = capture.map(|path| Capture::Run { path, exit: true }).or_else(|| s.screenshot_request.take());
     // The second half: the interface's draw list, egui's output.
     let late = crate::render::present::Late {
-        input: s.frame_input.clone(),
-        ui_items: std::mem::take(&mut s.ui_items),
+        input: Some(s.frame_input.clone()),
+        ui_items: std::sync::Arc::new(std::mem::take(&mut s.ui_items)),
         ui_scale: s.ui_scale(),
-        egui: primitives,
+        egui: std::sync::Arc::new(primitives),
         egui_textures: full_output.textures_delta,
         pixels_per_point: full_output.pixels_per_point,
         capture,
