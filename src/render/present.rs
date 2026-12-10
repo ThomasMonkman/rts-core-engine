@@ -390,7 +390,12 @@ impl Presenter {
         let mut results = None;
         if let Some(rx) = self.stage.take() {
             let wait = Instant::now();
-            let stage = rx.recv().expect("prepare worker panicked");
+            let stage = {
+                // Long when `late` follows `early` at once (the interface's
+                // half was already here): the prepare then overlaps nothing.
+                let _w = rts_core_engine::prof_span!("wait: prepare worker");
+                rx.recv().expect("prepare worker panicked")
+            };
             waited += wait.elapsed();
             let _s = rts_core_engine::prof_span!("prepare scene");
             self.scene.prepare_finish(stage, &self.device, &self.queue);
@@ -436,6 +441,7 @@ impl Presenter {
         let current = match &self.surface {
             Some(s) if self.hidden.is_none() && !unreadable => {
                 self.pace();
+                let _a = rts_core_engine::prof_span!("acquire");
                 let current = s.get_current_texture();
                 self.last_acquired = Some(Instant::now());
                 Some(current)
@@ -485,6 +491,7 @@ impl Presenter {
         let encode = rts_core_engine::prof_span!("encode");
         let mut bracket = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: start (GPU timing)") });
         if let Some(g) = self.gpu_prof.as_mut() {
+            let _s = rts_core_engine::prof_span!("encode: gpu timing collect");
             g.collect(&self.device);
             if g.frame_ms > 0.0 {
                 self.gpu_ms += (g.frame_ms - self.gpu_ms) * if self.gpu_ms == 0.0 { 1.0 } else { 0.1 };
@@ -498,12 +505,16 @@ impl Presenter {
         let normals_zone = if self.scene.map.is_ready() { self.gpu_prof.as_mut().and_then(|g| g.zone(super::gpu_prof::gpu_zone!("terrain normals pass"))) } else { None };
         let scene_zone = self.gpu_prof.as_mut().and_then(|g| g.zone(super::gpu_prof::gpu_zone!("scene pass")));
         let ui_zone = self.gpu_prof.as_mut().and_then(|g| g.zone(super::gpu_prof::gpu_zone!("ui pass")));
-        for (id, delta) in &late.egui_textures.set {
-            self.egui_renderer.update_texture(&self.device, &self.queue, *id, delta);
+        {
+            let _s = rts_core_engine::prof_span!("encode: egui textures");
+            for (id, delta) in &late.egui_textures.set {
+                self.egui_renderer.update_texture(&self.device, &self.queue, *id, delta);
+            }
         }
         let scene_encoders = self.scene.draw(&self.device, &view, self.gpu_prof.as_ref().and_then(|g| g.writes(scene_zone)), self.gpu_prof.as_ref().and_then(|g| g.writes(normals_zone)));
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: overlays + interface + debug windows") });
         // The world overlays over the scene, under the interface.
+        let world_span = rts_core_engine::prof_span!("encode: world overlays");
         for (id, delta) in &world_output.textures_delta.set {
             self.world_renderer.update_texture(&self.device, &self.queue, *id, delta);
         }
@@ -524,6 +535,7 @@ impl Presenter {
         for id in &world_output.textures_delta.free {
             self.world_renderer.free_texture(id);
         }
+        drop(world_span);
         // The SupCom interface over the scene (under the debug windows).
         {
             let _s = rts_core_engine::prof_span!("encode interface");
@@ -531,6 +543,7 @@ impl Presenter {
         }
         // `Dump_Frame`: the game's picture, before the debug windows.
         let mut readback = late.capture.as_ref().filter(|c| !c.with_debug_windows()).map(|_| self.copy_out(&mut encoder, frame_texture));
+        let debug_span = rts_core_engine::prof_span!("encode: debug windows");
         let extra_cmd_bufs = self.egui_renderer.update_buffers(&self.device, &self.queue, &mut encoder, &late.egui, &screen_descriptor);
         {
             let mut pass = encoder
@@ -549,15 +562,17 @@ impl Presenter {
         for id in &late.egui_textures.free {
             self.egui_renderer.free_texture(id);
         }
+        drop(debug_span);
         // `--screenshot`: the frame as shown.
         if late.capture.as_ref().is_some_and(Capture::with_debug_windows) {
             readback = Some(self.copy_out(&mut encoder, frame_texture));
         }
         if let Some(g) = self.gpu_prof.as_mut() {
+            let _s = rts_core_engine::prof_span!("encode: gpu timing resolve");
             g.end_bracket(&mut encoder);
             g.resolve(&mut encoder);
         }
-        let _ = encode;
+        drop(encode);
         let submit_span = rts_core_engine::prof_span!("submit");
         // Finishing an encoder is where wgpu replays its recorded passes:
         // the frame's encoders finish in parallel on the render pool, in
@@ -617,7 +632,7 @@ impl Presenter {
             }
         }
         self.start_saves();
-        let _ = submit_span;
+        drop(submit_span);
         let presented = surface_texture.is_some();
         if let Some(t) = surface_texture {
             let _s = rts_core_engine::prof_span!("present");
@@ -874,26 +889,27 @@ fn run(mut p: Presenter, rx: Receiver<Message>, out: std::sync::Arc<std::sync::M
         // The capture a late second half asked for: taken with this frame,
         // which draws that half again (it's asked for once).
         let mut late_capture = None;
-        let early = match early_next.take() {
-            Some(e) => Some(e),
-            None => match wait(&rx, &mut p) {
-                Got::Early(e) => Some(e),
-                // A late second half: kept for the frames to come.
-                Got::Late(l) => {
-                    p.absorb(&l);
-                    last.keep(&l);
-                    late_capture = l.capture;
-                    None
-                }
-                Got::Timeout => None,
-                Got::Closed => return,
-            },
+        let got = match early_next.take() {
+            Some(e) => Got::Early(e),
+            None => wait(&rx, &mut p, Half::First),
+        };
+        let early = match got {
+            Got::Early(e) => Some(e),
+            // A late second half: kept for the frames to come.
+            Got::Late(l) => {
+                p.absorb(&l);
+                last.keep(&l);
+                late_capture = l.capture;
+                None
+            }
+            Got::Timeout => None,
+            Got::Closed => return,
         };
         let input = early.as_ref().map_or_else(|| p.scene.input().clone(), |e| e.input.clone());
         let fresh = early.is_some();
         p.early(early.unwrap_or(Early { deltas: Vec::new(), input }));
         let late = if fresh {
-            match wait(&rx, &mut p) {
+            match wait(&rx, &mut p, Half::Second) {
                 Got::Late(l) => *l,
                 Got::Early(e) => {
                     early_next = Some(e);
@@ -923,14 +939,34 @@ fn run(mut p: Presenter, rx: Receiver<Message>, out: std::sync::Arc<std::sync::M
     }
 }
 
+/// Which half [`wait`] waits for (its span's name).
+#[derive(Clone, Copy)]
+enum Half {
+    First,
+    Second,
+}
+
 /// The next half of a frame, applying commands as they come; `Timeout`
 /// after [`MAIN_WAIT`].
-fn wait(rx: &Receiver<Message>, p: &mut Presenter) -> Got {
+fn wait(rx: &Receiver<Message>, p: &mut Presenter, half: Half) -> Got {
     let deadline = Instant::now() + MAIN_WAIT;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
-            Ok(Message::Command(c)) => p.command(c),
+        // The time blocked, not the commands' (a span per message). The
+        // second half's is ~0 when it was already queued: a frame the main
+        // thread made before this thread asked for it.
+        let got = {
+            let _w = match half {
+                Half::First => rts_core_engine::prof_span!("wait: first half"),
+                Half::Second => rts_core_engine::prof_span!("wait: second half"),
+            };
+            rx.recv_timeout(left)
+        };
+        match got {
+            Ok(Message::Command(c)) => {
+                let _s = rts_core_engine::prof_span!("present: command");
+                p.command(c);
+            }
             Ok(Message::Early(e)) => return Got::Early(e),
             Ok(Message::Late(l)) => return Got::Late(l),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Got::Timeout,
