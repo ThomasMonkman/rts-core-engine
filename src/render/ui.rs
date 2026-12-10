@@ -155,6 +155,9 @@ pub struct UiRenderer {
     /// (once the scene's entity table gave its layout: `set_table_layout`)
     /// and atlas entries.
     format: wgpu::TextureFormat,
+    /// The minimap's fog, range rings and camera outline, drawn where
+    /// `DrawItem::MinimapLayers` stands (the frame prepares it).
+    pub minimap: super::minimap_gpu::MinimapGpu,
     table_icons: Option<wgpu::RenderPipeline>,
     icons: IconAtlas,
     /// Counts the texture files reloaded from disk.
@@ -196,12 +199,15 @@ enum Tex {
     Movie(ControlId),
 }
 
-/// What a draw call draws: quads (six vertices each), or a cull view's
-/// strategic icons from the entity table.
+/// What a draw call draws: quads (six vertices each), a cull view's
+/// strategic icons from the entity table, or the minimap's layers under its
+/// icons (fog, range rings) or over them (the camera's outline).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Quads,
     TableIcons(u8),
+    MinimapUnder,
+    MinimapOver,
 }
 
 /// A movie's planes on the GPU (R8: luma, then the half-size chroma
@@ -305,6 +311,7 @@ impl UiRenderer {
             vertices,
             vertex_capacity: 6 * 1024,
             format,
+            minimap: super::minimap_gpu::MinimapGpu::new(device, format, !gamma_view),
             table_icons: None,
             icons: IconAtlas::default(),
             reloads: 0,
@@ -768,9 +775,13 @@ impl UiRenderer {
                 // here, the rest as `MinimapLayers`); world views are the
                 // scene's.
                 DrawItem::Minimap { .. } | DrawItem::World { .. } => {}
-                // The minimap's units: the table's minimap view.
-                DrawItem::MinimapLayers { over: true } => self.batches.push((Tex::Atlas, Kind::TableIcons(super::frame_compute::MINIMAP_VIEW as u8), 0..0)),
-                DrawItem::MinimapLayers { over: false } => {}
+                // The minimap's fog and rings; its units (the table's
+                // minimap view), then the camera's outline.
+                DrawItem::MinimapLayers { over: false } => self.batches.push((Tex::Atlas, Kind::MinimapUnder, 0..0)),
+                DrawItem::MinimapLayers { over: true } => {
+                    self.batches.push((Tex::Atlas, Kind::TableIcons(super::frame_compute::MINIMAP_VIEW as u8), 0..0));
+                    self.batches.push((Tex::Atlas, Kind::MinimapOver, 0..0));
+                }
                 DrawItem::Quad { rect, texture, uv, color, .. } => {
                     // This frame's lookups by path, memoised without copying
                     // the path (one per strategic icon was most of this).
@@ -922,11 +933,18 @@ impl UiRenderer {
         // (Quads, movies, the table's icons.)
         let mut pipeline = None;
         for (tex, kind, range) in &self.batches {
-            if let Kind::TableIcons(view) = kind {
-                let (Some(icons), Some(table_icons)) = (icons, &self.table_icons) else { continue };
-                pass.set_pipeline(table_icons);
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                icons.draw(&mut pass, *view as usize);
+            match kind {
+                Kind::Quads => {}
+                Kind::TableIcons(view) => {
+                    let (Some(icons), Some(table_icons)) = (icons, &self.table_icons) else { continue };
+                    pass.set_pipeline(table_icons);
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    icons.draw(&mut pass, *view as usize);
+                }
+                Kind::MinimapUnder => self.minimap.draw_under(&mut pass),
+                Kind::MinimapOver => self.minimap.draw_over(&mut pass),
+            }
+            if *kind != Kind::Quads {
                 pipeline = None;
                 continue;
             }

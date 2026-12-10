@@ -1,7 +1,7 @@
 // Bind group 0 as every scene shader declares it, plus the shadow helpers
 // (`render/globals.rs` holds the matching Rust `Globals`). Imported by the
 // scene shaders.
-import package::ranges_grid::{Ring, CELL_WORDS, OVERFLOW};
+import package::vision::{in_vision_at};
 
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -99,43 +99,10 @@ fn overlay_value(xz: vec2<f32>) -> f32 {
 // visible).
 @group(0) @binding(9) var fog_tex: texture_2d<f32>;
 
-// Fog of war's vision circles (`render/vision.rs`), binned into the grid
-// `g.vision` describes (`ranges_grid`'s layout, one grid): the circles, the
-// cells' words, the cells' lists.
-@group(0) @binding(12) var<storage, read> vision_rings: array<Ring>;
-@group(0) @binding(13) var<storage, read> vision_cells: array<u32>;
-@group(0) @binding(14) var<storage, read> vision_lists: array<u32>;
-
-fn in_circle(r: Ring, xz: vec2<f32>) -> bool {
-    let d = xz - r.center_band.xy;
-    return dot(d, d) <= r.radii.x * r.radii.x;
-}
-
-// Is world `xz` inside one of the view's vision circles (moho's vision
-// volumes, `vision.fx` `CastVision`)? A covered cell is inside one
-// throughout, an empty one in none; an edge cell tests the circles it lists.
+// Is world `xz` inside one of the side's vision circles (`vision.wesl`:
+// the circles and their grid are bindings 12 to 14 of this group)?
 fn in_vision(xz: vec2<f32>) -> bool {
-    let count = u32(g.vision.w);
-    if (count == 0u) { return false; }
-    let at = floor((xz - g.vision.xy) / g.vision.z);
-    if (any(at < vec2<f32>(0.0)) || any(at >= vec2<f32>(g.vision_dims.xy))) { return false; }
-    let base = 1u + (u32(at.y) * g.vision_dims.x + u32(at.x)) * CELL_WORDS;
-    if (vision_cells[base] != 0u) { return true; }
-    let n = vision_cells[base + 1u];
-    let start = vision_cells[base + 2u];
-    var inside = false;
-    if (n == 0u) {
-        return false;
-    } else if (start == OVERFLOW) {
-        for (var k = 0u; k < count && !inside; k++) {
-            inside = in_circle(vision_rings[k], xz);
-        }
-    } else {
-        for (var k = start; k < start + n && !inside; k++) {
-            inside = in_circle(vision_rings[vision_lists[k]], xz);
-        }
-    }
-    return inside;
+    return in_vision_at(xz, g.vision, g.vision_dims);
 }
 
 // What fog of war leaves of the colour at world `xz` (gamma space, as the

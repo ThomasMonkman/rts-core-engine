@@ -114,6 +114,7 @@ pub mod gpu_prof;
 pub mod look;
 pub mod memory;
 pub mod minimap;
+pub mod minimap_gpu;
 pub mod mod_shaders;
 pub mod models;
 pub mod overlays;

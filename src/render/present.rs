@@ -444,6 +444,9 @@ impl Presenter {
             self.ui_renderer.prepare(&self.device, &self.queue, &[&items, &late.ui_items], icons, screen);
             // (Where the icons' textures are in the atlas, when that changed.)
             self.scene.compute.sync_entries(&self.device, &self.queue, &self.ui_renderer);
+            // The minimap's own layers: fog, range rings, the camera's outline.
+            let (rings, vision) = self.scene.minimap_layers();
+            self.ui_renderer.minimap.prepare(&self.device, &self.queue, self.scene.input().minimap.as_ref(), &rings, vision, screen);
         }
         // The world overlays, in their own egui context (logical points).
         let ppp = late.pixels_per_point;
@@ -539,6 +542,7 @@ impl Presenter {
         }
         let scene_encoders = self.scene.draw(&self.device, &view, self.gpu_prof.as_ref().and_then(|g| g.writes(scene_zone)), self.gpu_prof.as_ref().and_then(|g| g.writes(normals_zone)));
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: overlays + interface + debug windows") });
+        self.ui_renderer.minimap.encode(&mut encoder);
         // The world overlays over the scene, under the interface.
         let world_span = rts_core_engine::prof_span!("encode: world overlays");
         for (id, delta) in &world_output.textures_delta.set {

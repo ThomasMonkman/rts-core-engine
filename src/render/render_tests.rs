@@ -3328,6 +3328,145 @@ fn table_strategic_icons_draw_between_the_items() {
     assert_eq!(px(325, 240), [255, 255, 255]);
 }
 
+/// The minimap's layers the GPU draws from its own data (`minimap_gpu.rs`),
+/// against what the CPU images they replace drew: fog of war black at alpha
+/// 0.33 on every pixel outside the frame's vision circles (a hard edge);
+/// the range rings' outlines by the world views' rule, a line at least a
+/// pixel wide; the units' icons; the main camera's outline on exactly the
+/// pixels of a one-pixel line between its corners.
+#[test]
+fn minimap_layers_draw_fog_rings_icons_and_outline() {
+    use super::ranges::{Group, Ring};
+    use rts_core_engine::ui::controls::DrawItem;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            for i = 0, 2 do
+                local x, z = 640 + i * 30, 350 + i * 12
+                CreateUnitHPR('uel0201', 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0)
+            end
+            CreateUnitHPR('ual0201', 'ARMY_2', 760, GetTerrainHeight(760, 366), 366, 0, 0, 0)
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.request.lock().unwrap().view_army = Some(1);
+    h.ticks(3);
+    h.settle();
+    let map = h.scene.map_size.expect("map");
+    let (w, ht) = (256u32, 256u32);
+    let rect = [20.0, 30.0, 220.0, 230.0];
+    let size = [200.0, 200.0];
+    let mut camera = super::minimap::MinimapCamera::default();
+    camera.fit(size, map);
+    camera.snap(Some([680.0, 366.0]), Some(200.0), size, map);
+    let map_rect = camera.map_rect(rect, map).expect("the map shows");
+    // The main view's corners, somewhere on the minimap (a slanted box).
+    let outline = [[60.3, 70.8], [180.2, 64.1], [171.9, 190.5], [52.4, 150.0]];
+    let view = super::minimap::MinimapView { rect, map: map_rect, camera, fog: true, ranges: true, outline: Some(outline), line: 1.0 };
+    h.input.minimap = Some(view.clone());
+    h.frame();
+    // Two overlapping rings and one with a minimum range, lines under a
+    // pixel wide.
+    let ring = |x: f32, z: f32, r: f32, min: f32| Ring { center_band: [x, z, f32::MIN, f32::MAX], radii: [r, 0.3, min, 0.3] };
+    let groups = vec![Group { color: [1.0, 0.0, 0.0, 1.0], rings: vec![ring(650.0, 330.0, 40.0, 0.0), ring(690.0, 340.0, 30.0, 0.0), ring(720.0, 420.0, 35.0, 15.0)] }];
+    let circles = h.scene.vision_circles();
+    assert_eq!(circles.len(), 3, "the view army's three tanks see: {circles:?}");
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut ui = h.icon_renderer();
+    let draw = |h: &mut Harness, ui: &mut super::ui::UiRenderer, over: bool| -> Vec<[u8; 3]> {
+        let white = DrawItem::Quad { rect: [0.0, 0.0, w as f32, ht as f32], texture: None, uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4], tiled: false };
+        let items = [white, DrawItem::MinimapLayers { over }];
+        h.scene.sync_icons(&h.device, &h.queue, ui);
+        ui.prepare(&h.device, &h.queue, &[&items], super::ui::WorldIcons::default(), [w as f32, ht as f32]);
+        h.scene.compute.sync_entries(&h.device, &h.queue, ui);
+        h.frame();
+        ui.minimap.prepare(&h.device, &h.queue, h.input.minimap.as_ref(), &groups, h.scene.minimap_layers().1, [w as f32, ht as f32]);
+        let target = h.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("minimap test"),
+            size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &super::ui::target_view_formats(format),
+        });
+        let texture_view = target.create_view(&Default::default());
+        let mut enc = h.device.create_command_encoder(&Default::default());
+        h.scene.encode_tables(&mut enc);
+        ui.minimap.encode(&mut enc);
+        ui.draw(&mut enc, &target, h.scene.compute.icon_pass().as_ref());
+        h.queue.submit([enc.finish()]);
+        let data = texture_levels(h, &texture_view).remove(0);
+        data.chunks_exact(4).map(|p| [p[2], p[1], p[0]]).collect()
+    };
+    // Under the icons: fog, then rings.
+    let under = draw(&mut h, &mut ui, false);
+    let px = |img: &[[u8; 3]], x: u32, y: u32| img[(y * w + x) as usize];
+    let pixel_world = 1.0 / camera.scale(size);
+    let (mut fogged, mut clear, mut ringed) = (0, 0, 0);
+    for y in 0..ht {
+        for x in 0..w {
+            let got = px(&under, x, y);
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            if fx < map_rect[0] || fy < map_rect[1] || fx >= map_rect[2] || fy >= map_rect[3] {
+                assert_eq!(got, [255; 3], "nothing outside the map's rectangle at {x},{y}");
+                continue;
+            }
+            let [wx, wz] = camera.to_world(rect, [fx, fy]);
+            let dist = |c: [f32; 2]| ((wx - c[0]).powi(2) + (wz - c[1]).powi(2)).sqrt();
+            // The rings' rule (`ranges_walk.wesl`), every ring tested; a
+            // pixel within a hair of a line's edge may go either way.
+            let (mut inside, mut inner, mut min_line, mut edge) = (false, false, false, false);
+            for r in &groups[0].rings {
+                let d = dist([r.center_band[0], r.center_band[1]]);
+                let (line, min_width) = (r.radii[1].max(pixel_world), r.radii[3].max(pixel_world));
+                inside |= d <= r.radii[0];
+                inner |= d <= r.radii[0] - line;
+                min_line |= r.radii[2] > 0.0 && d <= r.radii[2] && d >= r.radii[2] - min_width;
+                edge |= [r.radii[0], r.radii[0] - line, r.radii[2], r.radii[2] - min_width].iter().any(|e| (d - e).abs() < 0.02);
+            }
+            let on_ring = (inside && !inner) || min_line;
+            let in_circle = circles.iter().any(|c| dist([c[0], c[1]]) <= c[2]);
+            let circle_edge = circles.iter().any(|c| (dist([c[0], c[1]]) - c[2]).abs() < 0.02);
+            if edge || circle_edge {
+                continue;
+            }
+            let want = if on_ring { [255, 0, 0] } else if in_circle { [255; 3] } else { [171; 3] };
+            assert_eq!(got, want, "at {x},{y} (world {wx}, {wz})");
+            fogged += (want == [171; 3]) as u32;
+            clear += (want == [255; 3]) as u32;
+            ringed += on_ring as u32;
+        }
+    }
+    assert!(fogged > 10_000 && clear > 1_000 && ringed > 300, "fogged {fogged}, clear {clear}, on a ring {ringed}");
+    // Over them: the icons, then the camera's outline on the pixels of a
+    // one-pixel line between its corners.
+    let over = draw(&mut h, &mut ui, true);
+    let mut line = std::collections::BTreeSet::new();
+    for k in 0..4 {
+        let (a, b) = (outline[k], outline[(k + 1) % 4]);
+        let (x0, y0, x1, y1) = (a[0].floor() as i32, a[1].floor() as i32, b[0].floor() as i32, b[1].floor() as i32);
+        let n = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+        for s in 0..=n {
+            let t = s as f32 / n as f32;
+            line.insert(((x0 as f32 + (x1 - x0) as f32 * t).round() as u32, (y0 as f32 + (y1 - y0) as f32 * t).round() as u32));
+        }
+    }
+    let yellow: std::collections::BTreeSet<(u32, u32)> = (0..ht).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| px(&over, x, y) == [255, 255, 0]).collect();
+    assert_eq!(yellow, line, "the outline's pixels");
+    // (The enemy's tank is out of sight: no icon of its.)
+    let tinted = |army: usize| {
+        let rgb = h.input.army_rgb[army].map(|c| (c * 255.0).round() as u8);
+        over.iter().filter(|p| p.iter().zip(&rgb).all(|(a, b)| a.abs_diff(*b) <= 1)).count()
+    };
+    assert!(tinted(0) > 20, "the view army's icons in its colour: {} pixels", tinted(0));
+    assert_eq!(tinted(1), 0, "an enemy out of sight has no icon");
+}
+
 /// The lists the GPU's passes make of what each view shows
 /// (`frame_compute.wesl`) hold exactly the icons the CPU's rule gives
 /// (`overlays::icon_shown`, which the picks use), in draw order: the layers

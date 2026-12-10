@@ -1650,6 +1650,23 @@ impl Scene {
         self.compute.sync_icons(device, queue, &self.input, ui);
     }
 
+    /// What the minimap's layers draw from (`minimap_gpu.rs`): its range
+    /// rings this frame (what a main view draws: filters' rings, the
+    /// selection's and the hovered unit's, the placement ghost's; the line
+    /// widths follow the minimap's zoom as a view's follow its camera's;
+    /// none without `ren_MinimapRanges`), and the frame's vision circles.
+    pub fn minimap_layers(&self) -> (Vec<super::ranges::Group>, &super::vision::VisionCircles) {
+        let groups = match (self.input.minimap.as_ref().filter(|m| m.ranges), self.map_size) {
+            (Some(m), Some(map)) => {
+                let size = [m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]];
+                let zoom = (m.camera.zoom / m.camera.max_zoom(size, map).max(1e-3)).clamp(0.0, 1.0);
+                range_groups(&self.input, &self.frame_entities, Some(map), zoom, (f32::MIN, f32::MAX))
+            }
+            _ => Vec::new(),
+        };
+        (groups, &self.vision)
+    }
+
     /// The frame's cull views (the world views with a camera, then the
     /// minimap) and the rest of what the compute passes take from the
     /// input, which is final here (the interface has run).
@@ -2431,6 +2448,14 @@ impl Scene {
     }
 
 
+    /// The entity table's passes (what each view shows this frame), and fog
+    /// of war's vision circles, blended and binned: before anything draws
+    /// from either (the world views, the interface's icons and minimap).
+    pub fn encode_tables(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.compute.encode(encoder);
+        self.vision.bin(encoder);
+    }
+
     /// Draws the world views (prepared: `prepare_finish`) into `target`,
     /// each inside its own rectangle (the first clears the frame), through
     /// the bloom. Returns the encoders unfinished, in order: finishing is
@@ -2442,12 +2467,8 @@ impl Scene {
         self.stage.particles.draws.set(0);
         let (mut timestamps, mut normal_timestamps) = (timestamps, normal_timestamps);
         let mut encoders = Vec::new();
-        // The entity table's passes (what each view shows this frame), and
-        // fog of war's vision circles, blended and binned, before anything
-        // draws from either.
         let mut tables = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: entity table + vision circles") });
-        self.compute.encode(&mut tables);
-        self.vision.bin(&mut tables);
+        self.encode_tables(&mut tables);
         encoders.push(tables);
         for i in 0..self.input.views.len() {
             encoders.extend(self.draw_view(device, i, timestamps.take(), normal_timestamps.take()));

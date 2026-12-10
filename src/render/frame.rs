@@ -1835,14 +1835,6 @@ pub struct MinimapPreview {
     /// The cartographic image's pixel rectangle and the world rectangle it
     /// shows, once drawn.
     pub drawn: Option<([f32; 4], [f32; 4])>,
-    /// The fog image's pixels, and the snapshot tick, pixel rectangle and
-    /// world rectangle it was drawn for.
-    fog: Vec<u8>,
-    fog_drawn: Option<(u64, [f32; 4], [f32; 4])>,
-    /// The range rings' image, and the rings, pixel rectangle and world
-    /// rectangle it was drawn for.
-    ranges: Vec<u8>,
-    ranges_drawn: Option<(Vec<crate::render::ranges::Group>, [f32; 4], [f32; 4])>,
     /// The minimap's camera (`GetCamera('MiniMap')`).
     pub camera: crate::render::minimap::MinimapCamera,
     /// A left drag that started on the minimap moves the main camera.
@@ -2005,46 +1997,14 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
             }
         }
     }
-    // Fog of war: moho's vision pass darkens what no vision circle of the
-    // view army's side reaches (black at alpha 0.33, a hard edge per pixel),
-    // on the minimap as on the main view (FAF probe `probe_gfx_minimapfog`:
-    // 0.67 of the lit colour outside, a destroyer's 32 radius exact).
-    if s.world.fog_on {
-        let tick = s.world.latest.as_ref().map_or(0, |l| l.tick);
-        if s.minimap.fog_drawn.is_none_or(|(t, px, wd)| (t != tick || px != map || wd != world) && (settled || (px == map && wd == world))) {
-            let _f = rts_core_engine::prof_span!("minimap fog image");
-            let vision = s.world.latest.as_ref().map(|l| l.vision.clone()).unwrap_or_default();
-            let circles: Vec<[f32; 3]> = vision.iter().map(|v| [v.position[0], v.position[1], v.radius]).collect();
-            crate::render::minimap::fog_image(&mut s.minimap.fog, world, w, h, &circles);
-            s.presenter.command(crate::render::present::Command::Image { name: "#minimap-fog".into(), w, h, rgba: s.minimap.fog.clone(), replace: false });
-            s.ui_images.insert("#minimap-fog".into());
-            s.minimap.fog_drawn = Some((tick, map, world));
-        }
-        if let Some((r, uv)) = s.minimap.fog_drawn.and_then(|(_, _, wd)| placed(wd)) {
-            out.push(quad(r, Some("#minimap-fog".into()), uv, [1.0; 4]));
-        }
-    }
-    // Range rings (`ren_MinimapRanges`): what the main view draws (filters'
-    // rings, the selection's and the hovered unit's, the placement ghost's),
-    // through the minimap's camera, under the icons (FAF probe
-    // `probe_gfx_minimap` `mm_select`). The line widths follow the
-    // minimap's zoom as a view's follow its camera's.
-    if s.settings.minimap_ranges {
-        let zoom = (cam.zoom / cam.max_zoom(size, (mw, mh)).max(1e-3)).clamp(0.0, 1.0);
-        let groups = crate::render::scene::range_groups(&s.frame_input, s.world.entities(), Some((mw, mh)), zoom, (f32::MIN, f32::MAX));
-        if groups.iter().any(|g| !g.rings.is_empty()) {
-            if s.minimap.ranges_drawn.as_ref().is_none_or(|(g, px, wd)| *g != groups || *px != map || *wd != world) {
-                let _r = rts_core_engine::prof_span!("minimap range rings");
-                crate::render::minimap::range_image(&mut s.minimap.ranges, world, w, h, &groups);
-                s.presenter.command(crate::render::present::Command::Image { name: "#minimap-ranges".into(), w, h, rgba: s.minimap.ranges.clone(), replace: false });
-                s.ui_images.insert("#minimap-ranges".into());
-                s.minimap.ranges_drawn = Some((groups, map, world));
-            }
-            if let Some((r, uv)) = s.minimap.ranges_drawn.as_ref().and_then(|(_, _, wd)| placed(*wd)) {
-                out.push(quad(r, Some("#minimap-ranges".into()), uv, [1.0; 4]));
-            }
-        }
-    }
+    // Over the terrain, drawn by the GPU from its own data
+    // (`minimap_gpu.rs`): fog of war (moho's vision pass darkens what no
+    // vision circle of the view army's side reaches: black at alpha 0.33, a
+    // hard edge per pixel, on the minimap as on the main view; FAF probe
+    // `probe_gfx_minimapfog`), then the range rings (`ren_MinimapRanges`:
+    // what the main view draws, through the minimap's camera, under the
+    // icons; FAF probe `probe_gfx_minimap` `mm_select`).
+    out.push(DrawItem::MinimapLayers { over: false });
     let to_mini = |x: f32, z: f32| cam.to_screen(rect, [x, z]);
     // `EnableResourceRendering`: each deposit as the zoomed-out view's
     // icon (`mass_strategic` / `hydrocarbon_strategic` at half the
@@ -2103,7 +2063,8 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
     // What the main view sees: its corners' rays met with the level plane
     // through the camera's focus, outlined in yellow a pixel wide (a
     // trapezoid when the camera is tilted; the real game's top and bottom
-    // edges are level whatever the ground, so not the terrain).
+    // edges are level whatever the ground, so not the terrain): four thin
+    // quads the GPU makes from the corners (`minimap.wesl`).
     let main = s.world.head_views(0).iter().find(|v| v.camera.eq_ignore_ascii_case(crate::render::camera::MAIN));
     let corners: Vec<glam::Vec3> = match main.and_then(|v| Some((v, s.world.cameras.get(&v.camera)?))) {
         Some((v, cam)) => {
@@ -2112,20 +2073,9 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
         }
         None => Vec::new(),
     };
-    if corners.len() == 4 {
-        let pts: Vec<[f32; 2]> = corners.iter().map(|c| to_mini(c.x, c.z)).collect();
-        let line = s.ui_scale().round().max(1.0);
-        for k in 0..4 {
-            for [x, y] in crate::render::minimap::line_pixels(pts[k], pts[(k + 1) % 4]) {
-                let (x, y) = (x as f32, y as f32);
-                if x >= map[0] && y >= map[1] && x < map[2] && y < map[3] {
-                    out.push(quad([x, y, x + line, y + line], None, [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0]));
-                }
-            }
-        }
-    }
+    let outline = (corners.len() == 4).then(|| std::array::from_fn(|k| to_mini(corners[k].x, corners[k].z)));
     s.world.minimap = Some(crate::render::minimap::MinimapPointer { rect, camera: cam, map: (mw, mh) });
-    s.minimap_view = Some(crate::render::minimap::MinimapView { rect, map, camera: cam, fog: false, ranges: false, outline: None, line: 1.0 });
+    s.minimap_view = Some(crate::render::minimap::MinimapView { rect, map, camera: cam, fog: s.world.fog_on, ranges: s.settings.minimap_ranges, outline, line: s.ui_scale().round().max(1.0) });
     out
 }
 
