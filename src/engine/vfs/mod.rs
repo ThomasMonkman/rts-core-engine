@@ -246,7 +246,7 @@ impl VfsIndex {
                     .ok()
             })
             .collect();
-        let _ = index_span;
+        drop(index_span);
 
         // First mount wins: merge in mount order.
         let _s = crate::prof_span!("vfs merge mounts");

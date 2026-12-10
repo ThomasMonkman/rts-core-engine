@@ -1649,10 +1649,10 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         if let Some(d) = &s.world.deposits {
             vm.set_deposits(d.clone());
         }
-        let _ = world_span;
+        drop(world_span);
         let known_span = rts_core_engine::prof_span!("beat: held units refresh");
         let _ = vm.refresh_held_units(&s.ui_selection, |others| s.world.interface_units(others));
-        let _ = known_span;
+        drop(known_span);
         {
             let _s = rts_core_engine::prof_span!("beat: selection refresh");
             // Their command data changed: OnSelectionChanged again, paced
@@ -1761,7 +1761,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     if let Some(vm) = &s.ui {
         s.ui_cursor = vm.cursor();
     }
-    let _ = draw_list_span;
+    drop(draw_list_span);
     s.ui_items = items;
 }
 
@@ -2747,7 +2747,7 @@ pub fn render_frame(s: &mut RenderState) {
         }
     });
     drop(debug);
-    let _ = egui_span;
+    drop(egui_span);
 
     // egui-winit sets the window's cursor (and shows it) whenever its icon
     // changes or the pointer comes back into the window: FAF's cursor is
@@ -2764,12 +2764,12 @@ pub fn render_frame(s: &mut RenderState) {
     let primitives = s
         .egui_ctx
         .tessellate(full_output.shapes, full_output.pixels_per_point);
-    let _ = tessellate_span;
+    drop(tessellate_span);
 
     s.settings.smaa = smaa;
     s.show_status = show_status;
     s.bar = bar;
-    let _ = ui_span;
+    drop(ui_span);
     // `--screenshot`: save this frame once the sim is far enough along (the
     // main menu: at --screenshot-tick in interface time, once its opening
     // animations are done).

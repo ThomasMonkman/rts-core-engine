@@ -1281,7 +1281,7 @@ impl Particles {
                     .take(n.div_ceil(chunk).max(1))
                     .collect()
             };
-            let _ = emit_span;
+            drop(emit_span);
             self.catchup_pending = deferred.load(std::sync::atomic::Ordering::Relaxed);
             {
                 let _s = rts_core_engine::prof_span!("particles merge");
@@ -1379,7 +1379,7 @@ impl Particles {
                 self.beam(e, position, rotation, pl.end, now, &mut ribbons);
             }
         }
-        let _ = effects_span;
+        drop(effects_span);
         // The clock for the shader.
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&Uniforms { time: [self.time, self.army_tint as u8 as f32, 0.0, 0.0] }));
         self.emit_waves(now, eye, forward, zoom);
