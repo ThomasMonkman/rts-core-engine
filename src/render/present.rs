@@ -272,8 +272,9 @@ impl Presenter {
         let egui_renderer = egui_wgpu::Renderer::new(&device, config.format, egui_wgpu::RendererOptions::default());
         let world_renderer = egui_wgpu::Renderer::new(&device, config.format, egui_wgpu::RendererOptions::default());
         let gpu_prof = super::gpu_prof::GpuProfiler::new(&device, &queue, gpu_passes);
-        let mut ui_renderer = ui_renderer;
+        let (mut ui_renderer, mut scene) = (ui_renderer, scene);
         ui_renderer.set_table_layout(&device, scene.compute.icon_layout());
+        scene.wait_for_ticks = screenshot_run;
         tracing::info!(gpu_timing = gpu_prof.is_some(), "graphics timing");
         Self {
             device,
@@ -382,6 +383,7 @@ impl Presenter {
         let share = self.scene.stage.models.texture_share();
         self.scene = Scene::new(&self.device, &self.queue, self.config.format, self.config.width, self.config.height);
         self.ui_renderer.set_table_layout(&self.device, self.scene.compute.icon_layout());
+        self.scene.wait_for_ticks = self.screenshot_run;
         if let Some(cache) = share {
             self.scene.stage.models.share_textures(cache);
         }

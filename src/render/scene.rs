@@ -344,6 +344,11 @@ pub struct Scene {
     /// the render pool, whose snapshot's arrival time is kept here.
     table: Option<Box<super::table::Table>>,
     tick_job: Option<(std::sync::mpsc::Receiver<(Box<super::table::Table>, super::table::Tick)>, Instant)>,
+    /// Every frame waits for its snapshots' tick jobs (`commit_ticks`), so
+    /// a tick is drawn in the frame that takes it: `--screenshot` runs,
+    /// whose frame at the tick the sim holds at is then of exactly that
+    /// tick whatever the jobs' timing.
+    pub wait_for_ticks: bool,
     /// The frame's compute passes over the table, and what they draw.
     pub compute: super::frame_compute::FrameCompute,
     /// The committed tick's cell grid (picks).
@@ -1302,6 +1307,7 @@ impl Scene {
             pending: Default::default(),
             table: Some(Box::new(super::table::Table::new(device))),
             tick_job: None,
+            wait_for_ticks: false,
             compute: super::frame_compute::FrameCompute::new(device),
             grid: Default::default(),
             families_from: None,
@@ -1468,8 +1474,8 @@ impl Scene {
     /// runs at a time, each into the ring buffer no frame reads; when
     /// snapshots come faster than jobs finish, the newest pending one is
     /// next and the ones before it are never drawn. `wait` (tests, the
-    /// one-call `prepare`): every pending snapshot in order, each waited
-    /// for.
+    /// one-call `prepare`, `wait_for_ticks`): every pending snapshot in
+    /// order, each waited for.
     fn commit_ticks(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, wait: bool) {
         loop {
             if let Some((rx, arrived)) = self.tick_job.take() {
@@ -1572,7 +1578,7 @@ impl Scene {
         self.poll_terrain(device, queue);
         self.update_overlay(device, queue);
         self.update_fog(device, queue);
-        self.commit_ticks(device, queue, false);
+        self.commit_ticks(device, queue, self.wait_for_ticks);
         let Some(latest) = &self.latest else { return None };
         // Blend over the measured snapshot interval (shorter at higher game
         // speeds; 100 ms at 1x).
