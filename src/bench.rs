@@ -4,8 +4,9 @@
 //! side (`engine::bench`) times the ticks and prints the summary.
 //! `--bench all` runs each case in a process of its own, then prints a table.
 //! `--bench-window` runs the case in a window instead, at `--speed max`
-//! unless given one, with the case's camera unless `--camera` says, and
-//! records the frames too (`engine::bench_frames`).
+//! unless given one, with the case's scripted camera (keyed on the sim tick,
+//! `render::camera_path`) unless `--camera` pins one, and records the
+//! frames too (`engine::bench_frames`).
 //! See docs/guides/benchmarks.md.
 
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 
 use crate::cli::Cli;
+use crate::render::camera_path::{self, Key, key};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum BenchCase {
@@ -50,21 +52,93 @@ struct Preset {
     armies: u32,
     warmup: u64,
     ticks: u64,
-    /// `--bench-window`'s camera (x, z, zoom): a wide shot of the battle.
-    camera: (f32, f32, f32),
+    /// `--bench-window`'s camera: keyframes by sim tick (from 0, the
+    /// warmup's first), as a player watches the case: the wide shot, then in
+    /// close to the units (where level of detail and draws cost most),
+    /// across the battle, and out to the strategic zoom (icons). Each path
+    /// ends on the view it starts on, and a run longer than it plays it
+    /// again.
+    camera: &'static [Key],
 }
 
-/// The middle of stress_63 (80 km): the armies round it converge on it.
-const STRESS_63_MIDDLE: (f32, f32, f32) = (2048.0, 2048.0, 1200.0);
-/// A whole 20 km map (Seton's Clutch, Emerald Crater).
-const WHOLE_20KM: (f32, f32, f32) = (512.0, 512.0, 1400.0);
+/// stress_63 (80 km): 63 armies spread up to 1200 from the middle (a few
+/// within 100 of it), every one attack-moving on the middle. In close on
+/// the middle as the armies finish spawning, along the brawl, out to a mid
+/// zoom and across to the west, out to the whole battle's icons, in on
+/// another cluster, and back. Air's close-ups stay higher (the fighters
+/// fly).
+const STRESS_63_LAND: &[Key] = &[
+    key(0, 2048.0, 2048.0, 1200.0),
+    key(70, 2048.0, 2048.0, 1200.0),
+    key(130, 2056.0, 2056.0, 90.0),
+    key(190, 2160.0, 1960.0, 90.0),
+    key(230, 2048.0, 2048.0, 500.0),
+    key(280, 1720.0, 2048.0, 600.0),
+    key(330, 2048.0, 2048.0, 2400.0),
+    key(370, 2300.0, 2200.0, 250.0),
+    key(400, 2048.0, 2048.0, 1200.0),
+];
+const STRESS_63_AIR: &[Key] = &[
+    key(0, 2048.0, 2048.0, 1200.0),
+    key(70, 2048.0, 2048.0, 1200.0),
+    key(130, 2056.0, 2056.0, 150.0),
+    key(190, 2160.0, 1960.0, 150.0),
+    key(230, 2048.0, 2048.0, 600.0),
+    key(280, 1720.0, 2048.0, 700.0),
+    key(330, 2048.0, 2048.0, 2400.0),
+    key(370, 2300.0, 2200.0, 350.0),
+    key(400, 2048.0, 2048.0, 1200.0),
+];
+/// Seton's Clutch (20 km): army 2's fighters (from 357, 673) fly at army
+/// 1's start (672, 346). The whole map, in on army 2's fleet taking off,
+/// with it across the middle, in close where they meet army 1's, out to
+/// the whole map, a look at army 1's start, and out.
+const AIR_DUEL_PATH: &[Key] = &[
+    key(0, 512.0, 512.0, 1400.0),
+    key(70, 512.0, 512.0, 1400.0),
+    key(120, 357.0, 673.0, 300.0),
+    key(200, 520.0, 520.0, 400.0),
+    key(260, 650.0, 370.0, 200.0),
+    key(330, 640.0, 380.0, 120.0),
+    key(400, 512.0, 512.0, 1400.0),
+    key(460, 660.0, 350.0, 350.0),
+    key(500, 512.0, 512.0, 1400.0),
+];
+/// Emerald Crater (20 km): the two sides meet on a front across the middle
+/// (z 512) by ~300. The whole map while they spawn and close, in close on
+/// the front's west end, along it to the east end, out to a mid zoom, the
+/// whole map, in on the south side's lines, and out.
+const FRONT_PATH: &[Key] = &[
+    key(0, 512.0, 512.0, 1400.0),
+    key(300, 512.0, 512.0, 1400.0),
+    key(360, 200.0, 512.0, 120.0),
+    key(480, 512.0, 512.0, 120.0),
+    key(600, 824.0, 512.0, 120.0),
+    key(680, 512.0, 512.0, 700.0),
+    key(760, 512.0, 512.0, 1400.0),
+    key(840, 512.0, 620.0, 300.0),
+    key(1000, 512.0, 512.0, 1400.0),
+];
+/// Seton's Clutch's 4v4, a six-minute loop (played again all hour): the
+/// whole map, in on a north-east base, across to the middle at a mid zoom,
+/// in on a south-west base, out to the whole map.
+const AI_PATH: &[Key] = &[
+    key(0, 512.0, 512.0, 1400.0),
+    key(600, 512.0, 512.0, 1400.0),
+    key(900, 672.0, 346.0, 150.0),
+    key(1500, 760.0, 300.0, 250.0),
+    key(1800, 512.0, 512.0, 600.0),
+    key(2400, 357.0, 673.0, 150.0),
+    key(3000, 250.0, 750.0, 250.0),
+    key(3600, 512.0, 512.0, 1400.0),
+];
 
-const AIR: Preset = Preset { name: "air", map: "/maps/stress_63/stress_63_scenario.lua", script: Some("air.lua"), armies: 0, warmup: 70, ticks: 330, camera: STRESS_63_MIDDLE };
-const LAND: Preset = Preset { name: "land", map: "/maps/stress_63/stress_63_scenario.lua", script: Some("land.lua"), armies: 0, warmup: 70, ticks: 330, camera: STRESS_63_MIDDLE };
-const AIR_DUEL: Preset = Preset { name: "air-duel", map: "/maps/SCMP_009/SCMP_009_scenario.lua", script: Some("air_duel.lua"), armies: 2, warmup: 70, ticks: 430, camera: WHOLE_20KM };
-const FRONT: Preset = Preset { name: "front", map: "/maps/SCMP_004/SCMP_004_scenario.lua", script: Some("front.lua"), armies: 2, warmup: 300, ticks: 700, camera: WHOLE_20KM };
+const AIR: Preset = Preset { name: "air", map: "/maps/stress_63/stress_63_scenario.lua", script: Some("air.lua"), armies: 0, warmup: 70, ticks: 330, camera: STRESS_63_AIR };
+const LAND: Preset = Preset { name: "land", map: "/maps/stress_63/stress_63_scenario.lua", script: Some("land.lua"), armies: 0, warmup: 70, ticks: 330, camera: STRESS_63_LAND };
+const AIR_DUEL: Preset = Preset { name: "air-duel", map: "/maps/SCMP_009/SCMP_009_scenario.lua", script: Some("air_duel.lua"), armies: 2, warmup: 70, ticks: 430, camera: AIR_DUEL_PATH };
+const FRONT: Preset = Preset { name: "front", map: "/maps/SCMP_004/SCMP_004_scenario.lua", script: Some("front.lua"), armies: 2, warmup: 300, ticks: 700, camera: FRONT_PATH };
 // Every start spot (8: a 4v4 with the default teams), 60 game minutes.
-const AI: Preset = Preset { name: "ai", map: "/maps/SCMP_009/SCMP_009_scenario.lua", script: None, armies: 0, warmup: 0, ticks: 36_000, camera: WHOLE_20KM };
+const AI: Preset = Preset { name: "ai", map: "/maps/SCMP_009/SCMP_009_scenario.lua", script: None, armies: 0, warmup: 0, ticks: 36_000, camera: AI_PATH };
 
 /// The cases `all` runs, in order.
 const ALL: [BenchCase; 5] = [BenchCase::Air, BenchCase::Land, BenchCase::AirDuel, BenchCase::Front, BenchCase::Ai];
@@ -118,7 +192,8 @@ fn locate() -> Result<Folders, String> {
 const DEFAULT_MAP: &str = "/maps/scmp_009/scmp_009_scenario.lua";
 
 /// Turns `cli` into `case`'s session: headless (`--bench-window`: in a
-/// window, at max speed and the case's camera unless given others), no AI,
+/// window, at max speed and the case's camera path unless given a speed or
+/// a camera), no AI,
 /// a fixed seed, the warmup plus the measured ticks. Returns the report's name (the case's,
 /// plus the map and AI when the AI game was given its own) and the warmup
 /// and measured ticks.
@@ -178,9 +253,10 @@ pub fn apply(cli: &mut Cli, case: BenchCase) -> Result<(String, u64, u64), Strin
     if cli.bench_window {
         // Flat out, so the frames are measured with the sim at full load.
         cli.speed.get_or_insert(rts_core_engine::engine::snapshot::SimControl::MAX);
-        // The case's view (another map's is unknown: the interface's own).
+        // The case's camera path (another map's is unknown: the
+        // interface's own camera); `--camera` pins a view instead.
         if cli.camera.is_none() && !own_game {
-            cli.camera = Some(preset.camera);
+            cli.camera_path = camera_path::repeat(preset.camera, 0, preset.warmup + measured);
         }
     }
     let name = if own_game {
@@ -324,7 +400,7 @@ mod tests {
     }
 
     /// `--bench-window` keeps the window, and defaults the speed to max and
-    /// the camera to the case's; given ones are kept.
+    /// the camera to the case's path; given ones are kept.
     #[test]
     fn a_windowed_bench_keeps_its_window() {
         use clap::Parser;
@@ -332,13 +408,17 @@ mod tests {
         let mut cli = Cli::try_parse_from(["rts", "--bench", "ai", "--bench-window"]).unwrap();
         apply(&mut cli, BenchCase::Ai).unwrap();
         assert!(!cli.headless);
-        assert_eq!((cli.speed, cli.camera), (Some(SimControl::MAX), Some(AI.camera)));
+        assert_eq!((cli.speed, cli.camera), (Some(SimControl::MAX), None));
+        // The six-minute loop, all hour.
+        assert_eq!(cli.camera_path.first(), AI.camera.first());
+        assert_eq!(cli.camera_path.last().map(|k| k.tick), Some(36_000));
         let mut cli = Cli::try_parse_from(["rts", "--bench", "ai", "--bench-window", "--speed", "2", "--camera", "1,2,3"]).unwrap();
         apply(&mut cli, BenchCase::Ai).unwrap();
         assert_eq!((cli.speed, cli.camera), (Some(200), Some((1.0, 2.0, 3.0))));
+        assert!(cli.camera_path.is_empty());
         let mut cli = Cli::try_parse_from(["rts", "--bench", "ai"]).unwrap();
         apply(&mut cli, BenchCase::Ai).unwrap();
-        assert!(cli.headless && cli.speed.is_none() && cli.camera.is_none());
+        assert!(cli.headless && cli.speed.is_none() && cli.camera.is_none() && cli.camera_path.is_empty());
         assert!(Cli::try_parse_from(["rts", "--bench", "ai", "--bench-window", "--headless"]).is_err());
     }
 

@@ -100,6 +100,7 @@ pub(crate) fn view(texture: &wgpu::Texture, label: &str) -> wgpu::TextureView {
 pub mod bench;
 pub mod bloom;
 pub mod camera;
+pub mod camera_path;
 pub mod command_graph;
 pub mod console;
 pub mod debug_lines;
@@ -155,6 +156,9 @@ pub struct Options {
     pub exit_when_sim_ends: bool,
     /// Initial camera (x, z, distance).
     pub camera: Option<(f32, f32, f32)>,
+    /// `--bench-window`'s scripted camera, by sim tick (empty: none). It
+    /// replaces `camera` and holds the main camera the whole run.
+    pub camera_path: Vec<camera_path::Key>,
     /// Army the player commands (`--player`); `None` = observer who may
     /// order any army's units.
     pub player: Option<u32>,

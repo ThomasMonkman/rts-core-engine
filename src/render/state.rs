@@ -63,6 +63,8 @@ pub struct RenderState {
     pub exit_when_sim_ends: bool,
     /// `--camera x,z,distance`: initial camera (applied once the map loads).
     pub camera_override: Option<(f32, f32, f32)>,
+    /// See `Options::camera_path`.
+    pub camera_path: Vec<super::camera_path::Key>,
     /// Overlays / selection the renderer asks the sim to include.
     pub request: crate::engine::snapshot::SharedDebugRequest,
     /// Game speed / pause shared with the sim loop.
@@ -535,6 +537,7 @@ impl RenderState {
             screenshot_rx,
             exit_when_sim_ends: options.exit_when_sim_ends,
             camera_override: options.camera,
+            camera_path: options.camera_path.clone(),
             request,
             control,
             player: super::player::PlayerControl::new(options.player, options.select.clone(), options.orders),
