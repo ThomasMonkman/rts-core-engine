@@ -263,6 +263,9 @@ pub struct Presenter {
     /// (counted by each one's `on_submitted_work_done`).
     frames_submitted: u64,
     frames_done: Arc<AtomicU64>,
+    /// The last frame went to the window (not offscreen, which is followed
+    /// by a long pause: see [`Presenter::late`]'s `prepared`).
+    presented_last: bool,
 }
 
 impl Presenter {
@@ -301,6 +304,7 @@ impl Presenter {
             saves: Vec::new(),
             frames_submitted: 0,
             frames_done: Arc::default(),
+            presented_last: true,
         }
     }
 
@@ -388,9 +392,18 @@ impl Presenter {
     /// what the frame worked out and how long to wait before the next (the
     /// Frametime option's cap; offscreen frames' pacing). `prepared` runs
     /// once the prepare is home (the rest of the frame no longer needs the
-    /// main thread's next one to wait: see [`run`]).
+    /// main thread's next one to wait: see [`run`]); not when this frame is
+    /// likely drawn offscreen (the window hidden, the screen locked: the
+    /// last one was), which is followed by a pause of up to 100 ms that the
+    /// next frame would be made before.
     pub fn late(&mut self, late: Late, prepared: &mut dyn FnMut()) -> (PresentOut, Duration) {
         let _frame = rts_core_engine::prof_span!("present: late");
+        let pipelined = self.presented_last && self.hidden.is_none() && self.surface.is_some();
+        let mut prepared = || {
+            if pipelined {
+                prepared();
+            }
+        };
         let mut waited = Duration::ZERO;
         if let Some(input) = late.input {
             self.scene.set_input(&self.device, input);
@@ -644,6 +657,7 @@ impl Presenter {
         self.start_saves();
         drop(submit_span);
         let presented = surface_texture.is_some();
+        self.presented_last = presented;
         if let Some(t) = surface_texture {
             let _s = rts_core_engine::prof_span!("present");
             let present = Instant::now();
@@ -918,7 +932,8 @@ impl Head for Presenter {
 /// halves that don't come in time are the last frame's again.
 ///
 /// The next frame is asked for as soon as this one's second half is here
-/// and its prepare is home, so the main thread makes it while this one is
+/// and its prepare is home (a frame drawn to the window: an offscreen one's
+/// at the next loop, after its pause), so the main thread makes it while this one is
 /// laid out, encoded and presented (a frame's time is the slower thread's,
 /// not the two added). One frame is asked for at a time: never another
 /// until the last one's second half has come, so at most one frame waits
