@@ -7,8 +7,11 @@
 //! it: the Sync tables, the units, one beat and one frame of
 //! [`FRAME_SECONDS`]. Its orders and `SimCallback`s become player commands
 //! through [`PlayerControl`], on the window's order channel. Only then is
-//! the tick acknowledged, so the sim applies them on the next tick, the
-//! same tick in every run of the game.
+//! the snapshot acknowledged, with the count of commands sent so far. The
+//! sim runs the next tick meanwhile and waits only before the one after
+//! (`snapshot::await_consumer`), taking exactly the commands acknowledged:
+//! they land a tick later than with no overlap, but on the same tick in
+//! every run of the game.
 //!
 //! Left out (nothing to look at): cameras moving, picks, the draw list,
 //! sounds. A frame-paced window may run several frames a tick or several
@@ -57,8 +60,9 @@ struct Driver {
 
 /// Runs the interface on the snapshots from `rx` until the sim ends (the
 /// channel closes), acknowledging each on `handled` once its commands are
-/// on `orders`.
+/// on `orders` (with the count of commands sent so far).
 pub fn run(rx: Receiver<Snapshot>, handled: Sender<u64>, orders: crate::engine::sim::input::OrderSender, options: Options) {
+    let sent = orders.clone();
     let mut d = Driver {
         world: World::new(SCREEN.0, SCREEN.1),
         player: PlayerControl::new(options.player, Vec::new(), Some(orders)),
@@ -78,7 +82,6 @@ pub fn run(rx: Receiver<Snapshot>, handled: Sender<u64>, orders: crate::engine::
     // time, handed on through this one.
     let (one_tx, one) = std::sync::mpsc::channel();
     while let Ok(snap) = rx.recv() {
-        let tick = snap.tick;
         let _ = one_tx.send(snap);
         drop(d.world.receive(&one, SCREEN.0 as f32 / SCREEN.1 as f32));
         // The interface's units are the snapshot's (a window's are
@@ -89,7 +92,7 @@ pub fn run(rx: Receiver<Snapshot>, handled: Sender<u64>, orders: crate::engine::
         if !d.failed {
             d.update();
         }
-        if handled.send(tick).is_err() {
+        if handled.send(sent.sent()).is_err() {
             break;
         }
     }
@@ -339,8 +342,9 @@ mod tests {
         let (first, applied) = game(150, "a");
         let sent = callbacks(&applied);
         // `--ui-lua` runs 6 interface seconds in (one frame a tick): the
-        // ping goes out with tick 60's reply and runs at the next.
-        assert!(sent.contains(&(61, "SpawnPing".to_string())), "the interface's ping reached the sim: {sent:?}");
+        // ping goes out with tick 60's reply, which the sim waits for only
+        // after tick 61 (it ran 61 meanwhile), so it runs at 62.
+        assert!(sent.contains(&(62, "SpawnPing".to_string())), "the interface's ping reached the sim: {sent:?}");
         let (second, again) = game(150, "b");
         assert_eq!(callbacks(&again), sent, "the same commands on the same ticks");
         assert_eq!(second, first, "the same game");

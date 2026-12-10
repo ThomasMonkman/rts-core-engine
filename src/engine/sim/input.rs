@@ -194,12 +194,23 @@ pub struct InputLink {
 }
 
 impl InputLink {
-    /// Everything received since the last call (a networked game stamps
-    /// them itself: `net::lockstep`, then [`Self::mark_scheduled`]).
-    pub fn drain(&mut self) -> Vec<PlayerCommand> {
-        let out: Vec<PlayerCommand> = self.rx.try_iter().collect();
-        self.received += out.len() as u64;
-        out
+    /// The next command received, unless `limit` commands have been taken
+    /// already (in lockstep with a headless interface: the rest answer a
+    /// snapshot the sim hasn't waited for, `snapshot::consumer_commands`).
+    fn next(&mut self, limit: Option<u64>) -> Option<PlayerCommand> {
+        if limit.is_some_and(|l| self.received >= l) {
+            return None;
+        }
+        let command = self.rx.try_recv().ok()?;
+        self.received += 1;
+        Some(command)
+    }
+
+    /// Everything received since the last call, up to `limit` taken in all
+    /// (a networked game stamps them itself: `net::lockstep`, then
+    /// [`Self::mark_scheduled`]).
+    pub fn drain(&mut self, limit: Option<u64>) -> Vec<PlayerCommand> {
+        std::iter::from_fn(|| self.next(limit)).collect()
     }
 
     /// Everything taken so far runs on `tick` (lockstep sent it as that
@@ -223,12 +234,12 @@ impl InputLink {
         self.acked
     }
 
-    /// Stamps everything received since the last tick for `now + delay`, as
-    /// sent by command source `client`, into `stream`: those `keep` passes
-    /// (the rest are dropped, and count as run on that tick).
-    pub fn drain_into(&mut self, stream: &mut CommandStream, now: u64, client: u32, keep: impl Fn(&PlayerCommand) -> bool) {
-        while let Ok(command) = self.rx.try_recv() {
-            self.received += 1;
+    /// Stamps everything received since the last tick (up to `limit` taken
+    /// in all) for `now + delay`, as sent by command source `client`, into
+    /// `stream`: those `keep` passes (the rest are dropped, and count as run
+    /// on that tick).
+    pub fn drain_into(&mut self, stream: &mut CommandStream, now: u64, client: u32, limit: Option<u64>, keep: impl Fn(&PlayerCommand) -> bool) {
+        while let Some(command) = self.next(limit) {
             if !keep(&command) {
                 continue;
             }
@@ -507,19 +518,36 @@ mod tests {
         tx.send(cmd(1)).unwrap();
         assert_eq!(tx.sent(), 2);
         assert_eq!(link.acked(100), 0, "not taken yet (a paused game)");
-        link.drain_into(&mut stream, 5, 0, |_| true);
+        link.drain_into(&mut stream, 5, 0, None, |_| true);
         assert_eq!(link.acked(5), 0, "runs on 6");
         assert_eq!(link.acked(6), 2);
         // A replay drops the viewer's: acked on the tick they'd have run.
         tx.send(cmd(1)).unwrap();
-        link.drain_into(&mut stream, 6, 0, |_| false);
+        link.drain_into(&mut stream, 6, 0, None, |_| false);
         assert_eq!((link.acked(6), link.acked(7)), (2, 3));
         // Networked: held, then sent as tick 12's turn.
         tx.send(cmd(1)).unwrap();
-        assert_eq!(link.drain().len(), 1);
+        assert_eq!(link.drain(None).len(), 1);
         assert_eq!(link.acked(11), 3, "held back: not scheduled yet");
         link.mark_scheduled(12);
         assert_eq!((link.acked(11), link.acked(12)), (3, 4));
+    }
+
+    /// In lockstep with a headless interface the sim takes only the
+    /// commands it was told of; later ones wait for a later tick.
+    #[test]
+    fn a_limit_holds_back_commands_past_it() {
+        let (tx, mut link) = channel();
+        let mut stream = CommandStream::default();
+        for _ in 0..3 {
+            tx.send(cmd(1)).unwrap();
+        }
+        link.drain_into(&mut stream, 5, 0, Some(2), |_| true);
+        assert_eq!(stream.take_due(6).len(), 2);
+        link.drain_into(&mut stream, 6, 0, Some(2), |_| true);
+        assert!(stream.is_empty(), "the third is past the limit");
+        link.drain_into(&mut stream, 7, 0, Some(3), |_| true);
+        assert_eq!(stream.take_due(8).len(), 1);
     }
 
     fn cmd(army: u32) -> PlayerCommand {
@@ -635,7 +663,7 @@ mod tests {
         tx.send(cmd(1)).unwrap();
         tx.send(cmd(2)).unwrap();
         let mut s = CommandStream::default();
-        link.drain_into(&mut s, 10, 2, |_| true);
+        link.drain_into(&mut s, 10, 2, None, |_| true);
         assert!(s.take_due(10).is_empty(), "not before the delay");
         let due = s.take_due(10 + INPUT_DELAY);
         assert_eq!(due.iter().map(|d| (d.client, d.seq, d.command.army)).collect::<Vec<_>>(), vec![(2, 0, 1), (2, 1, 2)]);

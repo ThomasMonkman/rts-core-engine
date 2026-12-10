@@ -167,9 +167,10 @@ window would, and drops it, so the `Snapshot` and `Sync` stages can be timed wit
 those snapshots (`src/render/headless_ui.rs`). Its orders and `SimCallback`s go to the sim as a
 window's do. An all-AI game sends some: the nuke launch ping (`SpawnSpecialPing`) is one. Interface
 errors are logged as they are with a window, and each callback sent is logged
-(`grep "interface SimCallback"`). The sim waits for the interface after every tick, and the
-interface runs one beat and one 0.1 s frame per tick, so two runs of a game give the same
-checksums. A windowed run is paced by frames, so its commands can land on other ticks and its
+(`grep "interface SimCallback"`). The interface runs one beat and one 0.1 s frame per tick, one
+tick behind the sim: while the sim runs tick N + 1 the interface handles tick N, and the sim waits
+for it only before N + 2, where its replies run. So the interface costs the sim no time when it is
+the faster of the two, and two runs of a game give the same checksums. A windowed run is paced by frames, so its commands can land on other ticks and its
 checksums can differ. Not run: cameras, picks, the draw list, sounds. `--ui-lua` and `--record`
 work.
 
