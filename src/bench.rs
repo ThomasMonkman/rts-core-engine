@@ -62,40 +62,44 @@ struct Preset {
 }
 
 /// stress_63 (80 km): 63 armies spread up to 1200 from the middle (a few
-/// within 100 of it), every one attack-moving on the middle. A 200-tick
-/// loop, twice a run: in close on the middle, along the brawl, out to a mid
-/// zoom and across to the west, out to the whole battle's icons, and back.
-/// Air's close-ups stay higher (the fighters fly).
+/// within 100 of it), every one attack-moving on the middle. A 320-tick
+/// loop: the whole battle for 12 s (the armies spawning, one a tick), in
+/// close on the middle, along the brawl, out to a mid zoom and across to
+/// the west, out to the whole battle's icons, and back. Air's close-ups
+/// stay higher (the fighters fly).
 const STRESS_63_LAND: &[Key] = &[
     key(0, 2048.0, 2048.0, 1200.0),
-    key(40, 2056.0, 2056.0, 90.0),
-    key(90, 2160.0, 1960.0, 90.0),
-    key(120, 2048.0, 2048.0, 500.0),
-    key(150, 1720.0, 2048.0, 600.0),
-    key(175, 2048.0, 2048.0, 2400.0),
-    key(200, 2048.0, 2048.0, 1200.0),
+    key(120, 2048.0, 2048.0, 1200.0),
+    key(160, 2056.0, 2056.0, 90.0),
+    key(210, 2160.0, 1960.0, 90.0),
+    key(240, 2048.0, 2048.0, 500.0),
+    key(270, 1720.0, 2048.0, 600.0),
+    key(295, 2048.0, 2048.0, 2400.0),
+    key(320, 2048.0, 2048.0, 1200.0),
 ];
 const STRESS_63_AIR: &[Key] = &[
     key(0, 2048.0, 2048.0, 1200.0),
-    key(40, 2056.0, 2056.0, 150.0),
-    key(90, 2160.0, 1960.0, 150.0),
-    key(120, 2048.0, 2048.0, 600.0),
-    key(150, 1720.0, 2048.0, 700.0),
-    key(175, 2048.0, 2048.0, 2400.0),
-    key(200, 2048.0, 2048.0, 1200.0),
+    key(120, 2048.0, 2048.0, 1200.0),
+    key(160, 2056.0, 2056.0, 150.0),
+    key(210, 2160.0, 1960.0, 150.0),
+    key(240, 2048.0, 2048.0, 600.0),
+    key(270, 1720.0, 2048.0, 700.0),
+    key(295, 2048.0, 2048.0, 2400.0),
+    key(320, 2048.0, 2048.0, 1200.0),
 ];
 /// Seton's Clutch (20 km): army 2's fighters (from 357, 673) fly at army
-/// 1's start (672, 346). A 250-tick loop, twice a run: in on army 2's
-/// fleet, with it across the middle, in close where they meet army 1's, a
-/// look at army 1's start, and out to the whole map.
+/// 1's start (672, 346). A 370-tick loop: the whole map for 12 s, in on
+/// army 2's fleet, with it across the middle, in close where they meet
+/// army 1's, a look at army 1's start, and out.
 const AIR_DUEL_PATH: &[Key] = &[
     key(0, 512.0, 512.0, 1400.0),
-    key(40, 357.0, 673.0, 300.0),
-    key(100, 520.0, 520.0, 400.0),
-    key(140, 650.0, 370.0, 200.0),
-    key(180, 640.0, 380.0, 120.0),
-    key(220, 660.0, 350.0, 350.0),
-    key(250, 512.0, 512.0, 1400.0),
+    key(120, 512.0, 512.0, 1400.0),
+    key(160, 357.0, 673.0, 300.0),
+    key(220, 520.0, 520.0, 400.0),
+    key(260, 650.0, 370.0, 200.0),
+    key(300, 640.0, 380.0, 120.0),
+    key(340, 660.0, 350.0, 350.0),
+    key(370, 512.0, 512.0, 1400.0),
 ];
 /// Emerald Crater (20 km): the two sides meet on a front across the middle
 /// (z 512) by ~300. A 520-tick loop, about twice a run: the whole map while
@@ -112,10 +116,11 @@ const FRONT_PATH: &[Key] = &[
     key(520, 512.0, 512.0, 1400.0),
 ];
 /// Seton's Clutch's 4v4, a six-minute loop (played over and over all
-/// hour): in on a north-east base, across to the middle at a mid zoom, in on
-/// a south-west base, out to the whole map.
+/// hour): the whole map for 12 s, in on a north-east base, across to the
+/// middle at a mid zoom, in on a south-west base, out to the whole map.
 const AI_PATH: &[Key] = &[
     key(0, 512.0, 512.0, 1400.0),
+    key(120, 512.0, 512.0, 1400.0),
     key(300, 672.0, 346.0, 150.0),
     key(900, 760.0, 300.0, 250.0),
     key(1500, 512.0, 512.0, 600.0),
