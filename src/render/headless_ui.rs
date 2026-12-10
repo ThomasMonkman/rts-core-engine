@@ -61,7 +61,7 @@ struct Driver {
 /// Runs the interface on the snapshots from `rx` until the sim ends (the
 /// channel closes), acknowledging each on `handled` once its commands are
 /// on `orders` (with the count of commands sent so far).
-pub fn run(rx: Receiver<Snapshot>, handled: Sender<u64>, orders: crate::engine::sim::input::OrderSender, options: Options) {
+pub fn run(rx: Receiver<Snapshot>, handled: Sender<rts_core_engine::engine::snapshot::Handled>, orders: crate::engine::sim::input::OrderSender, options: Options) {
     let sent = orders.clone();
     let mut d = Driver {
         world: World::new(SCREEN.0, SCREEN.1),
@@ -82,6 +82,7 @@ pub fn run(rx: Receiver<Snapshot>, handled: Sender<u64>, orders: crate::engine::
     // time, handed on through this one.
     let (one_tx, one) = std::sync::mpsc::channel();
     while let Ok(snap) = rx.recv() {
+        let started = std::time::Instant::now();
         let _ = one_tx.send(snap);
         drop(d.world.receive(&one, SCREEN.0 as f32 / SCREEN.1 as f32));
         // The interface's units are the snapshot's (a window's are
@@ -92,7 +93,7 @@ pub fn run(rx: Receiver<Snapshot>, handled: Sender<u64>, orders: crate::engine::
         if !d.failed {
             d.update();
         }
-        if handled.send(sent.sent()).is_err() {
+        if handled.send(rts_core_engine::engine::snapshot::Handled { commands: sent.sent(), took: started.elapsed() }).is_err() {
             break;
         }
     }

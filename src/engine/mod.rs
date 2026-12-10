@@ -513,12 +513,13 @@ impl Engine {
             let step_started = std::time::Instant::now();
             self.step()?;
             self.after_step()?;
+            // `--headless-with-ui`: the interface handles the last tick
+            // first (in `--bench`, the wait is part of the tick's time).
+            snapshot::await_consumer(&self.sim_lua, || self.watchdog.beat());
             if let Some(b) = self.bench.as_mut() {
                 b.after(i, step_started.elapsed(), &self.sim_lua);
             }
             self.note_net_tick(step_started);
-            // `--headless-with-ui`: the interface handles this tick first.
-            snapshot::await_consumer(&self.sim_lua, || self.watchdog.beat());
             if let Some(control) = &pace {
                 self.sync_net_speed(control);
             }

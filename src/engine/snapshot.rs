@@ -1187,10 +1187,20 @@ pub struct SnapshotSink {
     consumer: Option<Consumer>,
 }
 
+/// A consumer in lockstep with the sim ([`SnapshotSink::lockstep`]) has
+/// handled a snapshot.
+pub struct Handled {
+    /// The player commands it has sent so far (those in reply to this
+    /// snapshot last).
+    pub commands: u64,
+    /// How long it took (wall time, for `--bench`).
+    pub took: std::time::Duration,
+}
+
 /// A consumer in lockstep with the sim ([`SnapshotSink::lockstep`]).
 struct Consumer {
-    /// One message per snapshot handled: the commands it had sent by then.
-    rx: Receiver<u64>,
+    /// One message per snapshot handled.
+    rx: Receiver<Handled>,
     /// Snapshots delivered to it.
     sent: u64,
     /// Snapshots it has said it handled.
@@ -1198,6 +1208,9 @@ struct Consumer {
     /// The commands it had sent by the last of those: what the sim may take
     /// from it ([`consumer_commands`]).
     commands: u64,
+    /// Its time on the snapshots it has handled since the last
+    /// [`take_consumer_time`].
+    took: std::time::Duration,
 }
 
 /// A connected sink/receiver pair (capacity: a few snapshots) and the
@@ -1234,12 +1247,11 @@ impl SnapshotSink {
     }
 
     /// Runs the sim in lockstep with the consumer: once it has handled a
-    /// snapshot (and sent its player commands in reply) it sends the count
-    /// of commands it has sent so far on the returned sender. A consumer
-    /// that goes away ends the lockstep.
-    pub fn lockstep(&mut self) -> std::sync::mpsc::Sender<u64> {
+    /// snapshot (and sent its player commands in reply) it says so on the
+    /// returned sender. A consumer that goes away ends the lockstep.
+    pub fn lockstep(&mut self) -> std::sync::mpsc::Sender<Handled> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.consumer = Some(Consumer { rx, sent: 0, handled: 0, commands: 0 });
+        self.consumer = Some(Consumer { rx, sent: 0, handled: 0, commands: 0, took: std::time::Duration::ZERO });
         tx
     }
 
@@ -1258,22 +1270,37 @@ impl SnapshotSink {
 /// ([`consumer_commands`]), so a reply to tick N's snapshot runs on tick
 /// N + 2 whatever the wall clock does.
 /// `waiting` runs every second of the wait (the stall watchdog's beat).
+/// The wait is timed as the `Interface` stage.
 pub fn await_consumer(lua: &mlua::Lua, waiting: impl Fn()) {
-    let Some(mut sink) = lua.app_data_mut::<SnapshotSink>() else { return };
-    let Some(consumer) = sink.consumer.as_mut() else { return };
-    while consumer.handled + 1 < consumer.sent {
-        match consumer.rx.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(commands) => {
-                consumer.handled += 1;
-                consumer.commands = commands;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => waiting(),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                sink.consumer = None;
-                return;
+    let started = std::time::Instant::now();
+    {
+        let Some(mut sink) = lua.app_data_mut::<SnapshotSink>() else { return };
+        let Some(consumer) = sink.consumer.as_mut() else { return };
+        while consumer.handled + 1 < consumer.sent {
+            match consumer.rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(h) => {
+                    consumer.handled += 1;
+                    consumer.commands = h.commands;
+                    consumer.took += h.took;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => waiting(),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    sink.consumer = None;
+                    break;
+                }
             }
         }
     }
+    if let Some(mut t) = lua.app_data_mut::<crate::engine::watchdog::StageTimes>() {
+        t.add(crate::engine::watchdog::Phase::Interface, started.elapsed());
+    }
+}
+
+/// In lockstep with a consumer: its time on the snapshots it has handled
+/// since the last call (`--bench`'s interface series).
+pub fn take_consumer_time(lua: &mlua::Lua) -> Option<std::time::Duration> {
+    let mut sink = lua.app_data_mut::<SnapshotSink>()?;
+    Some(std::mem::take(&mut sink.consumer.as_mut()?.took))
 }
 
 /// In lockstep with a consumer: how many of its player commands the sim may
