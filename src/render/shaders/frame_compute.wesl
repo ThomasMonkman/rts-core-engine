@@ -7,9 +7,12 @@
 //                   cull view, which of the view's lists each entry is in, as
 //                   one bit per entry and list. An invocation owns its words:
 //                   no atomics, no races.
-//   C  cs_count     one invocation per view: walks its lists' words in draw
-//                   order, writing the running count before each word, and
-//                   the view's instance count into its indirect arguments.
+//   C  cs_count_blocks, cs_count
+//                   the count of a view's entries before each word, in its
+//                   lists' draw order: within blocks of words in parallel,
+//                   then one invocation per view over the blocks, which
+//                   also writes the view's instance count into its indirect
+//                   arguments.
 //   D  cs_place     one invocation per entry: its rank in its list is the
 //                   word's running count plus the bits under its own; it
 //                   writes its slot there in the view's visible list.
@@ -199,6 +202,35 @@ fn is_selected(slot: u32) -> bool {
     }
 }
 
+// The words of one list of one view a block's invocation counts (C1).
+const COUNT_BLOCK: u32 = 16u;
+
+fn count_blocks() -> u32 {
+    return (frame.lists.x + COUNT_BLOCK - 1u) / COUNT_BLOCK;
+}
+
+// C1, one invocation per view, list and block of `COUNT_BLOCK` words: the
+// count within the block before each of its words.
+@compute @workgroup_size(64) fn cs_count_blocks(@builtin(global_invocation_id) id: vec3<u32>) {
+    let blocks = count_blocks();
+    let list = id.x / blocks;
+    if (list >= VIEWS * ICON_LISTS) {
+        return;
+    }
+    let first = (id.x % blocks) * COUNT_BLOCK;
+    let end = min(first + COUNT_BLOCK, frame.lists.x);
+    var run = 0u;
+    for (var w = first; w < end; w++) {
+        let at = list * frame.lists.x + w;
+        counts[at] = run;
+        run += countOneBits(bits[at]);
+    }
+}
+
+// C2, one invocation per view: walks its lists' blocks in draw order (a
+// GPU thread is slow, so not their words: that walk took 3 ms a frame over
+// 100k entries), leaving the count before each block in its first word (0
+// until now), and the view's instance count in its indirect arguments.
 @compute @workgroup_size(1) fn cs_count(@builtin(global_invocation_id) id: vec3<u32>) {
     let view = id.x;
     if (view >= VIEWS) {
@@ -207,19 +239,32 @@ fn is_selected(slot: u32) -> bool {
     // The lists in draw order (`ICON_LIST_ORDER`): the projectiles' under
     // the layers, bottom layer first, the icon under the cursor last.
     var order = array<u32, 6>(PROJECTILE_LIST, 0u, 1u, 2u, 3u, 4u);
+    let blocks = count_blocks();
     var run = 0u;
     for (var k = 0u; k < ICON_LISTS; k++) {
         let list = order[k];
-        for (var w = 0u; w < frame.lists.x; w++) {
-            let at = list_word(view, list, w);
-            counts[at] = run;
-            run += countOneBits(bits[at]);
+        for (var b = 0u; b < blocks; b++) {
+            let first = list_word(view, list, b * COUNT_BLOCK);
+            let last = list_word(view, list, min((b + 1u) * COUNT_BLOCK, frame.lists.x) - 1u);
+            let total = counts[last] + countOneBits(bits[last]);
+            counts[first] = run;
+            run += total;
         }
     }
     draw_args[view * 4u] = 6u;
     draw_args[view * 4u + 1u] = run;
     draw_args[view * 4u + 2u] = 0u;
     draw_args[view * 4u + 3u] = 0u;
+}
+
+// Entries before word `word` of a list in its view's draw order (`at`: the
+// word's index): its count within its block and the block's own.
+fn count_before(at: u32, word: u32) -> u32 {
+    let within = word % COUNT_BLOCK;
+    if (within == 0u) {
+        return counts[at];
+    }
+    return counts[at] + counts[at - within];
 }
 
 @compute @workgroup_size(64) fn cs_place(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -234,7 +279,7 @@ fn is_selected(slot: u32) -> bool {
             let at = list_word(view, list, entry >> 5u);
             let word = bits[at];
             if ((word & bit) != 0u) {
-                visible[view * frame.lists.y + counts[at] + countOneBits(word & (bit - 1u))] = slot;
+                visible[view * frame.lists.y + count_before(at, entry >> 5u) + countOneBits(word & (bit - 1u))] = slot;
                 break;
             }
         }

@@ -453,7 +453,7 @@ pub struct Scene {
     pending: std::collections::VecDeque<(Arc<Snapshot>, Instant)>,
     /// The entity table (`table.rs`): home, or away with the tick job on
     /// the render pool, whose snapshot's arrival time is kept here.
-    table: Option<Box<super::table::Table>>,
+    pub(super) table: Option<Box<super::table::Table>>,
     tick_job: Option<(std::sync::mpsc::Receiver<(Box<super::table::Table>, super::table::Tick)>, Instant)>,
     /// Every frame waits for its snapshots' tick jobs (`commit_ticks`), so
     /// a tick is drawn in the frame that takes it: `--screenshot` runs,

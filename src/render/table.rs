@@ -472,6 +472,10 @@ const PARALLEL_MIN: usize = 4096;
 /// [`MAX_RUNS`] runs (or half the table) the whole buffer is.
 const RUN_GAP: usize = 64;
 const MAX_RUNS: usize = 64;
+/// Entities whose pose ops one task pairs with last tick's.
+const PAIR_CHUNK: usize = 1024;
+/// An entity's record count's flag: its block already holds these records.
+const SAME: u32 = 1 << 31;
 
 fn storage(device: &wgpu::Device, label: &str, bytes: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes.max(ROW_BYTES), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })
@@ -493,11 +497,36 @@ struct DeltaRing<T: Pod> {
     written: [u64; 3],
     mirror: Vec<T>,
     changed: Vec<u64>,
+    /// A scattered upload's records ([`Scatter`]), and how many uploads
+    /// went that way.
+    patch: Option<wgpu::Buffer>,
+    scattered: u64,
+}
+
+/// Changed records written where they are by a compute pass
+/// (`scatter.wesl`): for changes spread thinly over a large buffer, where a
+/// write per run is thousands of staging buffers and the whole buffer is
+/// megabytes (the pose ops of 50k units: 13 MB, 6% of it changing a tick,
+/// a record or two in every entity's block).
+struct Scatter {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
+impl Scatter {
+    fn new(device: &wgpu::Device) -> Self {
+        let entry = |binding, read_only| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None }, count: None };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("entity table: scatter"), entries: &[entry(0, true), entry(1, false)] });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("entity table: scatter"), source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/scatter.wgsl")).into()) });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("entity table: scatter"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("cs_scatter"), layout: Some(&pipeline_layout), module: &shader, entry_point: Some("cs_scatter"), compilation_options: Default::default(), cache: None });
+        Self { pipeline, layout }
+    }
 }
 
 impl<T: Pod> DeltaRing<T> {
     fn new(device: &wgpu::Device, label: &'static str, capacity: usize) -> Self {
-        Self { buffers: ring(device, label, (capacity * std::mem::size_of::<T>()) as u64), label, capacity, written: [0; 3], mirror: Vec::new(), changed: Vec::new() }
+        Self { buffers: ring(device, label, (capacity * std::mem::size_of::<T>()) as u64), label, capacity, written: [0; 3], mirror: Vec::new(), changed: Vec::new(), patch: None, scattered: 0 }
     }
 
     /// `n` more records (zeroed): the first's index.
@@ -513,6 +542,17 @@ impl<T: Pod> DeltaRing<T> {
         if bytemuck::bytes_of(at) != bytemuck::bytes_of(&v) {
             *at = v;
             self.changed[i] = seq;
+        }
+    }
+
+    /// `v` stored from record `at` on.
+    fn store_run(&mut self, at: usize, v: &[T], seq: u64) {
+        let mirror = &mut self.mirror[at..at + v.len()];
+        for (k, (m, v)) in mirror.iter_mut().zip(v).enumerate() {
+            if bytemuck::bytes_of(m) != bytemuck::bytes_of(v) {
+                *m = *v;
+                self.changed[at + k] = seq;
+            }
         }
     }
 
@@ -536,41 +576,112 @@ impl<T: Pod> DeltaRing<T> {
     }
 
     /// Writes into job `seq`'s buffer every record changed since it was
-    /// last written, as a few runs.
-    fn upload(&mut self, queue: &wgpu::Queue, seq: u64) {
+    /// last written, whichever way is the fewest bytes: as a few runs;
+    /// packed together, each after its index, and put in place by a compute
+    /// pass ([`Scatter`]: changes spread thinly); or the whole buffer.
+    fn upload(&mut self, up: &mut Upload, seq: u64, scatter: &Scatter) {
         let b = (seq % 3) as usize;
         let since = std::mem::replace(&mut self.written[b], seq);
         let n = self.mirror.len();
         let size = std::mem::size_of::<T>();
         let buffer = &self.buffers[b];
-        let write = |from: usize, to: usize| queue.write_buffer(buffer, (from * size) as u64, bytemuck::cast_slice(&self.mirror[from..to]));
+        if n == 0 {
+            return;
+        }
         if since == 0 {
-            if n > 0 {
-                write(0, n);
-            }
+            up.write(buffer, 0, bytemuck::cast_slice(&self.mirror));
             return;
         }
         let mut runs: Vec<(usize, usize)> = Vec::new();
-        let mut records = 0;
+        let (mut records, mut in_runs) = (0, 0);
         for (i, &c) in self.changed.iter().enumerate() {
             if c <= since {
                 continue;
             }
             records += 1;
             match runs.last_mut() {
-                Some(r) if i - r.1 < RUN_GAP => r.1 = i + 1,
-                _ => runs.push((i, i + 1)),
+                Some(r) if i - r.1 < RUN_GAP => {
+                    in_runs += i + 1 - r.1;
+                    r.1 = i + 1;
+                }
+                _ => {
+                    in_runs += 1;
+                    runs.push((i, i + 1));
+                }
             }
         }
-        if runs.len() > MAX_RUNS || records > n / 2 {
-            write(0, n);
-        } else {
+        // (Bytes each way.)
+        let (by_runs, scattered, whole) = (in_runs * size, 4 + records * (size + 4), n * size);
+        if runs.len() <= MAX_RUNS && by_runs <= scattered {
             for (from, to) in runs {
-                write(from, to);
+                up.write(buffer, (from * size) as u64, bytemuck::cast_slice(&self.mirror[from..to]));
             }
+            return;
+        }
+        if scattered >= whole {
+            up.write(buffer, 0, bytemuck::cast_slice(&self.mirror));
+            return;
+        }
+        if self.patch.as_ref().is_none_or(|p| p.size() < scattered as u64) {
+            self.patch = Some(up.device.create_buffer(&wgpu::BufferDescriptor { label: Some("entity table: scattered records"), size: (scattered as u64).next_power_of_two(), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
+        }
+        let patch = self.patch.as_ref().expect("made above");
+        self.scattered += 1;
+        {
+            let mut view = up.view(patch, scattered as u64);
+            let words = (size / 4) as u32;
+            view.slice(..4).copy_from_slice(&words.to_ne_bytes());
+            let mut at = 4;
+            for (i, &c) in self.changed.iter().enumerate() {
+                if c > since {
+                    view.slice(at..at + 4).copy_from_slice(&(i as u32).to_ne_bytes());
+                    view.slice(at + 4..at + 4 + size).copy_from_slice(bytemuck::bytes_of(&self.mirror[i]));
+                    at += 4 + size;
+                }
+            }
+        }
+        let bind = up.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("entity table: scatter"),
+            layout: &scatter.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: patch, offset: 0, size: std::num::NonZeroU64::new(scattered as u64) }) },
+                wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() },
+            ],
+        });
+        let mut pass = up.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(self.label), timestamp_writes: None });
+        pass.set_pipeline(&scatter.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups((records as u32).div_ceil(64), 1, 1);
+    }
+}
+
+/// A job's uploads: written into staging buffers that stay mapped from job
+/// to job (`wgpu::util::StagingBelt`; a fresh staging buffer per write, as
+/// `Queue::write_buffer` makes, is new pages to fault in: megabytes a
+/// tick), and copied into place by the job's own encoder, which it submits
+/// (no frame reads the ring's buffers at its index before the commit).
+struct Upload<'a> {
+    device: &'a wgpu::Device,
+    belt: &'a mut wgpu::util::StagingBelt,
+    encoder: wgpu::CommandEncoder,
+}
+
+impl Upload<'_> {
+    /// `bytes` staged for `target` from `offset`: the mapped bytes to fill.
+    fn view(&mut self, target: &wgpu::Buffer, bytes: u64) -> wgpu::BufferViewMut {
+        self.belt.write_buffer(&mut self.encoder, target, 0, std::num::NonZeroU64::new(bytes).expect("something to write"))
+    }
+
+    fn write(&mut self, target: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
+        if let Some(size) = std::num::NonZeroU64::new(bytes.len() as u64) {
+            self.belt.write_buffer(&mut self.encoder, target, offset, size).copy_from_slice(bytes);
         }
     }
 }
+
+/// The staging buffers' unit ([`Upload`]): a larger write gets a buffer of
+/// its own.
+const UPLOAD_CHUNK: u64 = 4 << 20;
 
 /// The table's GPU side as the frames read it: handles to the ring
 /// (cheap clones; the job keeps writing its own index).
@@ -596,6 +707,8 @@ const NO_FAMILY: u32 = u32::MAX;
 pub struct Table {
     rows: DeltaRing<Row>,
     ops: DeltaRing<OpRecord>,
+    scatter: Scatter,
+    belt: wgpu::util::StagingBelt,
     icon_order: [wgpu::Buffer; 3],
     mesh_order: [wgpu::Buffer; 3],
     vision: [wgpu::Buffer; 3],
@@ -645,7 +758,6 @@ pub struct Table {
     before: Vec<u32>,
     order: Vec<u32>,
     mesh: Vec<u32>,
-    records: Vec<OpRecord>,
     family_counts: Vec<u32>,
     pairs: Vec<VisionPair>,
     cells: Vec<(u16, u32)>,
@@ -661,6 +773,8 @@ impl Table {
         Self {
             rows: DeltaRing::new(device, "entity table: rows", 1024),
             ops: DeltaRing::new(device, "entity table: pose ops", 1024),
+            scatter: Scatter::new(device),
+            belt: wgpu::util::StagingBelt::new(device.clone(), UPLOAD_CHUNK),
             icon_order: Self::list_ring(device, "entity table: icon order", capacity[0]),
             mesh_order: Self::list_ring(device, "entity table: mesh order", capacity[1]),
             vision: Self::vision_ring(device, capacity[2]),
@@ -690,7 +804,6 @@ impl Table {
             before: Vec::new(),
             order: Vec::new(),
             mesh: Vec::new(),
-            records: Vec::new(),
             family_counts: Vec::new(),
             pairs: Vec::new(),
             cells: Vec::new(),
@@ -706,6 +819,12 @@ impl Table {
 
     fn vision_ring(device: &wgpu::Device, pairs: usize) -> [wgpu::Buffer; 3] {
         ring(device, "entity table: vision circle pairs", (pairs * std::mem::size_of::<VisionPair>()) as u64)
+    }
+
+    /// Uploads of the pose ops that went through the scatter pass (tests).
+    #[allow(dead_code)]
+    pub fn scattered_uploads(&self) -> u64 {
+        self.ops.scattered
     }
 
     /// A list for the next tick's ids, once the frames have let go of it
@@ -805,8 +924,9 @@ impl Table {
     }
 
     /// The props' rows brought up to date with what changed, and those the
-    /// snapshot carries as entities this tick (posed) blanked meanwhile.
-    fn sync_props(&mut self, input: &TickInput) {
+    /// snapshot carries as entities this tick (posed; `prop_entities`: the
+    /// snapshot's entities of the prop kind, ascending) blanked meanwhile.
+    fn sync_props(&mut self, input: &TickInput, prop_entities: &[u32]) {
         let _s = rts_core_engine::prof_span!("tick job: props");
         let snap = &*input.snapshot;
         let tick = snap.sim_tick as u32;
@@ -828,7 +948,7 @@ impl Table {
                 }
             }
         }
-        let hidden: Vec<u32> = snap.entities.iter().filter(|e| e.kind == ViewKind::Prop && self.prop_slots.contains_key(&e.id)).map(|e| e.id).collect();
+        let hidden: Vec<u32> = prop_entities.iter().copied().filter(|id| self.prop_slots.contains_key(id)).collect();
         for id in std::mem::take(&mut self.hidden_props) {
             if hidden.binary_search(&id).is_err()
                 && let Some(v) = input.props.get(&id)
@@ -866,10 +986,14 @@ impl Table {
         next.clear();
         fresh.clear();
         before.clear();
+        let mut prop_entities = Vec::new();
         {
             let _s = rts_core_engine::prof_span!("tick job: slots");
             let mut j = 0;
             for e in entities {
+                if e.kind == ViewKind::Prop {
+                    prop_entities.push(e.id);
+                }
                 while j < last.len() && last[j].0 < e.id {
                     self.release(last[j].1);
                     j += 1;
@@ -904,7 +1028,7 @@ impl Table {
         // holds it: nothing of this tick's entities is stored yet but the
         // rows of those that just died, which a later job writes again).
         let mut grown = self.rows.grow(device, queue, seq, true);
-        self.sync_props(input);
+        self.sync_props(input, &prop_entities);
         grown |= self.rows.grow(device, queue, seq, true);
         // 2. Rows: packed in parallel, then compared with the mirror and
         // stored in entity order (with what needs the row before: new,
@@ -928,43 +1052,92 @@ impl Table {
         let mut grid = CellGrid { cell, heights: [f32::MAX, f32::MIN], starts: Vec::new(), items: Vec::new(), words, families: vec![0; GRID_CELLS * GRID_CELLS * words], bounds: vec![CellBounds::EMPTY; GRID_CELLS * GRID_CELLS] };
         let mut order = std::mem::take(&mut self.order);
         let mut cells = std::mem::take(&mut self.cells);
-        let mut records = std::mem::take(&mut self.records);
         let mut new_blueprints = Vec::new();
         let mut new_clips = Vec::new();
         let mut counts = [0usize; 4];
+        // Per family: its entries in the mesh order, and whether any is not
+        // a prop.
+        let mut family_counts = std::mem::take(&mut self.family_counts);
+        family_counts.clear();
+        family_counts.resize(families + 1, 0);
+        let mut units = vec![false; families];
         let previous = self.last.take();
+        // The pose ops' records, each beside last tick's: per chunk of
+        // entities its records one after another, each entity's count (0:
+        // not posed; with [`SAME`] when its block already holds exactly
+        // them) and the (family, clip)s its ops name.
+        let paired: Vec<(Vec<OpRecord>, Vec<u32>, Vec<(u32, u32)>)> = {
+            let _s = rts_core_engine::prof_span!("tick job: pair ops");
+            let before = &before;
+            let previous = previous.as_deref();
+            let (blocks, mirror, next) = (&self.blocks, &self.ops.mirror, &next);
+            let pair = |(chunk, entities): (usize, &[EntityView])| {
+                let (mut records, mut lens, mut clips) = (Vec::new(), Vec::with_capacity(entities.len()), Vec::new());
+                for (j, e) in entities.iter().enumerate() {
+                    let ops = snap.poses.get(e.pose_start as usize..(e.pose_start + e.pose_len) as usize).unwrap_or(&[]);
+                    if e.mesh == u32::MAX || ops.is_empty() {
+                        lens.push(0);
+                        continue;
+                    }
+                    let was = previous.zip(previous.and_then(|p| p.entities.get(before[chunk * PAIR_CHUNK + j] as usize)));
+                    let ops_before = was.and_then(|(p, b)| p.poses.get(b.pose_start as usize..(b.pose_start + b.pose_len) as usize)).unwrap_or(&[]);
+                    let at = records.len();
+                    rts_core_engine::render_pose::records(ops, ops_before, &mut records);
+                    let n = records.len() - at;
+                    let [start, size] = blocks[next[chunk * PAIR_CHUNK + j].1 as usize];
+                    let same = size as usize > n && mirror[start as usize + 1..start as usize + 1 + n] == records[at..];
+                    lens.push(n as u32 | if same { SAME } else { 0 });
+                    for op in ops {
+                        if let PoseOp::Clip { clip, .. } = op.op
+                            && clips.last() != Some(&(e.mesh, clip))
+                        {
+                            clips.push((e.mesh, clip));
+                        }
+                    }
+                }
+                (records, lens, clips)
+            };
+            if entities.len() >= PARALLEL_MIN {
+                use rayon::prelude::*;
+                entities.par_chunks(PAIR_CHUNK).enumerate().map(pair).collect()
+            } else {
+                entities.chunks(PAIR_CHUNK).enumerate().map(pair).collect()
+            }
+        };
         {
             let _s = rts_core_engine::prof_span!("tick job: store rows");
             order.clear();
             cells.clear();
+            for (_, _, clips) in &paired {
+                for &(family, clip) in clips {
+                    if self.clips_seen.len() <= family as usize {
+                        self.clips_seen.resize_with(family as usize + 1, Vec::new);
+                    }
+                    if !self.clips_seen[family as usize].contains(&clip) {
+                        self.clips_seen[family as usize].push(clip);
+                        new_clips.push((family, clip));
+                    }
+                }
+            }
+            // (Where the entity's records start in its chunk's.)
+            let mut at = 0;
             for (i, ((e, row), (&(_, slot), &is_new))) in entities.iter().zip(&mut packed).zip(next.iter().zip(&fresh)).enumerate() {
                 let old = self.rows.mirror[slot as usize];
-                // Its pose ops, each beside last tick's.
-                let ops = snap.poses.get(e.pose_start as usize..(e.pose_start + e.pose_len) as usize).unwrap_or(&[]);
-                if e.mesh != u32::MAX && !ops.is_empty() {
-                    let was = previous.as_deref().zip(previous.as_deref().and_then(|p| p.entities.get(before[i] as usize)));
-                    let ops_before = was.and_then(|(p, b)| p.poses.get(b.pose_start as usize..(b.pose_start + b.pose_len) as usize)).unwrap_or(&[]);
-                    records.clear();
-                    rts_core_engine::render_pose::records(ops, ops_before, &mut records);
-                    let start = self.block_for(slot, e.mesh, records.len());
-                    let header = OpRecord { a: [records.len() as u32, self.posed[slot as usize][1], 0, 0], b: [0; 4] };
+                // Its pose ops' records into its block.
+                let (records, lens, _) = &paired[i / PAIR_CHUNK];
+                if i % PAIR_CHUNK == 0 {
+                    at = 0;
+                }
+                let (n, same) = ((lens[i % PAIR_CHUNK] & !SAME) as usize, lens[i % PAIR_CHUNK] & SAME != 0);
+                if n > 0 {
+                    let start = self.block_for(slot, e.mesh, n);
+                    let header = OpRecord { a: [n as u32, self.posed[slot as usize][1], 0, 0], b: [0; 4] };
                     self.ops.store(start, header, seq);
-                    for (k, r) in records.iter().enumerate() {
-                        self.ops.store(start + 1 + k, *r, seq);
+                    if !same {
+                        self.ops.store_run(start + 1, &records[at..at + n], seq);
                     }
+                    at += n;
                     row.extra[2] = start as u32;
-                    for op in ops {
-                        if let PoseOp::Clip { clip, .. } = op.op {
-                            let family = e.mesh as usize;
-                            if self.clips_seen.len() <= family {
-                                self.clips_seen.resize_with(family + 1, Vec::new);
-                            }
-                            if !self.clips_seen[family].contains(&clip) {
-                                self.clips_seen[family].push(clip);
-                                new_clips.push((e.mesh, clip));
-                            }
-                        }
-                    }
                 } else {
                     self.drop_block(slot);
                 }
@@ -1016,6 +1189,8 @@ impl Table {
                 // Its mesh family in every cell the frame can blend it
                 // through: the rectangle between last tick's and this.
                 if e.mesh != u32::MAX {
+                    family_counts[e.mesh as usize] += 1;
+                    units[e.mesh as usize] |= e.kind != ViewKind::Prop;
                     let (word, bit) = ((e.mesh / 64) as usize, 1u64 << (e.mesh % 64));
                     let (x0, x1) = ((c % GRID_CELLS).min(c_before % GRID_CELLS), (c % GRID_CELLS).max(c_before % GRID_CELLS));
                     let (z0, z1) = ((c / GRID_CELLS).min(c_before / GRID_CELLS), (c / GRID_CELLS).max(c_before / GRID_CELLS));
@@ -1060,14 +1235,7 @@ impl Table {
                 self.prop_run.clear();
                 self.prop_run.extend(self.prop_order.iter().map(|(&(family, _), &slot)| (family, slot)));
             }
-            let count = &mut self.family_counts;
-            count.clear();
-            count.resize(families + 1, 0);
-            let mut units = vec![false; families];
-            for e in entities.iter().filter(|e| e.mesh != u32::MAX) {
-                count[e.mesh as usize] += 1;
-                units[e.mesh as usize] |= e.kind != ViewKind::Prop;
-            }
+            let count = &mut family_counts;
             for &(family, _) in &self.prop_run {
                 count[family as usize] += 1;
             }
@@ -1082,8 +1250,10 @@ impl Table {
             mesh.clear();
             mesh.resize(at as usize, 0);
             order_entities.resize(at as usize, u32::MAX);
-            for (i, (e, &(_, slot))) in entities.iter().zip(&next).enumerate().filter(|(_, (e, _))| e.mesh != u32::MAX) {
-                let k = &mut count[e.mesh as usize];
+            // (The rows have each entity's family: a fifth of the views'
+            // bytes to walk.)
+            for (i, (row, &(_, slot))) in packed.iter().zip(&next).enumerate().filter(|(_, (row, _))| row.mesh != u32::MAX) {
+                let k = &mut count[row.mesh as usize];
                 mesh[*k as usize] = slot;
                 order_entities[*k as usize] = i as u32;
                 *k += 1;
@@ -1168,17 +1338,16 @@ impl Table {
             grown = true;
         }
         grown |= self.ops.grow(device, queue, seq, false);
-        self.rows.upload(queue, seq);
-        self.ops.upload(queue, seq);
-        if !order.is_empty() {
-            queue.write_buffer(&self.icon_order[b], 0, bytemuck::cast_slice(&order));
-        }
-        if !mesh.is_empty() {
-            queue.write_buffer(&self.mesh_order[b], 0, bytemuck::cast_slice(&mesh));
-        }
-        if !pairs.is_empty() {
-            queue.write_buffer(&self.vision[b], 0, bytemuck::cast_slice(&pairs));
-        }
+        let mut up = Upload { device, belt: &mut self.belt, encoder: device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tick job: uploads") }) };
+        self.rows.upload(&mut up, seq, &self.scatter);
+        self.ops.upload(&mut up, seq, &self.scatter);
+        up.write(&self.icon_order[b], 0, bytemuck::cast_slice(&order));
+        up.write(&self.mesh_order[b], 0, bytemuck::cast_slice(&mesh));
+        up.write(&self.vision[b], 0, bytemuck::cast_slice(&pairs));
+        let encoder = up.encoder;
+        self.belt.finish();
+        queue.submit([encoder.finish()]);
+        self.belt.recall();
         let mut ids = std::mem::take(&mut self.spare_ids);
         ids.clear();
         ids.extend_from_slice(&next);
@@ -1186,7 +1355,7 @@ impl Table {
         let tick = Tick { seq, slots: self.rows.mirror.len() as u32, icons: order.len() as u32, vision, grid: Arc::new(grid), ids, new_blueprints, ring, snapshot: snapshot.clone(), families: family_ticks, order_entities, new_clips, counts };
         self.free.append(&mut self.freed);
         self.last = Some(snapshot.clone());
-        (self.ids, self.next_ids, self.fresh, self.before, self.packed, self.order, self.mesh, self.records, self.pairs, self.cells) = (next, last, fresh, before, packed, order, mesh, records, pairs, cells);
+        (self.ids, self.next_ids, self.fresh, self.before, self.packed, self.order, self.mesh, self.pairs, self.cells, self.family_counts) = (next, last, fresh, before, packed, order, mesh, pairs, cells, family_counts);
         tick
     }
 }

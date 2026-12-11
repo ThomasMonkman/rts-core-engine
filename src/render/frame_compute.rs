@@ -39,6 +39,9 @@ pub const VIEWS: usize = super::scene::MAX_VIEWS + 1;
 pub const MINIMAP_VIEW: usize = VIEWS - 1;
 /// `table.wesl` `ICON_LISTS`.
 const ICON_LISTS: usize = 6;
+/// The words of a list a count invocation walks (`COUNT_BLOCK` in the
+/// shaders).
+const COUNT_BLOCK: u32 = 16;
 /// A world view's mesh lists (`table.wesl` `MESH_LISTS`): what it draws
 /// ([`MAIN_LIST`]), then what casts into each sun shadow cascade.
 pub const MESH_LISTS: usize = 1 + super::globals::CASCADES;
@@ -310,8 +313,8 @@ pub struct FrameCompute {
     pose_out_layout: wgpu::BindGroupLayout,
     icon_layout: wgpu::BindGroupLayout,
     mesh_layout: wgpu::BindGroupLayout,
-    pipelines: [wgpu::ComputePipeline; 4],
-    mesh_pipelines: [wgpu::ComputePipeline; 4],
+    pipelines: [wgpu::ComputePipeline; 5],
+    mesh_pipelines: [wgpu::ComputePipeline; 5],
     pose_pipeline: wgpu::ComputePipeline,
     frame: wgpu::Buffer,
     views: wgpu::Buffer,
@@ -399,9 +402,9 @@ impl FrameCompute {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&shared_layout), Some(table), Some(out)], immediate_size: 0 });
             entries.iter().map(|entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: Some(&layout), module: &shader, entry_point: Some(entry), compilation_options: Default::default(), cache: None })).collect()
         };
-        let four = |v: Vec<wgpu::ComputePipeline>| -> [wgpu::ComputePipeline; 4] { v.try_into().expect("four entry points") };
-        let entity_pipelines = four(pipelines("frame compute", SHADER, &table_layout, &out_layout, &["cs_blend", "cs_classify", "cs_count", "cs_place"]));
-        let mesh_pipelines = four(pipelines("frame compute: meshes", MESH_SHADER, &mesh_table_layout, &mesh_out_layout, &["cs_mesh_classify", "cs_mesh_count", "cs_mesh_place", "cs_mesh_args"]));
+        let five = |v: Vec<wgpu::ComputePipeline>| -> [wgpu::ComputePipeline; 5] { v.try_into().expect("five entry points") };
+        let entity_pipelines = five(pipelines("frame compute", SHADER, &table_layout, &out_layout, &["cs_blend", "cs_classify", "cs_count_blocks", "cs_count", "cs_place"]));
+        let mesh_pipelines = five(pipelines("frame compute: meshes", MESH_SHADER, &mesh_table_layout, &mesh_out_layout, &["cs_mesh_classify", "cs_mesh_count_blocks", "cs_mesh_count", "cs_mesh_place", "cs_mesh_args"]));
         let pose_pipeline = pipelines("frame compute: bones", POSE_SHADER, &pose_table_layout, &pose_out_layout, &["cs_pose"]).remove(0);
         let uniform_buffer = |label, size| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let none = wgpu::BufferUsages::empty();
@@ -772,7 +775,7 @@ impl FrameCompute {
         pass.set_bind_group(0, &binds.shared, &[]);
         pass.set_bind_group(1, &binds.table[now], &[]);
         pass.set_bind_group(2, &binds.out, &[]);
-        let groups = [self.slots.div_ceil(64), self.words().div_ceil(64), VIEWS as u32, self.icons.div_ceil(64)];
+        let groups = [self.slots.div_ceil(64), self.words().div_ceil(64), (self.words().div_ceil(COUNT_BLOCK) * (VIEWS * ICON_LISTS) as u32).div_ceil(64), VIEWS as u32, self.icons.div_ceil(64)];
         for (pipeline, n) in self.pipelines.iter().zip(groups) {
             if n > 0 {
                 pass.set_pipeline(pipeline);
@@ -785,7 +788,8 @@ impl FrameCompute {
         // The meshes' lists, then the bones of what they show.
         pass.set_bind_group(1, &binds.mesh_table[now], &[]);
         pass.set_bind_group(2, &binds.mesh_out, &[]);
-        let groups = [self.mesh_words().div_ceil(64), self.world_views * (MESH_LISTS * LEVELS) as u32, self.meshes.div_ceil(64), self.asset_count.div_ceil(64)];
+        let lists = self.world_views * (MESH_LISTS * LEVELS) as u32;
+        let groups = [self.mesh_words().div_ceil(64), (self.mesh_words().div_ceil(COUNT_BLOCK) * lists).div_ceil(64), lists, self.meshes.div_ceil(64), self.asset_count.div_ceil(64)];
         for (pipeline, n) in self.mesh_pipelines.iter().zip(groups) {
             if n > 0 {
                 pass.set_pipeline(pipeline);

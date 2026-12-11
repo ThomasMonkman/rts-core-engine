@@ -13,8 +13,10 @@
 // entities.
 //
 //   cs_mesh_classify  one invocation per 32 entries: the bits.
-//   cs_mesh_count     one invocation per list and level: the running count
-//                     before each word.
+//   cs_mesh_count_blocks, cs_mesh_count
+//                     the count of a list and level's entries before each
+//                     word: within blocks of words in parallel, then one
+//                     invocation per list and level over the blocks.
 //   cs_mesh_place     one invocation per entry: its slot and asset into its
 //                     bucket of each list it is in.
 //   cs_mesh_args      one invocation per asset: its bucket's indexed
@@ -128,25 +130,64 @@ fn half_from_bits(h: u32) -> f32 {
     mesh_bits[world_views * LISTS_PER_VIEW * words + word] = any;
 }
 
-@compute @workgroup_size(1) fn cs_mesh_count(@builtin(global_invocation_id) id: vec3<u32>) {
-    let list = id.x;
+// The words of one list and level a block's invocation counts.
+const COUNT_BLOCK: u32 = 16u;
+
+fn count_blocks() -> u32 {
+    return (frame.meshes.y + COUNT_BLOCK - 1u) / COUNT_BLOCK;
+}
+
+// One invocation per list, level and block of `COUNT_BLOCK` words: the
+// count within the block before each of its words.
+@compute @workgroup_size(64) fn cs_mesh_count_blocks(@builtin(global_invocation_id) id: vec3<u32>) {
+    let blocks = count_blocks();
+    let list = id.x / blocks;
     if (list >= frame.meshes.z * LISTS_PER_VIEW) {
         return;
     }
     let words = frame.meshes.y;
+    let first = (id.x % blocks) * COUNT_BLOCK;
+    let end = min(first + COUNT_BLOCK, words);
     var run = 0u;
-    for (var w = 0u; w < words; w++) {
+    for (var w = first; w < end; w++) {
         let at = list * words + w;
         mesh_counts[at] = run;
         run += countOneBits(mesh_bits[at]);
     }
 }
 
+// One invocation per list and level: walks its blocks (not its words: a
+// GPU thread is slow), leaving the count before each block in its first
+// word (0 until now).
+@compute @workgroup_size(1) fn cs_mesh_count(@builtin(global_invocation_id) id: vec3<u32>) {
+    let list = id.x;
+    if (list >= frame.meshes.z * LISTS_PER_VIEW) {
+        return;
+    }
+    let words = frame.meshes.y;
+    let blocks = count_blocks();
+    var run = 0u;
+    for (var b = 0u; b < blocks; b++) {
+        let first = list * words + b * COUNT_BLOCK;
+        let last = list * words + min((b + 1u) * COUNT_BLOCK, words) - 1u;
+        let total = mesh_counts[last] + countOneBits(mesh_bits[last]);
+        mesh_counts[first] = run;
+        run += total;
+    }
+}
+
 // Entries of list and level `list` before order entry `entry` (which may be
-// the order's length: the lists have a spare word).
+// the order's length: the lists have a spare word): the count before its
+// word within the word's block, the block's own, and the bits under it.
 fn rank(list: u32, entry: u32) -> u32 {
-    let at = list * frame.meshes.y + (entry >> 5u);
-    return mesh_counts[at] + countOneBits(mesh_bits[at] & ((1u << (entry & 31u)) - 1u));
+    let word = entry >> 5u;
+    let at = list * frame.meshes.y + word;
+    let within = word % COUNT_BLOCK;
+    var before = mesh_counts[at];
+    if (within != 0u) {
+        before += mesh_counts[at - within];
+    }
+    return before + countOneBits(mesh_bits[at] & ((1u << (entry & 31u)) - 1u));
 }
 
 // Where level `level`'s bucket of the family at `range` (start, count in

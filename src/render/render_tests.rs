@@ -3555,6 +3555,12 @@ fn gpu_icon_lists_match_the_cpu_rule() {
                 u:SetFireState(1)
                 if math.mod(i, 4) == 0 then IssueMove({ u }, Vector(x + 40, GetTerrainHeight(x + 40, z), z + 10)) end
             end
+            -- (Enough that the lists' counts span several blocks of words.)
+            for i = 0, 699 do
+                local x, z = 560 + math.mod(i, 40) * 5, 420 + math.floor(i / 40) * 5
+                local u = CreateUnitHPR(ids[math.mod(i, 4) + 1], math.mod(i, 2) == 0 and 'ARMY_2' or 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0)
+                u:SetFireState(1)
+            end
             "#,
         )
         .exec()
@@ -4320,6 +4326,10 @@ fn gpu_poses_match_the_cpu_evaluator() {
         most_clips = most_clips.max(clips);
     }
     assert!(most_clips >= 2, "the walkers' clips are loaded and bound: {most_clips}");
+    // (A turning dish or a walking leg changes a record or two of its
+    // block a tick: those went up through the scatter pass.)
+    let scattered = h.scene.table.as_ref().expect("no job running").scattered_uploads();
+    assert!(scattered > 0, "changed op records were scattered into place");
 }
 
 /// Every unit in the game, posed by the GPU as the CPU poses it: every
@@ -4363,6 +4373,12 @@ fn gpu_mesh_lists_match_the_cpu_rule() {
                 local u = CreateUnitHPR(ids[math.mod(i, 6) + 1], i < 18 and 'ARMY_1' or 'ARMY_2', x, GetTerrainHeight(x, z), z, 0, 0.3 * i, 0)
                 u:SetFireState(1)
                 if math.mod(i, 4) == 0 then IssueMove({ u }, Vector(x + 40, GetTerrainHeight(x + 40, z), z + 10)) end
+            end
+            -- (Enough that the lists' counts span several blocks of words.)
+            for i = 0, 699 do
+                local x, z = 560 + math.mod(i, 40) * 5, 420 + math.floor(i / 40) * 5
+                local u = CreateUnitHPR(ids[math.mod(i, 4) + 1], math.mod(i, 2) == 0 and 'ARMY_2' or 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0)
+                u:SetFireState(1)
             end
             "#,
         )
