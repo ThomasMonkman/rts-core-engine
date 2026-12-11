@@ -263,8 +263,8 @@ pub struct RenderState {
     pub visibility: Visibility,
     /// Present threads ask for frames through it.
     pub proxy: winit::event_loop::EventLoopProxy<super::app::UserEvent>,
-    /// `--bench-window` without `--prefs`: vsync goes off as the
-    /// interface starts (`console::apply_profile`).
+    /// `--bench-window` without `--prefs`: vsync and the frame cap go off
+    /// as the interface starts (`console::apply_profile`).
     pub bench_vsync_off: bool,
     /// When `--bench-window`'s record of the heads' configuration was last
     /// refreshed (`render::bench`).

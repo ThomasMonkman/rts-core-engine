@@ -228,8 +228,8 @@ pub struct Options {
     pub second_head: Option<state::SecondHeadSpec>,
     /// Where player orders go (the sim's command stream).
     pub orders: Option<crate::engine::sim::input::OrderSender>,
-    /// `--bench-window` without `--prefs`: vsync off, whatever the
-    /// options' defaults say.
+    /// `--bench-window` without `--prefs`: vsync off and no frame cap,
+    /// whatever the options' defaults say.
     pub bench_vsync_off: bool,
 }
 
