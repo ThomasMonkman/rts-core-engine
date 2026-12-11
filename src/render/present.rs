@@ -272,7 +272,7 @@ pub struct Presenter {
     head: u32,
     ui_renderer: super::ui::UiRenderer,
     egui_renderer: egui_wgpu::Renderer,
-    /// The world overlays (lifebars, order ETAs, the drag box): their own
+    /// The world overlays (order ETAs, the drag box): their own
     /// egui context, drawn between the scene and the interface.
     world_ctx: egui::Context,
     world_renderer: egui_wgpu::Renderer,

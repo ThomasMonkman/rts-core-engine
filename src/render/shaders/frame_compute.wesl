@@ -22,7 +22,7 @@
 // scheduling. Here B to D are the strategic icons'; the meshes' are the same
 // passes over the mesh order (`mesh_compute.wesl`), and the bones of what
 // they list are posed after them (`pose.wesl`).
-import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, OpRecord, VIEWS, ICON_LISTS, PROJECTILE_LIST, ALIVE, NEW, LAUNCHED, BUILDING, KIND_PROJECTILE, ARMY_SHIFT, NONE, icon_shown, instance_position, view_pixel, row_kind};
+import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, OpRecord, VIEWS, ICON_LISTS, PROJECTILE_LIST, BAR_LIST, BAR_REACH, ALIVE, NEW, LAUNCHED, BUILDING, KIND_PROJECTILE, ARMY_SHIFT, NONE, icon_shown, bar_shown, in_frustum, instance_position, view_pixel, row_kind};
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> views: array<CullView, VIEWS>;
@@ -53,7 +53,8 @@ import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, OpRec
 @group(2) @binding(2) var<storage, read_write> counts: array<u32>;
 // Per view, `frame.lists.y` slots.
 @group(2) @binding(3) var<storage, read_write> visible: array<u32>;
-// Per view: vertex count, instance count, first vertex, first instance.
+// Per view: vertex count, instance count, first vertex, first instance:
+// its strategic icons', then (after every view's) its lifebars'.
 @group(2) @binding(4) var<storage, read_write> draw_args: array<u32>;
 
 // glam's `Quat::slerp`, as the CPU blends rotations (`EntityView::blended`).
@@ -163,7 +164,7 @@ fn is_selected(slot: u32) -> bool {
     if (word >= frame.lists.x) {
         return;
     }
-    var out: array<u32, 30>;
+    var out: array<u32, 35>;
     for (var j = 0u; j < 32u; j++) {
         let entry = word * 32u + j;
         if (entry >= frame.counts.y) {
@@ -184,6 +185,10 @@ fn is_selected(slot: u32) -> bool {
         let at = instance_position(instances[slot]);
         for (var v = 0u; v < VIEWS; v++) {
             let view = views[v];
+            // Its lifebar, where the view can show it.
+            if (bar_shown(frame, view, row, slot, at, cutoff) && in_frustum(view, at, BAR_REACH)) {
+                out[v * ICON_LISTS + BAR_LIST] |= 1u << j;
+            }
             let show = icon_shown(frame, view, row, bp, cutoff, selected, slot == frame.counts.z);
             if (!show.shown) {
                 continue;
@@ -230,7 +235,9 @@ fn count_blocks() -> u32 {
 // C2, one invocation per view: walks its lists' blocks in draw order (a
 // GPU thread is slow, so not their words: that walk took 3 ms a frame over
 // 100k entries), leaving the count before each block in its first word (0
-// until now), and the view's instance count in its indirect arguments.
+// until now), and the view's instance counts in its indirect arguments:
+// its icons', and its lifebars', which follow the icons in its visible
+// list (their draw's first instance).
 @compute @workgroup_size(1) fn cs_count(@builtin(global_invocation_id) id: vec3<u32>) {
     let view = id.x;
     if (view >= VIEWS) {
@@ -238,11 +245,15 @@ fn count_blocks() -> u32 {
     }
     // The lists in draw order (`ICON_LIST_ORDER`): the projectiles' under
     // the layers, bottom layer first, the icon under the cursor last.
-    var order = array<u32, 6>(PROJECTILE_LIST, 0u, 1u, 2u, 3u, 4u);
+    var order = array<u32, 7>(PROJECTILE_LIST, 0u, 1u, 2u, 3u, 4u, BAR_LIST);
     let blocks = count_blocks();
     var run = 0u;
+    var icons = 0u;
     for (var k = 0u; k < ICON_LISTS; k++) {
         let list = order[k];
+        if (list == BAR_LIST) {
+            icons = run;
+        }
         for (var b = 0u; b < blocks; b++) {
             let first = list_word(view, list, b * COUNT_BLOCK);
             let last = list_word(view, list, min((b + 1u) * COUNT_BLOCK, frame.lists.x) - 1u);
@@ -252,9 +263,15 @@ fn count_blocks() -> u32 {
         }
     }
     draw_args[view * 4u] = 6u;
-    draw_args[view * 4u + 1u] = run;
+    draw_args[view * 4u + 1u] = icons;
     draw_args[view * 4u + 2u] = 0u;
     draw_args[view * 4u + 3u] = 0u;
+    // (36 vertices a unit: three bars, each a backing and a fill.)
+    let bars = (VIEWS + view) * 4u;
+    draw_args[bars] = 36u;
+    draw_args[bars + 1u] = run - icons;
+    draw_args[bars + 2u] = 0u;
+    draw_args[bars + 3u] = icons;
 }
 
 // Entries before word `word` of a list in its view's draw order (`at`: the
@@ -275,13 +292,19 @@ fn count_before(at: u32, word: u32) -> u32 {
     let slot = icon_order[entry];
     let bit = 1u << (entry & 31u);
     for (var view = 0u; view < VIEWS; view++) {
-        for (var list = 0u; list < ICON_LISTS; list++) {
+        // (One of the icons' lists at most.)
+        for (var list = 0u; list < BAR_LIST; list++) {
             let at = list_word(view, list, entry >> 5u);
             let word = bits[at];
             if ((word & bit) != 0u) {
                 visible[view * frame.lists.y + count_before(at, entry >> 5u) + countOneBits(word & (bit - 1u))] = slot;
                 break;
             }
+        }
+        let at = list_word(view, BAR_LIST, entry >> 5u);
+        let word = bits[at];
+        if ((word & bit) != 0u) {
+            visible[view * frame.lists.y + count_before(at, entry >> 5u) + countOneBits(word & (bit - 1u))] = slot;
         }
     }
 }

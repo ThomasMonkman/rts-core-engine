@@ -14,7 +14,7 @@
 //! frame's meshes is the draw list: which mesh assets a view might draw,
 //! from the tick's cell grid ([`Scene::mesh_draws`]), each one texture bind
 //! and one indirect draw. Where the CPU needs an entity as the frame draws
-//! it (a selected unit's bracket, an effect's bone, a lifebar) it blends
+//! it (a selected unit's bracket, an effect's bone) it blends
 //! that one on demand ([`Drawn`]).
 
 use super::gpu_prof::Timed;
@@ -561,10 +561,6 @@ pub struct Scene {
     /// What the table's army colours were last written from.
     armies_from: Option<(Arc<Vec<[f32; 3]>>, Arc<Vec<u32>>)>,
     pub map_size: Option<(f32, f32)>,
-    /// The units and structures near a view that can carry a lifebar, as
-    /// drawn, in id order ([`Scene::list_bars`]): the world overlays draw
-    /// these rather than test every entity each frame.
-    pub bars: Vec<EntityView>,
     arrivals: std::collections::VecDeque<(Instant, u64)>,
     /// Terrain heights kept for camera height and overlays.
     pub terrain_view: Option<Arc<TerrainView>>,
@@ -681,8 +677,30 @@ struct ViewGpu {
     casters: [Vec<MeshDraw>; super::globals::CASCADES],
 }
 
+/// Whose lifebars the frame shows, from the input (`overlays::BarRules`,
+/// the alliances): what `table.wesl` `bar_shown` reads.
+fn bar_params(input: &super::world::FrameInput) -> super::frame_compute::BarParams {
+    use crate::engine::sim::army::Alliance;
+    let rules = input.overlays.rules;
+    let mut allies = [0u32; 8];
+    if let Some(viewer) = rules.viewer {
+        let mut own = |army: u32| {
+            if army < 256 {
+                allies[army as usize / 32] |= 1 << (army % 32);
+            }
+        };
+        own(viewer);
+        for &(from, to, alliance) in input.overlays.alliances.as_deref().map_or(&[][..], |a| a.as_slice()) {
+            if from == viewer && alliance == Alliance::Ally {
+                own(to);
+            }
+        }
+    }
+    super::frame_compute::BarParams { on: rules.render, show_attached: rules.show_attached, force_enemy: rules.force_enemy, observer: rules.viewer.is_none(), hovered: rules.hovered, allies }
+}
+
 /// A unit or structure that can carry a lifebar (whose bars show is
-/// `frame::bar_visible`, moho's rule): not a blip or a remembered
+/// `overlays::bar_visible`, moho's rule): not a blip or a remembered
 /// structure (only its icon shows), not an upgrade's unit (no collision
 /// while it's built inside the old structure: the structure's own bar
 /// shows its progress), not a killed one (no health left: an aircraft
@@ -1105,7 +1123,6 @@ impl Scene {
             counts: [0; 4],
             armies_from: None,
             map_size: None,
-            bars: Vec::new(),
             arrivals: Default::default(),
             terrain_view: None,
             terrain_patch: None,
@@ -1811,7 +1828,9 @@ impl Scene {
             always_icons: input.settings.always_icons,
             no_cull: self.record_all_bones,
             time,
+            bars: bar_params(input),
         };
+        self.compute.set_bars(device, queue, input.overlays.lifebars.as_ref());
         self.compute.prepare(device, queue, &params);
     }
 
@@ -1827,7 +1846,6 @@ impl Scene {
         self.prepare_compute(device, queue);
         self.author_instances(device, queue);
         self.list_boxes(device, queue);
-        self.list_bars();
         {
             let _s = rts_core_engine::prof_span!("map prepare");
             self.map.prepare(device, queue);
@@ -2003,43 +2021,6 @@ impl Scene {
             queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&boxes));
         }
         self.instance_count = boxes.len() as u32;
-    }
-
-    /// The units and structures that can carry a lifebar where a view draws
-    /// meshes near enough for bars (`overlays::LIFEBAR_LOD`), as drawn:
-    /// found through the tick's cell grid, so a frame looks only at what
-    /// stands near a camera. (Until the bars are drawn from the entity
-    /// table.)
-    fn list_bars(&mut self) {
-        let mut bars = std::mem::take(&mut self.bars);
-        bars.clear();
-        if let Some(drawn) = self.drawn() {
-            let models = self.stage.models.view();
-            let sights = self.sights();
-            let grid = &self.grid;
-            let mut near: Vec<u32> = Vec::new();
-            for (corner, bounds, c) in grid.mesh_cells() {
-                let (lo, hi) = (Vec3::new(corner[0], bounds.y[0], corner[1]), Vec3::new(corner[0] + grid.cell[0], bounds.y[1], corner[1] + grid.cell[1]));
-                let reach = bounds.half + CULL_MARGIN;
-                let shows = sights.iter().any(|(planes, lod)| {
-                    let depth = box_corners(lo, hi).map(|p| lod.forward.dot(p - lod.eye)).into_iter().fold(f32::MAX, f32::min);
-                    (self.record_all_bones || depth - reach < super::overlays::LIFEBAR_LOD) && box_in_planes(planes, lo, hi, reach)
-                });
-                if shows {
-                    near.extend(grid.cell_items(c).iter().filter(|&&i| drawn.latest.entities.get(i as usize).is_some_and(shows_bar)));
-                }
-            }
-            // (An entity that changed cell is listed in both.)
-            near.sort_unstable();
-            near.dedup();
-            for i in near {
-                let e = drawn.at(i as usize);
-                if mesh_shown(&e, drawn.latest.entities[i as usize].position, &models, &sights, self.record_all_bones, 0.0) {
-                    bars.push(e);
-                }
-            }
-        }
-        self.bars = bars;
     }
 
     /// World view `index`'s mesh draws this frame: the mesh assets the
@@ -2427,6 +2408,13 @@ impl Scene {
             id_of.extend(latest.entities.iter().filter_map(|e| Some((self.compute.slot_of(e.id)?, e.id))));
         }
         main.iter().filter(|(_, a)| v.meshes.contains(&MeshDraw::Bucket(*a))).map(|&(slot, a)| (id_of.get(&slot).copied().unwrap_or(u32::MAX), a)).collect()
+    }
+
+    /// The lifebars each cull view shows, as the frame's passes list them
+    /// (tests): the entities' ids, in draw order.
+    #[cfg(test)]
+    pub fn shown_bars(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<Vec<u32>> {
+        self.compute.read_bars(device, queue).into_iter().collect()
     }
 
     /// Each mesh family's last LOD cutoff, by mesh index, as the frame's

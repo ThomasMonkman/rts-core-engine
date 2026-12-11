@@ -284,13 +284,6 @@ impl CellGrid {
         }
     }
 
-    /// Cell `c`'s listed entities (indices into the snapshot's `entities`).
-    pub fn cell_items(&self, c: usize) -> &[u32] {
-        match self.starts.get(c..c + 2) {
-            Some(range) => &self.items[range[0] as usize..range[1] as usize],
-            None => &[],
-        }
-    }
 
     /// The cells with a mesh in them: (the cell's corner (x, z), its
     /// bounds, its index).
@@ -1162,7 +1155,8 @@ impl Table {
                     ViewKind::Prop => counts[3] += 1,
                     ViewKind::Dying | ViewKind::Other => {}
                 }
-                if row.flags & flags::NAMED != 0 && in_icon_order(e, true) {
+                // (Or carry a lifebar: the same passes list those.)
+                if (row.flags & flags::NAMED != 0 && in_icon_order(e, true)) || row.flags & flags::BAR != 0 {
                     order.push(slot);
                     let bp = e.blueprint as usize;
                     if e.kind != ViewKind::Projectile {

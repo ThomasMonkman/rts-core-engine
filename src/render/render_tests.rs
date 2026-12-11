@@ -4025,6 +4025,72 @@ fn terrain_changes_queued_behind_one_another_end_at_the_newest() {
     assert_eq!(range, full_range);
 }
 
+/// The lifebars the frame's compute passes list for a view (`table.wesl`
+/// `bar_shown`, drawn by `icons.wesl` `vs_bar`) are the ones moho's rule
+/// gives on the CPU (`overlays::bar_visible`): the units that can carry
+/// one, whose mesh the view draws, nearer than `LIFEBAR_LOD`, the
+/// player's own and allied (every army's when observing), an enemy's only
+/// when forced or under the cursor; none with the bars off.
+#[test]
+fn gpu_bar_lists_match_the_cpu_rule() {
+    use super::overlays::{bar_visible, BarRules, LIFEBAR_LOD};
+    use super::scene::shows_bar;
+    use crate::engine::sim::army::Alliance;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local ids = {'uel0001', 'ueb1101', 'uel0201', 'ueb0101'}
+            for i = 0, 11 do
+                local x, z = 648 + math.mod(i, 4) * 8, 362 + math.floor(i / 4) * 8
+                local u = CreateUnitHPR(ids[math.mod(i, 4) + 1], i < 6 and 'ARMY_1' or 'ARMY_2', x, GetTerrainHeight(x, z), z, 0, 0, 0)
+                u:SetFireState(1)
+                if math.mod(i, 3) == 0 then u:SetHealth(u, u:GetMaxHealth() * 0.4) end
+            end
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(3);
+    h.settle();
+    h.scene.record_all_bones = false;
+    let units: Vec<u32> = h.scene.frame_entities().iter().filter(|e| e.kind.is_unit() && e.army == 2).map(|e| e.id).collect();
+    assert!(units.len() >= 6);
+    let mut some = 0;
+    let rules = |render, force_enemy, viewer, hovered| BarRules { render, force_enemy, show_attached: true, viewer, hovered };
+    for (zoom, r) in [
+        (60.0f32, rules(true, false, Some(1), None)),
+        (60.0, rules(true, true, Some(1), None)),
+        (60.0, rules(true, false, Some(1), Some(units[2]))),
+        (60.0, rules(true, false, Some(2), None)),
+        (120.0, rules(true, false, None, None)),
+        (60.0, rules(false, true, None, None)),
+        (500.0, rules(true, true, None, None)),
+    ] {
+        if let Some(c) = h.world.camera_mut() {
+            c.target = Vec3::new(660.0, 18.0, 370.0);
+            c.zoom = zoom;
+        }
+        h.input.overlays.rules = r;
+        h.frame();
+        let cam = *h.world.camera().expect("camera");
+        let lod = super::scene::CamView::of(&cam).lod_plane();
+        let allied = |army: u32| r.viewer.is_some_and(|v| v == army || h.input.overlays.alliances.as_deref().is_some_and(|l| l.iter().any(|&(f, t, x)| f == v && t == army && x == Alliance::Ally)));
+        let mut expected = Vec::new();
+        for e in h.scene.frame_entities() {
+            if shows_bar(&e) && bar_visible(&e, allied(e.army), &r) && lod.forward.dot(Vec3::from_array(e.position) - lod.eye) < LIFEBAR_LOD && h.scene.mesh_drawn(&h.device, &h.queue, e.id) {
+                expected.push(e.id);
+            }
+        }
+        let shown = h.scene.shown_bars(&h.device, &h.queue);
+        assert_eq!(shown[0], expected, "zoom {zoom}, {r:?}");
+        assert!(shown[1..].iter().all(Vec::is_empty), "only the one world view has bars");
+        some += expected.len();
+    }
+    assert!(some >= 20, "the cases show bars: {some}");
+}
+
 /// A structure the view army scouted but can't see now keeps its last-seen
 /// look (the mesh at rest pose, darkened by the fog at its spot, no bar or
 /// ranges) and its strategic icon stays, in its army's colour
@@ -4086,7 +4152,9 @@ fn scouted_structure_keeps_its_last_seen_look_and_icon() {
     assert_eq!(out.army, 2, "shown as the owner's");
     assert_eq!((out.pose_start, out.pose_len), (0, 0), "the last-seen rest pose");
     assert!(!shows_bar(&out), "out of sight, no bar");
-    assert!(!h.scene.bars.iter().any(|e| e.id == factory), "not among the bars");
+    h.input.overlays.rules = super::overlays::BarRules { render: true, force_enemy: true, show_attached: true, viewer: None, hovered: None };
+    inside(&mut h, 60.0);
+    assert!(!h.scene.shown_bars(&h.device, &h.queue)[0].contains(&factory), "not among the bars");
     // Zoomed in: the building remains as last seen (the fog's factor greys
     // it), without an icon; zoomed out: its icon, by the zoom as any
     // structure's (in its army's colour: it was scouted).

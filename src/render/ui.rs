@@ -170,6 +170,8 @@ pub struct UiRenderer {
     pub minimap: super::minimap_gpu::MinimapGpu,
     /// (Their occluders' pipeline, then their own: `icons.wesl`.)
     table_icons: Option<[wgpu::RenderPipeline; 2]>,
+    /// The lifebars' pipeline (`icons.wesl` `vs_bar`), made with them.
+    table_bars: Option<wgpu::RenderPipeline>,
     /// The pass's depth buffer, as large as the target it was last drawn
     /// over: only the strategic icons test and write it ([`DEPTH`]).
     depth: std::sync::Mutex<Option<(wgpu::TextureView, [u32; 2])>>,
@@ -329,6 +331,7 @@ impl UiRenderer {
             format,
             minimap: super::minimap_gpu::MinimapGpu::new(device, format, !gamma_view),
             table_icons: None,
+            table_bars: None,
             depth: Default::default(),
             occlude_icons: true,
             icons: IconAtlas::default(),
@@ -407,6 +410,18 @@ impl UiRenderer {
             })
         };
         self.table_icons = Some([pipeline("interface: strategic icons' occluders", ("vs_icon_occluder", "fs_icon_occluder"), true), pipeline(label, ("vs_icon", "fs_icon"), false)]);
+        // The lifebars, under the icons: plain rectangles, whatever the depth.
+        self.table_bars = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("interface: lifebars"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &vertex, entry_point: Some("vs_bar"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &fragment, entry_point: Some("fs_icon"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: self.format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        }));
     }
 
     /// The atlas entry of strategic icon `name` (its four states), made if
@@ -1006,6 +1021,10 @@ impl UiRenderer {
                 Kind::TableIcons(view) => {
                     let (Some(icons), Some([occluders, table_icons])) = (icons, &self.table_icons) else { continue };
                     pass.set_bind_group(0, &self.bind_group, &[]);
+                    // (A world view's lifebars under its icons.)
+                    if let Some(bars) = self.table_bars.as_ref().filter(|_| (*view as usize) < super::frame_compute::MINIMAP_VIEW) {
+                        icons.draw_bars(&mut pass, *view as usize, bars);
+                    }
                     icons.draw(&mut pass, *view as usize, self.occlude_icons.then_some(occluders), table_icons);
                 }
                 Kind::MinimapUnder => self.minimap.draw_under(&mut pass),

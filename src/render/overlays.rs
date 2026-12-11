@@ -1,7 +1,7 @@
 //! What is drawn with the world, laid out on the GPU side at the frame's
 //! interpolated positions so it stays on its units: strategic icons over
 //! the units and projectiles (drawn in the interface pass, under the
-//! interface), and the world overlays (lifebars, order ETAs, the drag box,
+//! interface), and the world overlays (order ETAs, the drag box,
 //! debug paths) in their own egui context. The main thread's part comes in
 //! the frame's input ([`OverlayState`]); the icons' rectangles go back to it
 //! for picking.
@@ -55,12 +55,6 @@ impl Sources<'_> {
         Some((v, self.input.cameras.get(&v.camera)?))
     }
 
-    /// Whether army `b` is `a`'s ally.
-    fn allied(&self, a: u32, b: u32) -> bool {
-        use crate::engine::sim::army::Alliance;
-        self.input.overlays.alliances.as_deref().is_some_and(|l| l.iter().any(|&(f, t, x)| f == a && t == b && x == Alliance::Ally))
-    }
-
     fn debug(&self) -> Option<&crate::engine::snapshot::DebugData> {
         self.scene.latest.as_ref().map(|s| &s.debug)
     }
@@ -103,15 +97,20 @@ pub struct BarRules {
 /// View depth from which lifebars aren't drawn (moho's `ui_LifebarLOD`,
 /// 200: MohoEngine.dll .data 0x10898de0, compared with the view depth at
 /// 0x1042087e).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const LIFEBAR_LOD: f32 = 200.0;
 
-/// Moho's lifebar rule (MohoEngine.dll 0x10420869-0x10420911), for a unit
+/// Moho's lifebar rule as the CPU states it: the frame's passes apply it
+/// on the GPU (`table.wesl` `bar_shown`), and
+/// `gpu_bar_lists_match_the_cpu_rule` holds the two together.
+/// (MohoEngine.dll 0x10420869-0x10420911.) For a unit
 /// that can carry one (`scene::shows_bar`), at any health: bars on, then
 /// the player's own and allied units (every unit when observing), or an
 /// enemy in sight that is forced (`UI_ForceLifbarsOnEnemy`) or under the
 /// cursor; a unit attached to another (on a transport) only with Show
 /// Lifebars of Attached Units. `allied`: the unit's army is the viewer's
 /// or allied to it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn bar_visible(e: &crate::engine::snapshot::EntityView, allied: bool, rules: &BarRules) -> bool {
     use crate::engine::snapshot::Sighting;
     if !rules.render || (e.attached && !rules.show_attached) {
@@ -120,29 +119,13 @@ pub fn bar_visible(e: &crate::engine::snapshot::EntityView, allied: bool, rules:
     rules.viewer.is_none() || allied || (e.sighting == Sighting::Seen && (rules.force_enemy || rules.hovered == Some(e.id)))
 }
 
-/// The lifebar's colour at `health` (0-1): moho's `ui_LifeBarGoodColor`
-/// above `ui_LifeBarGoodCutoff`, `ui_LifeBarMedColor` above
-/// `ui_LifeBarBadCutoff`, else `ui_LifeBarBadColor` (defaults green, yellow,
-/// red, 0.75 and 0.25: MohoEngine.dll .data 0x10898e04-0x10898e14, chosen
-/// at 0x104216ed).
-pub fn lifebar_color(health: f32) -> egui::Color32 {
-    if health > 0.75 {
-        egui::Color32::from_rgb(0, 255, 0)
-    } else if health > 0.25 {
-        egui::Color32::from_rgb(255, 255, 0)
-    } else {
-        egui::Color32::from_rgb(255, 0, 0)
-    }
-}
-
-/// Health bars, paths, weapon ranges and the selection marker, drawn in
-/// their own egui context (over the 3D scene, under the interface).
-/// Lifebars: the on-screen units that can carry one (`scene::shows_bar`;
-/// the posed frame collects them) that moho's rule shows
-/// ([`bar_visible`]), nearer than [`LIFEBAR_LOD`] in view depth.
+/// Paths, weapon ranges and the selection marker, drawn in their own egui
+/// context (over the 3D scene, under the interface). (The lifebars are the
+/// entity table's: `icons.wesl` `vs_bar`, by `table.wesl` `bar_shown`,
+/// whose CPU twin is [`bar_visible`] with [`LIFEBAR_LOD`].)
 pub fn draw_world_overlays(ctx: &egui::Context, scene: &Sources) {
     let player = &scene.input.overlays;
-    let (cursor, rules) = (player.cursor, player.rules);
+    let cursor = player.cursor;
     // Each world view's, clipped to it (egui points).
     let ppp = ctx.pixels_per_point();
     for (index, view) in scene.input.views.iter().enumerate() {
@@ -154,7 +137,7 @@ pub fn draw_world_overlays(ctx: &egui::Context, scene: &Sources) {
         let to_screen = |p: glam::Vec3| projector.project(p).map(|[x, y]| egui::Pos2::new(x / ppp, y / ppp));
         let started_here = |p: Option<(f64, f64)>| p.is_some_and(|(x, y)| scene.view_at(x as f32, y as f32).is_some_and(|(v, _)| std::ptr::eq(v, view)));
         let here = [started_here(player.left_press), started_here(player.right_press.map(|p| p.0))];
-        draw_view_overlays(&painter, clip, scene, index, cam, &to_screen, player, cursor, rules, here);
+        draw_view_overlays(&painter, scene, index, &to_screen, player, cursor, here);
     }
 }
 
@@ -165,75 +148,15 @@ pub fn draw_world_overlays(ctx: &egui::Context, scene: &Sources) {
 #[allow(clippy::too_many_arguments)]
 fn draw_view_overlays(
     painter: &egui::Painter,
-    clip: egui::Rect,
     scene: &Sources,
     index: usize,
-    cam: &crate::render::camera::Camera,
     to_screen: &dyn Fn(glam::Vec3) -> Option<egui::Pos2>,
     player: &OverlayState,
     cursor: Option<(f64, f64)>,
-    rules: BarRules,
     here: [bool; 2],
 ) {
     use egui::{Color32, Pos2, Stroke};
     let by_id = |id: u32| scene.entity(id);
-    // Lifebars, by moho's rule, nearer than its LOD in view depth.
-    {
-        let forward = (cam.target - cam.eye()).normalize_or_zero();
-        let eye = cam.eye();
-        let (right, down) = cam.ground_axes();
-        let allied = |e: &crate::engine::snapshot::EntityView| rules.viewer.is_some_and(|v| v == e.army || scene.allied(v, e.army));
-        let bars = scene.scene.bars.iter();
-        for e in bars.filter(|e| (glam::Vec3::from_array(e.position) - eye).dot(forward) < LIFEBAR_LOD && bar_visible(e, allied(e), &rules)) {
-            // Any work above 0 (moho clamps it to 1 when drawing).
-            let working = e.work > 0.0;
-            // Moho draws the bars flat under the unit, sized in world units
-            // by its blueprint: `LifeBarSize` wide and `LifeBarHeight` tall,
-            // `LifeBarOffset` towards the bottom of the screen, along the
-            // ground (south unless the camera is turned). Without them, the
-            // collision box.
-            let life = player.lifebars.as_deref().and_then(|l| l.get(e.blueprint as usize)).copied().unwrap_or_default();
-            if life[0] < 0.0 {
-                continue;
-            }
-            let (size, height, offset) = if life[0] > 0.0 { (life[0], life[1].max(0.05), life[2]) } else { (e.half[0] * 2.0, 0.075, e.half[2]) };
-            let at = glam::Vec3::from_array(e.position) + down * offset;
-            let (Some(l), Some(r)) = (to_screen(at - right * size / 2.0), to_screen(at + right * size / 2.0)) else { continue };
-            // Off the view: nothing to draw (a big battle has thousands of
-            // damaged units out of view).
-            if r.x < clip.min.x || l.x > clip.max.x || l.y < clip.min.y - 16.0 || l.y > clip.max.y {
-                continue;
-            }
-            let w = r.x - l.x;
-            let h = (height * w / size).max(2.0);
-            // Progress in moho's `ui_ProgressBarColor` (MohoEngine.dll
-            // 0x10898e24: 0xFFFF9900, orange): an unfinished unit's
-            // construction in place of its health, else its job (building,
-            // an upgrade, an enhancement, a missile) under the health bar.
-            let progress = Color32::from_rgb(0xFF, 0x99, 0x00);
-            let mut y = l.y;
-            let mut bar = |frac: f32, color: Color32| {
-                let r = egui::Rect::from_min_size(Pos2::new(l.x, y), egui::vec2(w, h));
-                painter.rect_filled(r.expand(1.0), 0.0, Color32::from_black_alpha(200));
-                painter.rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(w * frac.clamp(0.0, 1.0), h)), 0.0, color);
-                y += h + 1.0;
-            };
-            if e.build < 1.0 {
-                bar(e.build, progress);
-            } else {
-                bar(e.health, lifebar_color(e.health));
-                // Its shield under it, in the blue of the interface's
-                // shield bar (`unit-build-over-panel/shieldbar.dds`:
-                // 0x00C2F7), then its job.
-                if e.shield >= 0.0 {
-                    bar(e.shield, Color32::from_rgb(0x00, 0xC2, 0xF7));
-                }
-                if working {
-                    bar(e.work, progress);
-                }
-            }
-        }
-    }
     let Some(debug) = scene.debug() else { return };
     let ground = |x: f32, z: f32| glam::Vec3::new(x, scene.surface_at(x, z) + 0.3, z);
     for (_, pts) in &debug.paths {
@@ -641,14 +564,6 @@ mod bar_tests {
         assert_eq!(shape("icon_experimental_generic", true), "icon_fighter_generic", "an air experimental");
     }
 
-    #[test]
-    fn lifebar_colours_follow_moho_cutoffs() {
-        use egui::Color32;
-        assert_eq!(super::lifebar_color(1.0), Color32::from_rgb(0, 255, 0));
-        assert_eq!(super::lifebar_color(0.75), Color32::from_rgb(255, 255, 0), "at the good cutoff: medium");
-        assert_eq!(super::lifebar_color(0.3), Color32::from_rgb(255, 255, 0));
-        assert_eq!(super::lifebar_color(0.25), Color32::from_rgb(255, 0, 0), "at the bad cutoff: bad");
-    }
 }
 
 /// Moho's number format for the economy overlay (SupremeCommander.exe

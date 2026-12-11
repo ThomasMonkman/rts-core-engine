@@ -40,8 +40,8 @@ const POSE_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/pose.wgsl"));
 /// (`scene::MAX_VIEWS`), then the minimap.
 pub const VIEWS: usize = super::scene::MAX_VIEWS + 1;
 pub const MINIMAP_VIEW: usize = VIEWS - 1;
-/// `table.wesl` `ICON_LISTS`.
-const ICON_LISTS: usize = 6;
+/// `table.wesl` `ICON_LISTS`: a view's six icon lists and its lifebars'.
+const ICON_LISTS: usize = 7;
 /// The words of a list a count invocation walks (`COUNT_BLOCK` in the
 /// shaders).
 const COUNT_BLOCK: u32 = 16;
@@ -126,6 +126,24 @@ struct FrameUniform {
     meshes: [u32; 4],
     time: [f32; 4],
     tables: [u32; 4],
+    bars: [u32; 4],
+    allies: [u32; 8],
+}
+
+/// Whose lifebars a frame shows (`table.wesl` `bar_shown`; moho's
+/// `ui_RenderUnitBars`, `UI_ForceLifbarsOnEnemy`, the profile's
+/// `show_attached_unit_lifebars`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BarParams {
+    pub on: bool,
+    pub show_attached: bool,
+    pub force_enemy: bool,
+    /// No army is the player's: every army's bars show.
+    pub observer: bool,
+    /// The unit under the cursor.
+    pub hovered: Option<u32>,
+    /// A bit per army: the player's own and its allies'.
+    pub allies: [u32; 8],
 }
 
 /// `table.wesl` `Blueprint`.
@@ -230,6 +248,7 @@ pub struct FrameParams<'a> {
     pub no_cull: bool,
     /// The game tick the frame shows, with its fraction (meshes' ages).
     pub time: f32,
+    pub bars: BarParams,
 }
 
 /// Group 2 of the models' and the shadow casters' pipelines
@@ -278,6 +297,15 @@ pub struct IconPass<'a> {
 }
 
 impl IconPass<'_> {
+    /// World view `view`'s lifebars (`icons.wesl` `vs_bar`), under its
+    /// icons: an indirect instanced draw of the entries after its icons in
+    /// its visible list.
+    pub fn draw_bars(&self, pass: &mut wgpu::RenderPass<'_>, view: usize, bars: &wgpu::RenderPipeline) {
+        pass.set_bind_group(1, self.bind, &[(view as u64 * VIEW_STRIDE) as u32]);
+        pass.set_pipeline(bars);
+        pass.draw_indirect(self.args, (VIEWS + view) as u64 * 16);
+    }
+
     /// Cull view `view`'s icons (the interface's group 0 is set): their
     /// opaque texels' depth, last icon first, then the icons themselves
     /// (`icons.wesl`), an indirect instanced draw each.
@@ -337,6 +365,10 @@ pub struct FrameCompute {
     selection: wgpu::Buffer,
     entries: wgpu::Buffer,
     armies: wgpu::Buffer,
+    /// Each blueprint's lifebar (size, height, offset), and the list it
+    /// was written from.
+    bar_sizes: wgpu::Buffer,
+    bar_sizes_from: usize,
     /// The skeletons, clips and bindings (`models::PoseStore`'s buffers).
     pose_data: wgpu::Buffer,
     pose_index: wgpu::Buffer,
@@ -441,7 +473,7 @@ impl Programs {
         let pose_table_layout = reads("frame compute: pose ops + skeletons", 8);
         let pose_out_layout = writes("frame compute: bone palette", 1);
         let mut icon_entries = vec![entry(0, vertex, uniform, false), entry(1, vertex, uniform, true)];
-        icon_entries.extend((2..=10).map(|b| entry(b, vertex, read, false)));
+        icon_entries.extend((2..=11).map(|b| entry(b, vertex, read, false)));
         let icon_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("strategic icons: entity table"), entries: &icon_entries });
         let mesh_layout = mesh_layout(device);
         let pipelines = |label: &str, source: &str, table: &wgpu::BindGroupLayout, out: &wgpu::BindGroupLayout, entries: &[&'static str]| -> Vec<wgpu::ComputePipeline> {
@@ -509,13 +541,16 @@ impl FrameCompute {
             selection: storage(device, "entity table: selection bits", 16, none),
             entries: storage(device, "entity table: icon atlas entries", 32, none),
             armies: storage(device, "entity table: army colours", 16 * 17, none),
+            bar_sizes: storage(device, "entity table: blueprint lifebars", 16, none),
+            bar_sizes_from: 0,
             pose_data: storage(device, "models: skeletons + clips", 16, none),
             pose_index: storage(device, "models: clip index", 16, none),
             instances: storage(device, "frame compute: instances", INSTANCE_BYTES, none),
             bits: storage(device, "frame compute: list bits", 16, none),
             counts: storage(device, "frame compute: list counts", 16, none),
             visible: storage(device, "frame compute: visible slots", 16, none),
-            args: storage(device, "frame compute: draw arguments", 16 * VIEWS as u64, wgpu::BufferUsages::INDIRECT),
+            // (Per view: its icons', then, after every view's, its lifebars'.)
+            args: storage(device, "frame compute: draw arguments", 16 * 2 * VIEWS as u64, wgpu::BufferUsages::INDIRECT),
             mesh_bits: storage(device, "frame compute: mesh list bits", 16, none),
             mesh_counts: storage(device, "frame compute: mesh list counts", 16, none),
             mesh_visible: storage(device, "frame compute: visible meshes", 16, none),
@@ -557,6 +592,12 @@ impl FrameCompute {
         &self.mesh_layout
     }
 
+    /// Entries of a view's visible list: an entry of the order can be
+    /// there twice, for its icon and for its lifebar.
+    fn visible_per_view(&self) -> u32 {
+        self.icons * 2
+    }
+
     /// Words of an icon list's bit array for the committed tick.
     fn words(&self) -> u32 {
         self.icons.div_ceil(32)
@@ -592,7 +633,8 @@ impl FrameCompute {
         remade |= fit(device, &mut self.selection, "entity table: selection bits", self.slots.div_ceil(32) as u64 * 4, none);
         remade |= fit(device, &mut self.bits, "frame compute: list bits", lists, none);
         remade |= fit(device, &mut self.counts, "frame compute: list counts", lists, none);
-        remade |= fit(device, &mut self.visible, "frame compute: visible slots", VIEWS as u64 * self.icons as u64 * 4, none);
+        let visible = VIEWS as u64 * self.visible_per_view() as u64 * 4;
+        remade |= fit(device, &mut self.visible, "frame compute: visible slots", visible, none);
         if remade {
             self.binds = None;
             // (The selection's bits are uploaded again.)
@@ -704,6 +746,22 @@ impl FrameCompute {
         self.ensure_binds(device);
     }
 
+    /// Each blueprint's lifebar (`Snapshot::blueprint_lifebars`: size,
+    /// height, offset; a negative size: none), written when the list is
+    /// another.
+    pub fn set_bars(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, sizes: Option<&std::sync::Arc<Vec<[f32; 3]>>>) {
+        let Some(sizes) = sizes else { return };
+        let from = std::sync::Arc::as_ptr(sizes) as usize;
+        if from == self.bar_sizes_from {
+            return;
+        }
+        self.bar_sizes_from = from;
+        let rows: Vec<[f32; 4]> = sizes.iter().map(|s| [s[0], s[1], s[2], 0.0]).collect();
+        if Self::write_table(device, queue, &mut self.bar_sizes, "entity table: blueprint lifebars", bytemuck::cast_slice(&rows)) {
+            self.binds = None;
+        }
+    }
+
     /// The mesh families (by mesh index) and assets (the sim's by index,
     /// then the interface's): written when the models' store changed.
     pub fn set_meshes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, families: &[FamilyRow], assets: &[AssetRow]) {
@@ -789,6 +847,7 @@ impl FrameCompute {
                     whole(8, &self.entries),
                     whole(9, &self.armies),
                     whole(10, &self.args),
+                    whole(11, &self.bar_sizes),
                 ],
             })
         });
@@ -826,10 +885,12 @@ impl FrameCompute {
         let frame = FrameUniform {
             blend: [p.alpha, p.icon_scale, p.ui_scale, self.atlas],
             counts: [self.slots, self.icons, hovered, p.always_icons as u32 | (p.no_cull as u32) << 1],
-            lists: [self.words(), self.icons, self.land_contact, self.projectile_base],
+            lists: [self.words(), self.visible_per_view(), self.land_contact, self.projectile_base],
             meshes: [self.meshes, self.mesh_words(), p.world_views as u32, self.asset_count],
             time: [p.time, 0.0, 0.0, 0.0],
             tables: [self.family_count, 0, 0, 0],
+            bars: [p.bars.on as u32 | (p.bars.show_attached as u32) << 1 | (p.bars.force_enemy as u32) << 2 | (p.bars.observer as u32) << 3, p.bars.hovered.and_then(|id| self.slot_of(id)).unwrap_or(u32::MAX), 0, 0],
+            allies: p.bars.allies,
         };
         queue.write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
         let mut views = p.views;
@@ -938,19 +999,36 @@ impl FrameCompute {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub fn read_back(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> ([Vec<u32>; VIEWS], Vec<(u32, [[f32; 4]; 3])>) {
-        let read = self.read(device, queue, &[(&self.args, self.args.size()), (&self.visible, VIEWS as u64 * self.icons as u64 * 4), (&self.instances, self.slots as u64 * INSTANCE_BYTES)]);
+        let read = self.read(device, queue, &[(&self.args, self.args.size()), (&self.visible, VIEWS as u64 * self.visible_per_view() as u64 * 4), (&self.instances, self.slots as u64 * INSTANCE_BYTES)]);
         let (args, visible, instances) = (&read[0], &read[1], &read[2]);
         let mut id_of = vec![u32::MAX; self.slots as usize];
         for &(id, slot) in self.ids.iter() {
             id_of[slot as usize] = id;
         }
         let views = std::array::from_fn(|v| {
-            let (from, n) = (v * self.icons as usize, args[v * 4 + 1] as usize);
+            let (from, n) = (v * self.visible_per_view() as usize, args[v * 4 + 1] as usize);
             visible[from..from + n].iter().map(|&slot| id_of[slot as usize]).collect()
         });
         let words = (INSTANCE_BYTES / 4) as usize;
         let rows = self.ids.iter().map(|&(id, slot)| (id, std::array::from_fn(|r| std::array::from_fn(|c| f32::from_bits(instances[slot as usize * words + r * 4 + c]))))).collect();
         (views, rows)
+    }
+
+    /// Runs the passes and reads back each cull view's lifebars (tests):
+    /// the entities' ids, in draw order.
+    #[cfg(test)]
+    pub fn read_bars(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> [Vec<u32>; VIEWS] {
+        let read = self.read(device, queue, &[(&self.args, self.args.size()), (&self.visible, VIEWS as u64 * self.visible_per_view() as u64 * 4)]);
+        let (args, visible) = (&read[0], &read[1]);
+        let mut id_of = vec![u32::MAX; self.slots as usize];
+        for &(id, slot) in self.ids.iter() {
+            id_of[slot as usize] = id;
+        }
+        std::array::from_fn(|v| {
+            let at = (VIEWS + v) * 4;
+            let (from, n) = (v * self.visible_per_view() as usize + args[at + 3] as usize, args[at + 1] as usize);
+            visible[from..from + n].iter().map(|&slot| id_of[slot as usize]).collect()
+        })
     }
 
     /// Runs the passes and reads back the mesh lists (tests): per world

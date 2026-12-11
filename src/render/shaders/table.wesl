@@ -40,6 +40,7 @@ const LAUNCHED: u32 = 0x400000u;
 const KIND_UNIT: u32 = 0u;
 const KIND_STRUCTURE: u32 = 1u;
 const KIND_PROJECTILE: u32 = 3u;
+const SIGHTING_SEEN: u32 = 0u;
 const SIGHTING_BLIP: u32 = 1u;
 const SIGHTING_IDENTIFIED: u32 = 3u;
 
@@ -95,7 +96,28 @@ struct Frame {
     time: vec4<f32>,
     // x = mesh families.
     tables: vec4<u32>,
+    // The lifebars' rule (`bar_shown`): x = BARS_* bits, y = the slot of
+    // the unit under the cursor (NONE).
+    bars: vec4<u32>,
+    // A bit per army (0 to 127, then 128 to 255): the player's own and
+    // its allies'.
+    allies_low: vec4<u32>,
+    allies_high: vec4<u32>,
 };
+
+// Lifebars are drawn at all (moho's `ui_RenderUnitBars`); attached units'
+// too (the profile's `show_attached_unit_lifebars`); enemies' in sight too
+// (`UI_ForceLifbarsOnEnemy`); the player observes (every army's show).
+const BARS_ON: u32 = 1u;
+const BARS_ATTACHED: u32 = 2u;
+const BARS_FORCE_ENEMY: u32 = 4u;
+const BARS_OBSERVER: u32 = 8u;
+// View depth from which lifebars aren't drawn (moho's `ui_LifebarLOD`;
+// `overlays::LIFEBAR_LOD`).
+const LIFEBAR_LOD: f32 = 200.0;
+// World units a lifebar may reach from its unit (its width, its offset):
+// a unit that far outside a view is still listed.
+const BAR_REACH: f32 = 16.0;
 
 // Always Show Strategic Icons.
 const OPTION_ALWAYS_ICONS: u32 = 1u;
@@ -107,8 +129,12 @@ const OPTION_NO_CULL: u32 = 2u;
 const VIEWS: u32 = 5u;
 // Icon lists per view: FA's four layers, bottom first, then the icon under
 // the cursor (drawn over every layer), then the projectiles' (drawn first,
-// under every unit's: `frame_compute.wesl` `ICON_LIST_ORDER`).
-const ICON_LISTS: u32 = 6u;
+// under every unit's: `frame_compute.wesl` `ICON_LIST_ORDER`). And one that
+// is no icon's: the view's lifebars (`bar_shown`), listed by the same
+// passes over the same order and drawn under the icons (`icons.wesl`
+// `vs_bar`); an entry can be in it and in one of the icons' lists.
+const ICON_LISTS: u32 = 7u;
+const BAR_LIST: u32 = 6u;
 const HOVERED_LIST: u32 = 4u;
 const SELECTED_LIST: u32 = 3u;
 const PROJECTILE_LIST: u32 = 5u;
@@ -177,6 +203,36 @@ fn in_frustum(v: CullView, centre: vec3<f32>, radius: f32) -> bool {
         }
     }
     return true;
+}
+
+// Whether `v` shows the lifebar of the entity in `slot`, drawn at `at`:
+// moho's rule (MohoEngine.dll 0x10420869-0x10420911; `overlays::bar_visible`
+// with `overlays::LIFEBAR_LOD` is the CPU's twin). A unit or structure that
+// can carry one (`BAR`: `scene::shows_bar`), bars on, in a world view,
+// nearer than the LOD in view depth and not past its mesh's last cutoff
+// (`cutoff`: there the view shows its icon alone); the player's own and
+// allied units
+// (every unit when observing), or an enemy in sight that is forced or
+// under the cursor; one attached to another only with the option on.
+fn bar_shown(f: Frame, v: CullView, row: Row, slot: u32, at: vec3<f32>, cutoff: f32) -> bool {
+    if ((row.flags & (ALIVE | BAR)) != (ALIVE | BAR) || v.kind.x != VIEW_WORLD || (f.bars.x & BARS_ON) == 0u) {
+        return false;
+    }
+    if ((row.flags & ATTACHED) != 0u && (f.bars.x & BARS_ATTACHED) == 0u) {
+        return false;
+    }
+    let army = row_army(row);
+    let word = select(f.allies_low, f.allies_high, army >= 128u)[(army >> 5u) & 3u];
+    let allied = (word & (1u << (army & 31u))) != 0u;
+    let enemy_shown = row_sighting(row) == SIGHTING_SEEN && ((f.bars.x & BARS_FORCE_ENEMY) != 0u || slot == f.bars.y);
+    if ((f.bars.x & BARS_OBSERVER) == 0u && !allied && !enemy_shown) {
+        return false;
+    }
+    let metric = dot(v.lod.xyz, at) + v.lod.w;
+    if (row.mesh != NONE && metric > cutoff && (f.counts.w & OPTION_NO_CULL) == 0u) {
+        return false;
+    }
+    return metric / max(length(v.lod.xyz), 1e-6) < LIFEBAR_LOD;
 }
 
 // A blueprint's strategic icon (`frame_compute::BlueprintRow`): its own
