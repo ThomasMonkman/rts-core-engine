@@ -456,9 +456,11 @@ impl Presenter {
     /// out the driver's and wgpu's timeouts (a second each on Vulkan)
     /// holding the device's fence lock, so every submit on the device
     /// waits with it: the tick jobs', the other head's. Asked every frame,
-    /// such a surface stalled every frame and every tick (a `--screenshot`
-    /// run never got to its tick; two heads stopped). The frames between
-    /// are drawn offscreen like a hidden window's.
+    /// such a surface would stall every frame and every tick. The frames
+    /// between are drawn offscreen like a hidden window's. (A guard: the
+    /// stalls first put down to a sleeping display on Windows were the
+    /// GPU timing's resolve, `gpu_prof::GpuProfiler::fill`, and the
+    /// surface there presents at speed.)
     fn surface_rested(&self) -> bool {
         self.surface_retry.is_none_or(|at| Instant::now() >= at)
     }

@@ -350,6 +350,11 @@ impl ApplicationHandler<UserEvent> for App {
         // (the window closed, the interface's Exit, a `--ticks` run done,
         // the app quit without a `CloseRequested`), key bindings and
         // options set this run are kept.
+        //
+        // And however it ends, it ends: what follows is the GPU's objects
+        // let go of, which waits on the device (a queue that never
+        // finished its work held a `--ticks` run's exit for good).
+        exit_soon();
         if let Some(s) = &self.state
             && let Some(vm) = &s.ui
         {
@@ -703,15 +708,16 @@ impl ScrollState {
 
 }
 
-/// The window was closed: the process ends within [`EXIT_GRACE`] even if a
-/// thread holds it up (the engine thread stuck in a stalled networked
-/// game kept a closed game running until it was killed). A clean shutdown
-/// finishes well before.
+/// The window was closed, or the run is over (`exiting`): the process
+/// ends within [`EXIT_GRACE`] even if a thread holds it up (the engine
+/// thread stuck in a stalled networked game kept a closed game running
+/// until it was killed; a graphics device that never finishes its work
+/// holds whoever lets go of it). A clean shutdown finishes well before.
 fn exit_soon() {
     const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
     let _ = std::thread::Builder::new().name("exit".into()).spawn(|| {
         std::thread::sleep(EXIT_GRACE);
-        tracing::warn!("the window closed but the process didn't end: exiting");
+        tracing::warn!("the game closed but the process didn't end: exiting");
         std::process::exit(0);
     });
 }
