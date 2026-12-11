@@ -731,8 +731,12 @@ impl Presenter {
             self.egui_renderer.free_texture(id);
         }
         drop(debug_span);
-        // `--screenshot`: the frame as shown.
-        if late.capture.as_ref().is_some_and(Capture::with_debug_windows) {
+        // `--screenshot`: the frame as shown. Where frames reach the
+        // window through a drawable taken off this thread (`mailbox`), the
+        // file is the drawable's picture, copied back out of it below:
+        // what the window is given, not the target it was copied from.
+        let via_drawable = cfg!(target_os = "macos") && mailbox && late.capture.as_ref().is_some_and(Capture::with_debug_windows) && self.config.usage.contains(wgpu::TextureUsages::COPY_SRC);
+        if late.capture.as_ref().is_some_and(Capture::with_debug_windows) && !via_drawable {
             readback = Some(self.copy_out(&mut encoder, frame_texture));
         }
         if let Some(g) = self.gpu_prof.as_mut() {
@@ -744,50 +748,120 @@ impl Presenter {
         times.encode = encode_start.elapsed();
         let submit_span = rts_core_engine::prof_span!("submit");
         let submit_start = Instant::now();
-        // Finishing an encoder is where wgpu replays its recorded passes:
-        // the frame's encoders finish in parallel on the render pool, in
-        // order (the bracket, each view's two, the post passes, the
-        // interface).
+        // Finishing an encoder is where wgpu replays its recorded passes
+        // (0.1 to 0.3 ms each): the scene's finish on the render pool
+        // while this thread finishes the rest (the bracket, the post
+        // passes, the interface: about half the work), in order. All of
+        // them on the pool left this thread idle through the workers'
+        // wake-up, which is most of a millisecond when nothing else keeps
+        // them awake between frames (0.9 ms for encoders that take 0.3 ms
+        // at most each).
         let mut encoders = vec![bracket];
         encoders.extend(scene_encoders);
         encoders.push(encoder);
         let n = encoders.len();
-        let finished: Vec<wgpu::CommandBuffer> = super::pool().install(|| {
-            use rayon::prelude::*;
-            encoders
-                .into_par_iter()
-                .enumerate()
-                .map(|(i, e)| {
-                    // One span per encoder, so a trace shows which pass costs.
-                    let _s = match i {
-                        0 => rts_core_engine::prof_span!("finish bracket (worker)"),
-                        i if i + 1 == n => rts_core_engine::prof_span!("finish interface (worker)"),
-                        i if i + 2 == n => rts_core_engine::prof_span!("finish post (worker)"),
-                        i if i % 2 == 1 => rts_core_engine::prof_span!("finish shadows + terrain (worker)"),
-                        _ => rts_core_engine::prof_span!("finish scene (worker)"),
-                    };
-                    e.finish()
-                })
-                .collect()
+        let finish_span = rts_core_engine::prof_span!("submit: finish encoders");
+        let finish = move |i: usize, e: wgpu::CommandEncoder| {
+            // One span per encoder, so a trace shows which pass costs.
+            let _s = match i {
+                0 => rts_core_engine::prof_span!("finish bracket"),
+                i if i + 1 == n => rts_core_engine::prof_span!("finish interface"),
+                i if i + 2 == n => rts_core_engine::prof_span!("finish post"),
+                i if i % 2 == 1 => rts_core_engine::prof_span!("finish shadows + terrain (worker)"),
+                _ => rts_core_engine::prof_span!("finish scene (worker)"),
+            };
+            e.finish()
+        };
+        let mut finished: Vec<Option<wgpu::CommandBuffer>> = (0..n).map(|_| None).collect();
+        super::pool().in_place_scope(|scope| {
+            let mut here = Vec::with_capacity(3);
+            for (i, (slot, e)) in finished.iter_mut().zip(encoders).enumerate() {
+                if i == 0 || i + 2 >= n {
+                    here.push((i, slot, e));
+                } else {
+                    scope.spawn(move |_| *slot = Some(finish(i, e)));
+                }
+            }
+            for (i, slot, e) in here {
+                *slot = Some(finish(i, e));
+            }
         });
+        let finished = finished.into_iter().flatten();
+        drop(finish_span);
         // The frame into the window's drawable, if one is free (`mailbox`).
+        let drawable_span = rts_core_engine::prof_span!("submit: into a drawable");
+        // (A frame to save through it waits for one.)
         #[cfg(target_os = "macos")]
         let shown = mailbox
-            .then(|| self.drawables.as_ref()?.take())
+            .then(|| {
+                let drawables = self.drawables.as_ref()?;
+                if via_drawable { drawables.wait(Duration::from_secs(1)) } else { drawables.take() }
+            })
             .flatten()
             .and_then(|drawable| {
+                // The texture the drawable is copied back into, cleared
+                // first by wgpu (which would otherwise clear it before its
+                // first read, over the copy).
+                let back = via_drawable.then(|| {
+                    let back = self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("frame: the drawable, copied back (screenshot)"),
+                        size: frame_texture.size(),
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: frame_texture.format(),
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    let mut clear = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: the drawable's copy, cleared") });
+                    clear.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("frame: the drawable's copy, cleared"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &super::view(&back, "frame: the drawable's copy"), resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    (back, clear.finish())
+                });
                 let mut copy = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: into the drawable, and its present") });
-                let drawable = drawable.present(&mut copy, frame_texture)?;
-                // (Both kept until the GPU is done with them: see `present`.)
-                Some((copy.finish(), drawable, frame_texture.clone()))
+                let drawable = drawable.present(&mut copy, frame_texture, back.as_ref().map(|(b, _)| b))?;
+                // (All kept until the GPU is done with them: see `present`.)
+                Some((copy.finish(), drawable, frame_texture.clone(), back))
             });
         #[cfg(not(target_os = "macos"))]
-        let shown: Option<(wgpu::CommandBuffer, (), ())> = None;
-        let (copy, kept) = match shown {
-            Some((copy, drawable, frame)) => (Some(copy), Some((drawable, frame))),
-            None => (None, None),
+        let shown: Option<(wgpu::CommandBuffer, (), (), Option<(wgpu::Texture, wgpu::CommandBuffer)>)> = None;
+        // In order: the copy's target cleared, the frame into the drawable
+        // and the drawable into the copy, the copy read back.
+        let mut tail: Vec<wgpu::CommandBuffer> = Vec::new();
+        let kept = match shown {
+            Some((copy, drawable, frame, back)) => {
+                let back = back.map(|(back, clear)| {
+                    tail.push(clear);
+                    back
+                });
+                tail.push(copy);
+                if let Some(back) = &back {
+                    let mut read = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: the drawable's copy, read back") });
+                    readback = Some(self.copy_out(&mut read, back));
+                    tail.push(read.finish());
+                }
+                Some((drawable, frame, back))
+            }
+            None => None,
         };
-        self.queue.submit(world_cmd_bufs.into_iter().chain(extra_cmd_bufs).chain(finished).chain(copy));
+        let through_drawable = via_drawable && readback.is_some();
+        // (No drawable came for the frame to save: the target's picture.)
+        if via_drawable && readback.is_none() {
+            let mut read = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: read back") });
+            readback = Some(self.copy_out(&mut read, frame_texture));
+            tail.push(read.finish());
+            tracing::warn!("screenshot: no drawable came for it: saved from the frame's own target");
+        }
+        drop(drawable_span);
+        let queue_span = rts_core_engine::prof_span!("submit: queue");
+        self.queue.submit(world_cmd_bufs.into_iter().chain(extra_cmd_bufs).chain(finished).chain(tail));
+        drop(queue_span);
         self.frames_submitted += 1;
         let done = self.frames_done.clone();
         self.queue.on_submitted_work_done(move || {
@@ -811,7 +885,7 @@ impl Presenter {
                 // A run waits for its file: the process may exit next.
                 Capture::Run { path, exit } => {
                     let r = results.clone().unwrap_or_default();
-                    tracing::info!(draws_models = r.model_draws, draws_particles = r.particle_draws, draws_ui = self.ui_renderer.draw_count(), particles = r.particles, entities = r.grid_of.as_ref().map_or(0, |s| s.entities.len()), gpu_ms = self.gpu_ms, "screenshot frame");
+                    tracing::info!(draws_models = r.model_draws, draws_particles = r.particle_draws, draws_ui = self.ui_renderer.draw_count(), particles = r.particles, entities = r.grid_of.as_ref().map_or(0, |s| s.entities.len()), gpu_ms = self.gpu_ms, through_drawable, "screenshot frame");
                     // Waited for, but not for ever: a GPU that never
                     // finishes the frame (its device lost, its driver
                     // stuck) fails the run rather than hanging it.
@@ -969,6 +1043,8 @@ impl Presenter {
             tracing::error!(target: "graphics", "the graphics device is lost: nothing more is drawn (the game runs on; start it again to see it)");
         }
         self.presented_last = false;
+        // (The snapshots left for the scene are never taken in: let go.)
+        self.scene.snapshots.lock().clear();
         match capture {
             Some(Capture::Run { path, exit }) => {
                 tracing::error!(path = %path.display(), "screenshot not saved: the graphics device is lost");

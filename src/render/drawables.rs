@@ -109,6 +109,21 @@ impl Drawables {
         }
         taken
     }
+
+    /// A drawable, waited for up to `limit` (a frame to save as the window
+    /// shows it: `present::Capture::Run`).
+    pub fn wait(&self, limit: std::time::Duration) -> Option<Drawable> {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(d) = self.take() {
+                return Some(d);
+            }
+            if start.elapsed() >= limit {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }
 
 impl Drop for Drawables {
@@ -161,12 +176,21 @@ impl Drawable {
     /// keep until that submit is done (wgpu's command buffers don't retain
     /// what they use), or `None` if nothing was recorded: the drawable isn't
     /// `frame`'s size or format (the window was resized after it was
-    /// taken), and goes back to the pool.
-    pub fn present(self, encoder: &mut wgpu::CommandEncoder, frame: &wgpu::Texture) -> Option<Self> {
+    /// taken), and goes back to the pool. `back`: a texture of the same
+    /// size and format the drawable is copied into once `frame` is in it
+    /// (what the window is given, for a frame to save; the caller keeps it
+    /// too).
+    pub fn present(self, encoder: &mut wgpu::CommandEncoder, frame: &wgpu::Texture, back: Option<&wgpu::Texture>) -> Option<Self> {
         // SAFETY: the hal texture is only read for its Metal handle, which
         // `frame` keeps alive (the caller holds `frame` past the submit).
         let source = unsafe { frame.as_hal::<wgpu::hal::api::Metal>() }?;
         let source = source.raw_handle();
+        // SAFETY: as `frame`'s.
+        let back = match back {
+            Some(b) => Some(unsafe { b.as_hal::<wgpu::hal::api::Metal>() }?),
+            None => None,
+        };
+        let back = back.as_ref().map(|b| b.raw_handle());
         let target = self.0.texture();
         if (target.width(), target.height(), target.pixelFormat()) != (source.width(), source.height(), source.pixelFormat()) {
             return None;
@@ -179,6 +203,9 @@ impl Drawable {
                 let Some(commands) = e.and_then(|e| e.raw_command_buffer()) else { return false };
                 let Some(blit) = commands.blitCommandEncoder() else { return false };
                 blit.copyFromTexture_toTexture(source, &target);
+                if let Some(back) = back {
+                    blit.copyFromTexture_toTexture(&target, back);
+                }
                 blit.endEncoding();
                 commands.presentDrawable(ProtocolObject::from_ref(&*self.0));
                 true
