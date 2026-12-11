@@ -207,6 +207,9 @@ pub fn run(s: &mut RenderState, line: &str) {
         // not supported, so its only choice is Disabled
         // (`list_display_modes`); FAF sends this to refill that list.
         "sc_secondaryadapter" => {}
+        // The second head closed as by its window's close button (a
+        // `--ui-lua` test of the game running on with one head).
+        "dev_close_second_head" => s.close_second_head(),
         // Lifebars: the `Render_Unit_Bars` key action (bare: a toggle), and
         // Interface > Always Show Enemy Lifebars (`0` / `1`; FAF also sends
         // it at game start, `launchconsolecommands.lua`).
