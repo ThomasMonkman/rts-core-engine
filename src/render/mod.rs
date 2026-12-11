@@ -1,7 +1,7 @@
 mod app;
-/// The render thread's own rayon pool: the prepare worker runs on it and
-/// its parallel passes (interpolation, posing, particle placement and
-/// emission) split over it. The global pool is the sim's (and background
+/// The render thread's own rayon pool: the tick jobs run on it, and the
+/// frame's parallel work (a tick's particle placement and emission, the
+/// encoders' finishing) splits over it. The global pool is the sim's (and background
 /// loading's: scripts, models, effects, textures): in a big battle the sim
 /// keeps it full for most of every tick, and rayon tasks run to completion,
 /// so frame work queued there would wait behind the sim's stages.

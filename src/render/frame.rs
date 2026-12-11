@@ -2100,8 +2100,7 @@ fn fill_input(s: &mut RenderState) {
 /// A frame for the second head, when its present thread asks: the
 /// snapshots taken since its last, the main frame's latest input with its
 /// own views (and the cursor, while it's on its window), root frame 1's
-/// draw list. Both halves at once: the interface runs with the main
-/// window's frames.
+/// draw list (the interface runs with the main window's frames).
 pub fn second_frame(s: &mut RenderState) {
     let _frame = rts_core_engine::prof_span!("frame (head 2)");
     // Its cameras at its own rate (the main window's frames step the rest).
@@ -2137,7 +2136,6 @@ pub fn second_frame(s: &mut RenderState) {
     frame.cursor = input.cursor.filter(|_| here).map(|(x, y)| [x as f32, y as f32]);
     frame.overlays.cursor = input.cursor.filter(|_| here);
     (frame.overlays.left_press, frame.overlays.right_press) = if here { (player.left_press, player.right_press) } else { (None, None) };
-    h.presenter.early(crate::render::present::Early { deltas: std::mem::take(&mut h.deltas), input: frame });
     // `--screenshot`: this head's frame first (the main window's exits).
     let capture = match &h.capture {
         Some(path) if h.capture_requested && !h.capture_sent => {
@@ -2147,9 +2145,10 @@ pub fn second_frame(s: &mut RenderState) {
         _ => None,
     };
     let (egui, egui_textures) = fps_readout(h, *show_status);
-    // (Its input is the first half's: the interface's part was in it.)
-    h.presenter.late(crate::render::present::Late {
-        input: None,
+    h.presenter.frame(crate::render::present::Frame {
+        deltas: std::mem::take(&mut h.deltas),
+        at: frame_start,
+        input: Some(frame),
         ui_items: h.ui_items.clone(),
         ui_scale: h.scale_factor.max(0.25),
         egui: std::sync::Arc::new(egui),
@@ -2189,8 +2188,8 @@ fn fps_readout(h: &crate::render::state::SecondHead, show: bool) -> (Vec<egui::C
 const CAMERA_OVERRIDE_TICKS: u64 = 10;
 
 /// Makes one frame on the main thread, when the present thread asks for it:
-/// snapshots, input and the camera, then the frame's first half to the
-/// present thread; the interface's Lua and egui, then the second half.
+/// snapshots, input and the camera, the interface's Lua and egui, then the
+/// whole frame to the present thread.
 pub fn render_frame(s: &mut RenderState) {
     // Keep up with the sim even when nothing can be drawn (window hidden).
     let _frame = rts_core_engine::prof_span!("frame");
@@ -2206,6 +2205,8 @@ pub fn render_frame(s: &mut RenderState) {
         let _s = rts_core_engine::prof_span!("receive snapshots");
         s.world.receive(&s.snapshots, aspect)
     };
+    // (When the world's blend was taken: the scene draws as of then.)
+    let received = std::time::Instant::now();
     update_seek(s);
     // Each head's scene takes every snapshot (a head decided on later
     // takes the ones it missed).
@@ -2511,11 +2512,8 @@ pub fn render_frame(s: &mut RenderState) {
         let _s = rts_core_engine::prof_span!("camera");
         update_camera(s, 0, dt);
     }
-    // The frame's first half to the presenter (the snapshots and this
-    // frame's cameras): its heavy prepare (interpolation, posing, particles)
-    // runs on the render pool while the interface runs here.
+    // (The interface reads this frame's cameras from the input.)
     fill_input(s);
-    s.presenter.early(crate::render::present::Early { deltas, input: s.frame_input.clone() });
     // The user layer: boot it once the game's files arrive, then lay out and
     // draw its controls this frame.
     update_ui(s, dt);
@@ -2653,8 +2651,11 @@ pub fn render_frame(s: &mut RenderState) {
     use crate::render::present::Capture;
     // Else `Dump_Frame` (Ctrl-F): this frame, written in the background.
     let capture = capture.map(|path| Capture::Run { path, exit: true }).or_else(|| s.screenshot_request.take());
-    // The second half: the interface's draw list, egui's output.
-    let late = crate::render::present::Late {
+    // The frame to the presenter: the snapshots, the input, the
+    // interface's draw list, egui's output.
+    let frame = crate::render::present::Frame {
+        deltas,
+        at: received,
         input: Some(s.frame_input.clone()),
         ui_items: std::sync::Arc::new(std::mem::take(&mut s.ui_items)),
         ui_scale: s.ui_scale(),
@@ -2663,7 +2664,7 @@ pub fn render_frame(s: &mut RenderState) {
         pixels_per_point: full_output.pixels_per_point,
         capture,
     };
-    s.presenter.late(late);
+    s.presenter.frame(frame);
     let cpu = frame_start.elapsed().as_secs_f32() * 1000.0;
     s.cpu_frame_ms += (cpu - s.cpu_frame_ms) * 0.1;
     s.cpu_times.push(cpu);

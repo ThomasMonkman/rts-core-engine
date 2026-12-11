@@ -4310,23 +4310,16 @@ fn shield_bubble_draws_whole_over_its_fill() {
     assert!(holes * 50 < span.len(), "{holes} of {} pixels across the bubble unchanged (its fill hid them)", span.len());
 }
 
-/// A texture detail change in the input the scene gets while its stage is
-/// with the prepare worker (the frame's second half hands the interface's
-/// input over before it takes the stage back) waits for the next input.
-/// It used to reach for the lent stage and panic: a session whose
-/// interface set the option during a frame crashed now and then.
+/// A texture detail change reaches the models with the input that carries
+/// it (the frame it was set in).
 #[test]
-fn texture_detail_set_while_the_stage_is_lent_waits_a_frame() {
+fn texture_detail_set_in_a_frame_applies_with_its_input() {
     let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     h.frame();
     assert_eq!(h.scene.stage.models.mip_skip(), 0);
-    let stage = h.scene.prepare_begin(&h.device, &h.queue).expect("a stage to lend");
     h.settings.mip_skip = 2;
     h.sync();
-    h.scene.prepare_finish(stage, &h.device, &h.queue);
-    assert_eq!(h.scene.stage.models.mip_skip(), 0, "not applied while lent");
-    h.sync();
-    assert_eq!(h.scene.stage.models.mip_skip(), 2, "applied with the next input");
+    assert_eq!(h.scene.stage.models.mip_skip(), 2, "applied with the input");
 }
 
 /// Largest difference between the bone matrices the GPU's pose pass made

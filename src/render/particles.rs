@@ -277,6 +277,9 @@ struct Placed {
     at: Option<(Vec3, Quat)>,
     /// How far the sim moved the anchor over the last tick (attached).
     delta: Vec3,
+    /// Its view last tick: its index among the previous snapshot's effects
+    /// (`u32::MAX`: none, it is new).
+    prev: u32,
 }
 
 pub struct Particles {
@@ -1108,6 +1111,12 @@ impl Particles {
         }
     }
 
+    /// Whether this frame emits (`begin` decided: a new tick, a deferred
+    /// catch-up): `finish` then has work to split over a pool.
+    pub fn working(&self) -> bool {
+        self.work
+    }
+
     /// The step's placement and emission, with the posed bones to hand:
     /// every effect placed, the new tick's records emitted, lights and
     /// beams, the pool uploaded and the batches ordered.
@@ -1145,13 +1154,16 @@ impl Particles {
         // serially, in effect order.
         let view = self.view.clone();
         let lerp = |a: [f32; 3], b: [f32; 3]| Vec3::from_array(a).lerp(Vec3::from_array(b), alpha);
-        let prev_of = |e: &EffectView| prev.binary_search_by_key(&e.id, |x| x.id).ok().map(|i| &prev[i]);
+        // (An effect's view last tick, by search: for the few a frame
+        // between ticks places. A tick's own walk pairs them all at once.)
+        let prev_index = |e: &EffectView| prev.binary_search_by_key(&e.id, |x| x.id).map_or(u32::MAX, |i| i as u32);
         // On the drawn (posed, interpolated) bone when the entity is on
         // screen, else the sim's rest-pose anchor.
         let fallback = |e: &EffectView, p: Option<&EffectView>| (p.map_or(Vec3::from_array(e.position), |p| lerp(p.position, e.position)), Quat::from_array(e.rotation).normalize());
         let posed = |e: &EffectView| (e.entity != u32::MAX).then(|| resolve(e.entity, e.bone)).flatten().map(|(t, r)| (t + r * Vec3::from_array(e.offset), r));
-        let place = |e: &EffectView| -> Placed {
-            let p = prev_of(e);
+        // (`k`: its index among last tick's effects.)
+        let place = |e: &EffectView, k: u32| -> Placed {
+            let p = prev.get(k as usize);
             let end = p.map_or(Vec3::from_array(e.end), |p| lerp(p.end, e.end));
             let rough = p.map_or(Vec3::from_array(e.position), |p| lerp(p.position, e.position));
             // Off screen (judged on the sim's rest-pose position, before any
@@ -1168,17 +1180,30 @@ impl Particles {
             // front of the muzzle.
             let launched = || launches.binary_search_by_key(&e.entity, |l| l.0).ok().map(|i| Vec3::from_array(e.position) - Vec3::from_array(launches[i].1));
             let delta = if e.attached { p.map_or_else(|| launched().unwrap_or(Vec3::ZERO), |p| Vec3::from_array(e.position) - Vec3::from_array(p.position)) } else { Vec3::ZERO };
-            Placed { end, offscreen, at, delta }
+            Placed { end, offscreen, at, delta, prev: k }
         };
+        let record = self.record_anchors;
         if work {
             // Every effect's place, in parallel.
             let placed: Vec<Placed> = {
                 use rayon::prelude::*;
                 let _s = rts_core_engine::prof_span!("particles place");
+                // Each effect's view last tick, by one walk of the two lists
+                // (both in id order): a search per effect, twice (here and
+                // for its fallback place), was most of a tick's 5 ms over
+                // 200k effects.
+                let mut before = Vec::with_capacity(effects.len());
+                let mut j = 0;
+                for e in effects {
+                    while j < prev.len() && prev[j].id < e.id {
+                        j += 1;
+                    }
+                    before.push(if j < prev.len() && prev[j].id == e.id { j as u32 } else { u32::MAX });
+                }
                 if effects.len() >= PLACE_PARALLEL_MIN {
-                    effects.par_iter().with_min_len(512).map_init(|| rts_core_engine::prof_span!("particles place (worker)"), |_, e| place(e)).collect()
+                    effects.par_iter().zip(before.par_iter()).with_min_len(512).map_init(|| rts_core_engine::prof_span!("particles place (worker)"), |_, (e, &k)| place(e, k)).collect()
                 } else {
-                    effects.iter().map(place).collect()
+                    effects.iter().zip(&before).map(|(e, &k)| place(e, k)).collect()
                 }
             };
             // Emission, in parallel over chunks of effects (each chunk its
@@ -1194,13 +1219,12 @@ impl Particles {
             // births and trail segment would be stamped a tick late, and
             // the next tick's on top of them).
             let shown = (tick - 1) as f32;
-            let record = self.record_anchors;
             let Self { states, blueprints, asset_batch, .. } = self;
             let position_of = |e: &EffectView, pl: &Placed, st: &mut State| -> (Vec3, Quat) {
                 match pl.at {
                     Some(at) => at,
-                    None if e.attached => fallback(e, prev_of(e)),
-                    None => *st.anchor.get_or_insert_with(|| posed(e).unwrap_or_else(|| fallback(e, prev_of(e)))),
+                    None if e.attached => fallback(e, prev.get(pl.prev as usize)),
+                    None => *st.anchor.get_or_insert_with(|| posed(e).unwrap_or_else(|| fallback(e, prev.get(pl.prev as usize)))),
                 }
             };
             let chunk_work = |effects: &[EffectView], placed: &[Placed], states: &mut [State], anchors: &mut Vec<(u32, (Vec3, Quat))>, laid: &mut Vec<(u32, Vec3, Vec3)>| -> Vec<(u32, Record, f32)> {
@@ -1374,15 +1398,15 @@ impl Particles {
             for &i in &beams {
                 let i = i as usize;
                 let Some(e) = effects.get(i).filter(|e| e.kind == EffectViewKind::Beam) else { continue };
-                let pl = place(e);
+                let pl = place(e, prev_index(e));
                 if pl.offscreen {
                     continue;
                 }
                 let st = self.states.get_mut(i);
                 let (position, rotation) = match (pl.at, st) {
                     (Some(at), _) => at,
-                    (None, Some(st)) if !e.attached => *st.anchor.get_or_insert_with(|| posed(e).unwrap_or_else(|| fallback(e, prev_of(e)))),
-                    _ => fallback(e, prev_of(e)),
+                    (None, Some(st)) if !e.attached => *st.anchor.get_or_insert_with(|| posed(e).unwrap_or_else(|| fallback(e, prev.get(pl.prev as usize)))),
+                    _ => fallback(e, prev.get(pl.prev as usize)),
                 };
                 self.beam(e, position, rotation, pl.end, now, &mut ribbons);
             }
@@ -2085,7 +2109,7 @@ mod tests {
         let e = effect();
         let delta = Vec3::new(8.0, 0.0, 0.0);
         let at = Vec3::new(8.0 * (tick - 1) as f32, 5.0, 0.0) + delta * alpha;
-        let pl = Placed { end: Vec3::NAN, offscreen: false, at: Some((at, Quat::IDENTITY)), delta };
+        let pl = Placed { end: Vec3::NAN, offscreen: false, at: Some((at, Quat::IDENTITY)), delta, prev: u32::MAX };
         emit_trail(&e, &trail(), st, &pl, at, alpha, (tick - 1) as f32, &Sight::new(&[([glam::Vec4::ZERO; 6], LodPlane { eye: Vec3::ZERO, forward: Vec3::X, scale: 1.0 })], false), 0, out);
     }
 
@@ -2138,7 +2162,7 @@ mod tests {
         let mut out = Vec::new();
         lay(&mut st, 10, 0.2, &mut out);
         let e = effect();
-        let pl = Placed { end: Vec3::NAN, offscreen: true, at: None, delta: Vec3::ZERO };
+        let pl = Placed { end: Vec3::NAN, offscreen: true, at: None, delta: Vec3::ZERO, prev: u32::MAX };
         emit_trail(&e, &trail(), &mut st, &pl, Vec3::ZERO, 0.2, 10.0, &Sight::new(&[([glam::Vec4::ZERO; 6], LodPlane { eye: Vec3::ZERO, forward: Vec3::X, scale: 1.0 })], false), 0, &mut out);
         lay(&mut st, 14, 0.2, &mut out);
         assert_eq!(out.len(), 2, "no segment off screen, no bridge after");

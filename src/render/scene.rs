@@ -105,7 +105,7 @@ fn entity_color(e: &EntityView, army_rgb: &[[f32; 3]]) -> [f32; 4] {
     [r * k, g * k, b * k, a]
 }
 
-/// What the prepare worker reads of the camera.
+/// What the prepare reads of a view's camera.
 #[derive(Clone, Copy, Debug)]
 pub struct CamView {
     pub eye: Vec3,
@@ -135,46 +135,6 @@ impl CamView {
 /// views, `frame_compute.rs`): past this many, a view shows meshes but no
 /// icons (FAF makes at most three: split view's two, a second head's).
 pub const MAX_VIEWS: usize = 4;
-
-/// A value lent to the prepare worker for part of the frame: taken out of
-/// the scene before the worker starts and put back when it joins, so the
-/// interface, which runs meanwhile on the main thread, keeps the scene.
-/// Dereferencing it while it is out panics; no interface path does, and
-/// `Scene::set_input`, which runs while it is out, asks first.
-pub struct Lent<T>(Option<T>);
-
-impl<T> Lent<T> {
-    fn new(v: T) -> Self {
-        Self(Some(v))
-    }
-
-    fn take(&mut self) -> T {
-        self.0.take().expect("lent to the prepare worker")
-    }
-
-    /// Whether it is out with the worker.
-    fn is_lent(&self) -> bool {
-        self.0.is_none()
-    }
-
-    fn put(&mut self, v: T) {
-        debug_assert!(self.0.is_none(), "put back twice");
-        self.0 = Some(v);
-    }
-}
-
-impl<T> std::ops::Deref for Lent<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        self.0.as_ref().expect("lent to the prepare worker")
-    }
-}
-
-impl<T> std::ops::DerefMut for Lent<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        self.0.as_mut().expect("lent to the prepare worker")
-    }
-}
 
 /// The latest snapshot's entities as the frame draws them, blended on
 /// demand between the last two snapshots (position and rotation: as the
@@ -264,13 +224,12 @@ pub(super) fn mesh_shown(e: &EntityView, at_tick: [f32; 3], models: &super::mode
     })
 }
 
-/// The part of a frame's prepare that runs beside the interface, and the
-/// stores it needs (`Stage::run`), lent to a worker thread meanwhile
-/// (`Scene::stage`): finished model loads uploaded, the particles emitted
-/// and placed. Its inputs are filled by `Scene::prepare_begin`.
+/// The model and particle stores, and the part of a frame's prepare that
+/// is theirs (`Stage::run`): finished model loads uploaded, the particles
+/// emitted and placed. Its inputs are filled by `Scene::prepare_begin`.
 pub struct Stage {
     pub models: super::models::Models,
-    pub particles: Lent<super::particles::Particles>,
+    pub particles: super::particles::Particles,
     latest: Option<Arc<Snapshot>>,
     previous: Option<Arc<Snapshot>>,
     /// The props (an effect can sit on one).
@@ -321,7 +280,7 @@ pub struct Scene {
     /// f32, group 0 binding 10): decals and splats build their
     /// ground-hugging grids from it in the vertex shader.
     heights: wgpu::Buffer,
-    pub stage: Lent<Stage>,
+    pub stage: Stage,
     /// How far into the files changed on disk this scene has reloaded
     /// (`--enable-disk-watch`: `engine::disk_watch`).
     disk_watch_cursor: usize,
@@ -410,6 +369,10 @@ pub struct Scene {
     /// wall clock), and every mesh drawn at its first level of detail
     /// wherever it is (so every drawn model's bones can be read).
     pub fixed_alpha: Option<f32>,
+    /// When the frame about to be prepared was made (`present::Frame::at`):
+    /// its entities are blended as of then. `None`: now (a frame drawn
+    /// again, the tests).
+    pub blend_at: Option<Instant>,
     pub record_all_bones: bool,
     water: Option<(wgpu::Buffer, f32)>,
     cube: (wgpu::Buffer, wgpu::Buffer, u32),
@@ -735,15 +698,14 @@ fn cube(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer, u32) {
 
 impl Stage {
     fn new(models: super::models::Models, particles: super::particles::Particles) -> Self {
-        Self { models, particles: Lent::new(particles), latest: None, previous: None, props: Arc::default(), alpha: 0.0, views: Vec::new(), record_all_bones: false, terrain_view: None }
+        Self { models, particles, latest: None, previous: None, props: Arc::default(), alpha: 0.0, views: Vec::new(), record_all_bones: false, terrain_view: None }
     }
 
-    /// The part of a frame's prepare that runs off the main thread while
-    /// the interface runs: finished model loads uploaded and clips bound,
-    /// the particles emitted and placed (an attached effect on the bone
-    /// its entity is drawn with). Only the queue is touched (buffer
-    /// writes): no interface state.
+    /// Finished model loads uploaded and clips bound, the particles
+    /// emitted and placed (an attached effect on the bone its entity is
+    /// drawn with).
     pub fn run(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let _s = rts_core_engine::prof_span!("prepare scene: models + particles");
         let Some(latest) = self.latest.clone() else { return };
         let previous = self.previous.clone();
         let alpha = self.alpha;
@@ -775,6 +737,14 @@ impl Stage {
                 return Some((Vec3::from_array(e.position), Quat::from_array(e.rotation).normalize()));
             };
             let at_tick = &latest[i];
+            // Past its mesh's last cutoff in every view (`mesh_shown`'s
+            // first question, which needs no blend): no posed bone. Zoomed
+            // out over a battle that is every unit's effects, and finding
+            // each entity's view last tick to blend it was most of the
+            // tick's placement.
+            if bone != u32::MAX && !no_cull && !sight.iter().any(|(_, lod)| models.level(at_tick.mesh, lod.metric(Vec3::from_array(at_tick.position))).is_some()) {
+                return None;
+            }
             let before = drawn.before(entity);
             let e = drawn.blend(at_tick, before);
             let base = Mat4::from_scale_rotation_translation(Vec3::from_array(e.scale), Quat::from_array(e.rotation).normalize(), Vec3::from_array(e.position));
@@ -807,7 +777,14 @@ impl Stage {
             let zi = (z.max(0.0) as u32).min(t.height);
             t.heights[(zi * (t.width + 1) + xi) as usize]
         };
-        self.particles.finish(device, queue, now, &latest.effects, prev, &latest.effect_curves, alpha, &sight, &resolve, &latest.launches, water, &ground, c.zoom);
+        // A tick's placement and emission split over the render thread's
+        // own pool (run from this thread they would queue on the global
+        // one, behind the sim's stages); the frames between have nothing to
+        // split.
+        let working = self.particles.working();
+        let particles = &mut self.particles;
+        let mut finish = || particles.finish(device, queue, now, &latest.effects, prev, &latest.effect_curves, alpha, &sight, &resolve, &latest.launches, water, &ground, c.zoom);
+        if working { super::pool().install(finish) } else { finish() }
     }
 }
 
@@ -914,7 +891,7 @@ impl Scene {
             screen: [w as f32, h as f32],
             started: Instant::now(),
             frozen_time: None,
-            stage: Lent::new(Stage::new(models, particles)),
+            stage: Stage::new(models, particles),
             disk_watch_cursor: rts_core_engine::engine::disk_watch::change_count(),
             vfs: None,
             data_look: super::look::Look::Faf,
@@ -969,6 +946,7 @@ impl Scene {
             props: Arc::default(),
             prop_changes: Default::default(),
             arrived: Instant::now(),
+            blend_at: None,
             pending: Default::default(),
             table: Some(Box::new(super::table::Table::new(device))),
             tick_job: None,
@@ -1034,18 +1012,11 @@ impl Scene {
         if self.applied.is_none_or(|a| a.shadow_size != s.shadow_size) {
             self.set_shadow_size(device, s.shadow_size);
         }
-        // The texture detail goes to the models, which are with the prepare
-        // worker during the frame's second half (`Present::late` hands over
-        // the interface's input before it takes the stage back): a change
-        // the interface made this frame waits for the next input, when the
-        // stage is home.
-        let mip_applied = self.applied.map_or(0, |a| a.mip_skip);
-        let mip_waits = s.mip_skip != mip_applied && self.stage.is_lent();
-        if s.mip_skip != mip_applied && !mip_waits {
+        if s.mip_skip != self.applied.map_or(0, |a| a.mip_skip) {
             self.set_mip_skip(s.mip_skip);
         }
         (self.bloom.enabled, self.bloom.blur_scale) = (s.bloom, s.bloom_blur);
-        self.applied = Some(super::world::RenderSettings { mip_skip: if mip_waits { mip_applied } else { s.mip_skip }, ..s });
+        self.applied = Some(s);
         if let Some(d) = input.user_decals.as_ref().filter(|d| !self.user_decals.as_ref().is_some_and(|u| Arc::ptr_eq(u, d))) {
             self.map.set_user_decals(d.clone());
             self.user_decals = Some(d.clone());
@@ -1219,16 +1190,12 @@ impl Scene {
         &self.input
     }
 
-    /// What this frame worked out that the main thread reads.
-    /// The sim's meshes' bounds loaded since the last call (none while the
-    /// stage is out with the prepare worker: they wait for the next call).
+    /// The sim's meshes' bounds loaded since the last call.
     pub fn take_new_mesh_bounds(&mut self) -> Vec<(u32, [f32; 6])> {
-        match self.stage.0.as_mut() {
-            Some(stage) => stage.models.take_new_bounds(),
-            None => Vec::new(),
-        }
+        self.stage.models.take_new_bounds()
     }
 
+    /// What this frame worked out that the main thread reads.
     pub fn results(&self) -> super::world::FrameResults {
         super::world::FrameResults {
             grid: self.grid.clone(),
@@ -1251,23 +1218,26 @@ impl Scene {
         self.views_gpu.get(index).and_then(Option::as_ref).map_or(0, |v| v.icons.count())
     }
 
-    /// Starts a frame's prepare: the fog and overlay updates, the
-    /// interpolation phase, splats, then the stage for the worker
-    /// (`Stage::run`), loaded with everything it reads: the two snapshots,
-    /// the camera's view, the map. `None` before the first snapshot.
-    pub fn prepare_begin(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Stage> {
+    /// Starts a frame's prepare: the fog and overlay updates, a finished
+    /// tick committed, the blend fraction, splats, then the stage
+    /// (`Stage::run`) loaded with everything it reads: the two snapshots,
+    /// the cameras' views, the map. False before the first snapshot.
+    fn prepare_begin(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         self.poll_terrain(device, queue);
         self.update_overlay(device, queue);
         self.update_fog(device, queue);
         self.commit_ticks(device, queue, self.wait_for_ticks);
-        let Some(latest) = &self.latest else { return None };
+        let Some(latest) = &self.latest else { return false };
         // Blend over the measured snapshot interval (shorter at higher game
         // speeds; 100 ms at 1x).
         let interval = match (self.arrivals.front(), self.arrivals.back()) {
             (Some(a), Some(b)) if b.1 > a.1 => b.0.duration_since(a.0).as_secs_f32() / (b.1 - a.1) as f32,
             _ => TICK_SECONDS,
         };
-        let alpha = self.fixed_alpha.unwrap_or_else(|| (self.arrived.elapsed().as_secs_f32() / interval.max(1e-3)).clamp(0.0, 1.0));
+        // As of when the main thread made the frame: its camera follows a
+        // unit by the blend it took then (`World::blend`).
+        let at = self.blend_at.take().unwrap_or_else(Instant::now);
+        let alpha = self.fixed_alpha.unwrap_or_else(|| (at.saturating_duration_since(self.arrived).as_secs_f32() / interval.max(1e-3)).clamp(0.0, 1.0));
         self.alpha = alpha;
         // Game seconds the frame shows: splats are born and fade by it.
         self.frame_game_seconds = (latest.sim_tick as f32 - 1.0 + alpha) * TICK_SECONDS;
@@ -1276,14 +1246,12 @@ impl Scene {
             self.map.lay_splats(device, queue, &splats, self.frame_game_seconds);
         }
         {
-            let stage = &mut *self.stage;
+            let stage = &mut self.stage;
             stage.latest = self.latest.clone();
             stage.previous = self.previous.clone();
             stage.props = self.props.clone();
             stage.alpha = alpha;
 
-            // Last frame's views (the interface lays this frame's out while
-            // the stage runs).
             stage.views.clear();
             for v in &self.input.views {
                 if let Some(c) = self.input.cameras.get(&v.camera) {
@@ -1295,17 +1263,27 @@ impl Scene {
             stage.terrain_view = self.terrain_view.clone();
         }
         self.sync_tables(device, queue);
-        Some(self.stage.take())
+        true
     }
 
-    /// The whole prepare in one go (tests, headless): begin, run, finish.
+    /// A frame's prepare, with the input it is drawn with set
+    /// (`set_input`): everything `draw` needs. False before the first
+    /// snapshot (nothing prepared).
+    pub fn prepare_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if !self.prepare_begin(device, queue) {
+            return false;
+        }
+        self.stage.run(device, queue);
+        self.prepare_finish(device, queue);
+        true
+    }
+
+    /// [`Self::prepare_frame`] with every pending snapshot's tick committed
+    /// first, each waited for (tests).
     #[allow(dead_code)]
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.commit_ticks(device, queue, true);
-        if let Some(mut stage) = self.prepare_begin(device, queue) {
-            stage.run(device, queue);
-            self.prepare_finish(stage, device, queue);
-        }
+        self.prepare_frame(device, queue);
     }
 
     /// The armies' colours beside the entity table, written when the input's
@@ -1477,8 +1455,7 @@ impl Scene {
     /// meshes, the placement ghosts) and the cheap passes: the frame's
     /// uniforms and tables for the compute passes, each view's draw lists,
     /// map, command graph, overlays, shadows, globals.
-    pub fn prepare_finish(&mut self, stage: Stage, device: &wgpu::Device, queue: &wgpu::Queue) {
-        self.stage.put(stage);
+    fn prepare_finish(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         // The Fidelity option picks which emitters show (their blueprints'
         // `LowFidelity` / `MedFidelity` / `HighFidelity`).
         self.stage.particles.fidelity = super::particles::Fidelity::of(self.input.settings.fidelity);
