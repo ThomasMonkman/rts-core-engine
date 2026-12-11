@@ -680,6 +680,16 @@ impl Presenter {
         }
         let scene_encoders = scene.draw(&self.device, &view, self.gpu_prof.as_ref().and_then(|g| g.writes(scene_zone)), self.gpu_prof.as_ref().and_then(|g| g.writes(normals_zone)));
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: overlays + interface + debug windows") });
+        // (The zones whose pass didn't run are still written: `fill`.)
+        if let Some(g) = self.gpu_prof.as_ref() {
+            let (scene_stamped, normals_stamped) = scene.stamped.get();
+            if !scene_stamped {
+                g.fill(&mut encoder, scene_zone);
+            }
+            if !normals_stamped {
+                g.fill(&mut encoder, normals_zone);
+            }
+        }
         self.ui_renderer.minimap.encode(&mut encoder);
         // The world overlays over the scene, under the interface.
         let world_span = rts_core_engine::prof_span!("encode: world overlays");

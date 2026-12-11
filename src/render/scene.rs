@@ -552,6 +552,11 @@ pub struct Scene {
     /// whose frame at the tick the sim holds at is then of exactly that
     /// tick whatever the jobs' timing.
     pub wait_for_ticks: bool,
+    /// Whether the last [`Scene::draw`] gave its scene pass's and its
+    /// terrain normals pass's timestamps to a pass (neither with no world
+    /// view; no normals pass before the map or the view is ready): queries
+    /// no pass wrote must not be resolved ([`super::gpu_prof`]).
+    pub stamped: std::cell::Cell<(bool, bool)>,
     /// The frame's compute passes over the table, and what they draw.
     pub compute: super::frame_compute::FrameCompute,
     /// The committed tick's cell grid (picks), and what kinds of entity
@@ -1118,6 +1123,7 @@ impl Scene {
             effect_feed: Default::default(),
             tick_committed: false,
             wait_for_ticks: false,
+            stamped: Default::default(),
             compute,
             grid: Default::default(),
             counts: [0; 4],
@@ -2800,6 +2806,7 @@ impl Scene {
         self.stage.models.draws.set(0);
         self.stage.particles.draws.set(0);
         let (mut timestamps, mut normal_timestamps) = (timestamps, normal_timestamps);
+        self.stamped.set((false, false));
         let mut encoders = Vec::new();
         let mut tables = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: entity table + vision circles") });
         self.encode_tables(&mut tables);
@@ -2855,6 +2862,9 @@ impl Scene {
         }
         if let (Some(t), Some(v)) = (map_terrain, v) {
             let _s = rts_core_engine::prof_span!("terrain normals");
+            if normal_timestamps.is_some() {
+                self.stamped.set((self.stamped.get().0, true));
+            }
             self.map.draw_normals(encoder, &self.depth, &v.bind_group, t, normal_timestamps, shown, &v.decals);
         }
         let ranges = v.map(|v| &v.ranges).filter(|r| r.active() && map_terrain.is_some());
@@ -2867,6 +2877,9 @@ impl Scene {
         // The first view clears the frame; later ones draw over the cleared
         // frame inside their own rectangles.
         let clear = |color: wgpu::Color| if index == 0 { wgpu::LoadOp::Clear(color) } else { wgpu::LoadOp::Load };
+        if timestamps.is_some() {
+            self.stamped.set((true, self.stamped.get().1));
+        }
         'scene: {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world"),

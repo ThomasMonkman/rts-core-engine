@@ -477,6 +477,7 @@ impl RenderState {
         let surface_caps = surface.get_capabilities(&adapter);
         let wayland = is_wayland(&window);
         let surface_format = surface_format(&surface_caps.formats);
+        tracing::info!(target: "graphics", present_modes = ?surface_caps.present_modes, usages = ?surface_caps.usages, formats = surface_caps.formats.len(), "the window's surface offers");
 
         // COPY_SRC (when offered) lets a frame to save be read back from the
         // window; without it, that frame is drawn offscreen.
