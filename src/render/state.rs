@@ -50,6 +50,9 @@ pub struct RenderState {
     pub tick_times: Percentiles,
     /// Frames over 100 ms (stutter), for the log.
     pub slow_frames: rts_core_engine::diagnostics::Hitches,
+    /// When the heads were last told the player is at a window
+    /// (`present::Command::Wake`).
+    pub last_wake: std::time::Instant,
     /// The sim tick whose time `tick_times` last took.
     pub timed_tick: u64,
     /// `--screenshot <png> [--screenshot-tick <n>]`: save a frame once the
@@ -474,7 +477,7 @@ impl RenderState {
                 tracing::error!(target: "graphics", count = n + 1, "graphics error: {e}");
             }
         }));
-        device.set_device_lost_callback(|reason, message| tracing::error!(target: "graphics", ?reason, "graphics device lost: {message}"));
+        device.set_device_lost_callback(|reason, message| super::note_device_lost(reason, &message));
 
         let surface_caps = surface.get_capabilities(&adapter);
         let wayland = is_wayland(&window);
@@ -542,6 +545,7 @@ impl RenderState {
             gpu_wait_ms: 0.0,
             memory: Default::default(),
             slow_frames: rts_core_engine::diagnostics::Hitches::new("frame"),
+            last_wake: std::time::Instant::now(),
             tick_times: Percentiles::new(300),
             timed_tick: 0,
             screenshot: options.screenshot,

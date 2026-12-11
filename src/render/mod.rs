@@ -233,6 +233,26 @@ pub struct Options {
     pub bench_vsync_off: bool,
 }
 
+/// The graphics device was lost (its driver reset it, the GPU was
+/// removed): set by the device's callback, for good. Nothing can be drawn
+/// with it from then on ([`present::Presenter`] stops; a tick's job gives
+/// up).
+static DEVICE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn device_lost() -> bool {
+    DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the device calls when it is lost. (Not when it is dropped: a
+/// device let go of, as each test's is, is not a lost one.)
+pub fn note_device_lost(reason: wgpu::DeviceLostReason, message: &str) {
+    if reason == wgpu::DeviceLostReason::Destroyed {
+        return;
+    }
+    DEVICE_LOST.store(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::error!(target: "graphics", ?reason, "graphics device lost: {message}");
+}
+
 pub fn run(
     collector: egui_tracing::EventCollector,
     debug_ui: Arc<Mutex<DebugUiState>>,

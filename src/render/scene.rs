@@ -1246,10 +1246,24 @@ impl Scene {
             let (device_, queue_) = (device.clone(), queue.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             super::pool().spawn(move || {
+                // A lost device: nothing to write the tick to (and its
+                // staging buffers gone: wgpu panics on their mapped
+                // bytes). The job gives up; no frame asks for it again
+                // (`Presenter::lost`).
+                if super::device_lost() {
+                    return;
+                }
                 // The table and the particles side by side (each splits
                 // its own work over the pool).
-                let ((table, tick), (emitter, emitted)) = rayon::join(|| job.run(&device_, &queue_), || emit.run());
-                let _ = tx.send((table, tick, emitter, emitted));
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rayon::join(|| job.run(&device_, &queue_), || emit.run())));
+                match run {
+                    Ok(((table, tick), (emitter, emitted))) => {
+                        let _ = tx.send((table, tick, emitter, emitted));
+                    }
+                    // (Lost while the job ran.)
+                    Err(_) if super::device_lost() => {}
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
             });
             self.tick_job = Some((rx, arrived));
             if !wait {

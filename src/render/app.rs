@@ -99,6 +99,13 @@ impl ApplicationHandler<UserEvent> for App {
             Some(s) => s,
             None => return,
         };
+        // The player is at a window: a surface the present thread is
+        // leaving alone (one that held a frame up: its display asleep) is
+        // asked again (`Command::Wake`), a few times a second at most.
+        if matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::Focused(true)) && s.last_wake.elapsed() >= WAKE_EVERY {
+            s.last_wake = std::time::Instant::now();
+            s.command_heads(|| crate::render::present::Command::Wake);
+        }
         // The second head's window: its own size and scale; the cursor
         // moves onto it; keys and buttons are shared (one keyboard focus).
         let second = s.second.as_ref().and_then(|h| h.window.as_ref()).is_some_and(|w| w.id() == id);
@@ -382,6 +389,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 }
+
+/// The shortest time between two `Command::Wake`s (input comes a thousand
+/// times a second).
+const WAKE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How much to enlarge a cursor image so it shows at its logical size: macOS
 /// (winit makes the cursor's image `width x height` points) and Wayland (the

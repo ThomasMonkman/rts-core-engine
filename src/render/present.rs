@@ -171,6 +171,10 @@ pub enum Command {
     /// Load the models' textures through this cache, which another head's
     /// models share (each texture in GPU memory once).
     ShareTextures(super::texture_load::Cache),
+    /// The player did something in the window (a key, the mouse): a
+    /// surface left alone ([`Presenter::rest_surface`]) is asked again now
+    /// (the display is likely awake).
+    Wake,
 }
 
 /// What a frame hands back to the main thread.
@@ -196,6 +200,19 @@ pub struct PresentOut {
     pub captured: bool,
 }
 
+/// Where a frame's time went on the present thread ([`Presenter::note_slow`]).
+#[derive(Default)]
+struct Times {
+    snapshots: Duration,
+    prepare: Duration,
+    gpu_wait: Duration,
+    acquire: Duration,
+    encode: Duration,
+    submit: Duration,
+    capture: Duration,
+    present: Duration,
+}
+
 /// Frame interval while drawing offscreen: a `--screenshot` run's or a
 /// head without a window's, and a hidden window's (occluded, minimised,
 /// another desktop: the interface keeps running, but at ~10 Hz rather than
@@ -211,10 +228,20 @@ const GPU_WAIT_LIMIT: Duration = Duration::from_secs(1);
 /// How long before a drawable is due a paced head asks for it
 /// ([`Presenter::pace`]): its slack for a late estimate.
 const PACE_MARGIN: Duration = Duration::from_millis(2);
-/// How long a surface whose acquire timed out is left alone, at first and
-/// at most ([`Presenter::rest_surface`]).
+/// How long a surface that held a frame up is left alone, at first and at
+/// most ([`Presenter::rest_surface`]).
 const SURFACE_REST_MIN: Duration = Duration::from_secs(1);
 const SURFACE_REST_MAX: Duration = Duration::from_secs(60);
+/// An acquire or a present that takes this long held the frame up (a
+/// refresh is 4 to 33 ms; wgpu's own timeouts are a second each).
+const SURFACE_SLOW: Duration = Duration::from_millis(250);
+/// The longest a `--screenshot` frame is waited for.
+const CAPTURE_WAIT: Duration = Duration::from_secs(30);
+/// A frame that takes this long is logged with where the time went.
+const SLOW_FRAME: Duration = Duration::from_millis(500);
+/// How often a head whose device is lost looks again (it never comes back:
+/// the main thread still gets its frames asked for).
+const LOST_FRAME: Duration = Duration::from_millis(100);
 
 /// A window's GPU side: see the module docs.
 pub struct Presenter {
@@ -269,12 +296,22 @@ pub struct Presenter {
     /// The head's own target: what a frame is drawn into when it isn't
     /// drawn into the window's drawable (remade when the size changes).
     target: Option<wgpu::Texture>,
-    /// Acquires that gave no texture (logged: see the acquire).
+    /// Acquires that gave no texture, and surface calls that held a frame
+    /// up (logged: see the acquire).
     acquire_failures: u64,
-    /// After an acquire that timed out: when the surface is asked again,
-    /// and how long the wait was ([`Presenter::surface_rested`]).
+    surface_stalls: u64,
+    /// After the surface held a frame up: when it is asked again, and how
+    /// long the wait was ([`Presenter::surface_rested`]).
     surface_retry: Option<Instant>,
     surface_backoff: Duration,
+    surface_rest_from: Instant,
+    /// Frames given up on ([`Presenter::wait_for_gpu`] ran out): counted
+    /// as finished.
+    frames_written_off: u64,
+    /// Slow frames logged ([`SLOW_FRAME`]), and whether the lost device
+    /// was.
+    slow_frames: u64,
+    lost_logged: bool,
     /// macOS, vsync off: the window's drawables, taken off this thread
     /// (`drawables.rs`). Made when vsync first goes off.
     #[cfg(target_os = "macos")]
@@ -322,8 +359,13 @@ impl Presenter {
             presented_last: true,
             target: None,
             acquire_failures: 0,
+            surface_stalls: 0,
             surface_retry: None,
             surface_backoff: Duration::ZERO,
+            surface_rest_from: Instant::now(),
+            frames_written_off: 0,
+            slow_frames: 0,
+            lost_logged: false,
             #[cfg(target_os = "macos")]
             drawables: None,
         }
@@ -370,6 +412,9 @@ impl Presenter {
             Command::Image { name, w, h, rgba, replace: true } => self.ui_renderer.set_image(&name, w, h, rgba),
             Command::Image { name, w, h, rgba, replace: false } => self.ui_renderer.update_image(&self.queue, &name, w, h, &rgba),
             Command::ShareTextures(cache) => self.share = Some(cache),
+            // (Not sooner than the shortest rest: input every frame
+            // would have a surface that can't present asked every frame.)
+            Command::Wake => self.surface_retry = self.surface_retry.map(|at| at.min(self.surface_rest_from + SURFACE_REST_MIN)),
         }
     }
 
@@ -383,25 +428,36 @@ impl Presenter {
     }
 
     /// Whether the surface is asked for a texture this frame: not for a
-    /// while after an acquire timed out. A surface with no display behind
-    /// it (a machine with no monitor, vsync on) never has a texture, and
-    /// each acquire waits out wgpu's timeouts (2 s on Vulkan) holding the
-    /// device's fence lock, so every submit on the device waits with it:
-    /// the tick jobs', the other head's. Asked every frame, such a surface
-    /// stalled every frame and every tick (a `--screenshot` run never got
-    /// to its tick; two heads stopped). The frames between are drawn
-    /// offscreen like a hidden window's.
+    /// while after it held a frame up. A surface with no display behind it
+    /// (no monitor, or one that is asleep, with vsync on) has no texture
+    /// to give or nowhere to present one, and its acquire and present wait
+    /// out the driver's and wgpu's timeouts (a second each on Vulkan)
+    /// holding the device's fence lock, so every submit on the device
+    /// waits with it: the tick jobs', the other head's. Asked every frame,
+    /// such a surface stalled every frame and every tick (a `--screenshot`
+    /// run never got to its tick; two heads stopped). The frames between
+    /// are drawn offscreen like a hidden window's.
     fn surface_rested(&self) -> bool {
         self.surface_retry.is_none_or(|at| Instant::now() >= at)
     }
 
-    /// An acquire timed out: the surface is left alone for a second, then
-    /// twice as long each time up to [`SURFACE_REST_MAX`], until one gives
-    /// a texture. A change to the window (its size, its present mode, shown
-    /// again) asks at once.
-    fn rest_surface(&mut self) {
+    /// The surface held a frame up (an acquire that timed out, an acquire
+    /// or present that took [`SURFACE_SLOW`], frames the GPU never
+    /// finished): it is left alone for a second, then twice as long each
+    /// time up to [`SURFACE_REST_MAX`], until a frame goes through it at
+    /// speed. A change to the window (its size, its present mode, shown
+    /// again) or the player's input ([`Command::Wake`]) asks at once. A
+    /// `--screenshot` run doesn't ask again: its picture is the file, and
+    /// each try costs it the stall.
+    fn rest_surface(&mut self, why: &'static str, took: Duration) {
         self.surface_backoff = (self.surface_backoff * 2).clamp(SURFACE_REST_MIN, SURFACE_REST_MAX);
-        self.surface_retry = Some(Instant::now() + self.surface_backoff);
+        let rest = if self.screenshot_run { Duration::from_secs(24 * 60 * 60) } else { self.surface_backoff };
+        self.surface_rest_from = Instant::now();
+        self.surface_retry = Some(self.surface_rest_from + rest);
+        self.surface_stalls += 1;
+        if self.surface_stalls <= 5 || self.surface_stalls.is_multiple_of(20) {
+            tracing::warn!(target: "graphics", why, ms = took.as_millis() as u64, count = self.surface_stalls, rest_s = rest.as_secs(), in_flight = self.frames_in_flight(), mode = ?self.config.present_mode, "the window's surface held a frame up: frames are drawn offscreen for a while");
+        }
     }
 
     /// Starts or stops taking the window's drawables off this thread, after
@@ -466,6 +522,10 @@ impl Presenter {
             prepared();
         }
         let late = frame;
+        if super::device_lost() {
+            return (self.lost(late.capture), LOST_FRAME);
+        }
+        let mut times = Times::default();
         if let Some(cache) = self.share.take() {
             self.scene.stage.models.share_textures(cache);
         }
@@ -478,6 +538,7 @@ impl Presenter {
                 self.scene.apply(&self.device, delta);
             }
         }
+        times.snapshots = self.started.elapsed();
         let mut waited = Duration::ZERO;
         if let Some(input) = late.input {
             self.scene.set_input(&self.device, input);
@@ -485,7 +546,10 @@ impl Presenter {
         }
         let results = {
             let _s = rts_core_engine::prof_span!("prepare scene");
-            self.scene.prepare_frame(&self.device, &self.queue).then(|| self.scene.results())
+            let t = Instant::now();
+            let results = self.scene.prepare_frame(&self.device, &self.queue).then(|| self.scene.results());
+            times.prepare = t.elapsed();
+            results
         };
         let screen = [self.config.width as f32, self.config.height as f32];
         // The interface's vertices. The world views' strategic icons (the
@@ -523,66 +587,30 @@ impl Presenter {
         let world_primitives = self.world_ctx.tessellate(world_output.shapes, world_output.pixels_per_point);
 
         let acquire = Instant::now();
-        // A frame to save from a surface that can't be copied from (no
-        // COPY_SRC) is drawn offscreen; the window keeps the last one.
-        let unreadable = late.capture.is_some() && !self.config.usage.contains(wgpu::TextureUsages::COPY_SRC);
+        // A `--screenshot` frame is drawn offscreen, whatever the window
+        // can do (the file is the run's picture, and the surface's waits
+        // would be the run's); a `Dump_Frame` too, from a surface that
+        // can't be copied from (no COPY_SRC). The window keeps its last.
+        let unreadable = match &late.capture {
+            Some(Capture::Run { .. }) => true,
+            Some(Capture::Dump { .. }) => !self.config.usage.contains(wgpu::TextureUsages::COPY_SRC),
+            None => false,
+        };
         let gpu_wait = self.wait_for_gpu();
+        times.gpu_wait = gpu_wait;
         // (Shown through a drawable taken off this thread: nothing to wait
         // for here.)
         let mailbox = self.mailbox();
-        let current = match &self.surface {
-            Some(s) if self.hidden.is_none() && !unreadable && !mailbox && self.surface_rested() => {
-                self.pace();
-                let _a = rts_core_engine::prof_span!("acquire");
-                let asked = Instant::now();
-                let current = s.get_current_texture();
-                self.last_acquired = Some(Instant::now());
-                // No texture from a window that is shown: said in the log
-                // (the first few, then one in a hundred), with what the
-                // frame waited for, since the frame is then drawn offscreen
-                // and nothing else tells a stalled swapchain from a hidden
-                // window.
-                let status = match &current {
-                    wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_) => None,
-                    wgpu::CurrentSurfaceTexture::Timeout => Some("timeout"),
-                    wgpu::CurrentSurfaceTexture::Occluded => Some("occluded"),
-                    wgpu::CurrentSurfaceTexture::Outdated => Some("outdated"),
-                    wgpu::CurrentSurfaceTexture::Lost => Some("lost"),
-                    wgpu::CurrentSurfaceTexture::Validation => Some("validation error"),
-                };
-                match current {
-                    wgpu::CurrentSurfaceTexture::Timeout => self.rest_surface(),
-                    wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_) => self.surface_backoff = Duration::ZERO,
-                    _ => {}
-                }
-                if let Some(status) = status {
-                    self.acquire_failures += 1;
-                    if self.acquire_failures <= 5 || self.acquire_failures.is_multiple_of(100) {
-                        tracing::warn!(target: "graphics", status, count = self.acquire_failures, acquire_ms = asked.elapsed().as_millis() as u64, gpu_wait_ms = gpu_wait.as_millis() as u64, in_flight = self.frames_in_flight(), mode = ?self.config.present_mode, "no surface texture");
-                    }
-                }
-                Some(current)
-            }
-            _ => None,
-        };
+        // Window hidden (`Command::Hidden`, which doesn't ask the surface),
+        // or no texture from it (a timeout, a surface just configured
+        // again, one being left alone): drawn offscreen, so the interface
+        // keeps running (a hidden lobby still answers its peers) and
+        // `--screenshot` works without a visible window. Paced below:
+        // there is no vsync to wait on. (Or `mailbox`: the frame is copied
+        // to a drawable if one is free.)
+        let (surface_texture, configured) = if self.hidden.is_none() && !unreadable && !mailbox && self.surface_rested() { self.acquire(gpu_wait) } else { (None, false) };
+        times.acquire = acquire.elapsed().saturating_sub(gpu_wait);
         waited += acquire.elapsed();
-        let surface_texture = match current {
-            Some(wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t)) => Some(t),
-            // Stale or lost surface config: reconfigure and retry promptly.
-            Some(wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) => {
-                if let Some(s) = &self.surface {
-                    s.configure(&self.device, &self.config);
-                }
-                return (self.out(results, 0.0, gpu_wait), Duration::from_millis(16));
-            }
-            // Window hidden (or a transient timeout / validation error, or
-            // `Command::Hidden`, which doesn't ask the surface): draw
-            // offscreen, so the interface keeps running (a hidden lobby still
-            // answers its peers) and `--screenshot` works without a visible
-            // window. Paced below: there is no vsync to wait on. (Or
-            // `mailbox`: the frame is copied to a drawable if one is free.)
-            _ => None,
-        };
         let offscreen = surface_texture.is_none().then(|| self.own_target());
         let frame_texture: &wgpu::Texture = match (&surface_texture, &offscreen) {
             (Some(t), _) => &t.texture,
@@ -596,6 +624,7 @@ impl Presenter {
         // bracket's start, the scene's (two per world view, then its post
         // passes), then the interface's.
         let encode = rts_core_engine::prof_span!("encode");
+        let encode_start = Instant::now();
         let mut bracket = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: start (GPU timing)") });
         if let Some(g) = self.gpu_prof.as_mut() {
             let _s = rts_core_engine::prof_span!("encode: gpu timing collect");
@@ -681,7 +710,9 @@ impl Presenter {
             g.resolve(&mut encoder);
         }
         drop(encode);
+        times.encode = encode_start.elapsed();
         let submit_span = rts_core_engine::prof_span!("submit");
+        let submit_start = Instant::now();
         // Finishing an encoder is where wgpu replays its recorded passes:
         // the frame's encoders finish in parallel on the render pool, in
         // order (the bracket, each view's two, the post passes, the
@@ -730,8 +761,10 @@ impl Presenter {
         let done = self.frames_done.clone();
         self.queue.on_submitted_work_done(move || {
             done.fetch_add(1, Ordering::Release);
-            drop(kept);
+            // (Kept until here.)
+            let _kept = kept;
         });
+        times.submit = submit_start.elapsed();
         if let Some(g) = self.gpu_prof.as_mut() {
             g.after_submit();
         }
@@ -743,8 +776,18 @@ impl Presenter {
                 Capture::Run { path, exit } => {
                     let r = results.clone().unwrap_or_default();
                     tracing::info!(draws_models = r.model_draws, draws_particles = r.particle_draws, draws_ui = self.ui_renderer.draw_count(), particles = r.particles, entities = r.grid_of.as_ref().map_or(0, |s| s.entities.len()), gpu_ms = self.gpu_ms, "screenshot frame");
-                    let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-                    let saved = readback.rgba().and_then(|rgba| std::fs::File::create(&path).map_err(|e| e.to_string()).and_then(|f| readback.write_png(f, &rgba)));
+                    // Waited for, but not for ever: a GPU that never
+                    // finishes the frame (its device lost, its driver
+                    // stuck) fails the run rather than hanging it.
+                    let wait = Instant::now();
+                    while readback.mapped.get().is_none() && wait.elapsed() < CAPTURE_WAIT && !super::device_lost() {
+                        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_millis(100)) });
+                    }
+                    let saved = match readback.mapped.get() {
+                        Some(_) => readback.rgba().and_then(|rgba| std::fs::File::create(&path).map_err(|e| e.to_string()).and_then(|f| readback.write_png(f, &rgba))),
+                        None => Err(format!("the GPU hadn't finished the frame after {:.0} s", wait.elapsed().as_secs_f32())),
+                    };
+                    times.capture = wait.elapsed();
                     match &saved {
                         Ok(()) => tracing::info!(path = %path.display(), "screenshot saved"),
                         Err(e) => tracing::error!(path = %path.display(), "screenshot not saved: {e}"),
@@ -765,17 +808,30 @@ impl Presenter {
             let _s = rts_core_engine::prof_span!("present");
             let present = Instant::now();
             t.present();
-            waited += present.elapsed();
+            times.present = present.elapsed();
+            waited += times.present;
+            if times.present >= SURFACE_SLOW {
+                self.rest_surface("present", times.present);
+            } else if times.acquire < SURFACE_SLOW && gpu_wait < GPU_WAIT_LIMIT {
+                // (Through at speed.)
+                self.surface_backoff = Duration::ZERO;
+            }
         }
+        self.note_slow(&times, presented);
         let cpu = self.started.elapsed().saturating_sub(waited).as_secs_f32() * 1000.0;
         // A live view: the next frame at once. With vsync on, the display
         // paces it and FAF's Frametime cap is ignored (it only ever made
         // frames later than the refresh); off, the cap's shortest frame
         // first. Offscreen frames have no vsync: paced, rather than
         // spinning and taking CPU from the sim; but one drawn offscreen only
-        // to be saved (`unreadable`) is followed by the window's at once.
+        // to be saved (`unreadable`) is followed by the window's at once,
+        // and one drawn offscreen as its surface was configured again by
+        // the surface's first soon.
         let delay = if unreadable || (presented && self.vsync) {
             Duration::ZERO
+        } else if configured {
+            // (Its new configuration's first texture soon.)
+            OFFSCREEN_FRAME
         } else if presented {
             let now = Instant::now();
             let due = self.frame_due + self.min_frame;
@@ -816,9 +872,117 @@ impl Presenter {
         }
     }
 
-    /// The frames submitted that the GPU hasn't finished.
+    /// Asks the window's surface for this frame's texture (after
+    /// [`Self::pace`]). `None`: the frame is drawn offscreen. No texture
+    /// from a window that is shown is said in the log (the first few, then
+    /// one in a hundred), with what the frame waited for: nothing else
+    /// tells a stalled swapchain from a hidden window. A surface that is
+    /// out of date or lost is configured again (the second value: the next
+    /// frame asks it soon); one that took [`SURFACE_SLOW`] to answer, or
+    /// gave nothing in wgpu's time, is left alone for a while
+    /// ([`Self::rest_surface`]).
+    fn acquire(&mut self, gpu_wait: Duration) -> (Option<wgpu::SurfaceTexture>, bool) {
+        let Some(s) = &self.surface else { return (None, false) };
+        self.pace();
+        let _a = rts_core_engine::prof_span!("acquire");
+        let asked = Instant::now();
+        let current = s.get_current_texture();
+        let took = asked.elapsed();
+        self.last_acquired = Some(Instant::now());
+        let status = match &current {
+            wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_) => None,
+            wgpu::CurrentSurfaceTexture::Timeout => Some("timeout"),
+            wgpu::CurrentSurfaceTexture::Occluded => Some("occluded"),
+            wgpu::CurrentSurfaceTexture::Outdated => Some("outdated"),
+            wgpu::CurrentSurfaceTexture::Lost => Some("lost"),
+            wgpu::CurrentSurfaceTexture::Validation => Some("validation error"),
+        };
+        if let Some(status) = status {
+            self.acquire_failures += 1;
+            if self.acquire_failures <= 5 || self.acquire_failures.is_multiple_of(100) {
+                tracing::warn!(target: "graphics", status, count = self.acquire_failures, acquire_ms = took.as_millis() as u64, gpu_wait_ms = gpu_wait.as_millis() as u64, in_flight = self.frames_in_flight(), mode = ?self.config.present_mode, "no surface texture");
+            }
+        }
+        let (texture, configured) = match current {
+            // (A slow one's texture is still this frame's: it is in hand.)
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => (Some(t), false),
+            // Stale or lost surface config: configured again.
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                if let Some(s) = &self.surface {
+                    s.configure(&self.device, &self.config);
+                }
+                (None, true)
+            }
+            _ => (None, false),
+        };
+        if matches!(status, Some("timeout")) {
+            self.rest_surface("acquire timed out", took);
+        } else if took >= SURFACE_SLOW {
+            self.rest_surface("acquire", took);
+        }
+        (texture, configured)
+    }
+
+    /// The device is lost (the driver reset it, the GPU was removed):
+    /// nothing more can be drawn with it, and wgpu's calls on it from here
+    /// on are errors or panics (a mapped staging buffer). Said once; the
+    /// frame's capture, if any, fails (a `--screenshot` run ends).
+    fn lost(&mut self, capture: Option<Capture>) -> PresentOut {
+        if !self.lost_logged {
+            self.lost_logged = true;
+            tracing::error!(target: "graphics", "the graphics device is lost: nothing more is drawn (the game runs on; start it again to see it)");
+        }
+        self.presented_last = false;
+        match capture {
+            Some(Capture::Run { path, exit }) => {
+                tracing::error!(path = %path.display(), "screenshot not saved: the graphics device is lost");
+                if exit {
+                    std::process::exit(1);
+                }
+            }
+            Some(Capture::Dump { done, .. }) => {
+                let _ = done.send(Err("the graphics device is lost".into()));
+            }
+            None => {}
+        }
+        PresentOut::default()
+    }
+
+    /// A frame that took [`SLOW_FRAME`] or more, with where its time went
+    /// (the first few, then one in fifty): which of the scene, the GPU,
+    /// the surface's acquire or its present held it.
+    fn note_slow(&mut self, t: &Times, presented: bool) {
+        let total = self.started.elapsed();
+        if total < SLOW_FRAME {
+            return;
+        }
+        self.slow_frames += 1;
+        if self.slow_frames <= 10 || self.slow_frames.is_multiple_of(50) {
+            let ms = |d: Duration| d.as_millis() as u64;
+            tracing::warn!(
+                target: "graphics",
+                count = self.slow_frames,
+                total_ms = ms(total),
+                snapshots_ms = ms(t.snapshots),
+                prepare_ms = ms(t.prepare),
+                gpu_wait_ms = ms(t.gpu_wait),
+                acquire_ms = ms(t.acquire),
+                encode_ms = ms(t.encode),
+                submit_ms = ms(t.submit),
+                capture_ms = ms(t.capture),
+                present_ms = ms(t.present),
+                presented,
+                in_flight = self.frames_in_flight(),
+                mode = ?self.config.present_mode,
+                "slow frame on the present thread"
+            );
+        }
+    }
+
+    /// The frames submitted that the GPU hasn't finished (or that were
+    /// given up on).
     fn frames_in_flight(&self) -> u64 {
-        self.frames_submitted - self.frames_done.load(Ordering::Acquire)
+        self.frames_submitted - self.frames_done.load(Ordering::Acquire).max(self.frames_written_off)
     }
 
     /// Holds a frame back while [`MAX_FRAMES_IN_FLIGHT`] earlier ones are
@@ -831,7 +995,13 @@ impl Presenter {
     /// than one wait in wgpu, which would hold the device's fence lock and
     /// with it the other head's submits (as in [`Self::pace`]). Returns
     /// how long it held the frame.
-    fn wait_for_gpu(&self) -> Duration {
+    ///
+    /// Frames not finished in [`GPU_WAIT_LIMIT`] are given up on (counted
+    /// as finished), so the frames after don't each wait the limit for
+    /// them; and since frames that never finish are likeliest waiting on
+    /// the window (a swapchain image that never comes back), its surface
+    /// is left alone for a while ([`Self::rest_surface`]).
+    fn wait_for_gpu(&mut self) -> Duration {
         if self.frames_in_flight() < MAX_FRAMES_IN_FLIGHT {
             return Duration::ZERO;
         }
@@ -840,7 +1010,12 @@ impl Presenter {
         loop {
             // Runs the finished submissions' callbacks.
             let _ = self.device.poll(wgpu::PollType::Poll);
-            if self.frames_in_flight() < MAX_FRAMES_IN_FLIGHT || start.elapsed() >= GPU_WAIT_LIMIT {
+            if self.frames_in_flight() < MAX_FRAMES_IN_FLIGHT {
+                return start.elapsed();
+            }
+            if start.elapsed() >= GPU_WAIT_LIMIT || super::device_lost() {
+                self.frames_written_off = self.frames_submitted;
+                self.rest_surface("frames the GPU didn't finish", start.elapsed());
                 return start.elapsed();
             }
             std::thread::sleep(Duration::from_micros(250));
@@ -1040,7 +1215,15 @@ fn run<P: Head>(mut p: P, rx: Receiver<Message>, out: std::sync::Arc<std::sync::
                 ready();
             }
         };
-        let (o, delay) = p.frame(frame, &mut prepared);
+        // A device lost while the frame was being drawn can panic in wgpu
+        // (a staging buffer that is no longer there): the frame is
+        // dropped, and the frames after it draw nothing
+        // (`Presenter::lost`). Any other panic is a crash, as before.
+        let (o, delay) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.frame(frame, &mut prepared))) {
+            Ok(drawn) => drawn,
+            Err(_) if super::device_lost() => (PresentOut::default(), LOST_FRAME),
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
         if let Ok(mut slot) = out.lock() {
             // (Results not yet taken are kept if this frame prepared none.)
             let kept = slot.take();
