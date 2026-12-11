@@ -211,6 +211,10 @@ const GPU_WAIT_LIMIT: Duration = Duration::from_secs(1);
 /// How long before a drawable is due a paced head asks for it
 /// ([`Presenter::pace`]): its slack for a late estimate.
 const PACE_MARGIN: Duration = Duration::from_millis(2);
+/// How long a surface whose acquire timed out is left alone, at first and
+/// at most ([`Presenter::rest_surface`]).
+const SURFACE_REST_MIN: Duration = Duration::from_secs(1);
+const SURFACE_REST_MAX: Duration = Duration::from_secs(60);
 
 /// A window's GPU side: see the module docs.
 pub struct Presenter {
@@ -267,6 +271,10 @@ pub struct Presenter {
     target: Option<wgpu::Texture>,
     /// Acquires that gave no texture (logged: see the acquire).
     acquire_failures: u64,
+    /// After an acquire that timed out: when the surface is asked again,
+    /// and how long the wait was ([`Presenter::surface_rested`]).
+    surface_retry: Option<Instant>,
+    surface_backoff: Duration,
     /// macOS, vsync off: the window's drawables, taken off this thread
     /// (`drawables.rs`). Made when vsync first goes off.
     #[cfg(target_os = "macos")]
@@ -314,6 +322,8 @@ impl Presenter {
             presented_last: true,
             target: None,
             acquire_failures: 0,
+            surface_retry: None,
+            surface_backoff: Duration::ZERO,
             #[cfg(target_os = "macos")]
             drawables: None,
         }
@@ -326,6 +336,7 @@ impl Presenter {
                     return;
                 }
                 (self.config.width, self.config.height) = (w, h);
+                self.surface_retry = None;
                 if let Some(s) = &self.surface {
                     s.configure(&self.device, &self.config);
                 }
@@ -333,6 +344,7 @@ impl Presenter {
             }
             Command::PresentMode { mode, vsync } => {
                 self.vsync = vsync;
+                self.surface_retry = None;
                 if mode != self.config.present_mode {
                     tracing::info!(?mode, "vertical sync");
                     self.config.present_mode = mode;
@@ -351,6 +363,7 @@ impl Presenter {
                 self.hidden = interval;
                 // Shown again: the next acquire starts a fresh estimate.
                 self.last_acquired = None;
+                self.surface_retry = None;
                 self.sync_drawables();
             }
             Command::UiVfs(vfs) => self.ui_renderer.set_vfs(vfs),
@@ -367,6 +380,28 @@ impl Presenter {
         return self.drawables.is_some() && self.surface.is_some() && self.hidden.is_none() && !self.vsync && self.config.present_mode == wgpu::PresentMode::Immediate;
         #[cfg(not(target_os = "macos"))]
         false
+    }
+
+    /// Whether the surface is asked for a texture this frame: not for a
+    /// while after an acquire timed out. A surface with no display behind
+    /// it (a machine with no monitor, vsync on) never has a texture, and
+    /// each acquire waits out wgpu's timeouts (2 s on Vulkan) holding the
+    /// device's fence lock, so every submit on the device waits with it:
+    /// the tick jobs', the other head's. Asked every frame, such a surface
+    /// stalled every frame and every tick (a `--screenshot` run never got
+    /// to its tick; two heads stopped). The frames between are drawn
+    /// offscreen like a hidden window's.
+    fn surface_rested(&self) -> bool {
+        self.surface_retry.is_none_or(|at| Instant::now() >= at)
+    }
+
+    /// An acquire timed out: the surface is left alone for a second, then
+    /// twice as long each time up to [`SURFACE_REST_MAX`], until one gives
+    /// a texture. A change to the window (its size, its present mode, shown
+    /// again) asks at once.
+    fn rest_surface(&mut self) {
+        self.surface_backoff = (self.surface_backoff * 2).clamp(SURFACE_REST_MIN, SURFACE_REST_MAX);
+        self.surface_retry = Some(Instant::now() + self.surface_backoff);
     }
 
     /// Starts or stops taking the window's drawables off this thread, after
@@ -496,7 +531,7 @@ impl Presenter {
         // for here.)
         let mailbox = self.mailbox();
         let current = match &self.surface {
-            Some(s) if self.hidden.is_none() && !unreadable && !mailbox => {
+            Some(s) if self.hidden.is_none() && !unreadable && !mailbox && self.surface_rested() => {
                 self.pace();
                 let _a = rts_core_engine::prof_span!("acquire");
                 let asked = Instant::now();
@@ -515,6 +550,11 @@ impl Presenter {
                     wgpu::CurrentSurfaceTexture::Lost => Some("lost"),
                     wgpu::CurrentSurfaceTexture::Validation => Some("validation error"),
                 };
+                match current {
+                    wgpu::CurrentSurfaceTexture::Timeout => self.rest_surface(),
+                    wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_) => self.surface_backoff = Duration::ZERO,
+                    _ => {}
+                }
                 if let Some(status) = status {
                     self.acquire_failures += 1;
                     if self.acquire_failures <= 5 || self.acquire_failures.is_multiple_of(100) {
