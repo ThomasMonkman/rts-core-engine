@@ -21,6 +21,13 @@
 //! holds the device's fence lock, and every submit on the device waits on
 //! that ([`super::present::Presenter::pace`]).
 //!
+//! wgpu's acquire also tells a window that can't be seen (behind others,
+//! the screen locked: `Occluded`), which a frame that never asks it
+//! doesn't hear, and winit says nothing of a window that was never seen
+//! (made with the screen locked). So the head asks the window itself
+//! ([`Drawables::occluded`], as wgpu does) and draws such a window's frames
+//! at a hidden window's rate: it drew them flat out, shown to nobody.
+//!
 //! While the slot is in use nothing else takes the layer's drawables: the
 //! head turns it off ([`Drawables::set_wanted`]) before it acquires through
 //! wgpu again (vsync on), and while its window is hidden (a hidden window's
@@ -72,7 +79,17 @@ impl Shared {
 /// A window's drawables, one waiting at most: see the module docs.
 pub struct Drawables {
     shared: Arc<Shared>,
+    /// The layer again, for [`Self::occluded`] (the present thread's).
+    layer: Layer,
+    /// What [`Self::occluded`] last found, and when.
+    occluded: std::cell::Cell<(bool, Option<std::time::Instant>)>,
 }
+
+/// How long [`Drawables::occluded`]'s answer stands.
+const OCCLUSION_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// AppKit's `NSWindowOcclusionStateVisible`.
+const WINDOW_VISIBLE: usize = 1 << 1;
 
 impl Drawables {
     /// For `surface`'s layer; `None` when it isn't Metal's or the thread
@@ -83,8 +100,40 @@ impl Drawables {
         let layer = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }.map(|s| Layer(s.render_layer().lock().clone()))?;
         let shared = Arc::new(Shared::default());
         let theirs = shared.clone();
+        let mine = Layer(layer.0.clone());
         std::thread::Builder::new().name("drawables".into()).spawn(move || run(layer, &theirs)).ok()?;
-        Some(Self { shared })
+        Some(Self { shared, layer: mine, occluded: Default::default() })
+    }
+
+    /// The window can't be seen (no part of it is on a screen that shows
+    /// it): asked of the window at most every [`OCCLUSION_CHECK`], the way
+    /// wgpu's acquire asks (up from the layer to the one whose delegate is
+    /// the view, then the view's window's `occlusionState`). A layer in no
+    /// window counts as seen.
+    pub fn occluded(&self) -> bool {
+        let (was, at) = self.occluded.get();
+        if at.is_some_and(|at| at.elapsed() < OCCLUSION_CHECK) {
+            return was;
+        }
+        let mut layer: Option<Retained<objc2_quartz_core::CALayer>> = Some(Retained::into_super(self.layer.0.clone()));
+        let mut occluded = false;
+        while let Some(l) = layer {
+            if let Some(delegate) = l.delegate() {
+                // SAFETY: the delegate of a view's layer is the view, which
+                // answers `window`; a window answers `occlusionState` (read
+                // off the main thread here as in wgpu's Metal acquire).
+                let window: Option<Retained<objc2::runtime::NSObject>> = unsafe { objc2::msg_send![&*delegate, window] };
+                if let Some(window) = window {
+                    // SAFETY: as above.
+                    let state: usize = unsafe { objc2::msg_send![&*window, occlusionState] };
+                    occluded = state & WINDOW_VISIBLE == 0;
+                }
+                break;
+            }
+            layer = l.superlayer();
+        }
+        self.occluded.set((occluded, Some(std::time::Instant::now())));
+        occluded
     }
 
     /// Whether frames are shown through the slot. Off: the waiting drawable

@@ -566,6 +566,13 @@ impl Presenter {
         // (Shown through a drawable taken off this thread: nothing to wait
         // for here.)
         let mailbox = self.mailbox();
+        // (A window nobody can see, which such a head isn't otherwise told
+        // of: drawn as a hidden one, offscreen and paced. `drawables.rs`.)
+        #[cfg(target_os = "macos")]
+        let unseen = mailbox && self.drawables.as_ref().is_some_and(|d| d.occluded());
+        #[cfg(not(target_os = "macos"))]
+        let unseen = false;
+        let mailbox = mailbox && !unseen;
         // Window hidden (`Command::Hidden`, which doesn't ask the surface),
         // or no texture from it (a timeout, a surface just configured
         // again, one being left alone): drawn offscreen, so the interface
@@ -573,7 +580,7 @@ impl Presenter {
         // `--screenshot` works without a visible window. Paced below:
         // there is no vsync to wait on. (Or `mailbox`: the frame is copied
         // to a drawable if one is free.)
-        let (surface_texture, configured) = if self.hidden.is_none() && !unreadable && !mailbox && self.surface_rested() { self.acquire(gpu_wait) } else { (None, false) };
+        let (surface_texture, configured) = if self.hidden.is_none() && !unreadable && !mailbox && !unseen && self.surface_rested() { self.acquire(gpu_wait) } else { (None, false) };
         times.acquire = acquire.elapsed().saturating_sub(gpu_wait);
         waited += acquire.elapsed();
         // The scene, which every head draws, is this head's from here to
