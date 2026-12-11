@@ -91,7 +91,7 @@ pub struct GpuModel {
     mod_technique: Option<u32>,
     /// Farthest vertex from the origin (mesh units).
     pub radius: f32,
-    pub skeleton: rts_core_engine::render_pose::Skeleton,
+    pub skeleton: Arc<rts_core_engine::render_pose::Skeleton>,
     /// Where its skeleton is in the [`PoseStore`]'s data
     /// (`frame_compute::NONE`: it has no bones).
     pose_at: u32,
@@ -315,7 +315,79 @@ pub struct ModelsView<'a> {
     slots: &'a [Slot],
     interface_slots: &'a [Slot],
     clips: &'a [ClipSlot],
-    bindings: &'a std::collections::BTreeMap<(u32, u32), Vec<Option<u32>>>,
+    bindings: &'a std::collections::BTreeMap<(u32, u32), Arc<[Option<u32>]>>,
+}
+
+/// What placing something on a drawn mesh's bone reads of the models: the
+/// store's view ([`ModelsView`]) on the present thread, an owned copy
+/// ([`MeshLookup`]) in a tick's job.
+pub trait Meshes: Sync {
+    /// [`ModelsView::level`].
+    fn level(&self, index: u32, distance: f32) -> Option<u32>;
+    /// A loaded mesh's bounding radius.
+    fn radius(&self, index: u32) -> Option<f32>;
+    /// The skeleton that poses mesh family `family` ([`ModelsView::family_model`]'s).
+    fn skeleton(&self, family: u32) -> Option<&rts_core_engine::render_pose::Skeleton>;
+    /// [`ModelsView::clip_for`].
+    fn clip_for(&self, mesh: u32, clip: u32) -> Option<(&Clip, &[Option<u32>])>;
+}
+
+impl Meshes for ModelsView<'_> {
+    fn level(&self, index: u32, distance: f32) -> Option<u32> {
+        ModelsView::level(self, index, distance)
+    }
+    fn radius(&self, index: u32) -> Option<f32> {
+        self.ready(index).map(|m| m.radius)
+    }
+    fn skeleton(&self, family: u32) -> Option<&rts_core_engine::render_pose::Skeleton> {
+        self.family_model(family).map(|m| m.skeleton.as_ref())
+    }
+    fn clip_for(&self, mesh: u32, clip: u32) -> Option<(&Clip, &[Option<u32>])> {
+        ModelsView::clip_for(self, mesh, clip)
+    }
+}
+
+/// The sim's meshes as [`Meshes`] reads them, owned: a tick's job places
+/// effects on bones while the frames use the store ([`Models::lookup`]).
+/// Skeletons, clips and bindings are shared with the store, not copied.
+#[derive(Default)]
+pub struct MeshLookup {
+    force_lod: Option<u8>,
+    /// Per mesh: its run of `levels` (start, count; none: not a family).
+    lods: Vec<Option<(u32, u32)>>,
+    /// (Cutoff, level's mesh), nearest first.
+    levels: Vec<(f32, u32)>,
+    /// Per mesh, once loaded: its radius and skeleton.
+    ready: Vec<Option<(f32, Arc<rts_core_engine::render_pose::Skeleton>)>>,
+    clips: Vec<Option<Arc<Clip>>>,
+    bindings: std::collections::BTreeMap<(u32, u32), Arc<[Option<u32>]>>,
+}
+
+impl MeshLookup {
+    fn levels_of(&self, index: u32) -> Option<&[(f32, u32)]> {
+        let (start, count) = (*self.lods.get(index as usize)?)?;
+        Some(&self.levels[start as usize..(start + count) as usize])
+    }
+}
+
+impl Meshes for MeshLookup {
+    fn level(&self, index: u32, distance: f32) -> Option<u32> {
+        let Some(levels) = self.levels_of(index).filter(|l| !l.is_empty()) else { return Some(index) };
+        if let Some(level) = self.force_lod {
+            return Some(levels[(level as usize).min(levels.len() - 1)].1);
+        }
+        levels.iter().find(|(cutoff, _)| distance <= *cutoff).map(|&(_, m)| m)
+    }
+    fn radius(&self, index: u32) -> Option<f32> {
+        Some(self.ready.get(index as usize)?.as_ref()?.0)
+    }
+    fn skeleton(&self, family: u32) -> Option<&rts_core_engine::render_pose::Skeleton> {
+        let ready = |i: u32| self.ready.get(i as usize)?.as_ref().map(|r| r.1.as_ref());
+        ready(family).or_else(|| self.levels_of(family).unwrap_or(&[]).iter().find_map(|&(_, level)| ready(level)))
+    }
+    fn clip_for(&self, mesh: u32, clip: u32) -> Option<(&Clip, &[Option<u32>])> {
+        Some((self.clips.get(clip as usize)?.as_deref()?, self.bindings.get(&(mesh, clip))?.as_ref()))
+    }
 }
 
 impl<'a> ModelsView<'a> {
@@ -364,7 +436,7 @@ impl<'a> ModelsView<'a> {
     /// both are loaded and bound.
     pub fn clip_for(&self, mesh: u32, clip: u32) -> Option<(&'a Clip, &'a [Option<u32>])> {
         let Some(ClipSlot::Ready(c)) = self.clips.get(clip as usize) else { return None };
-        Some((c.as_ref(), self.bindings.get(&(mesh, clip))?.as_slice()))
+        Some((c.as_ref(), self.bindings.get(&(mesh, clip))?.as_ref()))
     }
 }
 
@@ -441,7 +513,13 @@ pub struct Models {
     clip_paths: Vec<String>,
     /// Per (mesh family, clip): each bone of the family's skeleton's clip
     /// bone.
-    bindings: std::collections::BTreeMap<(u32, u32), Vec<Option<u32>>>,
+    bindings: std::collections::BTreeMap<(u32, u32), Arc<[Option<u32>]>>,
+    /// The last [`MeshLookup`] made, and what it was made of (`version`,
+    /// `posing`, `force_lod`).
+    lookup: Option<(u64, u64, Option<u8>, Arc<MeshLookup>)>,
+    /// Counts the clips loaded and bound (what `version` doesn't count of
+    /// what a [`MeshLookup`] holds).
+    posing: u64,
     /// (Family, clip) pairs pose ops have named that aren't bound yet (the
     /// clip or the family's model still loading).
     unbound: Vec<(u32, u32)>,
@@ -881,6 +959,8 @@ impl Models {
             clips: Vec::new(),
             clip_paths: Vec::new(),
             bindings: Default::default(),
+            lookup: None,
+            posing: 0,
             unbound: Vec::new(),
             pose: PoseStore::new(device),
             version: 0,
@@ -1007,6 +1087,30 @@ impl Models {
         }
     }
 
+    /// The sim's meshes as a tick's job reads them ([`MeshLookup`]): made
+    /// again only when a mesh was named or loaded, a clip loaded or bound,
+    /// or the forced level changed.
+    pub fn lookup(&mut self) -> Arc<MeshLookup> {
+        if let Some((version, posing, force, made)) = &self.lookup
+            && (*version, *posing, *force) == (self.version, self.posing, self.force_lod)
+        {
+            return made.clone();
+        }
+        let mut made = MeshLookup { force_lod: self.force_lod, bindings: self.bindings.clone(), ..Default::default() };
+        for asset in &self.assets {
+            made.lods.push(asset.as_ref().map(|a| {
+                let start = made.levels.len() as u32;
+                made.levels.extend_from_slice(&a.lods);
+                (start, a.lods.len() as u32)
+            }));
+        }
+        made.ready = self.slots.iter().map(|s| if let Slot::Ready(m) = s { Some((m.radius, m.skeleton.clone())) } else { None }).collect();
+        made.clips = self.clips.iter().map(|c| if let ClipSlot::Ready(c) = c { Some(c.clone()) } else { None }).collect();
+        let made = Arc::new(made);
+        self.lookup = Some((self.version, self.posing, self.force_lod, made.clone()));
+        made
+    }
+
     /// Counts the changes to what [`Models::tables`] gives: a mesh named,
     /// loaded, failed or set to load again, the mods' techniques.
     pub fn version(&self) -> u64 {
@@ -1126,7 +1230,8 @@ impl Models {
                 self.pose.add_clip(clip, &clip_ready);
             }
             self.pose.add_binding(family, clip, &binding);
-            self.bindings.insert((family, clip), binding);
+            self.bindings.insert((family, clip), binding.into());
+            self.posing += 1;
             false
         });
         self.unbound = waiting;
@@ -1180,6 +1285,7 @@ impl Models {
             }
             self.pose.index_stale = true;
             self.unbound.extend(again);
+            self.posing += 1;
             self.version += 1;
             tracing::info!(models = stale.len(), clips = stale_clips.len(), "disk watch: reloading models");
         }
@@ -1390,6 +1496,7 @@ impl Models {
             let l = match self.done_rx.try_recv() {
                 Ok(Done::Model(l)) => l,
                 Ok(Done::Clip(i, clip)) => {
+                    self.posing += 1;
                     self.clips[i as usize] = match clip {
                         Ok(c) => ClipSlot::Ready(Arc::new(c)),
                         Err(e) => {
@@ -1458,7 +1565,7 @@ impl Models {
                     }
                     let (textures, secondary) = self.texture_groups(device, asset, build.is_some(), [l.albedo, l.specteam, l.normals, l.lookup], l.secondary);
                     let (chunk, base_vertex, first_index) = self.geometry.push(device, queue, &verts, &indices);
-                    let skeleton = rts_core_engine::render_pose::Skeleton::new(&mesh.bones);
+                    let skeleton = Arc::new(rts_core_engine::render_pose::Skeleton::new(&mesh.bones));
                     Slot::Ready(GpuModel {
                         pose_at: self.pose.add_skeleton(&skeleton),
                         chunk,

@@ -210,7 +210,7 @@ pub(super) type Sight = ([glam::Vec4; 6], LodPlane);
 /// `no_cull`: wherever it is (tests that read every entity's bones).
 /// `grow`: that much nearer, in world units and LOD depth (0; a test asks
 /// with slack either way where the GPU's arithmetic may round differently).
-pub(super) fn mesh_shown(e: &EntityView, at_tick: [f32; 3], models: &super::models::ModelsView, views: &[Sight], no_cull: bool, grow: f32) -> bool {
+pub(super) fn mesh_shown(e: &EntityView, at_tick: [f32; 3], models: &impl super::models::Meshes, views: &[Sight], no_cull: bool, grow: f32) -> bool {
     if e.mesh == u32::MAX || e.sighting == Sighting::Blip || (e.sighting == Sighting::Identified && e.kind != ViewKind::Structure) {
         return false;
     }
@@ -218,10 +218,111 @@ pub(super) fn mesh_shown(e: &EntityView, at_tick: [f32; 3], models: &super::mode
     let scale = e.scale[0].abs().max(e.scale[1].abs()).max(e.scale[2].abs());
     views.iter().any(|(planes, lod)| {
         let level = if no_cull { Some(e.mesh) } else { models.level(e.mesh, lod.metric(Vec3::from_array(at_tick)) - grow) };
-        let Some(m) = level.and_then(|l| models.ready(l).or_else(|| models.ready(e.mesh))) else { return false };
-        let radius = (m.radius * scale).max(Vec3::from_array(e.half).length()) + CULL_MARGIN + grow;
+        let Some(mesh_radius) = level.and_then(|l| models.radius(l).or_else(|| models.radius(e.mesh))) else { return false };
+        let radius = (mesh_radius * scale).max(Vec3::from_array(e.half).length()) + CULL_MARGIN + grow;
         no_cull || planes.iter().all(|p| p.dot(centre) >= -radius)
     })
+}
+
+/// Where `entity`'s bone `bone` is as `drawn` draws it (`u32::MAX`: the
+/// entity itself): the entity blended, and the bone's chain of parents
+/// evaluated from the snapshots' pose ops (`render_pose::bone_chain`; the
+/// frame's own bone matrices are the GPU's). `None` for a bone of a mesh no
+/// view of `sight` draws (the sim's anchor then), and for an entity that is
+/// gone and no prop.
+fn bone_place(drawn: &Drawn, models: &impl super::models::Meshes, sight: &[Sight], no_cull: bool, entity: u32, bone: u32) -> Option<(Vec3, Quat)> {
+    let latest = &drawn.latest.entities;
+    let Ok(i) = latest.binary_search_by_key(&entity, |e| e.id) else {
+        // A prop stands still in its rest pose; anything else gone
+        // has no model to pose (collision beams, script entities):
+        // a bone is then the sim's anchor.
+        let e = drawn.props.get(&entity).filter(|_| bone == u32::MAX)?;
+        return Some((Vec3::from_array(e.position), Quat::from_array(e.rotation).normalize()));
+    };
+    let at_tick = &latest[i];
+    // Past its mesh's last cutoff in every view (`mesh_shown`'s
+    // first question, which needs no blend): no posed bone. Zoomed
+    // out over a battle that is every unit's effects, and finding
+    // each entity's view last tick to blend it was most of the
+    // tick's placement.
+    if bone != u32::MAX && !no_cull && !sight.iter().any(|(_, lod)| models.level(at_tick.mesh, lod.metric(Vec3::from_array(at_tick.position))).is_some()) {
+        return None;
+    }
+    let before = drawn.before(entity);
+    let e = drawn.blend(at_tick, before);
+    let base = Mat4::from_scale_rotation_translation(Vec3::from_array(e.scale), Quat::from_array(e.rotation).normalize(), Vec3::from_array(e.position));
+    let m = if bone == u32::MAX {
+        base
+    } else {
+        // Only on a mesh some view draws; else the sim's anchor.
+        if !mesh_shown(&e, at_tick.position, models, sight, no_cull, 0.0) {
+            return None;
+        }
+        let sk = models.skeleton(e.mesh)?;
+        let ops = drawn.ops(at_tick);
+        let posed = if ops.is_empty() || sk.is_empty() {
+            sk.bone(bone as usize, None)?
+        } else {
+            let ops_before = drawn.ops_before(before);
+            rts_core_engine::render_pose::bone_chain(sk, ops.iter().map(|op| rts_core_engine::render_pose::interpolate(op, ops_before, drawn.alpha)), |c| models.clip_for(e.mesh, c), bone)?
+        };
+        base * posed
+    };
+    let (_, r, t) = m.to_scale_rotation_translation();
+    Some((t, r))
+}
+
+/// A tick's particle emission, run beside its table job on the render
+/// pool: the emitter goes with it and comes back with what it emitted.
+struct EmitJob {
+    emitter: Box<super::particles::Emitter>,
+    snapshot: Arc<Snapshot>,
+    /// The tick drawn when the job starts (the one before, once this one
+    /// is committed).
+    previous: Option<Arc<Snapshot>>,
+    props: Arc<Props>,
+    alpha: f32,
+    sight: Vec<Sight>,
+    meshes: Arc<super::models::MeshLookup>,
+    no_cull: bool,
+    terrain: Option<Arc<TerrainView>>,
+    fidelity: super::particles::Fidelity,
+    record: bool,
+}
+
+impl EmitJob {
+    /// (Everything lent to the job is let go before it returns: the scene
+    /// changes its props in place between jobs.)
+    fn run(self) -> (Box<super::particles::Emitter>, super::particles::Emitted) {
+        let Self { mut emitter, snapshot, previous, props, alpha, sight, meshes, no_cull, terrain, fidelity, record } = self;
+        let drawn = Drawn { latest: &snapshot, previous: previous.as_deref(), props: &props, alpha };
+        let resolve = |entity: u32, bone: u32| bone_place(&drawn, meshes.as_ref(), &sight, no_cull, entity, bone);
+        let ground = |x: f32, z: f32| ground_height(terrain.as_deref(), x, z);
+        let emitted = emitter.tick(&super::particles::EmitInput {
+            tick: snapshot.sim_tick,
+            effects: &snapshot.effects,
+            curves: &snapshot.effect_curves,
+            prev: previous.as_deref().map_or(&[], |p| p.effects.as_slice()),
+            prev_curves: previous.as_deref().map_or(&[], |p| p.effect_curves.as_slice()),
+            alpha,
+            sight: &sight,
+            resolve: &resolve,
+            launches: &snapshot.launches,
+            water: terrain.as_ref().and_then(|t| t.water),
+            ground: &ground,
+            fidelity,
+            record,
+        });
+        (emitter, emitted)
+    }
+}
+
+/// The terrain's height at a sample (0 without a map).
+fn ground_height(terrain: Option<&TerrainView>, x: f32, z: f32) -> f32 {
+    let Some(t) = terrain else { return 0.0 };
+    let xi = (x.max(0.0) as u32).min(t.width);
+    let zi = (z.max(0.0) as u32).min(t.height);
+    t.heights[(zi * (t.width + 1) + xi) as usize]
 }
 
 /// The model and particle stores, and the part of a frame's prepare that
@@ -261,6 +362,10 @@ impl MeshDraw {
         }
     }
 }
+
+/// What a tick's job sends back: the table and its tick, the emitter and
+/// what it emitted.
+type TickDone = (Box<super::table::Table>, super::table::Tick, Box<super::particles::Emitter>, super::particles::Emitted);
 
 pub struct Scene {
     /// Group 0's layout; each view binds its own globals with the shared
@@ -417,7 +522,14 @@ pub struct Scene {
     /// The entity table (`table.rs`): home, or away with the tick job on
     /// the render pool, whose snapshot's arrival time is kept here.
     pub(super) table: Option<Box<super::table::Table>>,
-    tick_job: Option<(std::sync::mpsc::Receiver<(Box<super::table::Table>, super::table::Tick)>, Instant)>,
+    tick_job: Option<(std::sync::mpsc::Receiver<TickDone>, Instant)>,
+    /// The particles' emit side (`particles.rs`): home, or away with the
+    /// tick job like the table; what the snapshots brought for it
+    /// meanwhile (asset names, files changed on disk); and whether a tick
+    /// was committed since the last frame's prepare.
+    emitter: Option<Box<super::particles::Emitter>>,
+    effect_feed: super::particles::Feed,
+    tick_committed: bool,
     /// Every frame waits for its snapshots' tick jobs (`commit_ticks`), so
     /// a tick is drawn in the frame that takes it: `--screenshot` runs,
     /// whose frame at the tick the sim holds at is then of exactly that
@@ -701,9 +813,10 @@ impl Stage {
         Self { models, particles, latest: None, previous: None, props: Arc::default(), alpha: 0.0, views: Vec::new(), record_all_bones: false, terrain_view: None }
     }
 
-    /// Finished model loads uploaded and clips bound, the particles
-    /// emitted and placed (an attached effect on the bone its entity is
-    /// drawn with).
+    /// Finished model loads uploaded and clips bound; the particles'
+    /// frame: the tick's beams on the bones their entities are drawn with,
+    /// new records uploaded (a tick's emission is its job's:
+    /// `Scene::commit_ticks`).
     pub fn run(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let _s = rts_core_engine::prof_span!("prepare scene: models + particles");
         let Some(latest) = self.latest.clone() else { return };
@@ -712,79 +825,19 @@ impl Stage {
         // Finished loads in before anything reads the store.
         self.models.upload(device, queue);
         self.models.bind_pending(device, queue);
-        self.particles.begin(latest.sim_tick, &latest.effects, previous.as_deref().map_or(&[], |p| p.effects.as_slice()), previous.as_deref().map_or(&[], |p| p.effect_curves.as_slice()));
         let Some(c) = self.views.first().copied() else { return };
         let prev: &[crate::engine::snapshot::EffectView] = previous.as_deref().map_or(&[], |p| p.effects.as_slice());
         let now = latest.sim_tick as f32 - 1.0 + alpha;
-        // Emitters in any view emit; the first view's camera faces the
-        // billboards until each view sets its own (`Scene::prepare_view`).
+        // The first view's camera faces the billboards until each view
+        // sets its own (`Scene::prepare_view`).
         let sight: Vec<Sight> = self.views.iter().map(|v| (frustum_planes(v.view_proj()), v.lod_plane())).collect();
-        // Attached effects sit on the posed, interpolated bone the model
-        // is drawn with (the sim only knows rest poses): the entity
-        // blended as the frame draws it, and the bone's chain of parents
-        // evaluated from the snapshots' pose ops (`render_pose::
-        // bone_chain`; the frame's own bone matrices are the GPU's).
+        // An attached beam sits on the posed, interpolated bone the model
+        // is drawn with (the sim only knows rest poses).
         let models = self.models.view();
         let drawn = Drawn { latest: &latest, previous: previous.as_deref(), props: &self.props, alpha };
         let no_cull = self.record_all_bones;
-        let resolve = |entity: u32, bone: u32| -> Option<(Vec3, Quat)> {
-            let latest = &drawn.latest.entities;
-            let Ok(i) = latest.binary_search_by_key(&entity, |e| e.id) else {
-                // A prop stands still in its rest pose; anything else gone
-                // has no model to pose (collision beams, script entities):
-                // a bone is then the sim's anchor.
-                let e = drawn.props.get(&entity).filter(|_| bone == u32::MAX)?;
-                return Some((Vec3::from_array(e.position), Quat::from_array(e.rotation).normalize()));
-            };
-            let at_tick = &latest[i];
-            // Past its mesh's last cutoff in every view (`mesh_shown`'s
-            // first question, which needs no blend): no posed bone. Zoomed
-            // out over a battle that is every unit's effects, and finding
-            // each entity's view last tick to blend it was most of the
-            // tick's placement.
-            if bone != u32::MAX && !no_cull && !sight.iter().any(|(_, lod)| models.level(at_tick.mesh, lod.metric(Vec3::from_array(at_tick.position))).is_some()) {
-                return None;
-            }
-            let before = drawn.before(entity);
-            let e = drawn.blend(at_tick, before);
-            let base = Mat4::from_scale_rotation_translation(Vec3::from_array(e.scale), Quat::from_array(e.rotation).normalize(), Vec3::from_array(e.position));
-            let m = if bone == u32::MAX {
-                base
-            } else {
-                // Only on a mesh some view draws; else the sim's anchor.
-                if !mesh_shown(&e, at_tick.position, &models, &sight, no_cull, 0.0) {
-                    return None;
-                }
-                let sk = &models.family_model(e.mesh)?.skeleton;
-                let ops = drawn.ops(at_tick);
-                let posed = if ops.is_empty() || sk.is_empty() {
-                    sk.bone(bone as usize, None)?
-                } else {
-                    let ops_before = drawn.ops_before(before);
-                    rts_core_engine::render_pose::bone_chain(sk, ops.iter().map(|op| rts_core_engine::render_pose::interpolate(op, ops_before, alpha)), |c| models.clip_for(e.mesh, c), bone)?
-                };
-                base * posed
-            };
-            let (_, r, t) = m.to_scale_rotation_translation();
-            Some((t, r))
-        };
-        // Waterline snapping and over-water emission read the map.
-        let terrain = self.terrain_view.as_ref();
-        let water = terrain.and_then(|t| t.water);
-        let ground = |x: f32, z: f32| -> f32 {
-            let Some(t) = terrain else { return 0.0 };
-            let xi = (x.max(0.0) as u32).min(t.width);
-            let zi = (z.max(0.0) as u32).min(t.height);
-            t.heights[(zi * (t.width + 1) + xi) as usize]
-        };
-        // A tick's placement and emission split over the render thread's
-        // own pool (run from this thread they would queue on the global
-        // one, behind the sim's stages); the frames between have nothing to
-        // split.
-        let working = self.particles.working();
-        let particles = &mut self.particles;
-        let mut finish = || particles.finish(device, queue, now, &latest.effects, prev, &latest.effect_curves, alpha, &sight, &resolve, &latest.launches, water, &ground, c.zoom);
-        if working { super::pool().install(finish) } else { finish() }
+        let resolve = |entity: u32, bone: u32| bone_place(&drawn, &models, &sight, no_cull, entity, bone);
+        self.particles.frame(device, queue, now, &latest.effects, prev, alpha, &sight, &resolve, c.zoom);
     }
 }
 
@@ -871,6 +924,7 @@ impl Scene {
         let bloom = super::bloom::Bloom::new(device, surface_format, w, h);
         let smaa = super::smaa::Smaa::new(device, queue, surface_format, w, h);
         particles.set_background(device, &bloom.background);
+        let emitter = Box::new(particles.emitter());
         let depth = depth_target(device, w, h);
         Self {
             views_gpu: Vec::new(),
@@ -950,6 +1004,9 @@ impl Scene {
             pending: Default::default(),
             table: Some(Box::new(super::table::Table::new(device))),
             tick_job: None,
+            emitter: Some(emitter),
+            effect_feed: Default::default(),
+            tick_committed: false,
             wait_for_ticks: false,
             compute,
             grid: Default::default(),
@@ -1047,13 +1104,18 @@ impl Scene {
         }
         {
             let _s = rts_core_engine::prof_span!("snapshot: new effect assets");
-            let mut assets = delta.effect_assets;
-            self.stage.particles.receive(&mut assets, delta.effect_sources, self.vfs.as_ref());
+            self.stage.particles.set_vfs(self.vfs.as_ref());
+            if self.effect_feed.vfs.is_none() {
+                self.effect_feed.vfs = self.vfs.clone();
+            }
+            self.effect_feed.assets.extend(delta.effect_assets);
+            self.effect_feed.sources.extend(delta.effect_sources);
         }
         let changed = rts_core_engine::engine::disk_watch::changes_since(&mut self.disk_watch_cursor);
         if !changed.is_empty() {
             self.stage.models.reload(&changed);
             self.stage.particles.reload(&changed);
+            self.effect_feed.changed.extend(changed);
         }
         self.command_graph.set_vfs(self.stage.models.vfs());
         self.resource_icons.set_vfs(self.stage.models.vfs());
@@ -1098,7 +1160,10 @@ impl Scene {
         }
         if !only.is_empty() {
             tracing::debug!(tick = old.tick, effects = only.len(), "snapshot never drawn: its effects carried");
-            self.stage.particles.carry_missed(&only, &old.effect_curves);
+            // (Between jobs: the emitter is home.)
+            if let Some(emitter) = self.emitter.as_mut() {
+                emitter.carry_missed(&only, &old.effect_curves);
+            }
         }
     }
 
@@ -1123,11 +1188,15 @@ impl Scene {
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("tick job panicked"),
                     }
                 };
-                let Some((mut table, mut tick)) = done else {
+                let Some((mut table, mut tick, emitter, emitted)) = done else {
                     self.tick_job = Some((rx, arrived));
                     return;
                 };
                 let _s = rts_core_engine::prof_span!("commit tick");
+                // The tick's records wait for this frame's upload.
+                self.emitter = Some(emitter);
+                self.stage.particles.take(emitted);
+                self.tick_committed = true;
                 if self.vision.commit(device, queue, tick.ring.as_ref(), tick.seq, tick.vision) {
                     self.rebind();
                 }
@@ -1148,7 +1217,7 @@ impl Scene {
                 self.previous = self.latest.replace(snap);
                 self.arrived = arrived;
             }
-            if self.pending.is_empty() || self.table.is_none() {
+            if self.pending.is_empty() || self.table.is_none() || self.emitter.is_none() {
                 return;
             }
             // (Skipped snapshots' one-tick effects are carried.)
@@ -1172,17 +1241,75 @@ impl Scene {
                 map: self.map_size,
                 fog: self.fog_extent.is_some(),
             };
+            let emit = self.emit_job(input.snapshot.clone(), self.latest.clone(), input.props.clone());
             let job = super::table::TickJob { table: self.table.take().expect("checked"), input };
             let (device_, queue_) = (device.clone(), queue.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             super::pool().spawn(move || {
-                let _ = tx.send(job.run(&device_, &queue_));
+                // The table and the particles side by side (each splits
+                // its own work over the pool).
+                let ((table, tick), (emitter, emitted)) = rayon::join(|| job.run(&device_, &queue_), || emit.run());
+                let _ = tx.send((table, tick, emitter, emitted));
             });
             self.tick_job = Some((rx, arrived));
             if !wait {
                 return;
             }
         }
+    }
+
+    /// The emission of `snapshot`'s tick, for its job: the emitter with
+    /// what the snapshots brought for it, the pair of ticks it places
+    /// effects between (`previous`, the drawn one, and `snapshot`), the views as they
+    /// are now and the models as they are loaded now. Effects are placed
+    /// where their entities are drawn when the tick is first shown (the
+    /// start of the pair; render tests: at their fraction).
+    fn emit_job(&mut self, snapshot: Arc<Snapshot>, previous: Option<Arc<Snapshot>>, props: Arc<Props>) -> EmitJob {
+        let mut emitter = self.emitter.take().expect("the emitter is home between jobs");
+        emitter.feed(std::mem::take(&mut self.effect_feed));
+        let sight = self.input.views.iter().filter_map(|v| self.input.cameras.get(&v.camera)).map(CamView::of).map(|v| (frustum_planes(v.view_proj()), v.lod_plane())).collect();
+        self.stage.models.force_lod = self.input.settings.force_lod;
+        EmitJob {
+            emitter,
+            snapshot,
+            previous,
+            props,
+            alpha: self.fixed_alpha.unwrap_or(0.0),
+            sight,
+            meshes: self.stage.models.lookup(),
+            no_cull: self.record_all_bones,
+            terrain: self.terrain_view.clone(),
+            fidelity: super::particles::Fidelity::of(self.input.settings.fidelity),
+            record: self.stage.particles.record_anchors,
+        }
+    }
+
+    /// Between ticks, with the emitter home: the blueprint loads finished
+    /// since are taken in, so their textures start loading without waiting
+    /// for a tick. Render tests (`record_anchors`) emit again for the
+    /// drawn tick on a frame that brought none: at the frame's fraction,
+    /// with what loaded since.
+    fn emitter_between_ticks(&mut self) {
+        let committed = std::mem::take(&mut self.tick_committed);
+        if self.emitter.is_none() {
+            return;
+        }
+        let again = self.stage.particles.record_anchors && !committed;
+        let emitted = match self.latest.clone().filter(|_| again) {
+            Some(latest) => {
+                // (The drawn pair again.)
+                let job = self.emit_job(latest, self.previous.clone(), self.props.clone());
+                let (emitter, emitted) = job.run();
+                self.emitter = Some(emitter);
+                emitted
+            }
+            None => {
+                let emitter = self.emitter.as_mut().expect("checked");
+                emitter.feed(std::mem::take(&mut self.effect_feed));
+                emitter.loads()
+            }
+        };
+        self.stage.particles.take(emitted);
     }
 
     /// The input the frame is being drawn with.
@@ -1227,6 +1354,7 @@ impl Scene {
         self.update_overlay(device, queue);
         self.update_fog(device, queue);
         self.commit_ticks(device, queue, self.wait_for_ticks);
+        self.emitter_between_ticks();
         let Some(latest) = &self.latest else { return false };
         // Blend over the measured snapshot interval (shorter at higher game
         // speeds; 100 ms at 1x).

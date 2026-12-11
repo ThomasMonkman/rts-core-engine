@@ -22,11 +22,22 @@
 //! flat, no depth test, written to the glow) last. Beams and trails are CPU
 //! ribbons. Blueprints and textures load on background threads; effects
 //! whose assets aren't in yet simply don't draw.
+//!
+//! Two halves. The [`Emitter`] is a tick's work: the per-effect states, the
+//! blueprints, placing every effect and emitting its records. It goes with
+//! the tick's job to the render pool (`Scene::commit_ticks`) and comes back
+//! with an [`Emitted`]: the tick's records by batch, its beams, the
+//! textures to load. [`Particles`] is the frame's: it takes that in at the
+//! tick's commit, uploads the records, places the beams' ribbons on the
+//! bones as drawn, and draws. Batch ids are one table both sides add to
+//! ([`BatchIds`]). No frame waits for a tick's emission: the tick's
+//! particles are born on the tick's clock whenever they are uploaded.
 
 use super::gpu_prof::Timed;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Quat, Vec3};
@@ -45,7 +56,7 @@ const GRAVITY: f32 = -0.02;
 const MAX_PARTICLES: u32 = 262_144;
 /// Records per pool segment.
 const SEGMENT: u32 = 256;
-/// Catch-up particles emitted per frame at most (the rest wait a frame).
+/// Catch-up particles emitted per tick at most (the rest wait a tick).
 const CATCHUP_BUDGET: u32 = 50_000;
 /// `efx_ParticleWaterSurface`: batches sorted below it draw under the
 /// water surface, and `SnapToWaterline` snaps them below it.
@@ -261,10 +272,155 @@ enum Slot<T> {
     Failed,
 }
 
-enum Done {
-    Blueprint(u32, Option<EffectBp>),
-    /// Uploaded by the loader.
-    Texture(String, Option<wgpu::TextureView>),
+/// A texture its loader uploaded (`None`: it failed).
+type TextureDone = (String, Option<wgpu::TextureView>);
+/// An effect blueprint parsed, by asset index (`None`: it failed).
+type BlueprintDone = (u32, Option<EffectBp>);
+
+/// The batches' ids: one table for the emit side (a tick's job) and the
+/// draw side (waves, each frame), so a batch has one id whichever side
+/// names it first. The draw side makes a [`Batch`] for each id it hasn't
+/// seen ([`Particles::sync_batches`]).
+#[derive(Default)]
+struct BatchIds {
+    index: BTreeMap<BatchKey, u32>,
+    keys: Vec<BatchKey>,
+}
+
+fn batch_id(ids: &Mutex<BatchIds>, sort_order: f32, kind: Kind, blend: u32, texture: &str, ramp: &str) -> u32 {
+    let key = BatchKey { sort: (sort_order * 100.0).round() as i32, kind, blend, texture: texture.to_owned(), ramp: ramp.to_owned() };
+    let mut ids = ids.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&b) = ids.index.get(&key) {
+        return b;
+    }
+    let b = ids.keys.len() as u32;
+    ids.keys.push(key.clone());
+    ids.index.insert(key, b);
+    b
+}
+
+/// How a beam asset draws: its blueprint's fields (a textured beam's
+/// defaults) and its batch.
+#[derive(Clone, Copy)]
+struct BeamLook {
+    batch: u32,
+    blend: u32,
+    thickness: f32,
+    start_color: [f32; 4],
+    end_color: [f32; 4],
+    repeat: f32,
+    u_shift: f32,
+    v_shift: f32,
+    length: f32,
+    cutoff: f32,
+}
+
+/// A beam among a tick's effects: the frames place its ribbon.
+pub struct Beam {
+    /// Its index among the tick's effects.
+    index: u32,
+    look: BeamLook,
+    /// Unattached: where it started (kept).
+    anchor: Option<(Vec3, Quat)>,
+}
+
+/// What the render tests read of a tick's emission.
+#[derive(Default)]
+pub struct Recorded {
+    anchors: BTreeMap<u32, (Vec3, Quat)>,
+    trails_laid: Vec<(u32, Vec3, Vec3)>,
+    late_placed: Vec<(u32, u32, Vec3)>,
+}
+
+/// A tick's emission, for the draw side ([`Particles::take`]).
+#[derive(Default)]
+pub struct Emitted {
+    /// The new records (batch, record, when it dies), in emission order.
+    records: Vec<(u32, Record, f32)>,
+    /// The tick's beams whose look is known. `None`: not a tick's output
+    /// (loads taken in between ticks), the beams stay.
+    beams: Option<Vec<Beam>>,
+    /// Textures to load, failed blueprints, and how many blueprint loads
+    /// finished (the draw side counts them down: [`Particles::loading`]).
+    textures: Vec<String>,
+    failures: Vec<String>,
+    loaded: u32,
+    recorded: Option<Recorded>,
+}
+
+/// What the scene has for the emitter since it last had it: newly named
+/// effect assets, the VFS, files changed on disk.
+#[derive(Default)]
+pub struct Feed {
+    pub assets: Vec<(u32, String)>,
+    pub sources: Vec<(u32, String)>,
+    pub vfs: Option<Arc<RwLock<Vfs>>>,
+    pub changed: Vec<String>,
+}
+
+/// What a tick's emission reads.
+pub struct EmitInput<'a> {
+    pub tick: u64,
+    pub effects: &'a [EffectView],
+    pub curves: &'a [EffectCurve],
+    /// The tick before's (what the emitter last saw).
+    pub prev: &'a [EffectView],
+    pub prev_curves: &'a [EffectCurve],
+    /// Where in the pair the effects are placed: 0, where the entities are
+    /// drawn when the tick is first shown (render tests: their fraction).
+    pub alpha: f32,
+    /// The world views (none: nothing emits).
+    pub sight: &'a [([glam::Vec4; 6], LodPlane)],
+    /// An entity's bone as drawn at `alpha` (`u32::MAX`: the entity).
+    pub resolve: &'a (dyn Fn(u32, u32) -> Option<(Vec3, Quat)> + Sync),
+    pub launches: &'a [(u32, [f32; 3])],
+    /// The map's water level and terrain height (waterline snapping,
+    /// over-water emission).
+    pub water: Option<f32>,
+    pub ground: &'a (dyn Fn(f32, f32) -> f32 + Sync),
+    pub fidelity: Fidelity,
+    /// Render tests: anchors recorded, nothing culled, and emission runs
+    /// again for a tick already seen.
+    pub record: bool,
+}
+
+/// The emit side: see the module docs.
+pub struct Emitter {
+    assets: Vec<Option<String>>,
+    /// The blueprint text of assets with no file behind them (blueprints a
+    /// mod stored from script), by asset index.
+    sources: BTreeMap<u32, Arc<str>>,
+    /// By asset index.
+    blueprints: Vec<Option<Slot<Arc<EffectBp>>>>,
+    /// The batch an asset's emitter / trail blueprint draws in, by asset
+    /// index (`BATCH_UNRESOLVED` until its blueprint is in).
+    asset_batch: Vec<u32>,
+    /// A beam asset's look, by asset index, once known.
+    beam_looks: Vec<Option<BeamLook>>,
+    vfs: Option<Arc<RwLock<Vfs>>>,
+    done_tx: Sender<BlueprintDone>,
+    done_rx: Receiver<BlueprintDone>,
+    /// Blueprint loads started and not yet handed to the draw side.
+    loading: Arc<AtomicU32>,
+    batch_ids: Arc<Mutex<BatchIds>>,
+    /// Per-effect state, aligned with the last tick's effects (`state_ids`
+    /// are their ids), rebuilt by a merge each new tick.
+    states: Vec<State>,
+    state_ids: Vec<u32>,
+    /// The sim tick last emitted for.
+    last_tick: i64,
+    /// An emitter deferred part of its catch-up to the next tick.
+    catchup_pending: bool,
+    /// Effects from snapshots never drawn (two or more taken while a job
+    /// ran) that were gone again by the next one, such as a one-tick
+    /// impact flash, and effects gone before their blueprint was in:
+    /// emitted backdated once it is. Each with its curve overrides and
+    /// state.
+    missed: Vec<(EffectView, Vec<EffectCurve>, State)>,
+    /// For the draw side, gathered until the next [`Emitted`].
+    textures: Vec<String>,
+    failures: Vec<String>,
+    loaded: u32,
 }
 
 /// An effect's place this frame (see `Particles::update`).
@@ -285,27 +441,17 @@ struct Placed {
 pub struct Particles {
     /// The mounted `particle.fx` recolours effects by army (Nomads').
     army_tint: bool,
-    assets: Vec<Option<String>>,
-    /// The blueprint text of assets with no file behind them (blueprints a
-    /// mod stored from script), by asset index.
-    sources: BTreeMap<u32, Arc<str>>,
-    /// By asset index.
-    blueprints: Vec<Option<Slot<Arc<EffectBp>>>>,
-    /// The batch an asset's emitter / trail blueprint draws in, by asset
-    /// index (`BATCH_UNRESOLVED` until its blueprint is in).
-    asset_batch: Vec<u32>,
     textures: BTreeMap<String, Slot<wgpu::TextureView>>,
     vfs: Option<Arc<RwLock<Vfs>>>,
     /// For the loaders, which upload their textures themselves.
     gpu: (wgpu::Device, wgpu::Queue),
-    done_tx: Sender<Done>,
-    done_rx: Receiver<Done>,
-    /// Per-effect state, aligned with the latest snapshot's effects
-    /// (`state_ids` are their ids), rebuilt by a merge each new tick.
-    states: Vec<State>,
-    state_ids: Vec<u32>,
+    done_tx: Sender<TextureDone>,
+    done_rx: Receiver<TextureDone>,
+    /// The emitter's blueprint loads not yet handed over ([`Emitted::loaded`]).
+    blueprints_loading: Arc<AtomicU32>,
+    /// By batch id ([`BatchIds`]).
     batches: Vec<Batch>,
-    batch_index: BTreeMap<BatchKey, u32>,
+    batch_ids: Arc<Mutex<BatchIds>>,
     groups: BTreeMap<GroupKey, wgpu::BindGroup>,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -353,38 +499,24 @@ pub struct Particles {
     /// Warned that the pool is full / the vertices went past the buffer limit.
     over_cap: bool,
     over_budget: bool,
-    /// Updates so far (stamps the emitter / trail state each one touches).
-    frame: u64,
     /// What this frame's views see: what's off screen in all of them
-    /// neither emits nor builds geometry.
+    /// builds no geometry.
     view: Sight,
-    /// The sim tick of the last update: emitters and trails only work on
-    /// frames that bring a new one.
-    last_tick: i64,
-    /// An emitter deferred part of its catch-up to the next frame.
-    catchup_pending: bool,
-    /// The beams among the tick's effects (their indices), listed on the
-    /// frame that brings the tick: the frames between place only these.
-    beams: Vec<u32>,
-    /// Decided by `begin` for `finish`: anything to emit this frame, and
-    /// whether the frame brought a new sim tick.
-    work: bool,
-    new_tick: bool,
-    /// Effects from snapshots the render thread never prepared (two or
-    /// more taken in one slow frame) that were gone again by the next
-    /// one, such as a one-tick impact flash: emitted backdated once their
-    /// blueprint is in. Each with its curve overrides and a fresh state.
-    missed: Vec<(EffectView, Vec<EffectCurve>, State)>,
+    /// The beams among the drawn tick's effects ([`Emitted::beams`]): each
+    /// frame places their ribbons.
+    beams: Vec<Beam>,
     /// Draw calls this frame (one per segment drawn; the status bar).
     pub draws: std::cell::Cell<u32>,
     /// Graphics fidelity emitters are filtered by.
     pub fidelity: Fidelity,
-    /// Where each effect emitted from this frame (render-state tests).
+    /// Where each effect emitted from at the last emission (render-state
+    /// tests).
     pub anchors: BTreeMap<u32, (Vec3, Quat)>,
-    /// Trail segments laid this frame, by effect id: (from, to)
+    /// Trail segments laid by the last emission, by effect id: (from, to)
     /// (render-state tests, with `record_anchors`).
     pub trails_laid: Vec<(u32, Vec3, Vec3)>,
-    /// Record `anchors` (render tests) and draw everything (no culling).
+    /// Record `anchors` (render tests) and draw everything (no culling);
+    /// the scene then emits again each frame ([`EmitInput::record`]).
     pub record_anchors: bool,
     /// Effects emitted late (their blueprint loaded after they were gone)
     /// and where: (effect, entity, position), with `record_anchors`.
@@ -684,19 +816,14 @@ impl Particles {
         let vertex_capacity = 4096;
         Self {
             army_tint: false,
-            assets: Vec::new(),
-            sources: BTreeMap::new(),
-            blueprints: Vec::new(),
-            asset_batch: Vec::new(),
             textures: BTreeMap::new(),
             vfs: None,
             gpu: (device.clone(), queue.clone()),
             done_tx,
             done_rx,
-            states: Vec::new(),
-            state_ids: Vec::new(),
+            blueprints_loading: Arc::default(),
             batches: Vec::new(),
-            batch_index: BTreeMap::new(),
+            batch_ids: Arc::default(),
             groups: BTreeMap::new(),
             layout,
             // Ramps clamp. Textures wrap along u (animation frames run past
@@ -755,14 +882,8 @@ impl Particles {
             failures: Vec::new(),
             over_cap: false,
             over_budget: false,
-            frame: 0,
             view: Sight::default(),
-            last_tick: -1,
-            catchup_pending: false,
             beams: Vec::new(),
-            work: false,
-            new_tick: false,
-            missed: Vec::new(),
             draws: Default::default(),
             fidelity: Fidelity::High,
             anchors: BTreeMap::new(),
@@ -778,18 +899,59 @@ impl Particles {
         self.army_tint = on;
     }
 
-    /// Takes newly named effect assets (and the VFS, once).
-    pub fn receive(&mut self, assets: &mut Vec<(u32, String)>, sources: Vec<(u32, String)>, vfs: Option<&Arc<RwLock<Vfs>>>) {
+    /// The emit side, sharing this side's batch ids: made once, it goes
+    /// with each tick's job.
+    pub fn emitter(&self) -> Emitter {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        Emitter {
+            assets: Vec::new(),
+            sources: BTreeMap::new(),
+            blueprints: Vec::new(),
+            asset_batch: Vec::new(),
+            beam_looks: Vec::new(),
+            vfs: None,
+            done_tx,
+            done_rx,
+            loading: self.blueprints_loading.clone(),
+            batch_ids: self.batch_ids.clone(),
+            states: Vec::new(),
+            state_ids: Vec::new(),
+            last_tick: -1,
+            catchup_pending: false,
+            missed: Vec::new(),
+            textures: Vec::new(),
+            failures: Vec::new(),
+            loaded: 0,
+        }
+    }
+
+    /// The VFS textures load from (the first given).
+    pub fn set_vfs(&mut self, vfs: Option<&Arc<RwLock<Vfs>>>) {
         if self.vfs.is_none() {
             self.vfs = vfs.cloned();
         }
-        self.sources.extend(sources.into_iter().map(|(i, s)| (i, s.into())));
-        for (i, path) in assets.drain(..) {
-            let i = i as usize;
-            if self.assets.len() <= i {
-                self.assets.resize(i + 1, None);
-            }
-            self.assets[i] = Some(path);
+    }
+
+    /// Takes in what the emitter made: a tick's records, queued for the
+    /// frame's upload, and its beams; the textures its blueprints name.
+    pub fn take(&mut self, emitted: Emitted) {
+        self.sync_batches();
+        for (b, r, end) in emitted.records {
+            self.batches[b as usize].pending.push((r, end));
+        }
+        if let Some(beams) = emitted.beams {
+            self.beams = beams;
+        }
+        for path in &emitted.textures {
+            self.request_texture(path);
+        }
+        self.failures.extend(emitted.failures);
+        // (After their textures were asked for: `loading` stays true.)
+        self.blueprints_loading.fetch_sub(emitted.loaded, Ordering::Relaxed);
+        if let Some(r) = emitted.recorded {
+            self.anchors = r.anchors;
+            self.trails_laid = r.trails_laid;
+            self.late_placed.extend(r.late_placed);
         }
     }
 
@@ -821,7 +983,7 @@ impl Particles {
     /// Something is still loading.
     #[allow(dead_code)]
     pub fn loading(&self) -> bool {
-        self.blueprints.iter().any(|s| matches!(s, Some(Slot::Loading))) || self.textures.values().any(|s| matches!(s, Slot::Loading))
+        self.blueprints_loading.load(Ordering::Relaxed) > 0 || self.textures.values().any(|s| matches!(s, Slot::Loading))
     }
 
     #[allow(dead_code)]
@@ -830,20 +992,10 @@ impl Particles {
     }
 
     /// Files changed on disk (`--enable-disk-watch`; lowercase VFS paths):
-    /// emitter, trail and beam blueprints and textures from them load again
-    /// for the effects made from now on.
+    /// the textures among them load again (the blueprints are the
+    /// emitter's: [`Feed::changed`]).
     pub fn reload(&mut self, changed: &[String]) {
         let hit = |p: &str| !p.is_empty() && changed.iter().any(|c| *c == rts_core_engine::engine::vfs::normalise(p));
-        for (i, path) in self.assets.iter().enumerate() {
-            if path.as_deref().is_some_and(hit) {
-                if let Some(slot) = self.blueprints.get_mut(i) {
-                    *slot = None;
-                }
-                if let Some(b) = self.asset_batch.get_mut(i) {
-                    *b = BATCH_UNRESOLVED;
-                }
-            }
-        }
         let textures: Vec<String> = self.textures.keys().filter(|p| hit(p)).cloned().collect();
         for path in &textures {
             self.textures.remove(path);
@@ -863,82 +1015,32 @@ impl Particles {
         let (tx, path, gpu) = (self.done_tx.clone(), path.to_owned(), self.gpu.clone());
         rayon::spawn(move || {
             let view = super::texture_load::load(&gpu.0, &gpu.1, &vfs, &path, false, false, "particle");
-            let _ = tx.send(Done::Texture(path, view));
+            let _ = tx.send((path, view));
         });
     }
 
-    /// The blueprint of asset `i`, loading it on first request.
-    fn blueprint(&mut self, i: u32) -> Option<Arc<EffectBp>> {
-        if i == u32::MAX {
-            return None;
-        }
-        if self.blueprints.len() <= i as usize {
-            self.blueprints.resize_with(i as usize + 1, || None);
-        }
-        match &self.blueprints[i as usize] {
-            Some(Slot::Ready(b)) => return Some(b.clone()),
-            Some(_) => return None,
-            None => {}
-        }
-        let (Some(vfs), Some(Some(path))) = (self.vfs.clone(), self.assets.get(i as usize).cloned()) else { return None };
-        self.blueprints[i as usize] = Some(Slot::Loading);
-        let tx = self.done_tx.clone();
-        let source = self.sources.get(&i).cloned();
-        rayon::spawn(move || {
-            let _s = rts_core_engine::prof_span!("load effect blueprint");
-            let bytes = match source {
-                Some(s) => Some(s.as_bytes().to_vec()),
-                None => vfs.read().ok().and_then(|v| v.read(&path).ok()),
-            };
-            let bp = bytes.and_then(|b| {
-                EffectBp::parse(&String::from_utf8_lossy(&b)).inspect_err(|e| tracing::warn!(path = %path, "effect blueprint doesn't parse (not drawn): {e}")).ok()
-            });
-            let _ = tx.send(Done::Blueprint(i, bp));
-        });
-        None
-    }
-
+    /// A batch named on this side (waves).
     fn batch(&mut self, sort_order: f32, kind: Kind, blend: u32, texture: &str, ramp: &str) -> u32 {
-        let key = BatchKey { sort: (sort_order * 100.0).round() as i32, kind, blend, texture: texture.to_owned(), ramp: ramp.to_owned() };
-        if let Some(&b) = self.batch_index.get(&key) {
-            return b;
-        }
-        let b = self.batches.len() as u32;
-        self.batches.push(Batch { key: key.clone(), segments: Vec::new(), pending: Vec::new(), first: 0, count: 0 });
-        self.batch_index.insert(key, b);
+        let b = batch_id(&self.batch_ids, sort_order, kind, blend, texture, ramp);
+        self.sync_batches();
         b
     }
 
-    /// Takes finished loads and uploads textures (render thread).
+    /// A [`Batch`] for every id named since the last call (either side's).
+    fn sync_batches(&mut self) {
+        let ids = self.batch_ids.lock().unwrap_or_else(|e| e.into_inner());
+        for key in &ids.keys[self.batches.len()..] {
+            self.batches.push(Batch { key: key.clone(), segments: Vec::new(), pending: Vec::new(), first: 0, count: 0 });
+        }
+    }
+
+    /// Takes the textures whose loads finished.
     fn collect(&mut self) {
-        while let Ok(d) = self.done_rx.try_recv() {
-            match d {
-                Done::Blueprint(i, bp) => {
-                    if bp.is_none() {
-                        let path = self.assets.get(i as usize).cloned().flatten().unwrap_or_default();
-                        self.failures.push(format!("effect blueprint {path}"));
-                    }
-                    if let Some(bp) = &bp {
-                        let (tex, ramp) = match bp {
-                            EffectBp::Emitter(e) => (e.texture.clone(), e.ramp.clone()),
-                            EffectBp::Beam(b) => (b.texture.clone(), String::new()),
-                            EffectBp::Trail(t) => (t.texture.clone(), t.ramp.clone()),
-                        };
-                        self.request_texture(&tex);
-                        self.request_texture(&ramp);
-                    }
-                    if self.blueprints.len() <= i as usize {
-                        self.blueprints.resize_with(i as usize + 1, || None);
-                    }
-                    self.blueprints[i as usize] = Some(bp.map_or(Slot::Failed, |b| Slot::Ready(Arc::new(b))));
-                }
-                Done::Texture(path, view) => {
-                    if view.is_none() {
-                        self.failures.push(format!("effect texture {path}"));
-                    }
-                    self.textures.insert(path, view.map_or(Slot::Failed, Slot::Ready));
-                }
+        while let Ok((path, view)) = self.done_rx.try_recv() {
+            if view.is_none() {
+                self.failures.push(format!("effect texture {path}"));
             }
+            self.textures.insert(path, view.map_or(Slot::Failed, Slot::Ready));
         }
     }
 
@@ -978,444 +1080,56 @@ impl Particles {
         Some(())
     }
 
-    /// Advances to the latest snapshot (sim tick `tick`, drawn at clock
-    /// `now` = tick - 1 + `alpha`): emits from the live effects (placed by
-    /// interpolating with `prev`), retires dead particles, uploads the new
-    /// ones and builds the ribbons for a camera at `eye` looking along
-    /// `forward`. `water` is the map's water level and `ground` its terrain
-    /// height (waterline snapping, over-water emission).
-    /// Effects of a snapshot that was never prepared and are not in the
-    /// next one: kept to emit backdated (`update`). Emitters and lights;
-    /// a trail or beam that lived one tick has nothing to show.
-    pub fn carry_missed(&mut self, views: &[EffectView], curves: &[EffectCurve]) {
-        for e in views {
-            if !matches!(e.kind, EffectViewKind::Emitter | EffectViewKind::Light) {
-                continue;
-            }
-            let own = curves[e.curves_start as usize..(e.curves_start + e.curves_len) as usize].to_vec();
-            let mut v = *e;
-            v.curves_start = 0;
-            v.curves_len = own.len() as u32;
-            self.missed.push((v, own, new_state(e)));
-        }
-    }
-
-    /// An effect gone from the snapshots before it emitted anything: its
-    /// blueprint was still loading on its only tick, as a one-tick impact
-    /// flash's is the first time it is used in a game. Kept (with the last
-    /// snapshot's view of it) to emit backdated once the blueprint is in.
-    fn carry_gone(&mut self, j: usize, prev: &[EffectView], prev_curves: &[EffectCurve]) {
-        let st = self.states[j];
-        let id = self.state_ids[j];
-        let Ok(k) = prev.binary_search_by_key(&id, |e| e.id) else { return };
-        let e = prev[k];
-        let unemitted = match e.kind {
-            EffectViewKind::Emitter => st.tick < e.created as i64 && !st.dead,
-            EffectViewKind::Light => !st.spawned,
-            _ => false,
-        };
-        if !unemitted {
-            return;
-        }
-        tracing::debug!(id, created = e.created, "effect gone before it emitted: carried");
-        let own = prev_curves[e.curves_start as usize..(e.curves_start + e.curves_len) as usize].to_vec();
-        let mut v = e;
-        v.curves_start = 0;
-        v.curves_len = own.len() as u32;
-        self.missed.push((v, own, st));
-    }
-
-    /// The draw batch of an effect's asset, resolved on first sight (the
-    /// blueprint requested; unresolved until it is in).
-    fn resolve_batch(&mut self, e: &EffectView) {
-        let a = e.asset as usize;
-        if e.asset == u32::MAX || matches!(e.kind, EffectViewKind::Light | EffectViewKind::Beam) {
-            return;
-        }
-        if self.asset_batch.len() <= a {
-            self.asset_batch.resize(a + 1, BATCH_UNRESOLVED);
-        }
-        if self.asset_batch[a] != BATCH_UNRESOLVED {
-            return;
-        }
-        let Some(bp) = self.blueprint(e.asset) else { return };
-        self.asset_batch[a] = match bp.as_ref() {
-            EffectBp::Emitter(b) => match b.blend_mode {
-                0..=4 => self.batch(b.sort_order, Kind::Particle, b.blend_mode, &b.texture, &b.ramp),
-                5 => self.batch(b.sort_order, Kind::Particle, REFRACT, &b.texture, &b.ramp),
-                _ => BATCH_NONE,
-            },
-            EffectBp::Trail(t) => self.batch(t.sort_order, Kind::Trail, t.blend_mode.min(4), &t.texture, &t.ramp),
-            EffectBp::Beam(_) => BATCH_NONE,
-        };
-    }
-
-    /// The step's bookkeeping, needing no posed bones (so it runs beside
-    /// the pose pass): finished loads taken in, and on a new sim tick the
-    /// per-effect states merged with this snapshot's effects and their
-    /// assets resolved. `finish` places and emits.
-    pub fn begin(&mut self, tick: u64, effects: &[EffectView], prev: &[EffectView], prev_curves: &[EffectCurve]) {
-        let _s = rts_core_engine::prof_span!("particles begin");
-        self.collect();
-        self.frame += 1;
-        let tick = tick as i64;
-        // A new sim tick this frame: emitters and trails emit for it; on
-        // other frames they have nothing to do (the GPU evaluates what
-        // they emitted), unless a catch-up was deferred.
-        let new_tick = tick > self.last_tick;
-        self.last_tick = tick;
-        self.new_tick = new_tick;
-        self.work = new_tick || self.catchup_pending || self.record_anchors;
-        self.catchup_pending = false;
-        if !self.work {
-            return;
-        }
-        // The states, aligned with this snapshot's effects: a merge of
-        // the last ones (both in id order); new effects start fresh,
-        // gone ones drop.
-        if new_tick {
-            let _s = rts_core_engine::prof_span!("particles states");
-            let mut states = Vec::with_capacity(effects.len());
-            let mut j = 0;
-            for e in effects {
-                while j < self.state_ids.len() && self.state_ids[j] < e.id {
-                    self.carry_gone(j, prev, prev_curves);
-                    j += 1;
-                }
-                if j < self.state_ids.len() && self.state_ids[j] == e.id {
-                    states.push(self.states[j]);
-                    j += 1;
-                } else {
-                    states.push(new_state(e));
-                }
-            }
-            while j < self.state_ids.len() {
-                self.carry_gone(j, prev, prev_curves);
-                j += 1;
-            }
-            self.states = states;
-            self.state_ids = effects.iter().map(|e| e.id).collect();
-        }
-        // Blueprints requested and batches resolved for assets seen for
-        // the first time (serial: the loaders and the batch table).
-        {
-            let _s = rts_core_engine::prof_span!("particles assets");
-            for e in effects {
-                self.resolve_batch(e);
-            }
-            let missed = std::mem::take(&mut self.missed);
-            for (e, _, _) in &missed {
-                self.resolve_batch(e);
-            }
-            self.missed = missed;
-        }
-    }
-
-    /// Whether this frame emits (`begin` decided: a new tick, a deferred
-    /// catch-up): `finish` then has work to split over a pool.
-    pub fn working(&self) -> bool {
-        self.work
-    }
-
-    /// The step's placement and emission, with the posed bones to hand:
-    /// every effect placed, the new tick's records emitted, lights and
-    /// beams, the pool uploaded and the batches ordered.
+    /// The frame's step, the clock at `now` (the drawn tick - 1 + `alpha`):
+    /// finished texture loads taken in, the tick's beams placed (each on
+    /// its bone as drawn: `resolve`) and their ribbons built for the first
+    /// view's camera, shoreline waves laid, dead particles retired, new
+    /// records uploaded and the batches ordered. `effects` are the drawn
+    /// tick's and `prev` the tick before's.
     #[allow(clippy::too_many_arguments)]
-    pub fn finish(
+    pub fn frame(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         now: f32,
         effects: &[EffectView],
         prev: &[EffectView],
-        curves: &[EffectCurve],
         alpha: f32,
         sight: &[([glam::Vec4; 6], LodPlane)],
         resolve: &(dyn Fn(u32, u32) -> Option<(Vec3, Quat)> + Sync),
-        launches: &[(u32, [f32; 3])],
-        water: Option<f32>,
-        ground: &(dyn Fn(f32, f32) -> f32 + Sync),
         zoom: f32,
     ) {
         let _s = rts_core_engine::prof_span!("particles");
+        self.collect();
         self.view = Sight::new(sight, !self.record_anchors);
         self.time = now;
         let LodPlane { eye, forward, .. } = self.view.first();
-        let tick = self.last_tick;
-        let (work, new_tick) = (self.work, self.new_tick);
         let mut ribbons: Vec<(u32, Vec<Vertex>)> = Vec::new();
-        self.anchors.clear();
-        self.trails_laid.clear();
-        let effects_span = rts_core_engine::prof_span!("particles effects");
-        // Where every effect is, first, in parallel (pure: interpolation,
-        // the off-screen test, and an attached one's posed bone, a matrix
-        // product and decomposition each): ~200k effects in a big air battle.
-        // The state they feed (emitters, trails, batches) is then updated
-        // serially, in effect order.
-        let view = self.view.clone();
-        let lerp = |a: [f32; 3], b: [f32; 3]| Vec3::from_array(a).lerp(Vec3::from_array(b), alpha);
-        // (An effect's view last tick, by search: for the few a frame
-        // between ticks places. A tick's own walk pairs them all at once.)
-        let prev_index = |e: &EffectView| prev.binary_search_by_key(&e.id, |x| x.id).map_or(u32::MAX, |i| i as u32);
-        // On the drawn (posed, interpolated) bone when the entity is on
-        // screen, else the sim's rest-pose anchor.
-        let fallback = |e: &EffectView, p: Option<&EffectView>| (p.map_or(Vec3::from_array(e.position), |p| lerp(p.position, e.position)), Quat::from_array(e.rotation).normalize());
-        let posed = |e: &EffectView| (e.entity != u32::MAX).then(|| resolve(e.entity, e.bone)).flatten().map(|(t, r)| (t + r * Vec3::from_array(e.offset), r));
-        // (`k`: its index among last tick's effects.)
-        let place = |e: &EffectView, k: u32| -> Placed {
-            let p = prev.get(k as usize);
-            let end = p.map_or(Vec3::from_array(e.end), |p| lerp(p.end, e.end));
-            let rough = p.map_or(Vec3::from_array(e.position), |p| lerp(p.position, e.position));
-            // Off screen (judged on the sim's rest-pose position, before any
-            // posing): the posed bone isn't needed.
-            let offscreen = e.kind != EffectViewKind::Light && e.attached && {
-                let reach = if e.kind == EffectViewKind::Beam { if end.is_nan() { EMITTER_MARGIN } else { rough.distance(end) + EMITTER_MARGIN } } else { OFFSCREEN_MARGIN };
-                !visible(&view, rough, reach)
-            };
-            let at = (e.attached && !offscreen).then(|| posed(e).unwrap_or_else(|| fallback(e, p)));
-            // A new effect on a projectile launched this tick: the sim
-            // already flew it a tick, from its launch point (moho's motion
-            // stage runs after the script stage that fired it). Without
-            // that tick's move its trail would start a tick of flight in
-            // front of the muzzle.
-            let launched = || launches.binary_search_by_key(&e.entity, |l| l.0).ok().map(|i| Vec3::from_array(e.position) - Vec3::from_array(launches[i].1));
-            let delta = if e.attached { p.map_or_else(|| launched().unwrap_or(Vec3::ZERO), |p| Vec3::from_array(e.position) - Vec3::from_array(p.position)) } else { Vec3::ZERO };
-            Placed { end, offscreen, at, delta, prev: k }
-        };
-        let record = self.record_anchors;
-        if work {
-            // Every effect's place, in parallel.
-            let placed: Vec<Placed> = {
-                use rayon::prelude::*;
-                let _s = rts_core_engine::prof_span!("particles place");
-                // Each effect's view last tick, by one walk of the two lists
-                // (both in id order): a search per effect, twice (here and
-                // for its fallback place), was most of a tick's 5 ms over
-                // 200k effects.
-                let mut before = Vec::with_capacity(effects.len());
-                let mut j = 0;
-                for e in effects {
-                    while j < prev.len() && prev[j].id < e.id {
-                        j += 1;
-                    }
-                    before.push(if j < prev.len() && prev[j].id == e.id { j as u32 } else { u32::MAX });
-                }
-                if effects.len() >= PLACE_PARALLEL_MIN {
-                    effects.par_iter().zip(before.par_iter()).with_min_len(512).map_init(|| rts_core_engine::prof_span!("particles place (worker)"), |_, (e, &k)| place(e, k)).collect()
-                } else {
-                    effects.iter().zip(&before).map(|(e, &k)| place(e, k)).collect()
-                }
-            };
-            // Emission, in parallel over chunks of effects (each chunk its
-            // own list of records, merged in effect order below): emitters
-            // and trails for the new tick, plus any deferred catch-up.
-            let budget = std::sync::atomic::AtomicU32::new(CATCHUP_BUDGET);
-            let deferred = std::sync::atomic::AtomicBool::new(false);
-            let fidelity = self.fidelity as usize;
-            let view = self.view.clone();
-            // The tick's own window on the render clock, [tick - 1, tick]:
-            // not the clock's floor, which is the tick itself once the
-            // clock has run to the end of a late interval (then the tick's
-            // births and trail segment would be stamped a tick late, and
-            // the next tick's on top of them).
-            let shown = (tick - 1) as f32;
-            let Self { states, blueprints, asset_batch, .. } = self;
-            let position_of = |e: &EffectView, pl: &Placed, st: &mut State| -> (Vec3, Quat) {
-                match pl.at {
-                    Some(at) => at,
-                    None if e.attached => fallback(e, prev.get(pl.prev as usize)),
-                    None => *st.anchor.get_or_insert_with(|| posed(e).unwrap_or_else(|| fallback(e, prev.get(pl.prev as usize)))),
-                }
-            };
-            let chunk_work = |effects: &[EffectView], placed: &[Placed], states: &mut [State], anchors: &mut Vec<(u32, (Vec3, Quat))>, laid: &mut Vec<(u32, Vec3, Vec3)>| -> Vec<(u32, Record, f32)> {
-                let mut out = Vec::new();
-                for ((e, pl), st) in effects.iter().zip(placed).zip(states.iter_mut()) {
-                    let (position, rotation) = position_of(e, pl, st);
-                    if record {
-                        anchors.push((e.id, (position, rotation)));
-                    }
-                    // An attached emitter whose blueprint is still loading
-                    // (a weapon's flash, the first time it fires) may be
-                    // gone before it is in, and is then emitted late
-                    // (`carry_gone`): from where it is drawn now, on its
-                    // posed bone. The sim's place for it is the rest pose
-                    // (a turret's flash where its barrel pointed before it
-                    // turned).
-                    let waiting = |st: &mut State| {
-                        if e.attached && e.kind == EffectViewKind::Emitter && pl.at.is_some() {
-                            st.anchor = Some((position, rotation));
-                        }
-                    };
-                    let batch = match asset_batch.get(e.asset as usize) {
-                        Some(&b) if b != BATCH_UNRESOLVED && b != BATCH_NONE => b,
-                        _ => {
-                            waiting(st);
-                            continue;
-                        }
-                    };
-                    let Some(Some(Slot::Ready(bp))) = blueprints.get(e.asset as usize) else {
-                        waiting(st);
-                        continue;
-                    };
-                    let overrides = &curves[e.curves_start as usize..(e.curves_start + e.curves_len) as usize];
-                    match (e.kind, bp.as_ref()) {
-                        (EffectViewKind::Emitter, EffectBp::Emitter(bp)) => {
-                            if !bp.fidelity[fidelity] {
-                                continue;
-                            }
-                            let seen = emitter_visible(&view, position, bp.lod_cutoff) && !(pl.offscreen && bp.emit_if_visible);
-                            // Where the anchor was at the tick's start and
-                            // will be at its end (the sim's displacement).
-                            let from = (position - pl.delta * alpha, rotation);
-                            let to = (position + pl.delta * (1.0 - alpha), rotation);
-                            if emit_effect(e, bp, overrides, st, from, to, tick, shown, seen, water, ground, &budget, batch, &mut out) {
-                                deferred.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                        (EffectViewKind::Trail, EffectBp::Trail(t))
-                            if new_tick && tick > st.tick => {
-                                st.tick = tick;
-                                let before = out.len();
-                                emit_trail(e, t, st, pl, position, alpha, shown, &view, batch, &mut out);
-                                if record {
-                                    laid.extend(out[before..].iter().map(|(_, r, _)| (e.id, Vec3::new(r.pos_rot[0], r.pos_rot[1], r.pos_rot[2]), Vec3::new(r.vel_rate[0], r.vel_rate[1], r.vel_rate[2]))));
-                                }
-                            }
-                        _ => {}
-                    }
-                }
-                out
-            };
-            let emit_span = rts_core_engine::prof_span!("particles emit");
-            let outputs: Vec<(Vec<(u32, Record, f32)>, Vec<(u32, (Vec3, Quat))>, Vec<(u32, Vec3, Vec3)>)> = {
-                use rayon::prelude::*;
-                let n = effects.len();
-                let chunk = 1024;
-                effects
-                    .par_chunks(chunk)
-                    .zip(placed.par_chunks(chunk))
-                    .zip(states.par_chunks_mut(chunk))
-                    .map_init(
-                        || rts_core_engine::prof_span!("particles emit (worker)"),
-                        |_, ((es, pls), sts)| {
-                            let mut anchors = if record { Vec::with_capacity(es.len()) } else { Vec::new() };
-                            let mut laid = Vec::new();
-                            let out = chunk_work(es, pls, sts, &mut anchors, &mut laid);
-                            (out, anchors, laid)
-                        },
-                    )
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .take(n.div_ceil(chunk).max(1))
-                    .collect()
-            };
-            drop(emit_span);
-            self.catchup_pending = deferred.load(std::sync::atomic::Ordering::Relaxed);
-            {
-                let _s = rts_core_engine::prof_span!("particles merge");
-                for (out, anchors, laid) in outputs {
-                    self.trails_laid.extend(laid);
-                    for (b, r, end) in out {
-                        self.batches[b as usize].pending.push((r, end));
-                    }
-                    for (id, at) in anchors {
-                        self.anchors.insert(id, at);
-                    }
-                }
-            }
-            // Effects carried past their snapshots (never prepared, or gone
-            // before their blueprint was in): emitted backdated, where the
-            // sim had them, once the blueprint is in (serial: few).
-            if new_tick && !self.missed.is_empty() {
-                let missed = std::mem::take(&mut self.missed);
-                let mut out = Vec::new();
-                for (e, own, mut st) in missed {
-                    let age = tick - e.created as i64;
-                    if age > MISSED_MAX_AGE {
-                        continue;
-                    }
-                    // Where it was drawn while it waited (its posed bone),
-                    // else where the sim had it.
-                    let (position, rotation) = st.anchor.unwrap_or_else(|| (Vec3::from_array(e.position), Quat::from_array(e.rotation).normalize()));
-                    if self.record_anchors {
-                        self.late_placed.push((e.id, e.entity, position));
-                    }
-                    match e.kind {
-                        EffectViewKind::Light => self.light_at(&e, &mut st, position, now - age as f32),
-                        EffectViewKind::Emitter => {
-                            let batch = match self.asset_batch.get(e.asset as usize) {
-                                Some(&b) if b == BATCH_UNRESOLVED => {
-                                    // Blueprint still loading: next tick.
-                                    self.missed.push((e, own, st));
-                                    continue;
-                                }
-                                Some(&b) if b != BATCH_NONE => b,
-                                _ => continue,
-                            };
-                            let Some(Some(Slot::Ready(bp))) = self.blueprints.get(e.asset as usize) else { continue };
-                            let EffectBp::Emitter(bp) = bp.as_ref() else { continue };
-                            if !bp.fidelity[fidelity] {
-                                continue;
-                            }
-                            let seen = emitter_visible(&view, position, bp.lod_cutoff) && visible(&view, position, OFFSCREEN_MARGIN);
-                            if emit_effect(&e, bp, &own, &mut st, (position, rotation), (position, rotation), tick, shown, seen, water, ground, &budget, batch, &mut out) {
-                                self.missed.push((e, own, st));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                for (b, r, end) in out {
-                    self.batches[b as usize].pending.push((r, end));
-                }
-            }
-            // Lights spawn once (serial: their batch is per texture pair).
-            if new_tick {
-                for (i, e) in effects.iter().enumerate() {
-                    if e.kind == EffectViewKind::Light && !self.states[i].spawned {
-                        let (position, _) = position_of(e, &placed[i], &mut self.states[i]);
-                        self.light(e, i, position, now);
-                    }
-                }
-            }
-            // Beams: ribbons every frame they're on screen (few).
-            self.beams.clear();
-            for (i, e) in effects.iter().enumerate() {
-                if e.kind != EffectViewKind::Beam {
-                    continue;
-                }
-                self.beams.push(i as u32);
-                if !placed[i].offscreen {
-                    let (position, rotation) = position_of(e, &placed[i], &mut self.states[i]);
-                    self.beam(e, position, rotation, placed[i].end, now, &mut ribbons);
-                }
-            }
-        } else {
-            // No new tick: only the beams need placing (their ribbons follow
-            // the drawn bones every frame), from the tick's list of them.
+        {
+            // The beams' ribbons follow the drawn bones every frame (few).
             let _s = rts_core_engine::prof_span!("particles beams");
             let beams = std::mem::take(&mut self.beams);
-            for &i in &beams {
-                let i = i as usize;
-                let Some(e) = effects.get(i).filter(|e| e.kind == EffectViewKind::Beam) else { continue };
-                let pl = place(e, prev_index(e));
+            let view = self.view.clone();
+            let placer = Placer { prev, alpha, view: &view, launches: &[], resolve };
+            for b in &beams {
+                let Some(e) = effects.get(b.index as usize).filter(|e| e.kind == EffectViewKind::Beam) else { continue };
+                let pl = placer.place(e, placer.prev_index(e));
                 if pl.offscreen {
                     continue;
                 }
-                let st = self.states.get_mut(i);
-                let (position, rotation) = match (pl.at, st) {
+                let (position, rotation) = match (pl.at, b.anchor) {
                     (Some(at), _) => at,
-                    (None, Some(st)) if !e.attached => *st.anchor.get_or_insert_with(|| posed(e).unwrap_or_else(|| fallback(e, prev.get(pl.prev as usize)))),
-                    _ => fallback(e, prev.get(pl.prev as usize)),
+                    (None, Some(anchor)) => anchor,
+                    _ => placer.fallback(e, prev.get(pl.prev as usize)),
                 };
-                self.beam(e, position, rotation, pl.end, now, &mut ribbons);
+                self.beam(e, &b.look, position, rotation, pl.end, now, &mut ribbons);
             }
             self.beams = beams;
         }
-        drop(effects_span);
         // The clock for the shader.
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&Uniforms { time: [self.time, self.army_tint as u8 as f32, 0.0, 0.0] }));
         self.emit_waves(now, eye, forward, zoom);
+        self.sync_batches();
         self.retire_and_upload(device, queue, now);
         self.build_ribbons(device, queue, ribbons);
         self.order(device, queue);
@@ -1518,17 +1232,8 @@ impl Particles {
     /// colour from `StartColor` to `EndColor`, the texture scrolled by
     /// `UShift` / `VShift`).
     #[allow(clippy::too_many_arguments)]
-    fn beam(&mut self, e: &EffectView, position: Vec3, rotation: Quat, end: Vec3, now: f32, ribbons: &mut Vec<(u32, Vec<Vertex>)>) {
-        let path = self.assets.get(e.asset as usize).cloned().flatten().unwrap_or_default();
-        let (texture, blend, thickness, c0, c1, repeat, us, vs, length, cutoff) = if path.ends_with(".bp") || self.sources.contains_key(&e.asset) {
-            let Some(bp) = self.blueprint(e.asset) else { return };
-            let EffectBp::Beam(b) = bp.as_ref() else { return };
-            (b.texture.clone(), b.blend_mode, b.thickness, b.start_color, b.end_color, b.repeat_rate, b.u_shift, b.v_shift, b.length, b.lod_cutoff)
-        } else {
-            // Textured beam (no blueprint).
-            self.request_texture(&path);
-            (path, 3, 0.2, [1.0; 4], [1.0; 4], 0.0, 0.0, 0.0, 0.0, 0.0)
-        };
+    fn beam(&mut self, e: &EffectView, look: &BeamLook, position: Vec3, rotation: Quat, end: Vec3, now: f32, ribbons: &mut Vec<(u32, Vec<Vertex>)>) {
+        let BeamLook { batch, blend, thickness, start_color: c0, end_color: c1, repeat, u_shift: us, v_shift: vs, length, cutoff } = *look;
         let thickness = if e.params[3].is_nan() { thickness } else { e.params[3] } * e.scale.max(0.01);
         // No far end from the sim: the blueprint's `Length` along the bone
         // (negative: backwards, exhausts).
@@ -1553,46 +1258,7 @@ impl Particles {
             let c = if blend != 3 && c0[3] == 0.0 && c1[3] == 0.0 { [c[0], c[1], c[2], 1.0] } else { c };
             ([us * now, f * v_len + vs * now], [0.5, 0.5], c)
         });
-        let b = self.batch(0.0, Kind::Beam, if blend == 3 { BEAM_ADD } else { blend.min(4) }, &texture, "");
-        ribbons.push((b, verts));
-    }
-
-    /// A light particle (`CreateLightParticle`): FA's `TLight`, a flat quad
-    /// of the given size and lifetime with no depth test, drawn to the glow.
-    fn light(&mut self, e: &EffectView, index: usize, position: Vec3, now: f32) {
-        let mut st = self.states[index];
-        self.light_at(e, &mut st, position, now);
-        self.states[index] = st;
-    }
-
-    /// Spawns a light (once per effect) born at `born` on the render clock.
-    fn light_at(&mut self, e: &EffectView, st: &mut State, position: Vec3, born: f32) {
-        if st.spawned {
-            return;
-        }
-        st.spawned = true;
-        let now = born;
-        // Lights name their textures briefly ('glow_02'): moho looks them up
-        // in /textures/particles/.
-        let full = |name: String| if name.is_empty() || name.contains('/') { name } else { format!("/textures/particles/{name}.dds") };
-        let texture = full(self.assets.get(e.asset as usize).cloned().flatten().unwrap_or_default());
-        let ramp = if e.ramp == u32::MAX { String::new() } else { full(self.assets.get(e.ramp as usize).cloned().flatten().unwrap_or_default()) };
-        self.request_texture(&texture);
-        self.request_texture(&ramp);
-        let size = if e.params[4].is_nan() { 1.0 } else { e.params[4] };
-        let life = if e.params[0].is_nan() { 5.0 } else { e.params[0].max(0.5) };
-        let batch = self.batch(0.0, Kind::Light, 3, &texture, &ramp);
-        self.batches[batch as usize].pending.push((
-            Record {
-                pos_rot: [position.x, position.y, position.z, 0.0],
-                vel_rate: [0.0; 4],
-                accel_size: [0.0, 0.0, 0.0, size],
-                time: [now, life, 0.0, 0.0],
-                tex: [1.0, 0.0, 1.0, 0.5],
-                drag_flags: [0.0, 0.0, 0.0, f32::from_bits(FLAG_FLAT)],
-            },
-            now + life,
-        ));
+        ribbons.push((batch, verts));
     }
 
     /// Frees the segments whose particles have all died and uploads this
@@ -2067,6 +1733,565 @@ fn emit_tick(ctx: &EmitContext, st: &mut State, count: f32, f0: f32, f1: f32, ou
     }
     st.rng = rng;
     n
+}
+
+/// Where a tick's effects are: what [`Placer::place`] reads.
+struct Placer<'a> {
+    /// The tick before's effects.
+    prev: &'a [EffectView],
+    alpha: f32,
+    view: &'a Sight,
+    launches: &'a [(u32, [f32; 3])],
+    resolve: &'a (dyn Fn(u32, u32) -> Option<(Vec3, Quat)> + Sync),
+}
+
+impl Placer<'_> {
+    fn lerp(&self, a: [f32; 3], b: [f32; 3]) -> Vec3 {
+        Vec3::from_array(a).lerp(Vec3::from_array(b), self.alpha)
+    }
+
+    /// An effect's view last tick, by search (a tick's own walk pairs them
+    /// all at once).
+    fn prev_index(&self, e: &EffectView) -> u32 {
+        self.prev.binary_search_by_key(&e.id, |x| x.id).map_or(u32::MAX, |i| i as u32)
+    }
+
+    /// The sim's rest-pose anchor, blended from its view last tick (`p`).
+    fn fallback(&self, e: &EffectView, p: Option<&EffectView>) -> (Vec3, Quat) {
+        (p.map_or(Vec3::from_array(e.position), |p| self.lerp(p.position, e.position)), Quat::from_array(e.rotation).normalize())
+    }
+
+    /// On the drawn (posed, interpolated) bone, when the entity's mesh is
+    /// drawn.
+    fn posed(&self, e: &EffectView) -> Option<(Vec3, Quat)> {
+        (e.entity != u32::MAX).then(|| (self.resolve)(e.entity, e.bone)).flatten().map(|(t, r)| (t + r * Vec3::from_array(e.offset), r))
+    }
+
+    /// `e`'s place (`k`: its index among last tick's effects). Pure:
+    /// interpolation, the off-screen test, and an attached one's posed
+    /// bone (a matrix product and decomposition).
+    fn place(&self, e: &EffectView, k: u32) -> Placed {
+        let p = self.prev.get(k as usize);
+        let end = p.map_or(Vec3::from_array(e.end), |p| self.lerp(p.end, e.end));
+        let rough = p.map_or(Vec3::from_array(e.position), |p| self.lerp(p.position, e.position));
+        // Off screen (judged on the sim's rest-pose position, before any
+        // posing): the posed bone isn't needed.
+        let offscreen = e.kind != EffectViewKind::Light && e.attached && {
+            let reach = if e.kind == EffectViewKind::Beam { if end.is_nan() { EMITTER_MARGIN } else { rough.distance(end) + EMITTER_MARGIN } } else { OFFSCREEN_MARGIN };
+            !visible(self.view, rough, reach)
+        };
+        let at = (e.attached && !offscreen).then(|| self.posed(e).unwrap_or_else(|| self.fallback(e, p)));
+        // A new effect on a projectile launched this tick: the sim
+        // already flew it a tick, from its launch point (moho's motion
+        // stage runs after the script stage that fired it). Without
+        // that tick's move its trail would start a tick of flight in
+        // front of the muzzle.
+        let launched = || self.launches.binary_search_by_key(&e.entity, |l| l.0).ok().map(|i| Vec3::from_array(e.position) - Vec3::from_array(self.launches[i].1));
+        let delta = if e.attached { p.map_or_else(|| launched().unwrap_or(Vec3::ZERO), |p| Vec3::from_array(e.position) - Vec3::from_array(p.position)) } else { Vec3::ZERO };
+        Placed { end, offscreen, at, delta, prev: k }
+    }
+
+    /// Where `e` emits from: its place on its bone; attached and off
+    /// screen, the sim's anchor; unattached, where it started (kept in
+    /// its state).
+    fn position_of(&self, e: &EffectView, pl: &Placed, st: &mut State) -> (Vec3, Quat) {
+        match pl.at {
+            Some(at) => at,
+            None if e.attached => self.fallback(e, self.prev.get(pl.prev as usize)),
+            None => *st.anchor.get_or_insert_with(|| self.posed(e).unwrap_or_else(|| self.fallback(e, self.prev.get(pl.prev as usize)))),
+        }
+    }
+}
+
+impl Emitter {
+    /// Takes what the scene gathered since the emitter was last home: new
+    /// asset names, the VFS (the first given), files changed on disk
+    /// (`--enable-disk-watch`; lowercase VFS paths: their blueprints load
+    /// again for the effects made from now on).
+    pub fn feed(&mut self, feed: Feed) {
+        if self.vfs.is_none() {
+            self.vfs = feed.vfs;
+        }
+        self.sources.extend(feed.sources.into_iter().map(|(i, s)| (i, s.into())));
+        for (i, path) in feed.assets {
+            let i = i as usize;
+            if self.assets.len() <= i {
+                self.assets.resize(i + 1, None);
+            }
+            self.assets[i] = Some(path);
+        }
+        if feed.changed.is_empty() {
+            return;
+        }
+        let hit = |p: &str| !p.is_empty() && feed.changed.iter().any(|c| *c == rts_core_engine::engine::vfs::normalise(p));
+        for (i, path) in self.assets.iter().enumerate() {
+            if path.as_deref().is_some_and(hit) {
+                if let Some(slot) = self.blueprints.get_mut(i) {
+                    *slot = None;
+                }
+                if let Some(b) = self.asset_batch.get_mut(i) {
+                    *b = BATCH_UNRESOLVED;
+                }
+                if let Some(l) = self.beam_looks.get_mut(i) {
+                    *l = None;
+                }
+            }
+        }
+    }
+
+    /// The blueprint of asset `i`, loading it on first request.
+    fn blueprint(&mut self, i: u32) -> Option<Arc<EffectBp>> {
+        if i == u32::MAX {
+            return None;
+        }
+        if self.blueprints.len() <= i as usize {
+            self.blueprints.resize_with(i as usize + 1, || None);
+        }
+        match &self.blueprints[i as usize] {
+            Some(Slot::Ready(b)) => return Some(b.clone()),
+            Some(_) => return None,
+            None => {}
+        }
+        let (Some(vfs), Some(Some(path))) = (self.vfs.clone(), self.assets.get(i as usize).cloned()) else { return None };
+        self.blueprints[i as usize] = Some(Slot::Loading);
+        self.loading.fetch_add(1, Ordering::Relaxed);
+        let tx = self.done_tx.clone();
+        let source = self.sources.get(&i).cloned();
+        rayon::spawn(move || {
+            let _s = rts_core_engine::prof_span!("load effect blueprint");
+            let bytes = match source {
+                Some(s) => Some(s.as_bytes().to_vec()),
+                None => vfs.read().ok().and_then(|v| v.read(&path).ok()),
+            };
+            let bp = bytes.and_then(|b| {
+                EffectBp::parse(&String::from_utf8_lossy(&b)).inspect_err(|e| tracing::warn!(path = %path, "effect blueprint doesn't parse (not drawn): {e}")).ok()
+            });
+            let _ = tx.send((i, bp));
+        });
+        None
+    }
+
+    /// Takes the blueprints whose loads finished; their textures are the
+    /// draw side's to load.
+    fn collect(&mut self) {
+        while let Ok((i, bp)) = self.done_rx.try_recv() {
+            self.loaded += 1;
+            if bp.is_none() {
+                let path = self.assets.get(i as usize).cloned().flatten().unwrap_or_default();
+                self.failures.push(format!("effect blueprint {path}"));
+            }
+            if let Some(bp) = &bp {
+                let (tex, ramp) = match bp {
+                    EffectBp::Emitter(e) => (e.texture.clone(), e.ramp.clone()),
+                    EffectBp::Beam(b) => (b.texture.clone(), String::new()),
+                    EffectBp::Trail(t) => (t.texture.clone(), t.ramp.clone()),
+                };
+                self.textures.extend([tex, ramp].into_iter().filter(|p| !p.is_empty()));
+            }
+            if self.blueprints.len() <= i as usize {
+                self.blueprints.resize_with(i as usize + 1, || None);
+            }
+            self.blueprints[i as usize] = Some(bp.map_or(Slot::Failed, |b| Slot::Ready(Arc::new(b))));
+        }
+    }
+
+    /// Between ticks: the blueprint loads finished since, for the draw
+    /// side (the textures they name start loading without waiting for the
+    /// next tick).
+    pub fn loads(&mut self) -> Emitted {
+        self.collect();
+        Emitted { textures: std::mem::take(&mut self.textures), failures: std::mem::take(&mut self.failures), loaded: std::mem::take(&mut self.loaded), ..Default::default() }
+    }
+
+    /// Effects of a snapshot that was never drawn and are not in the next
+    /// one: kept to emit backdated ([`Emitter::tick`]). Emitters and
+    /// lights; a trail or beam that lived one tick has nothing to show.
+    pub fn carry_missed(&mut self, views: &[EffectView], curves: &[EffectCurve]) {
+        for e in views {
+            if !matches!(e.kind, EffectViewKind::Emitter | EffectViewKind::Light) {
+                continue;
+            }
+            let own = curves[e.curves_start as usize..(e.curves_start + e.curves_len) as usize].to_vec();
+            let mut v = *e;
+            v.curves_start = 0;
+            v.curves_len = own.len() as u32;
+            self.missed.push((v, own, new_state(e)));
+        }
+    }
+
+    /// An effect gone from the snapshots before it emitted anything: its
+    /// blueprint was still loading on its only tick, as a one-tick impact
+    /// flash's is the first time it is used in a game. Kept (with the last
+    /// snapshot's view of it) to emit backdated once the blueprint is in.
+    fn carry_gone(&mut self, j: usize, prev: &[EffectView], prev_curves: &[EffectCurve]) {
+        let st = self.states[j];
+        let id = self.state_ids[j];
+        let Ok(k) = prev.binary_search_by_key(&id, |e| e.id) else { return };
+        let e = prev[k];
+        let unemitted = match e.kind {
+            EffectViewKind::Emitter => st.tick < e.created as i64 && !st.dead,
+            EffectViewKind::Light => !st.spawned,
+            _ => false,
+        };
+        if !unemitted {
+            return;
+        }
+        tracing::debug!(id, created = e.created, "effect gone before it emitted: carried");
+        let own = prev_curves[e.curves_start as usize..(e.curves_start + e.curves_len) as usize].to_vec();
+        let mut v = e;
+        v.curves_start = 0;
+        v.curves_len = own.len() as u32;
+        self.missed.push((v, own, st));
+    }
+
+    /// The draw batch of an effect's asset, resolved on first sight (the
+    /// blueprint requested; unresolved until it is in).
+    fn resolve_batch(&mut self, e: &EffectView) {
+        let a = e.asset as usize;
+        if e.asset == u32::MAX || matches!(e.kind, EffectViewKind::Light | EffectViewKind::Beam) {
+            return;
+        }
+        if self.asset_batch.len() <= a {
+            self.asset_batch.resize(a + 1, BATCH_UNRESOLVED);
+        }
+        if self.asset_batch[a] != BATCH_UNRESOLVED {
+            return;
+        }
+        let Some(bp) = self.blueprint(e.asset) else { return };
+        let ids = &self.batch_ids;
+        self.asset_batch[a] = match bp.as_ref() {
+            EffectBp::Emitter(b) => match b.blend_mode {
+                0..=4 => batch_id(ids, b.sort_order, Kind::Particle, b.blend_mode, &b.texture, &b.ramp),
+                5 => batch_id(ids, b.sort_order, Kind::Particle, REFRACT, &b.texture, &b.ramp),
+                _ => BATCH_NONE,
+            },
+            EffectBp::Trail(t) => batch_id(ids, t.sort_order, Kind::Trail, t.blend_mode.min(4), &t.texture, &t.ramp),
+            EffectBp::Beam(_) => BATCH_NONE,
+        };
+    }
+
+    /// How beam `e` draws, once its blueprint is in (a beam named by its
+    /// texture has none: FA's defaults).
+    fn beam_look(&mut self, e: &EffectView) -> Option<BeamLook> {
+        let a = e.asset as usize;
+        if let Some(Some(look)) = self.beam_looks.get(a) {
+            return Some(*look);
+        }
+        let path = self.assets.get(a).cloned().flatten()?;
+        let (texture, blend, thickness, start_color, end_color, repeat, u_shift, v_shift, length, cutoff) = if path.ends_with(".bp") || self.sources.contains_key(&e.asset) {
+            let bp = self.blueprint(e.asset)?;
+            let EffectBp::Beam(b) = bp.as_ref() else { return None };
+            (b.texture.clone(), b.blend_mode, b.thickness, b.start_color, b.end_color, b.repeat_rate, b.u_shift, b.v_shift, b.length, b.lod_cutoff)
+        } else {
+            // Textured beam (no blueprint).
+            self.textures.push(path.clone());
+            (path, 3, 0.2, [1.0; 4], [1.0; 4], 0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+        let batch = batch_id(&self.batch_ids, 0.0, Kind::Beam, if blend == 3 { BEAM_ADD } else { blend.min(4) }, &texture, "");
+        let look = BeamLook { batch, blend, thickness, start_color, end_color, repeat, u_shift, v_shift, length, cutoff };
+        if self.beam_looks.len() <= a {
+            self.beam_looks.resize(a + 1, None);
+        }
+        self.beam_looks[a] = Some(look);
+        Some(look)
+    }
+
+    /// A light particle (`CreateLightParticle`), once per effect: FA's
+    /// `TLight`, a flat quad of the given size and lifetime with no depth
+    /// test, drawn to the glow, born at `born` on the render clock.
+    fn light_at(&mut self, e: &EffectView, st: &mut State, position: Vec3, born: f32, out: &mut Vec<(u32, Record, f32)>) {
+        if st.spawned {
+            return;
+        }
+        st.spawned = true;
+        let now = born;
+        // Lights name their textures briefly ('glow_02'): moho looks them up
+        // in /textures/particles/.
+        let full = |name: String| if name.is_empty() || name.contains('/') { name } else { format!("/textures/particles/{name}.dds") };
+        let texture = full(self.assets.get(e.asset as usize).cloned().flatten().unwrap_or_default());
+        let ramp = if e.ramp == u32::MAX { String::new() } else { full(self.assets.get(e.ramp as usize).cloned().flatten().unwrap_or_default()) };
+        let size = if e.params[4].is_nan() { 1.0 } else { e.params[4] };
+        let life = if e.params[0].is_nan() { 5.0 } else { e.params[0].max(0.5) };
+        let batch = batch_id(&self.batch_ids, 0.0, Kind::Light, 3, &texture, &ramp);
+        self.textures.extend([texture, ramp].into_iter().filter(|p| !p.is_empty()));
+        out.push((
+            batch,
+            Record {
+                pos_rot: [position.x, position.y, position.z, 0.0],
+                vel_rate: [0.0; 4],
+                accel_size: [0.0, 0.0, 0.0, size],
+                time: [now, life, 0.0, 0.0],
+                tex: [1.0, 0.0, 1.0, 0.5],
+                drag_flags: [0.0, 0.0, 0.0, f32::from_bits(FLAG_FLAT)],
+            },
+            now + life,
+        ));
+    }
+
+    /// A tick's emission (sim tick `tick`, its effects placed at clock
+    /// tick - 1 + `alpha`): finished blueprint loads taken in, the
+    /// per-effect states merged with this tick's effects and their assets
+    /// resolved; then every effect placed (in parallel) and the tick's
+    /// records emitted (in parallel over chunks, merged in effect order):
+    /// emitters and trails, effects carried past their snapshots, lights;
+    /// and the tick's beams listed.
+    pub fn tick(&mut self, input: &EmitInput<'_>) -> Emitted {
+        let _s = rts_core_engine::prof_span!("particles tick");
+        self.collect();
+        let &EmitInput { effects, curves, prev, prev_curves, alpha, launches, water, ground, .. } = input;
+        let record = input.record;
+        let tick = input.tick as i64;
+        // A new sim tick: emitters and trails emit for it. One already
+        // seen (a snapshot sent again; the render tests' frames): only a
+        // deferred catch-up.
+        let new_tick = tick > self.last_tick;
+        self.last_tick = tick;
+        let work = new_tick || self.catchup_pending || record;
+        // The states, aligned with this tick's effects: a merge of the
+        // last ones (both in id order); new effects start fresh, gone ones
+        // drop.
+        if self.state_ids.len() != effects.len() || self.state_ids.iter().zip(effects).any(|(id, e)| *id != e.id) {
+            let _s = rts_core_engine::prof_span!("particles states");
+            let mut states = Vec::with_capacity(effects.len());
+            let mut j = 0;
+            for e in effects {
+                while j < self.state_ids.len() && self.state_ids[j] < e.id {
+                    self.carry_gone(j, prev, prev_curves);
+                    j += 1;
+                }
+                if j < self.state_ids.len() && self.state_ids[j] == e.id {
+                    states.push(self.states[j]);
+                    j += 1;
+                } else {
+                    states.push(new_state(e));
+                }
+            }
+            while j < self.state_ids.len() {
+                self.carry_gone(j, prev, prev_curves);
+                j += 1;
+            }
+            self.states = states;
+            self.state_ids = effects.iter().map(|e| e.id).collect();
+        }
+        // Blueprints requested and batches resolved for assets seen for
+        // the first time (serial: the loaders and the batch table).
+        if work {
+            let _s = rts_core_engine::prof_span!("particles assets");
+            for e in effects {
+                self.resolve_batch(e);
+            }
+            let missed = std::mem::take(&mut self.missed);
+            for (e, _, _) in &missed {
+                self.resolve_batch(e);
+            }
+            self.missed = missed;
+        }
+        let mut out = Emitted::default();
+        let mut recorded = Recorded::default();
+        // What's off screen in every view doesn't emit.
+        let view = Sight::new(input.sight, !record);
+        let placer = Placer { prev, alpha, view: &view, launches, resolve: input.resolve };
+        let now = tick as f32 - 1.0 + alpha;
+        // (No view yet: nothing emits; the ticks are caught up later.)
+        if work && !input.sight.is_empty() {
+            self.catchup_pending = false;
+            // Every effect's place, in parallel (~200k effects in a big
+            // air battle). The state they feed (emitters, trails) is then
+            // updated per chunk, in effect order.
+            let placed: Vec<Placed> = {
+                use rayon::prelude::*;
+                let _s = rts_core_engine::prof_span!("particles place");
+                // Each effect's view last tick, by one walk of the two lists
+                // (both in id order): a search per effect, twice (here and
+                // for its fallback place), was most of a tick's 5 ms over
+                // 200k effects.
+                let mut before = Vec::with_capacity(effects.len());
+                let mut j = 0;
+                for e in effects {
+                    while j < prev.len() && prev[j].id < e.id {
+                        j += 1;
+                    }
+                    before.push(if j < prev.len() && prev[j].id == e.id { j as u32 } else { u32::MAX });
+                }
+                if effects.len() >= PLACE_PARALLEL_MIN {
+                    effects.par_iter().zip(before.par_iter()).with_min_len(512).map_init(|| rts_core_engine::prof_span!("particles place (worker)"), |_, (e, &k)| placer.place(e, k)).collect()
+                } else {
+                    effects.iter().zip(&before).map(|(e, &k)| placer.place(e, k)).collect()
+                }
+            };
+            // Emission, in parallel over chunks of effects (each chunk its
+            // own list of records, merged in effect order below): emitters
+            // and trails for the new tick, plus any deferred catch-up.
+            let budget = AtomicU32::new(CATCHUP_BUDGET);
+            let deferred = std::sync::atomic::AtomicBool::new(false);
+            let fidelity = input.fidelity as usize;
+            // The tick's own window on the render clock, [tick - 1, tick].
+            let shown = (tick - 1) as f32;
+            let Self { states, blueprints, asset_batch, .. } = self;
+            let chunk_work = |effects: &[EffectView], placed: &[Placed], states: &mut [State], anchors: &mut Vec<(u32, (Vec3, Quat))>, laid: &mut Vec<(u32, Vec3, Vec3)>| -> Vec<(u32, Record, f32)> {
+                let mut out = Vec::new();
+                for ((e, pl), st) in effects.iter().zip(placed).zip(states.iter_mut()) {
+                    let (position, rotation) = placer.position_of(e, pl, st);
+                    if record {
+                        anchors.push((e.id, (position, rotation)));
+                    }
+                    // An attached emitter whose blueprint is still loading
+                    // (a weapon's flash, the first time it fires) may be
+                    // gone before it is in, and is then emitted late
+                    // (`carry_gone`): from where it is drawn now, on its
+                    // posed bone. The sim's place for it is the rest pose
+                    // (a turret's flash where its barrel pointed before it
+                    // turned).
+                    let waiting = |st: &mut State| {
+                        if e.attached && e.kind == EffectViewKind::Emitter && pl.at.is_some() {
+                            st.anchor = Some((position, rotation));
+                        }
+                    };
+                    let batch = match asset_batch.get(e.asset as usize) {
+                        Some(&b) if b != BATCH_UNRESOLVED && b != BATCH_NONE => b,
+                        _ => {
+                            waiting(st);
+                            continue;
+                        }
+                    };
+                    let Some(Some(Slot::Ready(bp))) = blueprints.get(e.asset as usize) else {
+                        waiting(st);
+                        continue;
+                    };
+                    let overrides = &curves[e.curves_start as usize..(e.curves_start + e.curves_len) as usize];
+                    match (e.kind, bp.as_ref()) {
+                        (EffectViewKind::Emitter, EffectBp::Emitter(bp)) => {
+                            if !bp.fidelity[fidelity] {
+                                continue;
+                            }
+                            let seen = emitter_visible(&view, position, bp.lod_cutoff) && !(pl.offscreen && bp.emit_if_visible);
+                            // Where the anchor was at the tick's start and
+                            // will be at its end (the sim's displacement).
+                            let from = (position - pl.delta * alpha, rotation);
+                            let to = (position + pl.delta * (1.0 - alpha), rotation);
+                            if emit_effect(e, bp, overrides, st, from, to, tick, shown, seen, water, ground, &budget, batch, &mut out) {
+                                deferred.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        (EffectViewKind::Trail, EffectBp::Trail(t))
+                            if new_tick && tick > st.tick => {
+                                st.tick = tick;
+                                let before = out.len();
+                                emit_trail(e, t, st, pl, position, alpha, shown, &view, batch, &mut out);
+                                if record {
+                                    laid.extend(out[before..].iter().map(|(_, r, _)| (e.id, Vec3::new(r.pos_rot[0], r.pos_rot[1], r.pos_rot[2]), Vec3::new(r.vel_rate[0], r.vel_rate[1], r.vel_rate[2]))));
+                                }
+                            }
+                        _ => {}
+                    }
+                }
+                out
+            };
+            let emit_span = rts_core_engine::prof_span!("particles emit");
+            let outputs: Vec<(Vec<(u32, Record, f32)>, Vec<(u32, (Vec3, Quat))>, Vec<(u32, Vec3, Vec3)>)> = {
+                use rayon::prelude::*;
+                let chunk = 1024;
+                effects
+                    .par_chunks(chunk)
+                    .zip(placed.par_chunks(chunk))
+                    .zip(states.par_chunks_mut(chunk))
+                    .map_init(
+                        || rts_core_engine::prof_span!("particles emit (worker)"),
+                        |_, ((es, pls), sts)| {
+                            let mut anchors = if record { Vec::with_capacity(es.len()) } else { Vec::new() };
+                            let mut laid = Vec::new();
+                            let out = chunk_work(es, pls, sts, &mut anchors, &mut laid);
+                            (out, anchors, laid)
+                        },
+                    )
+                    .collect()
+            };
+            drop(emit_span);
+            self.catchup_pending = deferred.load(Ordering::Relaxed);
+            {
+                let _s = rts_core_engine::prof_span!("particles merge");
+                out.records.reserve(outputs.iter().map(|o| o.0.len()).sum());
+                for (records, anchors, laid) in outputs {
+                    out.records.extend(records);
+                    recorded.trails_laid.extend(laid);
+                    recorded.anchors.extend(anchors);
+                }
+            }
+            // Effects carried past their snapshots (never drawn, or gone
+            // before their blueprint was in): emitted backdated, where the
+            // sim had them, once the blueprint is in (serial: few).
+            if new_tick && !self.missed.is_empty() {
+                let missed = std::mem::take(&mut self.missed);
+                for (e, own, mut st) in missed {
+                    let age = tick - e.created as i64;
+                    if age > MISSED_MAX_AGE {
+                        continue;
+                    }
+                    // Where it was drawn while it waited (its posed bone),
+                    // else where the sim had it.
+                    let (position, rotation) = st.anchor.unwrap_or_else(|| (Vec3::from_array(e.position), Quat::from_array(e.rotation).normalize()));
+                    if record {
+                        recorded.late_placed.push((e.id, e.entity, position));
+                    }
+                    match e.kind {
+                        EffectViewKind::Light => self.light_at(&e, &mut st, position, now - age as f32, &mut out.records),
+                        EffectViewKind::Emitter => {
+                            let batch = match self.asset_batch.get(e.asset as usize) {
+                                Some(&b) if b == BATCH_UNRESOLVED => {
+                                    // Blueprint still loading: next tick.
+                                    self.missed.push((e, own, st));
+                                    continue;
+                                }
+                                Some(&b) if b != BATCH_NONE => b,
+                                _ => continue,
+                            };
+                            let Some(Some(Slot::Ready(bp))) = self.blueprints.get(e.asset as usize) else { continue };
+                            let EffectBp::Emitter(bp) = bp.as_ref() else { continue };
+                            if !bp.fidelity[fidelity] {
+                                continue;
+                            }
+                            let seen = emitter_visible(&view, position, bp.lod_cutoff) && visible(&view, position, OFFSCREEN_MARGIN);
+                            if emit_effect(&e, bp, &own, &mut st, (position, rotation), (position, rotation), tick, shown, seen, water, ground, &budget, batch, &mut out.records) {
+                                self.missed.push((e, own, st));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Lights spawn once (serial: their batch is per texture pair).
+            if new_tick {
+                for (i, e) in effects.iter().enumerate() {
+                    if e.kind == EffectViewKind::Light && !self.states[i].spawned {
+                        let mut st = self.states[i];
+                        let (position, _) = placer.position_of(e, &placed[i], &mut st);
+                        self.light_at(e, &mut st, position, now, &mut out.records);
+                        self.states[i] = st;
+                    }
+                }
+            }
+        }
+        // The tick's beams (few): the frames place them; an unattached
+        // one stays where it started.
+        let mut beams = Vec::new();
+        for (i, e) in effects.iter().enumerate() {
+            if e.kind != EffectViewKind::Beam {
+                continue;
+            }
+            let Some(look) = self.beam_look(e) else { continue };
+            let anchor = (!e.attached).then(|| {
+                let k = placer.prev_index(e);
+                *self.states[i].anchor.get_or_insert_with(|| placer.posed(e).unwrap_or_else(|| placer.fallback(e, prev.get(k as usize))))
+            });
+            beams.push(Beam { index: i as u32, look, anchor });
+        }
+        out.beams = Some(beams);
+        out.textures = std::mem::take(&mut self.textures);
+        out.failures = std::mem::take(&mut self.failures);
+        out.loaded = std::mem::take(&mut self.loaded);
+        out.recorded = record.then_some(recorded);
+        out
+    }
 }
 
 #[cfg(test)]
