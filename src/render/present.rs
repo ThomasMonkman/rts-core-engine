@@ -265,6 +265,8 @@ pub struct Presenter {
     /// The head's own target: what a frame is drawn into when it isn't
     /// drawn into the window's drawable (remade when the size changes).
     target: Option<wgpu::Texture>,
+    /// Acquires that gave no texture (logged: see the acquire).
+    acquire_failures: u64,
     /// macOS, vsync off: the window's drawables, taken off this thread
     /// (`drawables.rs`). Made when vsync first goes off.
     #[cfg(target_os = "macos")]
@@ -311,6 +313,7 @@ impl Presenter {
             frames_done: Arc::default(),
             presented_last: true,
             target: None,
+            acquire_failures: 0,
             #[cfg(target_os = "macos")]
             drawables: None,
         }
@@ -496,8 +499,28 @@ impl Presenter {
             Some(s) if self.hidden.is_none() && !unreadable && !mailbox => {
                 self.pace();
                 let _a = rts_core_engine::prof_span!("acquire");
+                let asked = Instant::now();
                 let current = s.get_current_texture();
                 self.last_acquired = Some(Instant::now());
+                // No texture from a window that is shown: said in the log
+                // (the first few, then one in a hundred), with what the
+                // frame waited for, since the frame is then drawn offscreen
+                // and nothing else tells a stalled swapchain from a hidden
+                // window.
+                let status = match &current {
+                    wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_) => None,
+                    wgpu::CurrentSurfaceTexture::Timeout => Some("timeout"),
+                    wgpu::CurrentSurfaceTexture::Occluded => Some("occluded"),
+                    wgpu::CurrentSurfaceTexture::Outdated => Some("outdated"),
+                    wgpu::CurrentSurfaceTexture::Lost => Some("lost"),
+                    wgpu::CurrentSurfaceTexture::Validation => Some("validation error"),
+                };
+                if let Some(status) = status {
+                    self.acquire_failures += 1;
+                    if self.acquire_failures <= 5 || self.acquire_failures.is_multiple_of(100) {
+                        tracing::warn!(target: "graphics", status, count = self.acquire_failures, acquire_ms = asked.elapsed().as_millis() as u64, gpu_wait_ms = gpu_wait.as_millis() as u64, in_flight = self.frames_in_flight(), mode = ?self.config.present_mode, "no surface texture");
+                    }
+                }
                 Some(current)
             }
             _ => None,
