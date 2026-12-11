@@ -387,6 +387,27 @@ pub struct View<'a> {
     pub time: f32,
 }
 
+/// What of the command graph is the size of a head's frame, so each
+/// head's own ([`CommandGraph::swap_screen`]): the line layer, made the
+/// first time lines show, and the size it is made at.
+pub struct Screen {
+    layer: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    size: [u32; 2],
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self { layer: None, size: [1, 1] }
+    }
+}
+
+impl Screen {
+    /// For a frame `w` x `h`.
+    pub fn new(w: u32, h: u32) -> Self {
+        Self { layer: None, size: [w.max(1), h.max(1)] }
+    }
+}
+
 pub struct CommandGraph {
     vfs: Option<Arc<RwLock<Vfs>>>,
     /// For the loaders, which upload their textures themselves.
@@ -408,8 +429,7 @@ pub struct CommandGraph {
     composite_pipeline: wgpu::RenderPipeline,
     /// The line layer (frame-sized, made the first time lines show) and
     /// its bind group, and the frame's size.
-    layer: Option<(wgpu::TextureView, wgpu::BindGroup)>,
-    size: [u32; 2],
+    screen: Screen,
     failures: Vec<String>,
 }
 
@@ -557,17 +577,21 @@ impl CommandGraph {
             bracket_pipeline,
             line_pipeline,
             composite_pipeline,
-            layer: None,
-            size: [1, 1],
+            screen: Screen::default(),
             failures: Vec::new(),
         }
     }
 
+    /// Another head's line layer in, the one drawn with until now out.
+    pub fn swap_screen(&mut self, screen: &mut Screen) {
+        std::mem::swap(&mut self.screen, screen);
+    }
+
     /// The frame's size: the line layer is made again at it when next needed.
     pub fn resize(&mut self, w: u32, h: u32) {
-        if self.size != [w, h] {
-            self.size = [w.max(1), h.max(1)];
-            self.layer = None;
+        if self.screen.size != [w, h] {
+            self.screen.size = [w.max(1), h.max(1)];
+            self.screen.layer = None;
         }
     }
 
@@ -984,10 +1008,10 @@ impl CommandGraph {
                 }
             }
         }
-        if self.layer.is_none() && out.draws.iter().any(|(l, ..)| *l == LAYER_LINES) {
+        if self.screen.layer.is_none() && out.draws.iter().any(|(l, ..)| *l == LAYER_LINES) {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("command graph: line layer"),
-                size: wgpu::Extent3d { width: self.size[0], height: self.size[1], depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width: self.screen.size[0], height: self.screen.size[1], depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -1001,7 +1025,7 @@ impl CommandGraph {
                 layout: &self.layout,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.clamp) }],
             });
-            self.layer = Some((view, group));
+            self.screen.layer = Some((view, group));
         }
         if out.buffer.is_none() || count > out.capacity {
             out.capacity = count.max(4096).next_power_of_two();
@@ -1045,13 +1069,13 @@ impl CommandGraph {
     /// Whether `frame` has order lines: [`Self::draw_lines`] then needs a
     /// pass of its own, and [`Self::composite_lines`] the frame's pass back.
     pub fn has_lines(&self, frame: &GraphFrame) -> bool {
-        self.layer.is_some() && frame.buffer.is_some() && frame.draws.iter().any(|(l, ..)| *l == LAYER_LINES)
+        self.screen.layer.is_some() && frame.buffer.is_some() && frame.draws.iter().any(|(l, ..)| *l == LAYER_LINES)
     }
 
     /// The order lines into the line layer (cleared), their glow into
     /// `glow`, in `view` with its `globals`.
     pub fn draw_lines(&self, encoder: &mut wgpu::CommandEncoder, glow: &wgpu::TextureView, view: &super::camera::View, globals: &wgpu::BindGroup, frame: &GraphFrame) {
-        let Some((layer, _)) = &self.layer else { return };
+        let Some((layer, _)) = &self.screen.layer else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("command graph: order lines"),
             color_attachments: &[
@@ -1071,7 +1095,7 @@ impl CommandGraph {
 
     /// The line layer over the frame (in the view the pass is bound to).
     pub fn composite_lines<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        let Some((_, group)) = &self.layer else { return };
+        let Some((_, group)) = &self.screen.layer else { return };
         pass.set_pipeline(&self.composite_pipeline);
         pass.set_bind_group(1, group, &[]);
         pass.draw(0..3, 0..1);

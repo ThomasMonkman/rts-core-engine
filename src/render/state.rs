@@ -250,9 +250,6 @@ pub struct RenderState {
     /// a restart).
     pub second_wanted: Option<(SecondHeadSpec, u32, u32, f32)>,
     pub second_decided: bool,
-    /// Snapshots taken before the second head was decided on, for its
-    /// scene if it is made (the file system, the map).
-    pub second_stash: Vec<super::world::SceneDelta>,
     /// `--second-head`: overrides the Secondary Adapter option.
     pub second_head_flag: Option<SecondHeadSpec>,
     /// The cursor is on head 1's window.
@@ -279,8 +276,8 @@ pub struct Gpu {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub queue: wgpu::Queue,
-    /// The textures both heads' models load through (each once).
-    pub textures: super::texture_load::Cache,
+    /// The scene, which every head draws.
+    pub scene: super::present::SharedScene,
 }
 
 /// How FAF's second head shows (`secondary_adapter`, `--second-head`).
@@ -326,8 +323,6 @@ pub struct SecondHead {
     /// Its size (physical pixels) and scale (physical per logical pixel).
     pub size: (u32, u32),
     pub scale_factor: f32,
-    /// Snapshots taken since its last frame: its scene takes every one.
-    pub deltas: Vec<super::world::SceneDelta>,
     /// Root frame 1's draw list (physical pixels), made in the main
     /// window's frame (the interface runs once per main frame); shared
     /// with the frames that draw it.
@@ -512,11 +507,12 @@ impl RenderState {
         let world = super::world::World::new(surface_config.width, surface_config.height);
         let settings = super::world::RenderSettings { smaa: options.aa, ..Default::default() };
         let ui_renderer = super::ui::UiRenderer::new(&device, surface_format, &surface_config.view_formats);
-        let presenter = super::present::Presenter::new(device.clone(), queue.clone(), Some(surface), surface_config.clone(), scene, ui_renderer, options.screenshot.is_some(), options.gpu_passes);
+        let scene = super::present::Shared::new(scene);
+        let presenter = super::present::Presenter::new(device.clone(), queue.clone(), Some(surface), surface_config.clone(), scene.clone(), 0, ui_renderer, options.screenshot.is_some(), options.gpu_passes);
         // The window draws on its own thread, paced by its swapchain; each
         // frame it starts asks this (the main) thread for the next.
         let ready = proxy.clone();
-        let presenter = super::present::PresentThread::spawn(presenter, "present", move || {
+        let presenter = super::present::PresentThread::spawn(move || presenter, "present", move || {
             let _ = ready.send_event(super::app::UserEvent::PresentReady(0));
         });
         let (screenshot_tx, screenshot_rx) = std::sync::mpsc::channel();
@@ -624,11 +620,10 @@ impl RenderState {
             primary_display: String::new(),
             secondary_display: String::new(),
             displays_saved: false,
-            gpu: Gpu { instance, adapter, queue, textures: Default::default() },
+            gpu: Gpu { instance, adapter, queue, scene },
             second: None,
             second_wanted: None,
             second_decided: false,
-            second_stash: Vec::new(),
             second_head_flag: options.second_head.clone(),
             cursor_head: 0,
             vsync: true,
@@ -734,7 +729,6 @@ impl RenderState {
         if std::mem::replace(&mut self.second_decided, true) {
             return;
         }
-        let stash = std::mem::take(&mut self.second_stash);
         tracing::info!(option, flag = ?self.second_head_flag, "secondary adapter");
         let Some(spec) = self.second_head_flag.clone().or_else(|| option.and_then(SecondHeadSpec::from_option)) else { return };
         let scale = self.ui_scale();
@@ -750,7 +744,6 @@ impl RenderState {
             },
         };
         tracing::info!(?spec, width = w, height = h, scale, "second head");
-        self.second_stash = stash;
         self.second_wanted = Some((spec, w, h, scale));
     }
 
@@ -803,8 +796,13 @@ impl RenderState {
 
     /// Makes the second head decided on (`decide_second_head`): its window
     /// (borderless fullscreen on its monitor, a plain window, or none), its
-    /// surface on the same device, its scene and present thread. Both
-    /// heads' models load their textures through one cache from then on.
+    /// surface on the same device, and its present thread, which draws the
+    /// one scene (`scene::Head`). The thread configures the surface and
+    /// makes the head's part of the scene and its interface renderer: this
+    /// thread only makes the window and its surface (calls on the device
+    /// from here can wait on a lock the main window's present holds while
+    /// it waits for this thread's message loop; a second head never came
+    /// up on Windows for that).
     pub fn make_second_head(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
         let Some((spec, w, h, scale)) = self.second_wanted.take() else { return };
         let attributes = Window::default_attributes().with_title("RTS Core Engine (second head)").with_active(false);
@@ -869,17 +867,20 @@ impl RenderState {
             if !caps.present_modes.contains(&config.present_mode) {
                 config.present_mode = present_mode(self.vsync, &caps.present_modes, self.wayland);
             }
-            surface.configure(&self.device, &config);
         }
-        let queue = &self.gpu.queue;
-        let mut scene = super::scene::Scene::new(&self.device, queue, config.format, w, h);
-        scene.stage.models.share_textures(self.gpu.textures.clone());
-        let ui_renderer = super::ui::UiRenderer::new(&self.device, config.format, &config.view_formats);
-        // (Pass timing is the main head's: the heads would share its queries.)
         let mode = config.present_mode;
-        let presenter = super::present::Presenter::new(self.device.clone(), queue.clone(), surface, config, scene, ui_renderer, self.screenshot.is_some(), false);
+        let (device, queue, scene, screenshot_run) = (self.device.clone(), self.gpu.queue.clone(), self.gpu.scene.clone(), self.screenshot.is_some());
+        let make = move || {
+            if let Some(surface) = &surface {
+                surface.configure(&device, &config);
+            }
+            let head = scene.scene.lock().add_head(&device, &queue, config.format, w, h);
+            let ui_renderer = super::ui::UiRenderer::new(&device, config.format, &config.view_formats);
+            // (Pass timing is the main head's: the heads would share its queries.)
+            super::present::Presenter::new(device, queue, surface, config, scene, head, ui_renderer, screenshot_run, false)
+        };
         let proxy = self.proxy.clone();
-        let presenter = super::present::PresentThread::spawn(presenter, "present (head 2)", move || {
+        let presenter = super::present::PresentThread::spawn(make, "present (head 2)", move || {
             let _ = proxy.send_event(super::app::UserEvent::PresentReady(1));
         });
         presenter.command(super::present::Command::MinFrame(self.min_frame));
@@ -889,7 +890,6 @@ impl RenderState {
         if let Some(vfs) = self.world.models_vfs() {
             presenter.command(super::present::Command::UiVfs(vfs));
         }
-        self.presenter.command(super::present::Command::ShareTextures(self.gpu.textures.clone()));
         self.world.resize_head(1, w, h);
         // `--screenshot x.png`: head 2 saved first, as `x-head2.png`.
         let capture = self.screenshot.as_ref().map(|(p, _)| {
@@ -902,7 +902,6 @@ impl RenderState {
             presenter,
             size: (w, h),
             scale_factor: scale,
-            deltas: std::mem::take(&mut self.second_stash),
             ui_items: Default::default(),
             capture,
             capture_requested: false,

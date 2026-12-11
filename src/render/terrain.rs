@@ -748,13 +748,12 @@ pub struct TerrainRenderer {
     decal_water_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     behind_layout: wgpu::BindGroupLayout,
-    /// The frame behind the water and its depth ([`Self::set_behind`]).
-    behind: Option<wgpu::BindGroup>,
+    /// The frame-sized targets of the head being drawn.
+    targets: Targets,
     wrap: wgpu::Sampler,
     clamp: wgpu::Sampler,
     /// The sky's pipelines (each map's sky is in `Ready`).
     sky: super::sky::SkyRenderer,
-    normal_target: NormalTarget,
     bc: bool,
     /// For the decal loaders, which upload their textures themselves.
     gpu: (wgpu::Device, wgpu::Queue),
@@ -779,6 +778,15 @@ fn texture_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGrou
         ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
         count: None,
     }
+}
+
+/// What of the terrain's drawing is the size of a head's frame, so each
+/// head's own ([`TerrainRenderer::swap_targets`]): the normals pass's
+/// targets, and the frame behind the water with its depth
+/// ([`TerrainRenderer::set_behind`]).
+pub struct Targets {
+    normal_target: NormalTarget,
+    behind: Option<wgpu::BindGroup>,
 }
 
 /// The normals pass's targets, and the bind group the lit passes read them
@@ -941,7 +949,7 @@ impl TerrainRenderer {
             splat_pipeline: pipeline("splats", &decal_albedo_layout, "vs_splat", "fs_splat", &[splat_vertex], format, blend, depth_state(false, C::LessEqual, 0)),
             water_pipeline: pipeline("water: map", &water_layout, "vs_water", "fs_water", &[water_vertex], format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), depth_state(false, C::Less, 0)),
             behind_layout,
-            behind: None,
+            targets: Targets { normal_target: normal_target(device, &normal_layout, w, h), behind: None },
             wrap: wrap_sampler(device),
             sky: super::sky::SkyRenderer::new(device, globals, format, depth),
             clamp: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -953,7 +961,6 @@ impl TerrainRenderer {
                 anisotropy_clamp: 8,
                 ..Default::default()
             }),
-            normal_target: normal_target(device, &normal_layout, w, h),
             texture_layout,
             decal_layout,
             // (wgpu zero-fills new textures: black, alpha 0.)
@@ -985,7 +992,17 @@ impl TerrainRenderer {
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, w: u32, h: u32) {
-        self.normal_target = normal_target(device, &self.normal_layout, w, h);
+        self.targets.normal_target = normal_target(device, &self.normal_layout, w, h);
+    }
+
+    /// Targets for another head, its frame `w` x `h`.
+    pub fn make_targets(&self, device: &wgpu::Device, w: u32, h: u32) -> Targets {
+        Targets { normal_target: normal_target(device, &self.normal_layout, w, h), behind: None }
+    }
+
+    /// Another head's targets in, the ones drawn with until now out.
+    pub fn swap_targets(&mut self, targets: &mut Targets) {
+        std::mem::swap(&mut self.targets, targets);
     }
 
     /// A new terrain arrived: start loading its map's textures (once per map).
@@ -1428,14 +1445,14 @@ impl TerrainRenderer {
             label: Some("terrain: normals + depth"),
             color_attachments: &[
                 Some(wgpu::RenderPassColorAttachment {
-                    view: &self.normal_target.normals,
+                    view: &self.targets.normal_target.normals,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 1.0, b: 0.5, a: 1.0 }), store: wgpu::StoreOp::Store },
                 }),
                 // (Read only where the terrain drew, which writes it.)
                 Some(wgpu::RenderPassColorAttachment {
-                    view: &self.normal_target.light,
+                    view: &self.targets.normal_target.light,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
@@ -1510,13 +1527,13 @@ impl TerrainRenderer {
         let Some(r) = &self.ready else { return };
         pass.set_bind_group(1, &r.textures, &[]);
         pass.set_pipeline(if r.glow { &self.albedo_glow_pipeline } else { &self.albedo_pipeline });
-        pass.set_bind_group(2, &self.normal_target.group, &[]);
+        pass.set_bind_group(2, &self.targets.normal_target.group, &[]);
         pass.set_vertex_buffer(0, terrain.0.slice(..));
         pass.set_index_buffer(terrain.1.slice(..), wgpu::IndexFormat::Uint32);
         for r in terrain.2 {
             pass.draw_indexed(r.clone(), 0, 0..1);
         }
-        pass.set_bind_group(3, &self.normal_target.group, &[]);
+        pass.set_bind_group(3, &self.targets.normal_target.group, &[]);
         self.draw_decals(pass, r, 1, decals);
         // Splats (tread marks, footprints, ...) over the decals.
         if !self.splats.rings.is_empty() {
@@ -1538,17 +1555,17 @@ impl TerrainRenderer {
     /// Whether the map's own water will draw (it reads the frame behind
     /// it: the caller copies that first).
     pub fn draws_water(&self) -> bool {
-        self.behind.is_some() && self.ready.as_ref().is_some_and(|r| r.water.is_some())
+        self.targets.behind.is_some() && self.ready.as_ref().is_some_and(|r| r.water.is_some())
     }
 
     pub fn has_behind(&self) -> bool {
-        self.behind.is_some()
+        self.targets.behind.is_some()
     }
 
     /// The copies of the frame and its depth the water refracts
     /// (remade with the frame's buffers).
     pub fn set_behind(&mut self, device: &wgpu::Device, color: &wgpu::TextureView, depth: &wgpu::TextureView, reflection: &wgpu::TextureView) {
-        self.behind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.targets.behind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water: the frame behind"),
             layout: &self.behind_layout,
             entries: &[wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(color) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(depth) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(reflection) }],
@@ -1563,13 +1580,13 @@ impl TerrainRenderer {
             return;
         }
         pass.set_bind_group(1, &r.textures, &[]);
-        pass.set_bind_group(3, &self.normal_target.group, &[]);
+        pass.set_bind_group(3, &self.targets.normal_target.group, &[]);
         self.draw_decals(pass, r, 2, decals);
     }
 
     pub fn draw_water<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, quad: &'a wgpu::Buffer) -> bool {
         let Some(r) = &self.ready else { return false };
-        let Some(behind) = self.behind.as_ref().filter(|_| r.water.is_some()) else {
+        let Some(behind) = self.targets.behind.as_ref().filter(|_| r.water.is_some()) else {
             return true;
         };
         pass.set_bind_group(1, &r.textures, &[]);

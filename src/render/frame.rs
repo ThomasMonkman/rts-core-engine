@@ -2146,7 +2146,6 @@ pub fn second_frame(s: &mut RenderState) {
     };
     let (egui, egui_textures) = fps_readout(h, *show_status);
     h.presenter.frame(crate::render::present::Frame {
-        deltas: std::mem::take(&mut h.deltas),
         at: frame_start,
         input: Some(frame),
         ui_items: h.ui_items.clone(),
@@ -2205,16 +2204,13 @@ pub fn render_frame(s: &mut RenderState) {
         let _s = rts_core_engine::prof_span!("receive snapshots");
         s.world.receive(&s.snapshots, aspect)
     };
+    // To the scene every head draws: the next frame of any takes them in.
+    if !deltas.is_empty() {
+        s.gpu.scene.snapshots.lock().extend(deltas);
+    }
     // (When the world's blend was taken: the scene draws as of then.)
     let received = std::time::Instant::now();
     update_seek(s);
-    // Each head's scene takes every snapshot (a head decided on later
-    // takes the ones it missed).
-    if let Some(h) = &mut s.second {
-        h.deltas.extend(deltas.iter().cloned());
-    } else if !s.second_decided {
-        s.second_stash.extend(deltas.iter().cloned());
-    }
     // `--camera`, held through start-up, so the interface's opening camera
     // move (FAF restores its saved view) doesn't replace it; or the bench's
     // scripted camera, at the tick this frame draws, all the way through.
@@ -2654,7 +2650,6 @@ pub fn render_frame(s: &mut RenderState) {
     // The frame to the presenter: the snapshots, the input, the
     // interface's draw list, egui's output.
     let frame = crate::render::present::Frame {
-        deltas,
         at: received,
         input: Some(s.frame_input.clone()),
         ui_items: std::sync::Arc::new(std::mem::take(&mut s.ui_items)),

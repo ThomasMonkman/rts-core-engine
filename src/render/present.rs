@@ -1,8 +1,8 @@
 //! The window's GPU side: the scene, the interface's and egui's passes, the
 //! surface and its present. The main thread (events, input, the interface's
-//! Lua) hands it each frame as one [`Frame`]: the snapshots taken since the
-//! last, the input (cameras, views, selection), the interface's draw list
-//! and egui's output. The present thread asks for the next frame as it
+//! Lua) hands it each frame as one [`Frame`]: the input (cameras, views,
+//! selection), the interface's draw list and egui's output; the snapshots
+//! it takes go to the scene the heads share ([`Shared`]). The present thread asks for the next frame as it
 //! takes this one, so the main thread makes it while this one is prepared,
 //! encoded and presented. It hands back [`PresentOut`]: what the frame
 //! worked out (the cell grid for picking) and its timings.
@@ -16,12 +16,30 @@ use std::time::{Duration, Instant};
 use super::scene::Scene;
 use super::world::{FrameInput, FrameResults, SceneDelta};
 
+/// The scene the heads draw, one frame at a time ([`Presenter::frame`]),
+/// and the snapshots the main thread has taken for it since a frame last
+/// looked (`World::receive`'s, in order): whichever head draws next takes
+/// them in, so a tick's job starts with the first frame after its
+/// snapshot, and a frame made after a snapshot is never drawn without it
+/// (`--screenshot`: each head's frame at the held tick is of that tick).
+pub struct Shared {
+    pub scene: parking_lot::Mutex<Scene>,
+    pub snapshots: parking_lot::Mutex<Vec<SceneDelta>>,
+}
+
+pub type SharedScene = Arc<Shared>;
+
+impl Shared {
+    pub fn new(scene: Scene) -> SharedScene {
+        Arc::new(Self { scene: parking_lot::Mutex::new(scene), snapshots: Default::default() })
+    }
+}
+
 /// A frame from the main thread.
 pub struct Frame {
-    /// The snapshots taken since the last frame, in order, and when the
-    /// main thread took them: it reads entities as blended then
+    /// When the main thread made it (having taken the snapshots there
+    /// were: [`Shared::snapshots`]): it reads entities as blended then
     /// (`World::blend`), and the scene draws them so.
-    pub deltas: Vec<SceneDelta>,
     pub at: Instant,
     /// The input: cameras, views, selection, ghosts, the interface's
     /// meshes. `None`: the last frame's (a frame drawn again).
@@ -168,9 +186,6 @@ pub enum Command {
     /// An image the interface draws by name: made (`replace`) or its pixels
     /// rewritten (same size).
     Image { name: String, w: u32, h: u32, rgba: Vec<u8>, replace: bool },
-    /// Load the models' textures through this cache, which another head's
-    /// models share (each texture in GPU memory once).
-    ShareTextures(super::texture_load::Cache),
     /// The player did something in the window (a key, the mouse): a
     /// surface left alone ([`Presenter::rest_surface`]) is asked again now
     /// (the display is likely awake).
@@ -251,7 +266,10 @@ pub struct Presenter {
     /// offscreen.
     surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
-    pub scene: Scene,
+    /// The scene every head draws, and which of its heads this is
+    /// (`scene::Head`): taken for each frame ([`Self::frame`]).
+    scene: SharedScene,
+    head: u32,
     ui_renderer: super::ui::UiRenderer,
     egui_renderer: egui_wgpu::Renderer,
     /// The world overlays (lifebars, order ETAs, the drag box): their own
@@ -282,8 +300,6 @@ pub struct Presenter {
     /// `--screenshot` runs: offscreen frames paced faster than a hidden
     /// window's.
     screenshot_run: bool,
-    /// A texture cache to share, applied at the next frame's start.
-    share: Option<super::texture_load::Cache>,
     /// `Dump_Frame`s whose readback hasn't finished.
     saves: Vec<PendingSave>,
     /// The frames submitted, and how many of them the GPU has finished
@@ -319,14 +335,19 @@ pub struct Presenter {
 }
 
 impl Presenter {
+    /// A head of `scene`: `head` its number there (0: the one the scene
+    /// was made with; [`Scene::add_head`]'s otherwise).
     #[allow(clippy::too_many_arguments)]
-    pub fn new(device: wgpu::Device, queue: wgpu::Queue, surface: Option<wgpu::Surface<'static>>, config: wgpu::SurfaceConfiguration, scene: Scene, ui_renderer: super::ui::UiRenderer, screenshot_run: bool, gpu_passes: bool) -> Self {
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue, surface: Option<wgpu::Surface<'static>>, config: wgpu::SurfaceConfiguration, scene: SharedScene, head: u32, ui_renderer: super::ui::UiRenderer, screenshot_run: bool, gpu_passes: bool) -> Self {
         let egui_renderer = egui_wgpu::Renderer::new(&device, config.format, egui_wgpu::RendererOptions::default());
         let world_renderer = egui_wgpu::Renderer::new(&device, config.format, egui_wgpu::RendererOptions::default());
         let gpu_prof = super::gpu_prof::GpuProfiler::new(&device, &queue, gpu_passes);
-        let (mut ui_renderer, mut scene) = (ui_renderer, scene);
-        ui_renderer.set_table_layout(&device, scene.compute.icon_layout());
-        scene.wait_for_ticks = screenshot_run;
+        let mut ui_renderer = ui_renderer;
+        {
+            let mut scene = scene.scene.lock();
+            ui_renderer.set_table_layout(&device, scene.compute.icon_layout());
+            scene.wait_for_ticks = screenshot_run;
+        }
         tracing::info!(gpu_timing = gpu_prof.is_some(), "graphics timing");
         Self {
             device,
@@ -334,6 +355,7 @@ impl Presenter {
             surface,
             config,
             scene,
+            head,
             ui_renderer,
             egui_renderer,
             world_ctx: egui::Context::default(),
@@ -352,7 +374,6 @@ impl Presenter {
             vsync: true,
             hidden: None,
             screenshot_run,
-            share: None,
             saves: Vec::new(),
             frames_submitted: 0,
             frames_done: Arc::default(),
@@ -382,7 +403,9 @@ impl Presenter {
                 if let Some(s) = &self.surface {
                     s.configure(&self.device, &self.config);
                 }
-                self.scene.resize(&self.device, w, h);
+                let mut scene = self.scene.scene.lock();
+                scene.enter(&self.device, self.head);
+                scene.resize(&self.device, w, h);
             }
             Command::PresentMode { mode, vsync } => {
                 self.vsync = vsync;
@@ -411,7 +434,6 @@ impl Presenter {
             Command::UiVfs(vfs) => self.ui_renderer.set_vfs(vfs),
             Command::Image { name, w, h, rgba, replace: true } => self.ui_renderer.set_image(&name, w, h, rgba),
             Command::Image { name, w, h, rgba, replace: false } => self.ui_renderer.update_image(&self.queue, &name, w, h, &rgba),
-            Command::ShareTextures(cache) => self.share = Some(cache),
             // (Not sooner than the shortest rest: input every frame
             // would have a surface that can't present asked every frame.)
             Command::Wake => self.surface_retry = self.surface_retry.map(|at| at.min(self.surface_rest_from + SURFACE_REST_MIN)),
@@ -493,17 +515,15 @@ impl Presenter {
     }
 
     /// Another session's engine started: a fresh scene (nothing of the last
-    /// session's meshes, terrain, effects or decals), still sharing the
-    /// head's texture cache, so textures loaded before stay loaded.
-    fn new_session(&mut self) {
+    /// session's meshes, terrain, effects or decals) in the place of
+    /// `scene`, for every head.
+    fn new_session(&mut self, scene: &mut Scene) {
         let _s = rts_core_engine::prof_span!("present: new session");
-        let share = self.scene.stage.models.texture_share();
-        self.scene = Scene::new(&self.device, &self.queue, self.config.format, self.config.width, self.config.height);
-        self.ui_renderer.set_table_layout(&self.device, self.scene.compute.icon_layout());
-        self.scene.wait_for_ticks = self.screenshot_run;
-        if let Some(cache) = share {
-            self.scene.stage.models.share_textures(cache);
-        }
+        let mut fresh = Scene::new(&self.device, &self.queue, self.config.format, self.config.width, self.config.height);
+        fresh.adopt_heads(&self.device, scene);
+        fresh.wait_for_ticks = self.screenshot_run;
+        *scene = fresh;
+        self.ui_renderer.set_table_layout(&self.device, scene.compute.icon_layout());
     }
 
     /// Draws a frame: its snapshots taken in, the scene prepared with its
@@ -526,66 +546,9 @@ impl Presenter {
             return (self.lost(late.capture), LOST_FRAME);
         }
         let mut times = Times::default();
-        if let Some(cache) = self.share.take() {
-            self.scene.stage.models.share_textures(cache);
-        }
-        {
-            let _s = rts_core_engine::prof_span!("present: snapshots");
-            for delta in late.deltas {
-                if delta.new_session {
-                    self.new_session();
-                }
-                self.scene.apply(&self.device, delta);
-            }
-        }
-        times.snapshots = self.started.elapsed();
         let mut waited = Duration::ZERO;
-        if let Some(input) = late.input {
-            self.scene.set_input(&self.device, input);
-            self.scene.blend_at = Some(late.at);
-        }
-        let results = {
-            let _s = rts_core_engine::prof_span!("prepare scene");
-            let t = Instant::now();
-            let results = self.scene.prepare_frame(&self.device, &self.queue).then(|| self.scene.results());
-            times.prepare = t.elapsed();
-            results
-        };
-        let screen = [self.config.width as f32, self.config.height as f32];
-        // The interface's vertices. The world views' strategic icons (the
-        // projectiles' under the units') draw under it from the entity
-        // table (no vertices: `ui.rs`), under the econ labels.
-        {
-            let _s = rts_core_engine::prof_span!("strategic icons");
-            self.scene.sync_icons(&self.device, &self.queue, &mut self.ui_renderer);
-            let sources = super::overlays::Sources { scene: &self.scene, input: self.scene.input() };
-            let items = super::overlays::econ_items(&sources, &mut self.ui_renderer, &mut self.icon_cache);
-            let at = 0;
-            let _u = rts_core_engine::prof_span!("interface upload");
-            self.ui_renderer.scale = late.ui_scale;
-            let icons = super::ui::WorldIcons { at, views: self.scene.input().views.len().min(super::scene::MAX_VIEWS) };
-            // (The interface's list after them, drawn where it is.)
-            self.ui_renderer.prepare(&self.device, &self.queue, &[&items, &late.ui_items], icons, screen);
-            // (Where the icons' textures are in the atlas, when that changed.)
-            self.scene.compute.sync_entries(&self.device, &self.queue, &self.ui_renderer);
-            // The minimap's own layers: fog, range rings, the camera's outline.
-            let (rings, vision) = self.scene.minimap_layers();
-            self.ui_renderer.minimap.prepare(&self.device, &self.queue, self.scene.input().minimap.as_ref(), &rings, vision, screen);
-        }
-        // The world overlays, in their own egui context (logical points).
-        let ppp = late.pixels_per_point;
-        if self.world_ctx.pixels_per_point() != ppp {
-            self.world_ctx.set_pixels_per_point(ppp);
-        }
-        let points = [screen[0] / ppp, screen[1] / ppp];
-        let world_input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(points[0], points[1]))), ..Default::default() };
-        let world_output = {
-            let _s = rts_core_engine::prof_span!("world overlays");
-            let sources = super::overlays::Sources { scene: &self.scene, input: self.scene.input() };
-            self.world_ctx.run_ui(world_input, |ui| super::overlays::draw_world_overlays(ui.ctx(), &sources))
-        };
-        let world_primitives = self.world_ctx.tessellate(world_output.shapes, world_output.pixels_per_point);
-
+        // The window's texture first, before the scene is taken: its wait
+        // (a refresh with vsync on) is then no other head's.
         let acquire = Instant::now();
         // A `--screenshot` frame is drawn offscreen, whatever the window
         // can do (the file is the run's picture, and the surface's waits
@@ -611,6 +574,74 @@ impl Presenter {
         let (surface_texture, configured) = if self.hidden.is_none() && !unreadable && !mailbox && self.surface_rested() { self.acquire(gpu_wait) } else { (None, false) };
         times.acquire = acquire.elapsed().saturating_sub(gpu_wait);
         waited += acquire.elapsed();
+        // The scene, which every head draws, is this head's from here to
+        // the frame's submit: what the frame writes for its passes (the
+        // tick it commits, the particles' and the models' uploads) is drawn
+        // by this frame, in order.
+        let shared = self.scene.clone();
+        let mut scene = {
+            let _s = rts_core_engine::prof_span!("wait: the scene (another head's frame)");
+            shared.scene.lock()
+        };
+        scene.enter(&self.device, self.head);
+        let taken = Instant::now();
+        {
+            let _s = rts_core_engine::prof_span!("present: snapshots");
+            let deltas = std::mem::take(&mut *shared.snapshots.lock());
+            for delta in deltas {
+                if delta.new_session {
+                    self.new_session(&mut scene);
+                }
+                scene.apply(&self.device, delta);
+            }
+        }
+        times.snapshots = taken.elapsed();
+        if let Some(input) = late.input {
+            scene.set_input(&self.device, input);
+            scene.blend_at = Some(late.at);
+        }
+        let results = {
+            let _s = rts_core_engine::prof_span!("prepare scene");
+            let t = Instant::now();
+            let results = scene.prepare_frame(&self.device, &self.queue).then(|| scene.results());
+            times.prepare = t.elapsed();
+            results
+        };
+        let screen = [self.config.width as f32, self.config.height as f32];
+        // The interface's vertices. The world views' strategic icons (the
+        // projectiles' under the units') draw under it from the entity
+        // table (no vertices: `ui.rs`), under the econ labels.
+        {
+            let _s = rts_core_engine::prof_span!("strategic icons");
+            scene.sync_icons(&self.device, &self.queue, &mut self.ui_renderer);
+            let sources = super::overlays::Sources { scene: &scene, input: scene.input() };
+            let items = super::overlays::econ_items(&sources, &mut self.ui_renderer, &mut self.icon_cache);
+            let at = 0;
+            let _u = rts_core_engine::prof_span!("interface upload");
+            self.ui_renderer.scale = late.ui_scale;
+            let icons = super::ui::WorldIcons { at, views: scene.input().views.len().min(super::scene::MAX_VIEWS) };
+            // (The interface's list after them, drawn where it is.)
+            self.ui_renderer.prepare(&self.device, &self.queue, &[&items, &late.ui_items], icons, screen);
+            // (Where the icons' textures are in the atlas, when that changed.)
+            scene.compute.sync_entries(&self.device, &self.queue, &self.ui_renderer);
+            // The minimap's own layers: fog, range rings, the camera's outline.
+            let (rings, vision) = scene.minimap_layers();
+            self.ui_renderer.minimap.prepare(&self.device, &self.queue, scene.input().minimap.as_ref(), &rings, vision, screen);
+        }
+        // The world overlays, in their own egui context (logical points).
+        let ppp = late.pixels_per_point;
+        if self.world_ctx.pixels_per_point() != ppp {
+            self.world_ctx.set_pixels_per_point(ppp);
+        }
+        let points = [screen[0] / ppp, screen[1] / ppp];
+        let world_input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(points[0], points[1]))), ..Default::default() };
+        let world_output = {
+            let _s = rts_core_engine::prof_span!("world overlays");
+            let sources = super::overlays::Sources { scene: &scene, input: scene.input() };
+            self.world_ctx.run_ui(world_input, |ui| super::overlays::draw_world_overlays(ui.ctx(), &sources))
+        };
+        let world_primitives = self.world_ctx.tessellate(world_output.shapes, world_output.pixels_per_point);
+
         let offscreen = surface_texture.is_none().then(|| self.own_target());
         let frame_texture: &wgpu::Texture = match (&surface_texture, &offscreen) {
             (Some(t), _) => &t.texture,
@@ -638,7 +669,7 @@ impl Presenter {
             g.start_bracket(&mut bracket);
         }
         // Only when the pass runs (unwritten queries would read as garbage).
-        let normals_zone = if self.scene.map.is_ready() { self.gpu_prof.as_mut().and_then(|g| g.zone(super::gpu_prof::gpu_zone!("terrain normals pass"))) } else { None };
+        let normals_zone = if scene.map.is_ready() { self.gpu_prof.as_mut().and_then(|g| g.zone(super::gpu_prof::gpu_zone!("terrain normals pass"))) } else { None };
         let scene_zone = self.gpu_prof.as_mut().and_then(|g| g.zone(super::gpu_prof::gpu_zone!("scene pass")));
         let ui_zone = self.gpu_prof.as_mut().and_then(|g| g.zone(super::gpu_prof::gpu_zone!("ui pass")));
         {
@@ -647,7 +678,7 @@ impl Presenter {
                 self.egui_renderer.update_texture(&self.device, &self.queue, *id, delta);
             }
         }
-        let scene_encoders = self.scene.draw(&self.device, &view, self.gpu_prof.as_ref().and_then(|g| g.writes(scene_zone)), self.gpu_prof.as_ref().and_then(|g| g.writes(normals_zone)));
+        let scene_encoders = scene.draw(&self.device, &view, self.gpu_prof.as_ref().and_then(|g| g.writes(scene_zone)), self.gpu_prof.as_ref().and_then(|g| g.writes(normals_zone)));
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: overlays + interface + debug windows") });
         self.ui_renderer.minimap.encode(&mut encoder);
         // The world overlays over the scene, under the interface.
@@ -676,7 +707,7 @@ impl Presenter {
         // The SupCom interface over the scene (under the debug windows).
         {
             let _s = rts_core_engine::prof_span!("encode interface");
-            self.ui_renderer.draw(&self.device, &mut encoder, frame_texture, self.scene.compute.icon_pass().as_ref());
+            self.ui_renderer.draw(&self.device, &mut encoder, frame_texture, scene.compute.icon_pass().as_ref());
         }
         // `Dump_Frame`: the game's picture, before the debug windows.
         let mut readback = late.capture.as_ref().filter(|c| !c.with_debug_windows()).map(|_| self.copy_out(&mut encoder, frame_texture));
@@ -768,6 +799,11 @@ impl Presenter {
         if let Some(g) = self.gpu_prof.as_mut() {
             g.after_submit();
         }
+        // The frame is with the GPU: the scene is the next head's (the
+        // one that has waited longest, so a head drawing flat out doesn't
+        // keep it from the other).
+        let mesh_bounds = scene.take_new_mesh_bounds();
+        parking_lot::MutexGuard::unlock_fair(scene);
         let mut captured = false;
         if let (Some(capture), Some(readback)) = (late.capture, readback) {
             readback.map();
@@ -845,7 +881,7 @@ impl Presenter {
         };
         let mut out = self.out(results, cpu, gpu_wait);
         out.captured = captured;
-        out.mesh_bounds = self.scene.take_new_mesh_bounds();
+        out.mesh_bounds = mesh_bounds;
         (out, delay)
     }
 
@@ -1088,10 +1124,14 @@ pub struct PresentThread {
 }
 
 impl PresentThread {
-    /// Starts `presenter` on its own thread, paced by its swapchain. `ready`
-    /// tells the main thread to make the next frame (one asked for at a
-    /// time: see [`run`]).
-    pub fn spawn(presenter: Presenter, name: &str, ready: impl Fn() + Send + 'static) -> Self {
+    /// Starts a head's thread, paced by its swapchain: `make` its
+    /// presenter, made there (a head made while another draws configures
+    /// its surface and makes its part of the scene off the main thread,
+    /// which must not wait on the device: a present on another thread can
+    /// be holding it while it waits for the main thread's message loop).
+    /// `ready` tells the main thread to make the next frame (one asked for
+    /// at a time: see [`run`]).
+    pub fn spawn(make: impl FnOnce() -> Presenter + Send + 'static, name: &str, ready: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let out = std::sync::Arc::new(std::sync::Mutex::new(None));
         let o = out.clone();
@@ -1100,7 +1140,7 @@ impl PresentThread {
             .spawn(move || {
                 rts_core_engine::engine::tracy::name_current();
                 super::prioritise_render_thread();
-                run(presenter, rx, o, ready);
+                run(make(), rx, o, ready);
             })
             .expect("present thread");
         Self { tx, out }
@@ -1117,6 +1157,13 @@ impl PresentThread {
     /// The latest frame's output, if one finished since the last call.
     pub fn take_out(&self) -> Option<PresentOut> {
         self.out.lock().ok()?.take()
+    }
+}
+
+impl Drop for Presenter {
+    /// The head's part of the scene goes with it.
+    fn drop(&mut self) {
+        self.scene.scene.lock().remove_head(&self.device, self.head);
     }
 }
 
@@ -1148,7 +1195,6 @@ impl Last {
     /// The last frame again, over the input the scene has.
     fn again(&self) -> Frame {
         Frame {
-            deltas: Vec::new(),
             at: Instant::now(),
             input: None,
             ui_items: self.ui_items.clone(),
@@ -1338,7 +1384,7 @@ mod tests {
             if k == 1 || k == 3 {
                 std::thread::sleep(late_by);
             }
-            let frame = Frame { deltas: Vec::new(), at: Instant::now(), input: Some(input(k)), ui_items: Arc::default(), ui_scale: 1.0, egui: Arc::default(), egui_textures: Default::default(), pixels_per_point: 1.0, capture: None };
+            let frame = Frame { at: Instant::now(), input: Some(input(k)), ui_items: Arc::default(), ui_scale: 1.0, egui: Arc::default(), egui_textures: Default::default(), pixels_per_point: 1.0, capture: None };
             tx.send(Message::Frame(Box::new(frame))).unwrap();
             log.lock().unwrap().push(Ev::MainDone(k));
         }

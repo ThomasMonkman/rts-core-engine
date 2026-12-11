@@ -20,14 +20,17 @@
 //! beside the entity table (blueprint icons, icon atlas entries, mesh
 //! families and assets, army colours).
 //!
-//! What is per head: everything the passes write (`instances`, the bit
-//! arrays, counts, visible lists, draw arguments, the bone palette) and the
-//! two uniforms. What every head can share: the ring and the tables beside
-//! it.
+//! Each head has a `FrameCompute` of its own (`scene::Head`,
+//! [`FrameCompute::for_head`]): everything the passes write (`instances`,
+//! the bit arrays, counts, visible lists, draw arguments, the bone
+//! palette), the two uniforms, and its copies of the small tables (the
+//! icon tables name entries of the head's own interface atlas). The heads
+//! share the pipelines, and the ring, which the scene hands each at the
+//! commit or when it next draws ([`Committed`]).
 
 use bytemuck::{Pod, Zeroable};
 
-use super::table::{Ring, Tick};
+use super::table::Ring;
 
 const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/frame_compute.wgsl"));
 const MESH_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/mesh_compute.wgsl"));
@@ -326,6 +329,7 @@ pub struct FrameCompute {
     frame: wgpu::Buffer,
     views: wgpu::Buffer,
     ring: Option<Ring>,
+    ring_generation: u64,
     blueprints: wgpu::Buffer,
     families: wgpu::Buffer,
     family_ticks: wgpu::Buffer,
@@ -356,7 +360,7 @@ pub struct FrameCompute {
     slots: u32,
     icons: u32,
     meshes: u32,
-    ids: Vec<(u32, u32)>,
+    ids: std::sync::Arc<Vec<(u32, u32)>>,
     /// Mesh assets and families in their tables, bone matrices the palette
     /// must hold, and the world views the mesh buffers are sized for.
     asset_count: u32,
@@ -383,8 +387,44 @@ pub struct FrameCompute {
     atlas: f32,
 }
 
-impl FrameCompute {
-    pub fn new(device: &wgpu::Device) -> Self {
+/// A tick as the scene committed it, for a head's passes
+/// ([`FrameCompute::commit`]).
+pub struct Committed<'a> {
+    /// The ring, and how many times its buffers were made.
+    pub ring: &'a Ring,
+    pub ring_generation: u64,
+    pub seq: u64,
+    pub slots: u32,
+    pub icons: u32,
+    /// Entries of the mesh order.
+    pub meshes: u32,
+    /// (id, slot) of its entities, in id order.
+    pub ids: &'a std::sync::Arc<Vec<(u32, u32)>>,
+    /// Every blueprint seen so far on an entity that can show an icon,
+    /// ascending.
+    pub seen: &'a [u32],
+}
+
+/// The passes' layouts and pipelines: the same for every head (made once,
+/// handed on by [`FrameCompute::for_head`]).
+#[derive(Clone)]
+struct Programs {
+    shared_layout: wgpu::BindGroupLayout,
+    table_layout: wgpu::BindGroupLayout,
+    out_layout: wgpu::BindGroupLayout,
+    mesh_table_layout: wgpu::BindGroupLayout,
+    mesh_out_layout: wgpu::BindGroupLayout,
+    pose_table_layout: wgpu::BindGroupLayout,
+    pose_out_layout: wgpu::BindGroupLayout,
+    icon_layout: wgpu::BindGroupLayout,
+    mesh_layout: wgpu::BindGroupLayout,
+    pipelines: [wgpu::ComputePipeline; 5],
+    mesh_pipelines: [wgpu::ComputePipeline; 5],
+    pose_pipeline: wgpu::ComputePipeline,
+}
+
+impl Programs {
+    fn new(device: &wgpu::Device) -> Self {
         let compute = wgpu::ShaderStages::COMPUTE;
         let vertex = wgpu::ShaderStages::VERTEX;
         let entry = |binding, visibility, ty, dynamic: bool| wgpu::BindGroupLayoutEntry { binding, visibility, ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: dynamic, min_binding_size: None }, count: None };
@@ -413,6 +453,36 @@ impl FrameCompute {
         let entity_pipelines = five(pipelines("frame compute", SHADER, &table_layout, &out_layout, &["cs_blend", "cs_classify", "cs_count_blocks", "cs_count", "cs_place"]));
         let mesh_pipelines = five(pipelines("frame compute: meshes", MESH_SHADER, &mesh_table_layout, &mesh_out_layout, &["cs_mesh_classify", "cs_mesh_count_blocks", "cs_mesh_count", "cs_mesh_place", "cs_mesh_args"]));
         let pose_pipeline = pipelines("frame compute: bones", POSE_SHADER, &pose_table_layout, &pose_out_layout, &["cs_pose"]).remove(0);
+        Self { shared_layout, table_layout, out_layout, mesh_table_layout, mesh_out_layout, pose_table_layout, pose_out_layout, icon_layout, mesh_layout, pipelines: entity_pipelines, mesh_pipelines, pose_pipeline }
+    }
+}
+
+impl FrameCompute {
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self::with(device, Programs::new(device))
+    }
+
+    /// Another head's passes: the same pipelines, buffers of its own.
+    pub fn for_head(&self, device: &wgpu::Device) -> Self {
+        let programs = Programs {
+            shared_layout: self.shared_layout.clone(),
+            table_layout: self.table_layout.clone(),
+            out_layout: self.out_layout.clone(),
+            mesh_table_layout: self.mesh_table_layout.clone(),
+            mesh_out_layout: self.mesh_out_layout.clone(),
+            pose_table_layout: self.pose_table_layout.clone(),
+            pose_out_layout: self.pose_out_layout.clone(),
+            icon_layout: self.icon_layout.clone(),
+            mesh_layout: self.mesh_layout.clone(),
+            pipelines: self.pipelines.clone(),
+            mesh_pipelines: self.mesh_pipelines.clone(),
+            pose_pipeline: self.pose_pipeline.clone(),
+        };
+        Self::with(device, programs)
+    }
+
+    fn with(device: &wgpu::Device, programs: Programs) -> Self {
+        let Programs { shared_layout, table_layout, out_layout, mesh_table_layout, mesh_out_layout, pose_table_layout, pose_out_layout, icon_layout, mesh_layout, pipelines: entity_pipelines, mesh_pipelines, pose_pipeline } = programs;
         let uniform_buffer = |label, size| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let none = wgpu::BufferUsages::empty();
         Self {
@@ -431,6 +501,7 @@ impl FrameCompute {
             frame: uniform_buffer("frame compute: frame", std::mem::size_of::<FrameUniform>() as u64),
             views: uniform_buffer("frame compute: cull views", VIEW_STRIDE * VIEWS as u64),
             ring: None,
+            ring_generation: 0,
             blueprints: storage(device, "entity table: blueprint icons", 16, none),
             families: storage(device, "entity table: mesh families", 64, none),
             family_ticks: storage(device, "entity table: mesh families this tick", 16, none),
@@ -457,7 +528,7 @@ impl FrameCompute {
             slots: 0,
             icons: 0,
             meshes: 0,
-            ids: Vec::new(),
+            ids: Default::default(),
             asset_count: 0,
             family_count: 0,
             bones: 0,
@@ -499,17 +570,20 @@ impl FrameCompute {
 
     /// A tick's job is done: frames draw it from now on. Returns the id
     /// list of the tick before, for the table to reuse.
-    pub fn commit(&mut self, device: &wgpu::Device, tick: &mut Tick) -> Vec<(u32, u32)> {
-        if let Some(ring) = tick.ring.take() {
-            self.ring = Some(ring);
+    pub fn commit(&mut self, device: &wgpu::Device, tick: &Committed) -> Option<std::sync::Arc<Vec<(u32, u32)>>> {
+        if self.seq == tick.seq && self.ring_generation == tick.ring_generation {
+            return None;
+        }
+        if self.ring_generation != tick.ring_generation {
+            self.ring = Some(tick.ring.clone());
+            self.ring_generation = tick.ring_generation;
             self.binds = None;
         }
-        (self.seq, self.slots, self.icons, self.meshes) = (tick.seq, tick.slots, tick.icons, tick.order_entities.len() as u32);
-        let before = std::mem::replace(&mut self.ids, std::mem::take(&mut tick.ids));
-        if !tick.new_blueprints.is_empty() {
-            self.seen.append(&mut tick.new_blueprints);
-            self.seen.sort_unstable();
-            self.seen.dedup();
+        (self.seq, self.slots, self.icons, self.meshes) = (tick.seq, tick.slots, tick.icons, tick.meshes);
+        let before = std::mem::replace(&mut self.ids, tick.ids.clone());
+        if self.seen.len() != tick.seen.len() {
+            self.seen.clear();
+            self.seen.extend_from_slice(tick.seen);
             self.blueprints_stale = true;
         }
         let none = wgpu::BufferUsages::empty();
@@ -526,7 +600,7 @@ impl FrameCompute {
             self.selected_seq = 0;
         }
         self.fit_meshes(device);
-        before
+        Some(before)
     }
 
     /// The mesh passes' buffers, as large as the committed tick's order,
@@ -867,7 +941,7 @@ impl FrameCompute {
         let read = self.read(device, queue, &[(&self.args, self.args.size()), (&self.visible, VIEWS as u64 * self.icons as u64 * 4), (&self.instances, self.slots as u64 * INSTANCE_BYTES)]);
         let (args, visible, instances) = (&read[0], &read[1], &read[2]);
         let mut id_of = vec![u32::MAX; self.slots as usize];
-        for &(id, slot) in &self.ids {
+        for &(id, slot) in self.ids.iter() {
             id_of[slot as usize] = id;
         }
         let views = std::array::from_fn(|v| {

@@ -93,7 +93,7 @@ One process plays any number of sessions. The engine thread makes a fresh engine
 (`main.rs`), and a session ends when the renderer closes it (`SimControl::close`): **Exit to menu**
 (`ExitGame`) or **Restart** (`RestartSession`; a replay or a skirmish, not a networked game,
 `SessionCanRestart`), which launches the last session again (`Launch::Restart`). The next engine's
-first snapshot (`Snapshot::new_session`) clears the renderer's world and each head's scene; textures
+first snapshot (`Snapshot::new_session`) clears the renderer's world and the scene (every head's part of it); textures
 stay loaded.
 
 ## The timeline

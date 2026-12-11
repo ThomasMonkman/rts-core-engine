@@ -72,6 +72,7 @@ Every dependency in `Cargo.toml` and what it's for. Keep this in step when addin
 | `tracing`, `tracing-subscriber`, `tracing-appender` | Structured logging to `game.log` |
 | `tracing-tracy`, `tracy-client`, `tracy-client-sys`, `profiling` (optional, `--features tracy`) | Spans, frame marks and log events to the Tracy GUI. Pinned to the Tracy 0.13.1 protocol (Homebrew's `tracy`): bump them together with the GUI |
 | `memory-stats` | Process memory, for the status bar and Tracy plots |
+| `parking_lot` | The scene's lock, handed fairly between the heads' present threads (`src/render/present.rs`); already in the build through wgpu |
 | `sysinfo` | The machine a log came from: OS, CPU, memory (`src/diagnostics.rs`) |
 | `clap` | Command-line options (`src/cli.rs`) |
 | `lazy-regex` | Compiled-once regexes (log parsing, audits) |

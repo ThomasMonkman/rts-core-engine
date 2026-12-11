@@ -502,10 +502,6 @@ pub struct Models {
     gpu: (wgpu::Device, wgpu::Queue),
     /// The textures many models share (lookup, build), loaded once.
     shared: super::texture_load::Cache,
-    /// Every texture goes through `shared`, which another head's models
-    /// load through too (each head's scene has its own models; their
-    /// textures are loaded once between them).
-    share_all: bool,
     done_tx: Sender<Done>,
     done_rx: Receiver<Done>,
     clips: Vec<ClipSlot>,
@@ -891,7 +887,7 @@ pub const INTERFACE_BASE: u32 = 1 << 30;
 /// `base`: for a far level of detail, its LOD0's `.scm`, whose bones the
 /// mesh is rebound to ([`MeshData::rebind`]).
 #[allow(clippy::too_many_arguments)]
-fn load(gpu: &(wgpu::Device, wgpu::Queue), shared: &super::texture_load::Cache, share_all: bool, vfs: &RwLock<Vfs>, index: u32, asset: &RenderAsset, base: Option<&str>, bc: bool, skip: u32, with_mesh: bool) -> Loaded {
+fn load(gpu: &(wgpu::Device, wgpu::Queue), shared: &super::texture_load::Cache, vfs: &RwLock<Vfs>, index: u32, asset: &RenderAsset, base: Option<&str>, bc: bool, skip: u32, with_mesh: bool) -> Loaded {
     let _s = rts_core_engine::prof_span!("load model");
     let read = |path: &str| vfs.read().ok().and_then(|v| v.read(path).ok());
     let mut mesh = with_mesh.then(|| match read(&asset.mesh) {
@@ -909,7 +905,7 @@ fn load(gpu: &(wgpu::Device, wgpu::Queue), shared: &super::texture_load::Cache, 
     let loaded = {
         let Ok(vfs) = vfs.read() else { return Loaded { index, mesh, albedo: None, specteam: None, normals: None, secondary: None, lookup: None, skip } };
         let shared = |path: &str, srgb: bool, label: &str| shared.load(&gpu.0, &gpu.1, &vfs, path, srgb, bc, skip, label);
-        let mut texture = |path: &str, srgb: bool, label: &str| if share_all { shared(path, srgb, label) } else { super::texture_load::load_into(&gpu.0, &gpu.1, &mut encoder, &vfs, path, srgb, bc, skip, label) };
+        let mut texture = |path: &str, srgb: bool, label: &str| super::texture_load::load_into(&gpu.0, &gpu.1, &mut encoder, &vfs, path, srgb, bc, skip, label);
         Loaded {
             index,
             albedo: texture(&asset.albedo, true, "albedo"),
@@ -979,7 +975,6 @@ impl Models {
             bounds: Vec::new(),
             gpu: (device.clone(), queue.clone()),
             shared: Default::default(),
-            share_all: false,
             done_tx,
             done_rx,
             bc: device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
@@ -1331,18 +1326,6 @@ impl Models {
         self.version += 1;
     }
 
-    /// Loads every texture through `cache` from now on: a second head's
-    /// models share it, so each texture is in GPU memory once.
-    pub fn share_textures(&mut self, cache: super::texture_load::Cache) {
-        self.shared = cache;
-        self.share_all = true;
-    }
-
-    /// The texture cache shared with another head, if any.
-    pub fn texture_share(&self) -> Option<super::texture_load::Cache> {
-        self.share_all.then(|| self.shared.clone())
-    }
-
     /// The model for mesh `index`, starting its load on first request.
     pub fn get(&mut self, index: u32) -> Option<&GpuModel> {
         match self.slot(index)? {
@@ -1368,9 +1351,9 @@ impl Models {
         let (Some(vfs), Some(asset)) = (self.vfs.clone(), self.asset(index).cloned()) else { return false };
         // A far level of detail: the LOD0 mesh it belongs to.
         let base = self.assets.iter().enumerate().find_map(|(i, a)| a.as_ref().filter(|a| i as u32 != index && a.lods.iter().any(|l| l.1 == index)).map(|a| a.mesh.clone()));
-        let (tx, bc, skip, gpu, shared, share_all) = (self.done_tx.clone(), self.bc, self.skip, self.gpu.clone(), self.shared.clone(), self.share_all);
+        let (tx, bc, skip, gpu, shared) = (self.done_tx.clone(), self.bc, self.skip, self.gpu.clone(), self.shared.clone());
         rayon::spawn(move || {
-            let _ = tx.send(Done::Model(load(&gpu, &shared, share_all, &vfs, index, &asset, base.as_deref(), bc, skip, with_mesh)));
+            let _ = tx.send(Done::Model(load(&gpu, &shared, &vfs, index, &asset, base.as_deref(), bc, skip, with_mesh)));
         });
         true
     }

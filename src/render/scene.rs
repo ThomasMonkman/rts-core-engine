@@ -368,6 +368,12 @@ impl MeshDraw {
 type TickDone = (Box<super::table::Table>, super::table::Tick, Box<super::particles::Emitter>, super::particles::Emitted);
 
 pub struct Scene {
+    /// The heads drawing this scene ([`Head`]): the one whose part is in
+    /// the scene's own fields (the last to draw a frame: [`Scene::enter`]),
+    /// the others' parts by head, and how many were ever made.
+    current: u32,
+    parked: Vec<(u32, Head)>,
+    heads: u32,
     /// Group 0's layout; each view binds its own globals with the shared
     /// textures (`ViewGpu::bind_group`), remade when those change
     /// (`bind_generation`).
@@ -455,6 +461,17 @@ pub struct Scene {
     mesh_families: Vec<super::table::FamilyTick>,
     order_entities: Vec<u32>,
     tick_seq: u64,
+    /// The rest of the committed tick that each head's passes take
+    /// (`FrameCompute::commit`, at the commit or when the head next
+    /// draws): the ring's buffers as last made (counted), the slots in
+    /// use, the icon order's entries, the entities' (id, slot) in id
+    /// order, and every blueprint seen on an entity that can show an icon
+    /// (ascending).
+    ring: Option<(super::table::Ring, u64)>,
+    tick_slots: u32,
+    tick_icons: u32,
+    tick_ids: Arc<Vec<(u32, u32)>>,
+    seen_blueprints: Vec<u32>,
     /// Scratch for the draw lists: a bit per mesh asset and list.
     marks: Vec<u64>,
     /// Timed splats (tread marks, footprints) since the last frame, for
@@ -563,6 +580,73 @@ pub struct Scene {
     user_decals: Option<Arc<Vec<crate::engine::assets::scmap::Decal>>>,
 }
 
+
+/// A head's own part of the scene (a head: a window, or a picture drawn
+/// offscreen, with its present thread). Every head draws the one scene:
+/// the entity table and its tick job, the models, the particles, the
+/// terrain and the map are there once, and a tick is taken in once. What
+/// a head has to itself is what is the size of its frame, what its passes
+/// write each frame, and what it was last asked to draw:
+///
+/// - the frame's targets: depth, the shield fill's depth, the water's
+///   reflection, the range rings' depth copy, the bloom's and SMAA's, the
+///   terrain's normals and light and the frame behind the water
+///   (`terrain::Targets`), the command graph's line layer;
+/// - its views (`ViewGpu`: globals, draw lists) and their shadow cascades;
+/// - the frame's compute passes and everything they write
+///   (`FrameCompute`), with what its tables were last written from;
+/// - its input (cameras, views, selection), and when its frame was made.
+///
+/// One head's part is in the scene's own fields at a time: the head whose
+/// frame is being drawn ([`Scene::enter`], which changes the parts over
+/// when another head drew last). A head's frame is drawn whole with the
+/// scene held (`present.rs`: from its snapshots to its submit), so what a
+/// frame writes into buffers the heads share (the particles', the
+/// models', the map's) is drawn by that frame and no other.
+pub struct Head {
+    screen: [f32; 2],
+    depth_texture: wgpu::Texture,
+    depth: wgpu::TextureView,
+    shield_depth: (wgpu::Texture, wgpu::TextureView),
+    reflection: Option<[wgpu::TextureView; 3]>,
+    ranges: super::ranges::Ranges,
+    bloom: super::bloom::Bloom,
+    smaa: super::smaa::Smaa,
+    map: super::terrain::Targets,
+    graph: super::command_graph::Screen,
+    views_gpu: Vec<Option<ViewGpu>>,
+    cascades: Vec<Option<super::shadows::Cascades>>,
+    compute: super::frame_compute::FrameCompute,
+    families: Vec<super::frame_compute::FamilyRow>,
+    assets: Vec<super::frame_compute::AssetRow>,
+    family_radius: Vec<f32>,
+    meshes_from: Option<(u64, Option<u8>, bool)>,
+    ticks_from: Option<(u64, u64)>,
+    pose_generation: u64,
+    armies_from: Option<(Arc<Vec<[f32; 3]>>, Arc<Vec<u32>>)>,
+    input: super::world::FrameInput,
+    blend_at: Option<Instant>,
+    alpha: f32,
+}
+
+impl Head {
+    /// Another session's scene (`scene`): the head keeps its frame-sized
+    /// targets (they fit any scene) and nothing of the last session's
+    /// (its views, its passes' tables, its input).
+    fn start_over(&mut self, device: &wgpu::Device, scene: &Scene) {
+        let [w, h] = self.screen.map(|v| v as u32);
+        self.map = scene.map.make_targets(device, w, h);
+        self.graph = super::command_graph::Screen::new(w, h);
+        self.reflection = None;
+        self.views_gpu.clear();
+        self.cascades.clear();
+        self.compute = scene.compute.for_head(device);
+        (self.families, self.assets, self.family_radius) = Default::default();
+        (self.meshes_from, self.ticks_from, self.pose_generation, self.armies_from) = (None, None, u64::MAX, None);
+        self.input = Default::default();
+        self.blend_at = None;
+    }
+}
 
 /// What a world view draws with that its camera decides, written by
 /// `Scene::prepare_view` and read by `Scene::draw_view`. Each view has its
@@ -927,6 +1011,14 @@ impl Scene {
         let emitter = Box::new(particles.emitter());
         let depth = depth_target(device, w, h);
         Self {
+            current: 0,
+            parked: Vec::new(),
+            heads: 1,
+            ring: None,
+            tick_slots: 0,
+            tick_icons: 0,
+            tick_ids: Arc::default(),
+            seen_blueprints: Vec::new(),
             views_gpu: Vec::new(),
             shadows,
             overlay_view,
@@ -1022,6 +1114,118 @@ impl Scene {
             applied: None,
             user_decals: None,
         }
+    }
+
+    /// Another head for this scene, its frame `w` x `h` in `surface_format`:
+    /// its number, to [`Self::enter`] with before it draws.
+    pub fn add_head(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, surface_format: wgpu::TextureFormat, w: u32, h: u32) -> u32 {
+        let depth = depth_target(device, w, h);
+        let head = Head {
+            screen: [w as f32, h as f32],
+            depth_texture: depth.0,
+            depth: depth.1,
+            shield_depth: depth_texture(device, "scene: depth + shield fill", w, h, wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING),
+            reflection: None,
+            ranges: super::ranges::Ranges::new(device, DEPTH_FORMAT, w, h),
+            bloom: super::bloom::Bloom::new(device, surface_format, w, h),
+            smaa: super::smaa::Smaa::new(device, queue, surface_format, w, h),
+            map: self.map.make_targets(device, w, h),
+            graph: super::command_graph::Screen::new(w, h),
+            views_gpu: Vec::new(),
+            cascades: Vec::new(),
+            compute: self.compute.for_head(device),
+            families: Vec::new(),
+            assets: Vec::new(),
+            family_radius: Vec::new(),
+            meshes_from: None,
+            ticks_from: None,
+            pose_generation: u64::MAX,
+            armies_from: None,
+            input: Default::default(),
+            blend_at: None,
+            alpha: 0.0,
+        };
+        let id = self.heads;
+        self.heads += 1;
+        self.parked.push((id, head));
+        id
+    }
+
+    /// Head `id` is about to draw: its part into the scene's own fields
+    /// (the part there until now waits in its place), the committed tick
+    /// taken by its passes if it came while the head waited, and the
+    /// shared drawers that read a head's targets pointed at this one's.
+    /// Nothing when it drew the last frame too (one head: always).
+    pub fn enter(&mut self, device: &wgpu::Device, id: u32) {
+        if self.current == id {
+            return;
+        }
+        let Some(i) = self.parked.iter().position(|(h, _)| *h == id) else { return };
+        let (_, mut head) = self.parked.swap_remove(i);
+        self.swap_head(&mut head);
+        self.parked.push((std::mem::replace(&mut self.current, id), head));
+        drop(self.commit_compute(device));
+        self.stage.particles.set_background(device, &self.bloom.background);
+    }
+
+    /// Head `id` is gone (its window closed): its part is dropped.
+    pub fn remove_head(&mut self, device: &wgpu::Device, id: u32) {
+        if self.current == id {
+            // (Its part leaves the scene's own fields for another's.)
+            let Some(&(other, _)) = self.parked.first() else { return };
+            self.enter(device, other);
+        }
+        self.parked.retain(|(h, _)| *h != id);
+    }
+
+    /// A new session's scene takes over the heads of the last one's
+    /// (`old`): the head drawing keeps its number, with this scene's fresh
+    /// part (made at its size); the others keep their frame-sized targets
+    /// and start over with the rest ([`Head::start_over`]).
+    pub fn adopt_heads(&mut self, device: &wgpu::Device, old: &mut Scene) {
+        (self.current, self.heads) = (old.current, old.heads);
+        let mut parked = std::mem::take(&mut old.parked);
+        for (_, head) in &mut parked {
+            head.start_over(device, self);
+        }
+        self.parked = parked;
+    }
+
+    /// The scene's own fields that are a head's, and `head`'s, changed
+    /// over.
+    fn swap_head(&mut self, head: &mut Head) {
+        use std::mem::swap;
+        swap(&mut self.screen, &mut head.screen);
+        swap(&mut self.depth_texture, &mut head.depth_texture);
+        swap(&mut self.depth, &mut head.depth);
+        swap(&mut self.shield_depth, &mut head.shield_depth);
+        swap(&mut self.reflection, &mut head.reflection);
+        swap(&mut self.ranges, &mut head.ranges);
+        swap(&mut self.bloom, &mut head.bloom);
+        swap(&mut self.smaa, &mut head.smaa);
+        self.map.swap_targets(&mut head.map);
+        self.command_graph.swap_screen(&mut head.graph);
+        swap(&mut self.views_gpu, &mut head.views_gpu);
+        swap(&mut self.cascades, &mut head.cascades);
+        swap(&mut self.compute, &mut head.compute);
+        swap(&mut self.families, &mut head.families);
+        swap(&mut self.assets, &mut head.assets);
+        swap(&mut self.family_radius, &mut head.family_radius);
+        swap(&mut self.meshes_from, &mut head.meshes_from);
+        swap(&mut self.ticks_from, &mut head.ticks_from);
+        swap(&mut self.pose_generation, &mut head.pose_generation);
+        swap(&mut self.armies_from, &mut head.armies_from);
+        swap(&mut self.input, &mut head.input);
+        swap(&mut self.blend_at, &mut head.blend_at);
+        swap(&mut self.alpha, &mut head.alpha);
+    }
+
+    /// The committed tick, taken by the passes of the head drawing if they
+    /// are behind it. Returns the ids' list they held before.
+    fn commit_compute(&mut self, device: &wgpu::Device) -> Option<Arc<Vec<(u32, u32)>>> {
+        let (ring, ring_generation) = self.ring.as_ref().map(|(r, n)| (r, *n))?;
+        let tick = super::frame_compute::Committed { ring, ring_generation, seq: self.tick_seq, slots: self.tick_slots, icons: self.tick_icons, meshes: self.order_entities.len() as u32, ids: &self.tick_ids, seen: &self.seen_blueprints };
+        self.compute.commit(device, &tick)
     }
 
     /// The water's inputs, the size of the frame: the reflection pass's
@@ -1200,11 +1404,27 @@ impl Scene {
                 if self.vision.commit(device, queue, tick.ring.as_ref(), tick.seq, tick.vision) {
                     self.rebind();
                 }
-                table.recycle(self.compute.commit(device, &mut tick));
-                self.table = Some(table);
+                if let Some(ring) = tick.ring.take() {
+                    self.ring = Some((ring, self.ring.as_ref().map_or(1, |(_, n)| n + 1)));
+                }
+                if !tick.new_blueprints.is_empty() {
+                    self.seen_blueprints.append(&mut tick.new_blueprints);
+                    self.seen_blueprints.sort_unstable();
+                    self.seen_blueprints.dedup();
+                }
+                let before = std::mem::replace(&mut self.tick_ids, Arc::new(std::mem::take(&mut tick.ids)));
+                (self.tick_slots, self.tick_icons) = (tick.slots, tick.icons);
                 self.grid = tick.grid;
                 self.counts = tick.counts;
                 (self.mesh_families, self.order_entities, self.tick_seq) = (tick.families, tick.order_entities, tick.seq);
+                // The head drawing takes the tick now; another when it
+                // next draws (`enter`). The ids' list goes back to the
+                // table once no head's passes hold it.
+                drop(self.commit_compute(device));
+                if let Ok(ids) = Arc::try_unwrap(before) {
+                    table.recycle(ids);
+                }
+                self.table = Some(table);
                 self.stage.models.want_clips(&tick.new_clips);
                 let snap = tick.snapshot;
                 self.arrivals.push_back((arrived, snap.tick));
@@ -1281,7 +1501,9 @@ impl Scene {
     fn emit_job(&mut self, snapshot: Arc<Snapshot>, previous: Option<Arc<Snapshot>>, props: Arc<Props>) -> EmitJob {
         let mut emitter = self.emitter.take().expect("the emitter is home between jobs");
         emitter.feed(std::mem::take(&mut self.effect_feed));
-        let sight = self.input.views.iter().filter_map(|v| self.input.cameras.get(&v.camera)).map(CamView::of).map(|v| (frustum_planes(v.view_proj()), v.lod_plane())).collect();
+        // (Every head's views: an effect sits on its bone if any shows it.)
+        let inputs = std::iter::once(&self.input).chain(self.parked.iter().map(|(_, h)| &h.input));
+        let sight = inputs.flat_map(|i| i.views.iter().filter_map(|v| i.cameras.get(&v.camera))).map(CamView::of).map(|v| (frustum_planes(v.view_proj()), v.lod_plane())).collect();
         self.stage.models.force_lod = self.input.settings.force_lod;
         EmitJob {
             emitter,
