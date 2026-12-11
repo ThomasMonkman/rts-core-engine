@@ -260,8 +260,15 @@ pub struct Presenter {
     frames_submitted: u64,
     frames_done: Arc<AtomicU64>,
     /// The last frame went to the window (not offscreen, which is followed
-    /// by a long pause: see [`Presenter::late`]'s `prepared`).
+    /// by a long pause: see [`Presenter::frame`]'s `prepared`).
     presented_last: bool,
+    /// The head's own target: what a frame is drawn into when it isn't
+    /// drawn into the window's drawable (remade when the size changes).
+    target: Option<wgpu::Texture>,
+    /// macOS, vsync off: the window's drawables, taken off this thread
+    /// (`drawables.rs`). Made when vsync first goes off.
+    #[cfg(target_os = "macos")]
+    drawables: Option<super::drawables::Drawables>,
 }
 
 impl Presenter {
@@ -303,6 +310,9 @@ impl Presenter {
             frames_submitted: 0,
             frames_done: Arc::default(),
             presented_last: true,
+            target: None,
+            #[cfg(target_os = "macos")]
+            drawables: None,
         }
     }
 
@@ -327,6 +337,7 @@ impl Presenter {
                         s.configure(&self.device, &self.config);
                     }
                 }
+                self.sync_drawables();
             }
             Command::MinFrame(d) => self.min_frame = d,
             Command::VsyncPeriod(p) => self.vsync_period = p,
@@ -337,12 +348,54 @@ impl Presenter {
                 self.hidden = interval;
                 // Shown again: the next acquire starts a fresh estimate.
                 self.last_acquired = None;
+                self.sync_drawables();
             }
             Command::UiVfs(vfs) => self.ui_renderer.set_vfs(vfs),
             Command::Image { name, w, h, rgba, replace: true } => self.ui_renderer.set_image(&name, w, h, rgba),
             Command::Image { name, w, h, rgba, replace: false } => self.ui_renderer.update_image(&self.queue, &name, w, h, &rgba),
             Command::ShareTextures(cache) => self.share = Some(cache),
         }
+    }
+
+    /// Frames are drawn into the head's own target and shown through
+    /// `drawables.rs`: macOS, a window that isn't hidden, vsync off.
+    fn mailbox(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.drawables.is_some() && self.surface.is_some() && self.hidden.is_none() && !self.vsync && self.config.present_mode == wgpu::PresentMode::Immediate;
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
+    /// Starts or stops taking the window's drawables off this thread, after
+    /// a change to what [`Self::mailbox`] reads.
+    fn sync_drawables(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.drawables.is_none() && !self.vsync && self.config.present_mode == wgpu::PresentMode::Immediate {
+                self.drawables = self.surface.as_ref().and_then(super::drawables::Drawables::new);
+            }
+            if let Some(d) = &self.drawables {
+                d.set_wanted(self.mailbox());
+            }
+        }
+    }
+
+    /// The head's own target, at the frame's size.
+    fn own_target(&mut self) -> wgpu::Texture {
+        let size = wgpu::Extent3d { width: self.config.width, height: self.config.height, depth_or_array_layers: 1 };
+        if self.target.as_ref().is_none_or(|t| t.size() != size || t.format() != self.config.format) {
+            self.target = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("frame: the head's own target"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &self.config.view_formats,
+            }));
+        }
+        self.target.clone().expect("made above")
     }
 
     /// Another session's engine started: a fresh scene (nothing of the last
@@ -436,8 +489,11 @@ impl Presenter {
         // COPY_SRC) is drawn offscreen; the window keeps the last one.
         let unreadable = late.capture.is_some() && !self.config.usage.contains(wgpu::TextureUsages::COPY_SRC);
         let gpu_wait = self.wait_for_gpu();
+        // (Shown through a drawable taken off this thread: nothing to wait
+        // for here.)
+        let mailbox = self.mailbox();
         let current = match &self.surface {
-            Some(s) if self.hidden.is_none() && !unreadable => {
+            Some(s) if self.hidden.is_none() && !unreadable && !mailbox => {
                 self.pace();
                 let _a = rts_core_engine::prof_span!("acquire");
                 let current = s.get_current_texture();
@@ -460,21 +516,11 @@ impl Presenter {
             // `Command::Hidden`, which doesn't ask the surface): draw
             // offscreen, so the interface keeps running (a hidden lobby still
             // answers its peers) and `--screenshot` works without a visible
-            // window. Paced below: there is no vsync to wait on.
+            // window. Paced below: there is no vsync to wait on. (Or
+            // `mailbox`: the frame is copied to a drawable if one is free.)
             _ => None,
         };
-        let offscreen = surface_texture.is_none().then(|| {
-            self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("frame: offscreen target"),
-                size: wgpu::Extent3d { width: self.config.width, height: self.config.height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.config.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &self.config.view_formats,
-            })
-        });
+        let offscreen = surface_texture.is_none().then(|| self.own_target());
         let frame_texture: &wgpu::Texture = match (&surface_texture, &offscreen) {
             (Some(t), _) => &t.texture,
             (None, Some(t)) => t,
@@ -599,11 +645,29 @@ impl Presenter {
                 })
                 .collect()
         });
-        self.queue.submit(world_cmd_bufs.into_iter().chain(extra_cmd_bufs).chain(finished));
+        // The frame into the window's drawable, if one is free (`mailbox`).
+        #[cfg(target_os = "macos")]
+        let shown = mailbox
+            .then(|| self.drawables.as_ref()?.take())
+            .flatten()
+            .and_then(|drawable| {
+                let mut copy = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: into the drawable, and its present") });
+                let drawable = drawable.present(&mut copy, frame_texture)?;
+                // (Both kept until the GPU is done with them: see `present`.)
+                Some((copy.finish(), drawable, frame_texture.clone()))
+            });
+        #[cfg(not(target_os = "macos"))]
+        let shown: Option<(wgpu::CommandBuffer, (), ())> = None;
+        let (copy, kept) = match shown {
+            Some((copy, drawable, frame)) => (Some(copy), Some((drawable, frame))),
+            None => (None, None),
+        };
+        self.queue.submit(world_cmd_bufs.into_iter().chain(extra_cmd_bufs).chain(finished).chain(copy));
         self.frames_submitted += 1;
         let done = self.frames_done.clone();
         self.queue.on_submitted_work_done(move || {
             done.fetch_add(1, Ordering::Release);
+            drop(kept);
         });
         if let Some(g) = self.gpu_prof.as_mut() {
             g.after_submit();
@@ -632,7 +696,7 @@ impl Presenter {
         }
         self.start_saves();
         drop(submit_span);
-        let presented = surface_texture.is_some();
+        let presented = surface_texture.is_some() || mailbox;
         self.presented_last = presented;
         if let Some(t) = surface_texture {
             let _s = rts_core_engine::prof_span!("present");

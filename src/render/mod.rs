@@ -104,6 +104,8 @@ pub mod camera_path;
 pub mod command_graph;
 pub mod console;
 pub mod debug_lines;
+#[cfg(target_os = "macos")]
+mod drawables;
 pub mod frame;
 pub mod frame_compute;
 pub mod globals;
