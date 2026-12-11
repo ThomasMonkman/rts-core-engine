@@ -73,7 +73,7 @@ Every wgpu object is labelled, and the labels reach the backend, so a frame capt
 
 A frame's command buffers, in submit order:
 - `frame: start (GPU timing)`: the start of the GPU timing bracket (`GPU timing: frame start`, on adapters with timestamp queries; `GPU timing: frame end` closes it in the last buffer).
-- `frame: entity table + vision circles`: the compute pass `frame compute: blend, lists, bones` (the entity table: the blend, the icons' and the meshes' classify, count and place, the bone poses), `vision: blend circles` and `vision: bin circles`.
+- `frame: entity table + vision circles`: the compute pass `frame compute: blend, lists, bones` (the entity table: the blend, the icons' and the meshes' classify, count and place, the bone poses), `vision: blend circles` and, in a tick's first frame, `vision: bin circles`.
 - `frame: shadows + terrain normals`: one pass per sun cascade (`shadows: cascade 0 (near)` ...), then `terrain: normals + depth` (groups `terrain`, `decals: map`, `decals: sim (scorch marks, ...)`, `decals: interface`), then the ground-depth copy for the range overlays.
 - `frame: world`: the `world` pass, in debug groups in draw order: `sky`, `terrain` (then the albedo decals and `splats`), `boxes (models still loading) + icons`, `models`, `particles: underwater`, `water`, `water` (at Fidelity High on a map with water it resumes after the reflection pass `world (mirrored in the water)` and the frame and depth copies, as `world (water)`), `models: shields + effect techniques` (from the first shield fill on, in its own pass `world (shields: fill depth)` as `models: shield fills + shields`, then `world (after shields)`), then (after `ranges: mask` and `ranges: composite`, or the refraction copy, each resuming the pass as `world (after ...)`) `particles: beams`, `particles`, `particles: lights`, `ghosts: queued builds`, `resource icons`, `command graph: build sites`, then (only while order lines show: the pass `command graph: order lines` into the line layer, resuming as `world (after order lines)`) `command graph: line layer`, `command graph: waypoints + brackets`, `debug lines`, `ghosts: placement`.
 - `frame: post (bloom, SMAA)`: group `bloom` (`bloom: copy glow`, the blur passes), `bloom: add to frame`, then `SMAA: edges`, `SMAA: blend weights`, `SMAA: resolve`.
@@ -690,10 +690,15 @@ round the side's vision sources, not the grid. Each snapshot carries
 those sources (`Snapshot::vision`: entity, x, z, vision radius, own and
 allied armies); per tick the entity table's job pairs each with its circle
 in the snapshot before by id (`table::pair_vision`), and each frame the GPU
-blends the pairs as the units are (`vision_blend.wesl`) and bins them into
-one grid over the whole map
+blends the pairs as the units are (`vision_blend.wesl`). The circles are
+binned into one grid over the whole map
 (`render/vision.rs`, the range overlays' binning: a cell wholly inside a
-circle is clear, an empty one fogged, an edge cell lists its circles).
+circle is clear, an empty one fogged, an edge cell lists its circles), once
+a tick, in the first frame that draws it, by what each circle sweeps
+between the two ticks (`cs_sweep`): a cell is clear when a circle holds it
+the whole tick through and lists every circle that reaches it at any
+fraction, and a pixel in an edge cell is tested against the frame's own
+circles, so the picture is as binning every frame gave.
 `fog_factor` (globals.wesl) multiplies the colour of the terrain, decals,
 tread marks, water and unit meshes: 1 where the point's xz is inside a
 circle (a hard per-pixel edge), else 0.67 (moho's vision pass blends black

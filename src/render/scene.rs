@@ -2789,7 +2789,7 @@ impl Scene {
 
 
     /// The entity table's passes (what each view shows this frame), and fog
-    /// of war's vision circles, blended and binned: before anything draws
+    /// of war's vision circles, blended (and binned, once a tick): before anything draws
     /// from either (the world views, the interface's icons and minimap).
     pub fn encode_tables(&self, encoder: &mut wgpu::CommandEncoder) {
         self.compute.encode(encoder);

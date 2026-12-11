@@ -3538,6 +3538,103 @@ fn minimap_layers_draw_fog_rings_icons_and_outline() {
     assert_eq!(tinted(1), 0, "an enemy out of sight has no icon");
 }
 
+/// The fog's circles are binned once a tick, by what each sweeps between
+/// the two ticks (`vision_blend.wesl` `cs_sweep`), and every frame of the
+/// tick reads that grid: at any fraction the fog's pixels are the frame's
+/// own circles', a scout plane's among them, that moves units a tick.
+#[test]
+fn fog_follows_moving_circles_through_a_tick_binned_once() {
+    use rts_core_engine::ui::controls::DrawItem;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local tank = CreateUnitHPR('uel0201', 'ARMY_1', 640, GetTerrainHeight(640, 350), 350, 0, 0, 0)
+            local still = CreateUnitHPR('uel0201', 'ARMY_1', 700, GetTerrainHeight(700, 380), 380, 0, 0, 0)
+            local scout = CreateUnitHPR('uea0101', 'ARMY_1', 600, GetTerrainHeight(600, 400) + 12, 400, 0, 0, 0)
+            IssueMove({ tank }, { 760, 0, 300 })
+            IssueMove({ scout }, { 900, 0, 340 })
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.request.lock().unwrap().view_army = Some(1);
+    h.ticks(3);
+    h.settle();
+    h.ticks(40);
+    let map = h.scene.map_size.expect("map");
+    let (w, ht) = (256u32, 256u32);
+    let rect = [0.0, 0.0, 256.0, 256.0];
+    let size = [256.0, 256.0];
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut ui = h.icon_renderer();
+    let (mut moved, mut edges) = (0.0f32, Vec::<Vec<[f32; 3]>>::new());
+    for alpha in [0.0, 0.3, 0.7, 1.0, 0.1] {
+        // (No tick between these: the grid is the first frame's.)
+        h.scene.fixed_alpha = Some(alpha);
+        h.frame();
+        let circles = h.scene.vision_circles();
+        assert_eq!(circles.len(), 3, "{circles:?}");
+        let start: Vec<[f32; 3]> = edges.first().unwrap_or(&circles).clone();
+        moved = moved.max(circles.iter().zip(&start).map(|(a, b): (&[f32; 3], &[f32; 3])| (a[0] - b[0]).hypot(a[1] - b[1])).fold(0.0, f32::max));
+        edges.push(circles.clone());
+        // On the fastest circle, where a stale or a too generous cell
+        // would show.
+        let scout = circles.iter().zip(&start).max_by(|a, b| (a.0[0] - a.1[0]).abs().total_cmp(&(b.0[0] - b.1[0]).abs())).map_or(circles[0], |c| *c.0);
+        let mut camera = super::minimap::MinimapCamera::default();
+        camera.fit(size, map);
+        camera.snap(Some([scout[0], scout[1]]), Some(scout[2] * 3.0), size, map);
+        let map_rect = camera.map_rect(rect, map).expect("the map shows");
+        h.input.minimap = Some(super::minimap::MinimapView { rect, map: map_rect, camera, fog: true, ranges: false, outline: None, line: 1.0 });
+        let white = DrawItem::Quad { rect: [0.0, 0.0, w as f32, ht as f32], texture: None, uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4], tiled: false };
+        let items = [white, DrawItem::MinimapLayers { over: false }];
+        h.scene.sync_icons(&h.device, &h.queue, &mut ui);
+        ui.prepare(&h.device, &h.queue, &[&items], super::ui::WorldIcons::default(), [w as f32, ht as f32]);
+        h.scene.compute.sync_entries(&h.device, &h.queue, &ui);
+        h.frame();
+        ui.minimap.prepare(&h.device, &h.queue, h.input.minimap.as_ref(), &[], h.scene.minimap_layers().1, [w as f32, ht as f32]);
+        let target = h.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fog test"),
+            size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &super::ui::target_view_formats(format),
+        });
+        let texture_view = target.create_view(&Default::default());
+        let mut enc = h.device.create_command_encoder(&Default::default());
+        h.scene.encode_tables(&mut enc);
+        ui.minimap.encode(&mut enc);
+        ui.draw(&h.device, &mut enc, &target, h.scene.compute.icon_pass().as_ref());
+        h.queue.submit([enc.finish()]);
+        let data = texture_levels(&h, &texture_view).remove(0);
+        let (mut fogged, mut clear) = (0, 0);
+        for y in 0..ht {
+            for x in 0..w {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                if fx < map_rect[0] || fy < map_rect[1] || fx >= map_rect[2] || fy >= map_rect[3] {
+                    continue;
+                }
+                let [wx, wz] = camera.to_world(rect, [fx, fy]);
+                let dist = |c: &[f32; 3]| (wx - c[0]).hypot(wz - c[1]) - c[2];
+                if circles.iter().any(|c| dist(c).abs() < 0.02) {
+                    continue;
+                }
+                let want = if circles.iter().any(|c| dist(c) <= 0.0) { 255 } else { 171 };
+                let got = data[((y * w + x) * 4) as usize];
+                assert_eq!(got, want, "at {x},{y} (world {wx}, {wz}), fraction {alpha}: {circles:?}");
+                fogged += (want == 171) as u32;
+                clear += (want == 255) as u32;
+            }
+        }
+        assert!(fogged > 5_000 && clear > 5_000, "fraction {alpha}: fogged {fogged}, clear {clear}");
+    }
+    assert!(moved > 1.0, "a circle moves over the tick: {moved}");
+}
+
 /// The main thread picks strategic icons on demand (`World::icons_at`): the
 /// tick's cell grid gives the entities near the cursor, and the rule the
 /// GPU lists them by says whose icon is there. In a world view and on the
