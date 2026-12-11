@@ -4,7 +4,7 @@
 // is a run of one of them, and the instance index names an entry: the
 // entity's slot and the mesh asset drawn. The few instances the CPU
 // authors (ghosts, the interface's meshes) are bound in the same form.
-import package::table::{Instance, Asset, NONE, ASSET_WRECK, ASSET_CUTOUT, ASSET_EFFECT, ASSET_SCROLLS, ASSET_BUILD, ASSET_SHIELD, ASSET_MOTION_SHIFT, ASSET_STYLE_SHIFT};
+import package::table::{Instance, Asset, NONE, ASSET_WRECK, ASSET_CUTOUT, ASSET_EFFECT, ASSET_SCROLLS, ASSET_BUILD, ASSET_SHIELD, ASSET_TIMED, ASSET_MOTION_SHIFT, ASSET_STYLE_SHIFT};
 
 // A bone's skinning matrix: three rows.
 struct Bone {
@@ -57,13 +57,15 @@ fn mesh_instance(index: u32) -> MeshInstance {
     o.m3 = vec4<f32>(i.m0.w, i.m1.w, i.m2.w, 1.0);
     let style = (asset.flags >> ASSET_STYLE_SHIFT) & 0xfu;
     let grows = select(0u, 1u, style == SERAPHIM_BUILD);
+    // The mesh's age, for the techniques that run on it.
+    let age = select(0.0, i.misc.w, (asset.flags & ASSET_TIMED) != 0u);
     if ((asset.flags & ASSET_BUILD) != 0u) {
         // Build-in techniques read the fraction complete from `team.a`,
         // the technique from `params.x` and (the cube) the age.
         o.team = i.color;
         o.params = vec4<f32>(f32(style), 0.0, 0.0, 0.0);
         o.bones = vec4<u32>(i.bits.x, 0u, grows, 0u);
-        o.shading = vec4<f32>(asset.shading, 0.0, 0.0, i.misc.w);
+        o.shading = vec4<f32>(asset.shading, 0.0, 0.0, age);
     } else if ((asset.flags & ASSET_SHIELD) != 0u) {
         // Shields: `team.a` carries the health fraction.
         o.team = vec4<f32>(i.color.rgb, i.misc.z);
@@ -76,7 +78,7 @@ fn mesh_instance(index: u32) -> MeshInstance {
         o.params = vec4<f32>(f32((asset.flags & ASSET_WRECK) != 0u), f32((asset.flags & ASSET_CUTOUT) != 0u), bitcast<f32>(i.bits.w), f32((asset.flags & ASSET_EFFECT) != 0u));
         o.bones = vec4<u32>(i.bits.x, (asset.flags >> ASSET_MOTION_SHIFT) & 3u, 0u, i.bits.y);
         let scroll = select(vec2<f32>(0.0), i.misc.xy, (asset.flags & ASSET_SCROLLS) != 0u);
-        o.shading = vec4<f32>(asset.technique, scroll, i.misc.w);
+        o.shading = vec4<f32>(asset.technique, scroll, age);
     }
     return o;
 }

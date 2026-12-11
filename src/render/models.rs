@@ -106,6 +106,13 @@ impl GpuModel {
         self.mod_technique.map_or(self.shading as u8 as f32, |id| (super::mod_shaders::FIRST + id) as f32)
     }
 
+    /// Its shader reads the mesh's age in ticks (moho's `time -
+    /// material.x`): the effect techniques, and the UEF build cube, whose
+    /// texture scrolls by it. (Any other technique's instances carry 0.)
+    pub fn timed(&self) -> bool {
+        self.shading.timed() || self.build == Some(BuildShader::UefBuildCube)
+    }
+
     /// Casts no sun shadow: shield bubbles are see-through (moho's shield
     /// techniques have no shadow pass); nor the effect techniques but the
     /// cloaks; nor does the border round the map.
@@ -126,6 +133,7 @@ impl GpuModel {
             | on(self.build.is_some(), flag::BUILD)
             | on(self.build.is_none() && self.shading.is_shield(), flag::SHIELD)
             | on(self.shadowless(), flag::NO_SHADOW)
+            | on(self.timed(), flag::TIMED)
             | (self.vertex_motion as u32) << flag::MOTION_SHIFT
             | self.build.map_or(0, |b| b as u32) << flag::STYLE_SHIFT
             | level << flag::LEVEL_SHIFT;

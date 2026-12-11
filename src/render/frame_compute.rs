@@ -200,6 +200,7 @@ pub mod asset {
     pub const BUILD: u32 = 32;
     pub const SHIELD: u32 = 64;
     pub const NO_SHADOW: u32 = 128;
+    pub const TIMED: u32 = 1 << 18;
     pub const MOTION_SHIFT: u32 = 8;
     pub const STYLE_SHIFT: u32 = 12;
     pub const LEVEL_SHIFT: u32 = 16;

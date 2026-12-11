@@ -244,6 +244,8 @@ const ASSET_BUILD: u32 = 32u;
 const ASSET_SHIELD: u32 = 64u;
 // Casts no sun shadow (shields, most effect techniques).
 const ASSET_NO_SHADOW: u32 = 128u;
+// Its shader reads the mesh's age (others' instances carry 0).
+const ASSET_TIMED: u32 = 0x40000u;
 const ASSET_MOTION_SHIFT: u32 = 8u;
 const ASSET_STYLE_SHIFT: u32 = 12u;
 const ASSET_LEVEL_SHIFT: u32 = 16u;
