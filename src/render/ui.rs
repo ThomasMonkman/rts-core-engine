@@ -140,6 +140,16 @@ impl Packer {
     }
 }
 
+/// The interface pass's depth format: the strategic icons' draw order as
+/// depth (`icons.wesl`), which wants 24 bits of it.
+pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// The depth state of what draws in the interface's pass without looking
+/// at its depth buffer (everything but the strategic icons).
+pub fn no_depth() -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }
+}
+
 pub struct UiRenderer {
     /// Whether the pass draws through the target's plain view (see `new`).
     gamma_view: bool,
@@ -158,7 +168,13 @@ pub struct UiRenderer {
     /// The minimap's fog, range rings and camera outline, drawn where
     /// `DrawItem::MinimapLayers` stands (the frame prepares it).
     pub minimap: super::minimap_gpu::MinimapGpu,
-    table_icons: Option<wgpu::RenderPipeline>,
+    /// (Their occluders' pipeline, then their own: `icons.wesl`.)
+    table_icons: Option<[wgpu::RenderPipeline; 2]>,
+    /// The pass's depth buffer, as large as the target it was last drawn
+    /// over: only the strategic icons test and write it ([`DEPTH`]).
+    depth: std::sync::Mutex<Option<(wgpu::TextureView, [u32; 2])>>,
+    /// The icons' occluders are drawn (off: a test's reference picture).
+    pub occlude_icons: bool,
     icons: IconAtlas,
     /// Counts the texture files reloaded from disk.
     reloads: u32,
@@ -313,6 +329,8 @@ impl UiRenderer {
             format,
             minimap: super::minimap_gpu::MinimapGpu::new(device, format, !gamma_view),
             table_icons: None,
+            depth: Default::default(),
+            occlude_icons: true,
             icons: IconAtlas::default(),
             reloads: 0,
             packer: Packer::default(),
@@ -359,22 +377,36 @@ impl UiRenderer {
         let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/icons.wgsl")).into()) });
         let fragment = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("interface: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&self.layout), Some(table)], immediate_size: 0 });
-        self.table_icons = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState { module: &vertex, entry_point: Some("vs_icon"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState {
-                module: &fragment,
-                entry_point: Some("fs_icon"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: self.format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        }));
+        // The occluders write depth and no colour; the icons test it.
+        let pipeline = |label: &str, (vs, fs): (&str, &str), occluder: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module: &vertex, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &fragment,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.format,
+                        blend: (!occluder).then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: if occluder { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(occluder),
+                    depth_compare: Some(if occluder { wgpu::CompareFunction::Less } else { wgpu::CompareFunction::LessEqual }),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        self.table_icons = Some([pipeline("interface: strategic icons' occluders", ("vs_icon_occluder", "fs_icon_occluder"), true), pipeline(label, ("vs_icon", "fs_icon"), false)]);
     }
 
     /// The atlas entry of strategic icon `name` (its four states), made if
@@ -467,7 +499,7 @@ impl UiRenderer {
                 targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
             }),
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
+            depth_stencil: Some(no_depth()),
             multisample: Default::default(),
             multiview_mask: None,
             cache: None,
@@ -935,16 +967,33 @@ impl UiRenderer {
     /// `new`): a draw call per run of quads from one texture (the atlas, or
     /// an image's own), and where they stand among them the cull views'
     /// strategic icons from the entity table (`icons`; none: no scene).
-    pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Texture, icons: Option<&super::frame_compute::IconPass<'_>>) {
+    pub fn draw(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Texture, icons: Option<&super::frame_compute::IconPass<'_>>) {
         if self.batches.is_empty() {
             return;
         }
         let format = if self.gamma_view { target.format().remove_srgb_suffix() } else { target.format() };
         let view = &target.create_view(&wgpu::TextureViewDescriptor { label: Some("interface: target"), format: Some(format), ..Default::default() });
+        // The depth buffer, remade when the target's size changes.
+        let size = [target.width(), target.height()];
+        let mut depth = self.depth.lock().unwrap_or_else(|e| e.into_inner());
+        if depth.as_ref().is_none_or(|d| d.1 != size) {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("interface: depth (strategic icons)"),
+                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            *depth = Some((texture.create_view(&Default::default()), size));
+        }
+        let depth_view = &depth.as_ref().expect("made above").0;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("interface"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
-            depth_stencil_attachment: None,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth_view, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
             timestamp_writes: super::gpu_prof::pass_writes("interface"),
             occlusion_query_set: None,
             multiview_mask: None,
@@ -955,10 +1004,9 @@ impl UiRenderer {
             match kind {
                 Kind::Quads => {}
                 Kind::TableIcons(view) => {
-                    let (Some(icons), Some(table_icons)) = (icons, &self.table_icons) else { continue };
-                    pass.set_pipeline(table_icons);
+                    let (Some(icons), Some([occluders, table_icons])) = (icons, &self.table_icons) else { continue };
                     pass.set_bind_group(0, &self.bind_group, &[]);
-                    icons.draw(&mut pass, *view as usize);
+                    icons.draw(&mut pass, *view as usize, self.occlude_icons.then_some(occluders), table_icons);
                 }
                 Kind::MinimapUnder => self.minimap.draw_under(&mut pass),
                 Kind::MinimapOver => self.minimap.draw_over(&mut pass),

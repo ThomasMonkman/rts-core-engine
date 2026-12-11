@@ -3240,7 +3240,7 @@ fn strategic_icon_transparent_texels_draw_nothing() {
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    ui.draw(&mut enc, &target, None);
+    ui.draw(&h.device, &mut enc, &target, None);
     enc.copy_texture_to_buffer(
         target.as_image_copy(),
         wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(ht) } },
@@ -3313,7 +3313,7 @@ fn table_strategic_icons_draw_between_the_items() {
     let view = target.create_view(&Default::default());
     let mut enc = h.device.create_command_encoder(&Default::default());
     h.scene.compute.encode(&mut enc);
-    ui.draw(&mut enc, &target, h.scene.compute.icon_pass().as_ref());
+    ui.draw(&h.device, &mut enc, &target, h.scene.compute.icon_pass().as_ref());
     h.queue.submit([enc.finish()]);
     let data = texture_levels(&h, &view).remove(0);
     let px = |x: u32, y: u32| -> [u8; 3] {
@@ -3327,6 +3327,76 @@ fn table_strategic_icons_draw_between_the_items() {
     assert!(tinted(300..320) > 8, "the icon's grey fill takes the army's colour {army:?} over the quad before it ({} pixels)", tinted(300..320));
     assert_eq!(tinted(320..340), 0, "the quad after the icons is over them");
     assert_eq!(px(325, 240), [255, 255, 255]);
+}
+
+/// Icons piled on each other draw the same picture with their occluders
+/// (`icons.wesl`: the texels under a later icon's opaque ones are never
+/// shaded) as every icon drawn whole in order: two armies' units packed
+/// together and zoomed out, some selected, one under the cursor.
+#[test]
+fn piled_strategic_icons_draw_the_same_with_their_occluders() {
+    use rts_core_engine::ui::controls::DrawItem;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local ids = {'uel0201', 'uea0102', 'ueb1101', 'uel0105', 'uel0001', 'uea0203'}
+            for i = 0, 699 do
+                local x, z = 480 + math.mod(i, 35) * 2, 480 + math.floor(i / 35) * 2
+                local u = CreateUnitHPR(ids[math.mod(i, 6) + 1], math.mod(i, 2) == 0 and 'ARMY_2' or 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0)
+                u:SetFireState(1)
+            end
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(3);
+    h.settle();
+    h.scene.fixed_alpha = Some(0.4);
+    let units: Vec<u32> = h.scene.frame_entities().iter().filter(|e| e.kind.is_unit()).map(|e| e.id).collect();
+    h.input.selection = units.iter().copied().step_by(37).collect();
+    h.input.icon_hover = Some(units[units.len() / 2]);
+    if let Some(c) = h.world.camera_mut() {
+        c.target = Vec3::new(515.0, 18.0, 500.0);
+        c.zoom = 500.0;
+    }
+    h.frame();
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut ui = h.icon_renderer();
+    let (w, ht) = (640u32, 480u32);
+    // (A grey quad under the icons, a strip over them.)
+    let quad = |rect: [f32; 4], color: [f32; 4]| DrawItem::Quad { rect, texture: None, uv: [0.0, 0.0, 1.0, 1.0], color, tiled: false };
+    let items = [quad([0.0, 0.0, 640.0, 480.0], [0.3, 0.3, 0.3, 1.0]), quad([330.0, 0.0, 340.0, 480.0], [1.0, 1.0, 1.0, 0.5])];
+    h.scene.sync_icons(&h.device, &h.queue, &mut ui);
+    ui.prepare(&h.device, &h.queue, &[&items], super::ui::WorldIcons { at: 1, views: 1 }, [w as f32, ht as f32]);
+    h.scene.compute.sync_entries(&h.device, &h.queue, &ui);
+    h.frame();
+    let mut draw = |occlude: bool| {
+        ui.occlude_icons = occlude;
+        let target = h.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("icon test"),
+            size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &super::ui::target_view_formats(format),
+        });
+        let view = target.create_view(&Default::default());
+        let mut enc = h.device.create_command_encoder(&Default::default());
+        h.scene.compute.encode(&mut enc);
+        ui.draw(&h.device, &mut enc, &target, h.scene.compute.icon_pass().as_ref());
+        h.queue.submit([enc.finish()]);
+        texture_levels(&h, &view).remove(0)
+    };
+    let (whole, occluded) = (draw(false), draw(true));
+    let background = [77u8, 77, 77];
+    let drawn = whole.chunks_exact(4).filter(|p| p[..3] != background).count();
+    assert!(drawn > 2000, "the icons cover a good part of the frame: {drawn} pixels");
+    let differing = whole.chunks_exact(4).zip(occluded.chunks_exact(4)).filter(|(a, b)| a != b).count();
+    assert_eq!(differing, 0, "pixels that differ with the occluders drawn");
 }
 
 /// The minimap's layers the GPU draws from its own data (`minimap_gpu.rs`),
@@ -3399,7 +3469,7 @@ fn minimap_layers_draw_fog_rings_icons_and_outline() {
         let mut enc = h.device.create_command_encoder(&Default::default());
         h.scene.encode_tables(&mut enc);
         ui.minimap.encode(&mut enc);
-        ui.draw(&mut enc, &target, h.scene.compute.icon_pass().as_ref());
+        ui.draw(&h.device, &mut enc, &target, h.scene.compute.icon_pass().as_ref());
         h.queue.submit([enc.finish()]);
         let data = texture_levels(h, &texture_view).remove(0);
         data.chunks_exact(4).map(|p| [p[2], p[1], p[0]]).collect()

@@ -22,8 +22,8 @@ pub fn record_main(s: &mut RenderState, interval_s: f32, main_ms: f32) {
     if !bench_frames::enabled() {
         return;
     }
-    let (render_ms, gpu_ms) = (s.present_out.cpu_ms, s.present_out.gpu_last_ms);
-    bench_frames::push(0, frame(s.world.tick, interval_s, main_ms, render_ms, gpu_ms, s.visibility.hidden()));
+    let (render_ms, gpu_ms, gpu_wait_ms) = (s.present_out.cpu_ms, s.present_out.gpu_last_ms, s.present_out.gpu_wait_ms);
+    bench_frames::push(0, frame(s.world.tick, interval_s, main_ms, render_ms, gpu_ms, gpu_wait_ms, s.visibility.hidden()));
     if s.bench_refreshed.is_none_or(|t| t.elapsed() >= REFRESH) {
         s.bench_refreshed = Some(Instant::now());
         refresh(s);
@@ -33,13 +33,13 @@ pub fn record_main(s: &mut RenderState, interval_s: f32, main_ms: f32) {
 /// The second head's frame, at the end of `second_frame` (drawing `tick`).
 pub fn record_second(h: &SecondHead, tick: u64, interval_s: f32) {
     if bench_frames::enabled() {
-        bench_frames::push(1, frame(tick, interval_s, h.main_ms, h.cpu_ms, h.gpu_ms, h.visibility.hidden()));
+        bench_frames::push(1, frame(tick, interval_s, h.main_ms, h.cpu_ms, h.gpu_ms, h.gpu_wait_ms, h.visibility.hidden()));
     }
 }
 
-fn frame(tick: u64, interval_s: f32, main_ms: f32, render_ms: f32, gpu_ms: f32, hidden: bool) -> Frame {
+fn frame(tick: u64, interval_s: f32, main_ms: f32, render_ms: f32, gpu_ms: f32, gpu_wait_ms: f32, hidden: bool) -> Frame {
     let interval_ms = interval_s * 1000.0;
-    let bound = Bound::parse(frame_bound(interval_ms, main_ms.max(render_ms), gpu_ms));
+    let bound = Bound::parse(frame_bound(interval_ms, main_ms.max(render_ms), gpu_ms, gpu_wait_ms));
     Frame { at: Instant::now(), tick, interval_ms, main_ms, render_ms, gpu_ms, bound, hidden }
 }
 

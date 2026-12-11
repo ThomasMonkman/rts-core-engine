@@ -6,6 +6,19 @@
 // The vertex shader projects the entity's blended
 // position, looks up its blueprint's icon and state, and makes the quad on
 // whole pixels, clipped to the view. Drawn by `ui.wesl` `fs_icon`.
+//
+// A view's icons are drawn twice, so that a battle's thousands of icons
+// piled on each other cost the pixels of the ones on top, not every layer
+// of the pile (100k icons zoomed out were 160M blended pixels a frame, 2 ms
+// of GPU, whatever the window's size). The icons have a depth by their
+// place in the draw order (a later icon is nearer):
+//   1. `vs_icon_occluder` / `fs_icon_occluder`: the list last to first, its
+//      opaque texels' depth only; a texel under an icon already drawn fails
+//      the depth test before it is shaded.
+//   2. `vs_icon` / `fs_icon`: the list in order, blended as ever, less the
+//      fragments behind a later icon's opaque texel, which never reach the
+//      picture (an opaque texel replaces what is under it).
+// The picture is the same, pixel for pixel.
 import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, IconEntry, NONE, ARMY_SHIFT, KIND_PROJECTILE, icon_shown, instance_position, view_pixel, row_kind};
 
 // The interface's group 0 (`ui.wesl`): the target's size.
@@ -24,6 +37,8 @@ struct Screen { size: vec2<f32>, linear_target: f32, pad: f32 };
 @group(1) @binding(8) var<storage, read> entries: array<IconEntry>;
 // Each army's colour (index = army; 0: none; w: `frame_compute.wesl`).
 @group(1) @binding(9) var<storage, read> armies: array<vec4<f32>>;
+// Per cull view: vertex count, instance count, 0, 0 (`cs_count`).
+@group(1) @binding(10) var<storage, read> draw_args: array<u32>;
 
 // `mode`: `ui.wesl` `fs_icon`'s (0: a strategic icon, 1: a texture as it
 // is, 2: plain colour).
@@ -50,14 +65,36 @@ const UNIDENTIFIED: vec3<f32> = vec3<f32>(0.5019608, 0.5019608, 0.5019608);
 // (on by default) draws them `FromSolidColor(0xFFFFFF00)` (0x10427732).
 const PROJECTILE_YELLOW: vec4<f32> = vec4<f32>(1.0, 1.0, 0.0, 1.0);
 
+// The depth of the icon at `index` of the view's list: nearer the later it
+// is drawn, a later view's all nearer than an earlier one's (the minimap's
+// over the world's under it). Two steps of 2^-24 apart (exact down from 1),
+// the colour pass (`nearer` 1) a step nearer than the icon's own occluder,
+// so a fragment is behind a later icon's opaque texels only. Past four
+// million icons the rest share a depth (they hide nothing of each other).
+fn order_depth(index: u32, nearer: u32) -> f32 {
+    let rank = min(view.kind.y * frame.lists.y + index, 0x7ffffcu);
+    return 1.0 - f32(2u * rank + 2u + nearer) * 5.9604645e-8;
+}
+
 @vertex fn vs_icon(@builtin(vertex_index) k: u32, @builtin(instance_index) instance: u32) -> VOut {
+    return icon_vertex(k, instance, 1u);
+}
+
+// The occluders' pass: the list last to first.
+@vertex fn vs_icon_occluder(@builtin(vertex_index) k: u32, @builtin(instance_index) instance: u32) -> VOut {
+    let count = draw_args[view.kind.y * 4u + 1u];
+    return icon_vertex(k, count - 1u - min(instance, count - 1u), 0u);
+}
+
+fn icon_vertex(k: u32, index: u32, nearer: u32) -> VOut {
     var o: VOut;
     // (A collapsed quad: nothing drawn.)
     o.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     o.uv = vec2<f32>(0.0);
     o.color = vec4<f32>(0.0);
     o.mode = 0u;
-    let slot = visible[view.kind.y * frame.lists.y + instance];
+    let depth = order_depth(index, nearer);
+    let slot = visible[view.kind.y * frame.lists.y + index];
     let row = rows[slot];
     let bp = blueprints[row.blueprint + select(0u, frame.lists.w, row_kind(row) == KIND_PROJECTILE)];
     var cutoff = 3.0e38;
@@ -97,7 +134,7 @@ const PROJECTILE_YELLOW: vec4<f32> = vec4<f32>(1.0, 1.0, 0.0, 1.0);
         }
         let p = vec2<f32>(select(a.x, b.x, right), select(a.y, b.y, bottom));
         let uv = (p - lt) / max(rb - lt, vec2<f32>(1e-6));
-        o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, 0.0, 1.0);
+        o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, depth, 1.0);
         o.uv = (texel.xy + uv * texel.zw) / frame.blend.w;
         o.color = select(PROJECTILE_YELLOW, vec4<f32>(1.0), show.entry != NONE);
         o.mode = select(2u, 1u, show.entry != NONE);
@@ -130,7 +167,7 @@ const PROJECTILE_YELLOW: vec4<f32> = vec4<f32>(1.0, 1.0, 0.0, 1.0);
     let p = vec2<f32>(select(a.x, b.x, right), select(a.y, b.y, bottom));
     let uv = (p - lt) / max(rb - lt, vec2<f32>(1e-6));
     let texel = vec2<f32>(f32(state.x & 0xffffu), f32(state.x >> 16u)) + uv * vec2<f32>(f32(state.y & 0xffffu), f32(state.y >> 16u));
-    o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, depth, 1.0);
     o.uv = texel / frame.blend.w;
     let rgb = select(armies[(row.flags >> ARMY_SHIFT) & 0xffu].rgb, UNIDENTIFIED, show.grey);
     o.color = vec4<f32>(rgb, show.alpha);

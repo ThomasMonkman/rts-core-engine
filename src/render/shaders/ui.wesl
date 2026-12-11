@@ -64,6 +64,22 @@ struct IconIn { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @
     return strategic_icon(v);
 }
 
+// The icons' occluders (`icons.wesl`): depth only, where `fs_icon` would
+// draw a texel that replaces what is under it (alpha 1).
+@fragment fn fs_icon_occluder(i: IconIn) -> @location(0) vec4<f32> {
+    var alpha = i.color.a;
+    if (i.mode == 1u) {
+        alpha = textureSampleLevel(atlas, samp, i.uv, 0.0).a * i.color.a;
+    } else if (i.mode == 0u) {
+        let size = vec2<f32>(textureDimensions(atlas));
+        alpha = textureLoad(atlas, vec2<i32>(floor(i.uv * size)), 0).a * i.color.a;
+    }
+    if (alpha < 1.0) {
+        discard;
+    }
+    return vec4<f32>(0.0);
+}
+
 // Movies (`DrawItem::Movie`): MPEG-1's YCbCr 4:2:0 planes, BT.601 studio
 // range (pl_mpeg's `plm_frame_to_rgb` coefficients), to sRGB.
 @group(0) @binding(3) var plane_y: texture_2d<f32>;

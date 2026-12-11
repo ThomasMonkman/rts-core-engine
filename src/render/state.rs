@@ -35,6 +35,8 @@ pub struct RenderState {
     pub cpu_times: Percentiles,
     /// GPU time per frame (ms), eased (0: not measured).
     pub gpu_frame_ms: f32,
+    /// The time frames are held for the GPU to finish earlier ones (ms, eased).
+    pub gpu_wait_ms: f32,
     /// Process memory and GPU memory (bytes), sampled twice a second.
     pub memory: super::memory::MemorySample,
     pub snapshots: std::sync::mpsc::Receiver<crate::engine::snapshot::Snapshot>,
@@ -340,8 +342,10 @@ pub struct SecondHead {
     /// thread's (`second_frame`).
     pub cpu_ms: f32,
     pub main_ms: f32,
-    /// Its latest timed frame's GPU time (ms; 0: not measured).
+    /// Its latest timed frame's GPU time (ms; 0: not measured), and how
+    /// long its latest frame was held for the GPU.
     pub gpu_ms: f32,
+    pub gpu_wait_ms: f32,
     /// Its surface's present mode (as last set).
     pub present_mode: wgpu::PresentMode,
     /// The time between its frames (s), eased, for its FPS readout.
@@ -535,6 +539,7 @@ impl RenderState {
             cpu_frame_ms: 0.0,
             cpu_times: Percentiles::new(600),
             gpu_frame_ms: 0.0,
+            gpu_wait_ms: 0.0,
             memory: Default::default(),
             slow_frames: rts_core_engine::diagnostics::Hitches::new("frame"),
             tick_times: Percentiles::new(300),
@@ -903,6 +908,7 @@ impl RenderState {
             cpu_ms: 0.0,
             main_ms: 0.0,
             gpu_ms: 0.0,
+            gpu_wait_ms: 0.0,
             present_mode: mode,
             frame_interval: 1.0 / 60.0,
             egui_ctx: egui::Context::default(),

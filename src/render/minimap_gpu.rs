@@ -99,7 +99,8 @@ impl MinimapGpu {
                     targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
                 }),
                 primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
+                // (The interface's pass has a depth buffer for its icons.)
+                depth_stencil: Some(super::ui::no_depth()),
                 multisample: Default::default(),
                 multiview_mask: None,
                 cache: None,

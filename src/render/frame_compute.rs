@@ -275,10 +275,17 @@ pub struct IconPass<'a> {
 }
 
 impl IconPass<'_> {
-    /// Cull view `view`'s icons: one indirect instanced draw (the pipeline
-    /// and the interface's group 0 are set).
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, view: usize) {
+    /// Cull view `view`'s icons (the interface's group 0 is set): their
+    /// opaque texels' depth, last icon first, then the icons themselves
+    /// (`icons.wesl`), an indirect instanced draw each.
+    /// (`occluders` none: every icon whole, the same picture the slow way.)
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, view: usize, occluders: Option<&wgpu::RenderPipeline>, icons: &wgpu::RenderPipeline) {
         pass.set_bind_group(1, self.bind, &[(view as u64 * VIEW_STRIDE) as u32]);
+        if let Some(occluders) = occluders {
+            pass.set_pipeline(occluders);
+            pass.draw_indirect(self.args, view as u64 * 16);
+        }
+        pass.set_pipeline(icons);
         pass.draw_indirect(self.args, view as u64 * 16);
     }
 }
@@ -394,7 +401,7 @@ impl FrameCompute {
         let pose_table_layout = reads("frame compute: pose ops + skeletons", 8);
         let pose_out_layout = writes("frame compute: bone palette", 1);
         let mut icon_entries = vec![entry(0, vertex, uniform, false), entry(1, vertex, uniform, true)];
-        icon_entries.extend((2..=9).map(|b| entry(b, vertex, read, false)));
+        icon_entries.extend((2..=10).map(|b| entry(b, vertex, read, false)));
         let icon_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("strategic icons: entity table"), entries: &icon_entries });
         let mesh_layout = mesh_layout(device);
         let pipelines = |label: &str, source: &str, table: &wgpu::BindGroupLayout, out: &wgpu::BindGroupLayout, entries: &[&'static str]| -> Vec<wgpu::ComputePipeline> {
@@ -707,6 +714,7 @@ impl FrameCompute {
                     whole(7, &self.selection),
                     whole(8, &self.entries),
                     whole(9, &self.armies),
+                    whole(10, &self.args),
                 ],
             })
         });

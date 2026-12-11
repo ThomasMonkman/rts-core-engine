@@ -191,6 +191,11 @@ pub struct PresentOut {
     pub cpu_ms: f32,
     /// The GPU time of the latest frame timed (not eased; 0: not measured).
     pub gpu_last_ms: f32,
+    /// How long this frame was held for the GPU to finish an earlier one
+    /// ([`Presenter::wait_for_gpu`]): the GPU is what limits the frames,
+    /// whatever its timer says (a tile-based GPU's stamps read low: passes
+    /// overlap, `gpu_prof.rs`).
+    pub gpu_wait_ms: f32,
     /// This frame was saved (`Capture::Run`).
     pub captured: bool,
 }
@@ -467,7 +472,7 @@ impl Presenter {
         // A frame to save from a surface that can't be copied from (no
         // COPY_SRC) is drawn offscreen; the window keeps the last one.
         let unreadable = late.capture.is_some() && !self.config.usage.contains(wgpu::TextureUsages::COPY_SRC);
-        self.wait_for_gpu();
+        let gpu_wait = self.wait_for_gpu();
         let current = match &self.surface {
             Some(s) if self.hidden.is_none() && !unreadable => {
                 self.pace();
@@ -486,7 +491,7 @@ impl Presenter {
                 if let Some(s) = &self.surface {
                     s.configure(&self.device, &self.config);
                 }
-                return (self.out(results, 0.0), Duration::from_millis(16));
+                return (self.out(results, 0.0, gpu_wait), Duration::from_millis(16));
             }
             // Window hidden (or a transient timeout / validation error, or
             // `Command::Hidden`, which doesn't ask the surface): draw
@@ -570,7 +575,7 @@ impl Presenter {
         // The SupCom interface over the scene (under the debug windows).
         {
             let _s = rts_core_engine::prof_span!("encode interface");
-            self.ui_renderer.draw(&mut encoder, frame_texture, self.scene.compute.icon_pass().as_ref());
+            self.ui_renderer.draw(&self.device, &mut encoder, frame_texture, self.scene.compute.icon_pass().as_ref());
         }
         // `Dump_Frame`: the game's picture, before the debug windows.
         let mut readback = late.capture.as_ref().filter(|c| !c.with_debug_windows()).map(|_| self.copy_out(&mut encoder, frame_texture));
@@ -692,7 +697,7 @@ impl Presenter {
         } else {
             self.hidden.unwrap_or(HIDDEN_FRAME)
         };
-        let mut out = self.out(results, cpu);
+        let mut out = self.out(results, cpu, gpu_wait);
         out.captured = captured;
         out.mesh_bounds = self.scene.take_new_mesh_bounds();
         (out, delay)
@@ -734,10 +739,11 @@ impl Presenter {
     /// their memory (Metal: up to wgpu's 4096 command buffers, gigabytes),
     /// and the picture runs that many frames late. A poll each turn rather
     /// than one wait in wgpu, which would hold the device's fence lock and
-    /// with it the other head's submits (as in [`Self::pace`]).
-    fn wait_for_gpu(&self) {
+    /// with it the other head's submits (as in [`Self::pace`]). Returns
+    /// how long it held the frame.
+    fn wait_for_gpu(&self) -> Duration {
         if self.frames_in_flight() < MAX_FRAMES_IN_FLIGHT {
-            return;
+            return Duration::ZERO;
         }
         let _s = rts_core_engine::prof_span!("wait (gpu behind)");
         let start = Instant::now();
@@ -745,7 +751,7 @@ impl Presenter {
             // Runs the finished submissions' callbacks.
             let _ = self.device.poll(wgpu::PollType::Poll);
             if self.frames_in_flight() < MAX_FRAMES_IN_FLIGHT || start.elapsed() >= GPU_WAIT_LIMIT {
-                return;
+                return start.elapsed();
             }
             std::thread::sleep(Duration::from_micros(250));
         }
@@ -765,8 +771,8 @@ impl Presenter {
         }
     }
 
-    fn out(&self, results: Option<FrameResults>, cpu_ms: f32) -> PresentOut {
-        PresentOut { results, mesh_bounds: Vec::new(), ui_draws: self.ui_renderer.draw_count(), gpu_ms: self.gpu_ms, cpu_ms, gpu_last_ms: self.gpu_last_ms, captured: false }
+    fn out(&self, results: Option<FrameResults>, cpu_ms: f32, gpu_wait: Duration) -> PresentOut {
+        PresentOut { results, mesh_bounds: Vec::new(), ui_draws: self.ui_renderer.draw_count(), gpu_ms: self.gpu_ms, cpu_ms, gpu_last_ms: self.gpu_last_ms, gpu_wait_ms: gpu_wait.as_secs_f32() * 1000.0, captured: false }
     }
 
     /// Records a copy of `texture` (the frame as drawn so far) into a buffer

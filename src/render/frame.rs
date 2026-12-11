@@ -2123,6 +2123,7 @@ pub fn second_frame(s: &mut RenderState) {
         world.add_mesh_bounds(&out.mesh_bounds);
         h.cpu_ms = out.cpu_ms;
         h.gpu_ms = out.gpu_last_ms;
+        h.gpu_wait_ms = out.gpu_wait_ms;
         h.captured |= out.captured;
     }
     let mut frame = frame_input.clone();
@@ -2540,6 +2541,7 @@ pub fn render_frame(s: &mut RenderState) {
         cpu_p99: s.cpu_times.get(0.99),
         render_ms: s.present_out.cpu_ms,
         gpu_ms: s.gpu_frame_ms,
+        gpu_wait_ms: s.gpu_wait_ms,
         ram: s.memory.ram,
         vram: s.memory.vram,
         model_draws: s.world.frame().model_draws,
@@ -2677,6 +2679,7 @@ fn take_present_out(s: &mut RenderState, mut out: crate::render::present::Presen
     }
     s.world.add_mesh_bounds(&std::mem::take(&mut out.mesh_bounds));
     s.gpu_frame_ms = out.gpu_ms;
+    s.gpu_wait_ms += (out.gpu_wait_ms - s.gpu_wait_ms) * 0.1;
     s.present_out = out;
 }
 

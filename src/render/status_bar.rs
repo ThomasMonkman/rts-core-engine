@@ -27,6 +27,8 @@ pub struct Stats {
     pub render_ms: f32,
     /// 0 when the GPU timer isn't available.
     pub gpu_ms: f32,
+    /// The time frames are held for the GPU to finish earlier ones (eased).
+    pub gpu_wait_ms: f32,
     pub ram: Option<u64>,
     pub vram: Option<u64>,
     pub model_draws: usize,
@@ -145,10 +147,14 @@ impl NetView {
 
 /// What limits the frame rate: the CPU's or GPU's work per frame when it
 /// fills the frame interval, else vsync (both finish with time to spare).
-pub fn frame_bound(interval_ms: f32, cpu_ms: f32, gpu_ms: f32) -> &'static str {
+/// `gpu_wait_ms`: how long the frame was held for the GPU to finish an
+/// earlier one (`PresentOut::gpu_wait_ms`): a good part of the interval
+/// spent so is the GPU's limit too, where its timer reads low (Apple's:
+/// 0.8 ms for frames it finished one every 5).
+pub fn frame_bound(interval_ms: f32, cpu_ms: f32, gpu_ms: f32, gpu_wait_ms: f32) -> &'static str {
     let work = cpu_ms.max(gpu_ms);
     if work < interval_ms * 0.85 {
-        "vsync"
+        if gpu_wait_ms >= interval_ms * 0.25 { "gpu" } else { "vsync" }
     } else if gpu_ms > cpu_ms {
         "gpu"
     } else {
@@ -224,7 +230,7 @@ struct Readouts {
 fn readouts(b: &Stats, net: &NetView) -> Readouts {
     let ms = b.frame_interval.max(1e-4);
     let fps = 1.0 / ms;
-    let bound = frame_bound(ms * 1000.0, b.cpu_ms.max(b.render_ms), b.gpu_ms);
+    let bound = frame_bound(ms * 1000.0, b.cpu_ms.max(b.render_ms), b.gpu_ms, b.gpu_wait_ms);
     let took = frame_work_ms(b);
     let cap = capacity(b.tick_p50).map_or("   -".to_owned(), |c| format!("{:>4}", compact(c as usize)));
     let [units, structures, projectiles, props] = b.entity_counts;
@@ -468,7 +474,10 @@ fn fps_tooltip(ui: &mut Ui, b: &Stats) {
     if b.gpu_ms > 0.0 {
         ui.label(format!("gpu {:.1} ms: time the GPU spent drawing", b.gpu_ms));
     }
-    ui.label(format!("bound: {}", frame_bound(ms, b.cpu_ms.max(b.render_ms), b.gpu_ms)));
+    if b.gpu_wait_ms >= 0.05 {
+        ui.label(format!("{:.1} ms waiting for the GPU to finish earlier frames", b.gpu_wait_ms));
+    }
+    ui.label(format!("bound: {}", frame_bound(ms, b.cpu_ms.max(b.render_ms), b.gpu_ms, b.gpu_wait_ms)));
     let mem: Vec<String> = [b.ram.map(|v| format!("ram {}", super::memory::format_bytes(v))), b.vram.map(|v| format!("vram {}", super::memory::format_bytes(v)))].into_iter().flatten().collect();
     if !mem.is_empty() {
         ui.label(mem.join("  "));
@@ -600,9 +609,12 @@ mod tests {
 
     #[test]
     fn frame_bound_names_the_limit() {
-        assert_eq!(frame_bound(16.7, 6.0, 9.0), "vsync");
-        assert_eq!(frame_bound(33.0, 31.0, 12.0), "cpu");
-        assert_eq!(frame_bound(33.0, 12.0, 31.0), "gpu");
+        assert_eq!(frame_bound(16.7, 6.0, 9.0, 0.0), "vsync");
+        assert_eq!(frame_bound(33.0, 31.0, 12.0, 0.0), "cpu");
+        assert_eq!(frame_bound(33.0, 12.0, 31.0, 0.0), "gpu");
+        // Held for the GPU, whose timer read low.
+        assert_eq!(frame_bound(6.4, 1.4, 0.8, 3.6), "gpu");
+        assert_eq!(frame_bound(8.3, 1.4, 0.8, 0.3), "vsync");
     }
 
     #[test]
@@ -650,6 +662,7 @@ mod tests {
             cpu_p99: 4.0,
             render_ms: 2.0,
             gpu_ms: 0.0,
+            gpu_wait_ms: 0.0,
             ram: None,
             vram: None,
             model_draws: 0,
