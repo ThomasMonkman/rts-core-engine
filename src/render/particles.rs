@@ -360,6 +360,9 @@ pub struct Particles {
     last_tick: i64,
     /// An emitter deferred part of its catch-up to the next frame.
     catchup_pending: bool,
+    /// The beams among the tick's effects (their indices), listed on the
+    /// frame that brings the tick: the frames between place only these.
+    beams: Vec<u32>,
     /// Decided by `begin` for `finish`: anything to emit this frame, and
     /// whether the frame brought a new sim tick.
     work: bool,
@@ -753,6 +756,7 @@ impl Particles {
             view: Sight::default(),
             last_tick: -1,
             catchup_pending: false,
+            beams: Vec::new(),
             work: false,
             new_tick: false,
             missed: Vec::new(),
@@ -1351,21 +1355,25 @@ impl Particles {
                 }
             }
             // Beams: ribbons every frame they're on screen (few).
+            self.beams.clear();
             for (i, e) in effects.iter().enumerate() {
-                if e.kind == EffectViewKind::Beam && !placed[i].offscreen {
+                if e.kind != EffectViewKind::Beam {
+                    continue;
+                }
+                self.beams.push(i as u32);
+                if !placed[i].offscreen {
                     let (position, rotation) = position_of(e, &placed[i], &mut self.states[i]);
                     self.beam(e, position, rotation, placed[i].end, now, &mut ribbons);
                 }
             }
         } else {
             // No new tick: only the beams need placing (their ribbons follow
-            // the drawn bones every frame). The walk over every effect to
-            // find them is what this costs in a big battle.
+            // the drawn bones every frame), from the tick's list of them.
             let _s = rts_core_engine::prof_span!("particles beams");
-            for (i, e) in effects.iter().enumerate() {
-                if e.kind != EffectViewKind::Beam {
-                    continue;
-                }
+            let beams = std::mem::take(&mut self.beams);
+            for &i in &beams {
+                let i = i as usize;
+                let Some(e) = effects.get(i).filter(|e| e.kind == EffectViewKind::Beam) else { continue };
                 let pl = place(e);
                 if pl.offscreen {
                     continue;
@@ -1378,6 +1386,7 @@ impl Particles {
                 };
                 self.beam(e, position, rotation, pl.end, now, &mut ribbons);
             }
+            self.beams = beams;
         }
         drop(effects_span);
         // The clock for the shader.
