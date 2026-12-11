@@ -16,8 +16,9 @@ struct Row {
     health_build: u32,
     work_shield: u32,
     mesh_tick: u32,
-    // xy = tread scroll, z = first pose op, w = half width and depth
-    // (f16s); xyz = the launch point when LAUNCHED.
+    // xy = tread scroll, z = its block of the pose ops (NONE: no ops),
+    // w = half width and depth (f16s); xyz = the launch point when
+    // LAUNCHED.
     extra: vec4<u32>,
 };
 
@@ -38,6 +39,7 @@ const LAUNCHED: u32 = 0x400000u;
 
 const KIND_UNIT: u32 = 0u;
 const KIND_STRUCTURE: u32 = 1u;
+const KIND_PROJECTILE: u32 = 3u;
 const SIGHTING_BLIP: u32 = 1u;
 const SIGHTING_IDENTIFIED: u32 = 3u;
 
@@ -48,16 +50,24 @@ fn row_sighting(r: Row) -> u32 { return (r.flags >> SIGHTING_SHIFT) & 3u; }
 fn row_army(r: Row) -> u32 { return (r.flags >> ARMY_SHIFT) & 0xffu; }
 
 // An entity as the frame draws it, blended between the two ticks (the
-// blend pass writes one per slot, 80 bytes): the world matrix's three rows
-// (the position is their w), then two words the mesh passes fill when they
-// draw from here (team colour and its fourth component; scroll, the mesh's
-// age, the ramp band).
+// blend pass writes one per slot, 96 bytes; the few the CPU authors, ghosts
+// and the interface's meshes, have the same form): the world matrix's
+// three rows (the position is their w) and what the mesh passes read per
+// instance.
 struct Instance {
     m0: vec4<f32>,
     m1: vec4<f32>,
     m2: vec4<f32>,
+    // rgb = the team colour (negative: none), a = the fraction built (0
+    // for a projectile).
     color: vec4<f32>,
+    // xy = tread scroll, z = health, w = ticks since it took its mesh.
     misc: vec4<f32>,
+    // x = its first bone matrix in the palette (NONE: rest pose), y = its
+    // army's band of the Seraphim falloff ramp (NONE: none), z = 1 for a
+    // unit under construction, w = a lifetime in seconds as float bits (the
+    // interface's timed meshes).
+    bits: vec4<u32>,
 };
 
 fn instance_position(i: Instance) -> vec3<f32> {
@@ -71,26 +81,56 @@ struct Frame {
     // interface pixel, w = the interface atlas's size in texels.
     blend: vec4<f32>,
     // x = slots, y = icon order entries, z = the hovered icon's slot
-    // (NONE), w = option bits (1: Always Show Strategic Icons).
+    // (NONE), w = option bits (OPTION_*).
     counts: vec4<u32>,
     // x = words per icon list, y = visible entries per view, z = the land
-    // contact's icon entry (a fake with no icon of its own).
+    // contact's icon entry (a fake with no icon of its own), w = where the
+    // projectiles' icons start in the blueprint table.
     lists: vec4<u32>,
+    // x = mesh order entries, y = words per mesh list, z = world views
+    // with mesh lists (the first so many cull views), w = mesh assets.
+    meshes: vec4<u32>,
+    // x = the game tick the frame shows, with its fraction (a mesh's age
+    // counts from it).
+    time: vec4<f32>,
+    // x = mesh families.
+    tables: vec4<u32>,
 };
+
+// Always Show Strategic Icons.
+const OPTION_ALWAYS_ICONS: u32 = 1u;
+// Meshes are never culled and always at their first level (tests that read
+// every entity's bones).
+const OPTION_NO_CULL: u32 = 2u;
 
 // The cull views of a frame: the world views, then the minimap.
 const VIEWS: u32 = 5u;
 // Icon lists per view: FA's four layers, bottom first, then the icon under
-// the cursor (drawn over every layer).
-const ICON_LISTS: u32 = 5u;
+// the cursor (drawn over every layer), then the projectiles' (drawn first,
+// under every unit's: `frame_compute.wesl` `ICON_LIST_ORDER`).
+const ICON_LISTS: u32 = 6u;
 const HOVERED_LIST: u32 = 4u;
 const SELECTED_LIST: u32 = 3u;
+const PROJECTILE_LIST: u32 = 5u;
+// Zoom from which projectiles show as icons (moho's
+// `UI_StrategicProjectileLOD`; `overlays::STRATEGIC_PROJECTILE_ZOOM`).
+const PROJECTILE_ICON_ZOOM: f32 = 128.0;
+
+// Sun shadow cascades (`globals::CASCADES`), a world view's mesh lists (the
+// view's own, then one per cascade), and the levels of detail a mesh
+// family has at most.
+const CASCADES: u32 = 3u;
+const MESH_LISTS: u32 = 4u;
+const LEVELS: u32 = 4u;
+// World units a mesh may lie outside a view and still be listed
+// (interpolation and animation slack).
+const CULL_MARGIN: f32 = 12.0;
 
 const VIEW_WORLD: u32 = 0u;
 const VIEW_MINIMAP: u32 = 1u;
 const VIEW_OFF: u32 = 2u;
 
-// A camera the frame lists entities for (`frame_compute::CullView`, 256
+// A camera the frame lists entities for (`frame_compute::CullView`, 512
 // bytes: a uniform's dynamic offset picks one).
 struct CullView {
     view_proj: mat4x4<f32>,
@@ -104,7 +144,17 @@ struct CullView {
     // x = zoom, y = pixels past the clip rectangle an icon's centre may be.
     params: vec4<f32>,
     // x = VIEW_*, y = its index.
-    @size(128) kind: vec4<u32>,
+    kind: vec4<u32>,
+    // The frustum's planes facing in (normalised: a sphere of radius r at p
+    // is outside one where dot(xyz, p) + w < -r).
+    planes: array<vec4<f32>, 6>,
+    // Per sun shadow cascade: the sun view's x and y rows, and the square
+    // it covers there (centre x, y, half size): `shadows::Cascades`.
+    cascade_x: array<vec4<f32>, CASCADES>,
+    cascade_y: array<vec4<f32>, CASCADES>,
+    cascade_area: array<vec4<f32>, CASCADES>,
+    // x = cascades in use (0: no sun shadows).
+    @size(128) shadow: vec4<u32>,
 };
 
 // World position -> window pixels through `v` (`camera::Projector`); z = 0
@@ -119,9 +169,22 @@ fn view_pixel(v: CullView, p: vec3<f32>) -> vec3<f32> {
     return vec3<f32>((ndc.x * 0.5 + 0.5) * size.x + v.rect.x, (0.5 - ndc.y * 0.5) * size.y + v.rect.y, 1.0);
 }
 
+// A view's frustum against a sphere.
+fn in_frustum(v: CullView, centre: vec3<f32>, radius: f32) -> bool {
+    for (var i = 0u; i < 6u; i++) {
+        if (dot(v.planes[i].xyz, centre) + v.planes[i].w < -radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // A blueprint's strategic icon (`frame_compute::BlueprintRow`): its own
 // icon's entry and its contact shape's (NONE: none), the zoom it fades in
-// from (negative: none), its draw layer.
+// from (negative: none), its draw layer. After the blueprints
+// (`Frame::lists.w`), the projectiles' icons by index: `full` the texture's
+// entry (NONE: a plain square), `fade_zoom` its size in interface pixels
+// (0: no icon).
 struct Blueprint {
     full: u32,
     contact: u32,
@@ -136,16 +199,102 @@ struct IconEntry {
     states: array<vec2<u32>, 4>,
 };
 
+// A mesh family (a mesh blueprint with its levels of detail;
+// `frame_compute::FamilyRow`), by `Row::mesh`.
+struct Family {
+    // Each level's cutoff along the view (`LODCutoff`), nearest first.
+    cutoffs: vec4<f32>,
+    // Each level's mesh asset.
+    assets: vec4<u32>,
+    // x = levels (0: no such mesh), y = its skeleton in the pose data
+    // (NONE: none loaded), z = its bones.
+    info: vec4<u32>,
+    // x = the last cutoff (huge: never past it): past it a view shows the
+    // icon alone.
+    past: vec4<f32>,
+};
+
+// A family this tick is a `vec4<u32>` (`frame_compute::FamilyTick`): x =
+// where its entities start in the mesh order, y = how many, z = its first
+// bone matrix in the palette (NONE: no skeleton yet).
+
+// A mesh asset (one level of detail of a family; `frame_compute::AssetRow`).
+struct Asset {
+    index_count: u32,
+    first_index: u32,
+    base_vertex: u32,
+    // ASSET_* bits, with its vertex motion, build style and level in its
+    // family (the shifts below).
+    flags: u32,
+    // What its instances carry as their technique (`GpuModel::
+    // technique_value`), and its `Shading`.
+    technique: f32,
+    shading: f32,
+    // Its farthest vertex from the origin (mesh units).
+    radius: f32,
+    family: u32,
+};
+
+const ASSET_READY: u32 = 1u;
+const ASSET_WRECK: u32 = 2u;
+const ASSET_CUTOUT: u32 = 4u;
+const ASSET_EFFECT: u32 = 8u;
+const ASSET_SCROLLS: u32 = 16u;
+const ASSET_BUILD: u32 = 32u;
+const ASSET_SHIELD: u32 = 64u;
+// Casts no sun shadow (shields, most effect techniques).
+const ASSET_NO_SHADOW: u32 = 128u;
+const ASSET_MOTION_SHIFT: u32 = 8u;
+const ASSET_STYLE_SHIFT: u32 = 12u;
+const ASSET_LEVEL_SHIFT: u32 = 16u;
+
+// One pose op for both ticks (`render_pose::OpRecord`, 32 bytes), floats as
+// bits: `pose.wesl` reads them. The first record of an entity's block is
+// its header: a.x = the records after it, a.y = its place among its
+// family's posed entities (its run of the palette).
+struct OpRecord {
+    a: vec4<u32>,
+    b: vec4<u32>,
+};
+
+// The level of detail `v` draws an entity's mesh at (NONE: no mesh there):
+// - a radar or sonar contact, or a unit seen before and on radar now (a
+//   structure shows as remembered): never the mesh;
+// - past its family's last cutoff along the view (at this tick's
+//   position): none (moho shows nothing there but the icon); else the
+//   first level whose cutoff is beyond it.
+// `scene::mesh_level` is the CPU's twin (effects follow the bones of what
+// is drawn).
+fn mesh_level(f: Frame, v: CullView, row: Row, fam: Family) -> u32 {
+    let sighting = row_sighting(row);
+    if (sighting == SIGHTING_BLIP || (sighting == SIGHTING_IDENTIFIED && row_kind(row) != KIND_STRUCTURE)) {
+        return NONE;
+    }
+    if ((f.counts.w & OPTION_NO_CULL) != 0u) {
+        return select(NONE, 0u, fam.info.x > 0u);
+    }
+    let metric = dot(v.lod.xyz, row.position) + v.lod.w;
+    for (var l = 0u; l < fam.info.x; l++) {
+        if (metric <= fam.cutoffs[l]) {
+            return l;
+        }
+    }
+    return NONE;
+}
+
 // What a view shows of an entity's strategic icon.
 struct IconShow {
-    // Its icon entry; NONE: not shown.
+    // Its icon entry; NONE: not shown (a projectile's: its plain square).
     entry: u32,
+    shown: bool,
     alpha: f32,
     // The list it draws in (`ICON_LISTS`) and the state's texture.
     list: u32,
     state: u32,
     // The contacts' grey, not its army's colour.
     grey: bool,
+    // A projectile's icon.
+    projectile: bool,
 };
 
 // The strategic icon `v` shows for an entity: its row this tick, its
@@ -159,31 +308,47 @@ struct IconShow {
 //   `IconFadeInZoom`, fading in over the next 15% of zoom; with Always Show
 //   Strategic Icons, at any zoom.
 // - A jammer's fake: the jammer's contact shape (the land one without).
+// - A projectile with an icon (`bp` is the icon's row): zoomed out past
+//   moho's `UI_StrategicProjectileLOD`, a plain square or its texture,
+//   under the units' icons (moho's `UI_forceWeaponsToYellow`,
+//   MohoEngine.dll 0x104272f0).
 // The minimap shows every army's units and structures at any zoom, with no
 // `_over` state.
 fn icon_shown(f: Frame, v: CullView, row: Row, bp: Blueprint, cutoff: f32, selected: bool, hovered: bool) -> IconShow {
     var o: IconShow;
     o.entry = NONE;
+    o.shown = false;
     o.alpha = 1.0;
     o.list = 0u;
     o.state = 0u;
     o.grey = false;
+    o.projectile = false;
     if ((row.flags & ALIVE) == 0u || v.kind.x == VIEW_OFF) {
         return o;
     }
     let minimap = v.kind.x == VIEW_MINIMAP;
     let named = (row.flags & NAMED) != 0u;
+    let kind = row_kind(row);
+    if (kind == KIND_PROJECTILE) {
+        if (named && v.params.x >= PROJECTILE_ICON_ZOOM && bp.fade_zoom > 0.0) {
+            o.entry = bp.full;
+            o.shown = true;
+            o.list = PROJECTILE_LIST;
+            o.projectile = true;
+        }
+        return o;
+    }
     if ((row.flags & FAKE) != 0u) {
         if (!minimap) {
             o.entry = select(f.lists.z, bp.contact, named);
             o.grey = true;
         }
+        o.shown = o.entry != NONE;
         return o;
     }
     if (!named) {
         return o;
     }
-    let kind = row_kind(row);
     let sighting = row_sighting(row);
     if (minimap) {
         if (kind > KIND_STRUCTURE || row_army(row) == 0u) {
@@ -192,11 +357,13 @@ fn icon_shown(f: Frame, v: CullView, row: Row, bp: Blueprint, cutoff: f32, selec
         if (sighting == SIGHTING_BLIP) {
             o.entry = bp.contact;
             o.grey = true;
+            o.shown = o.entry != NONE;
             return o;
         }
         o.entry = bp.full;
         o.list = select(bp.layer, SELECTED_LIST, selected);
         o.state = select(0u, 2u, selected);
+        o.shown = o.entry != NONE;
         return o;
     }
     if (sighting == SIGHTING_BLIP) {
@@ -207,7 +374,7 @@ fn icon_shown(f: Frame, v: CullView, row: Row, bp: Blueprint, cutoff: f32, selec
         o.list = bp.layer;
     } else if ((row.flags & ICONIC) != 0u) {
         let past = row.mesh != NONE && dot(v.lod.xyz, row.position) + v.lod.w > cutoff;
-        if (!past && (f.counts.w & 1u) == 0u) {
+        if (!past && (f.counts.w & OPTION_ALWAYS_ICONS) == 0u) {
             if (bp.fade_zoom < 0.0 || v.params.x < bp.fade_zoom) {
                 return o;
             }
@@ -225,5 +392,6 @@ fn icon_shown(f: Frame, v: CullView, row: Row, bp: Blueprint, cutoff: f32, selec
         o.list = HOVERED_LIST;
     }
     o.state = select(0u, 2u, selected) + select(0u, 1u, hovered);
+    o.shown = o.entry != NONE;
     return o;
 }

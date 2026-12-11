@@ -33,6 +33,8 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("package::models", include_str!("shaders/models.wesl")),
     ("package::globals", include_str!("shaders/globals.wesl")),
     ("package::vertex_motion", include_str!("shaders/vertex_motion.wesl")),
+    ("package::mesh_data", include_str!("shaders/mesh_data.wesl")),
+    ("package::table", include_str!("shaders/table.wesl")),
     ("package::ranges_grid", include_str!("shaders/ranges_grid.wesl")),
     ("package::vision", include_str!("shaders/vision.wesl")),
 ];

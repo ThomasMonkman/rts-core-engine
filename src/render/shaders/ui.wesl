@@ -47,9 +47,21 @@ fn strategic_icon(i: VOut) -> vec4<f32> {
 
 // The strategic icons' fragment stage: their quads come from the entity
 // table (`icons.wesl` `vs_icon`, an instance per icon of a view's visible
-// list).
-@fragment fn fs_icon(i: VOut) -> @location(0) vec4<f32> {
-    return strategic_icon(i);
+// list), the projectiles' among them.
+struct IconIn { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>, @location(2) @interpolate(flat) mode: u32 };
+@fragment fn fs_icon(i: IconIn) -> @location(0) vec4<f32> {
+    // A projectile's icon: its texture as it is, or a plain square.
+    if (i.mode == 2u) {
+        return result(i.color);
+    }
+    if (i.mode == 1u) {
+        return result(textureSampleLevel(atlas, samp, i.uv, 0.0) * i.color);
+    }
+    var v: VOut;
+    v.pos = i.pos;
+    v.uv = i.uv;
+    v.color = i.color;
+    return strategic_icon(v);
 }
 
 // Movies (`DrawItem::Movie`): MPEG-1's YCbCr 4:2:0 planes, BT.601 studio

@@ -44,7 +44,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
 use crate::engine::sim::command::CommandKind;
-use crate::engine::snapshot::{EntityView, OrderMarker};
+use crate::engine::snapshot::OrderMarker;
 use crate::engine::vfs::Vfs;
 
 /// FAF's description of the command graph.
@@ -650,7 +650,7 @@ impl CommandGraph {
     /// colours (green or red), outlined wide in that colour.
     /// `nearby_sites`: standing structures' skirts near the ghosts (green).
     #[allow(clippy::too_many_arguments)]
-    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, orders: &[(u32, Vec<OrderMarker>)], brackets: &[Bracket], ghost_sites: &[([f32; 4], [f32; 3])], nearby_sites: &[[f32; 4]], entities: &[EntityView], view: &View, out: &mut GraphFrame) {
+    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, orders: &[(u32, Vec<OrderMarker>)], brackets: &[Bracket], ghost_sites: &[([f32; 4], [f32; 3])], nearby_sites: &[[f32; 4]], position: &dyn Fn(u32) -> Option<Vec3>, view: &View, out: &mut GraphFrame) {
         let line_textures: std::collections::BTreeSet<String> = match &self.styles {
             Slot::Ready(s) => s.values().map(|s| s.line_texture.clone()).collect(),
             _ => Default::default(),
@@ -695,8 +695,7 @@ impl CommandGraph {
             .iter()
             .filter_map(|(unit, marks)| {
                 let first = marks.iter().find(|m| style_of(m.kind).is_some())?;
-                let i = entities.binary_search_by_key(unit, |e| e.id).ok()?;
-                Some((*unit, first.command, Vec3::from_array(entities[i].position)))
+                Some((*unit, first.command, position(*unit)?))
             })
             .collect();
         let link = |p: Vec3| MERGE_DISTANCE.max(MERGE_PX * view.px_per_distance * (p - view.eye).length());

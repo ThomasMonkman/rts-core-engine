@@ -33,16 +33,17 @@ pub struct OverlayState {
     pub projectile_icons: Arc<Vec<Option<crate::engine::sim::projectile::ProjectileIcon>>>,
 }
 
-/// What the overlays read: the frame's scene (interpolated entities, the
-/// views' icon lists, the latest snapshot) and the main thread's input.
+/// What the overlays read: the frame's scene (its entities as drawn, on
+/// demand; the latest snapshot) and the main thread's input.
 pub struct Sources<'a> {
     pub scene: &'a Scene,
     pub input: &'a FrameInput,
 }
 
 impl Sources<'_> {
-    fn entities(&self) -> &[crate::engine::snapshot::EntityView] {
-        &self.scene.frame_entities
+    /// Entity `id` as the frame draws it.
+    fn entity(&self, id: u32) -> Option<crate::engine::snapshot::EntityView> {
+        self.scene.drawn()?.get(id)
     }
 
     /// The view under window pixel (x, y) and its camera (as
@@ -102,7 +103,7 @@ pub struct BarRules {
 /// View depth from which lifebars aren't drawn (moho's `ui_LifebarLOD`,
 /// 200: MohoEngine.dll .data 0x10898de0, compared with the view depth at
 /// 0x1042087e).
-const LIFEBAR_LOD: f32 = 200.0;
+pub(crate) const LIFEBAR_LOD: f32 = 200.0;
 
 /// Moho's lifebar rule (MohoEngine.dll 0x10420869-0x10420911), for a unit
 /// that can carry one (`scene::shows_bar`), at any health: bars on, then
@@ -175,14 +176,14 @@ fn draw_view_overlays(
     here: [bool; 2],
 ) {
     use egui::{Color32, Pos2, Stroke};
-    let by_id = |id: u32| scene.entities().binary_search_by_key(&id, |e| e.id).ok().map(|i| &scene.entities()[i]);
+    let by_id = |id: u32| scene.entity(id);
     // Lifebars, by moho's rule, nearer than its LOD in view depth.
     {
         let forward = (cam.target - cam.eye()).normalize_or_zero();
         let eye = cam.eye();
         let (right, down) = cam.ground_axes();
         let allied = |e: &crate::engine::snapshot::EntityView| rules.viewer.is_some_and(|v| v == e.army || scene.allied(v, e.army));
-        let bars = scene.scene.bars.iter().filter_map(|&i| scene.entities().get(i as usize));
+        let bars = scene.scene.bars.iter();
         for e in bars.filter(|e| (glam::Vec3::from_array(e.position) - eye).dot(forward) < LIFEBAR_LOD && bar_visible(e, allied(e), &rules)) {
             // Any work above 0 (moho clamps it to 1 when drawing).
             let working = e.work > 0.0;
@@ -495,58 +496,14 @@ pub(crate) fn unidentified_icon(name: &str, air: bool) -> &'static str {
 /// Zoom from which projectiles are drawn as strategic icons (moho's
 /// `UI_StrategicProjectileLOD`, 128 by default: MohoEngine.dll .data
 /// 0x10898d8c, compared with `CameraGetZoom` at 0x10427330; its description
-/// says "LODMetric" but the code reads the zoom).
+/// says "LODMetric" but the code reads the zoom): a yellow square
+/// `StrategicIconSize` pixels across centred on the projectile, or its
+/// `StrategicIconName` texture at the texture's own size (moho also pulses
+/// a glow over those; not drawn yet), under the units' strategic icons
+/// (MohoEngine.dll 0x104272f0). Drawn from the entity table with the
+/// units' (`table.wesl` `icon_shown`, `PROJECTILE_ICON_ZOOM`).
+#[cfg(test)]
 pub(crate) const STRATEGIC_PROJECTILE_ZOOM: f32 = 128.0;
-/// Their colour without an icon texture: moho's `UI_forceWeaponsToYellow`
-/// (on by default) draws them `FromSolidColor(0xFFFFFF00)` (0x10427732).
-pub(crate) const PROJECTILE_ICON_YELLOW: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
-
-/// Projectiles on the strategic view, as moho draws them zoomed out
-/// (MohoEngine.dll 0x104272f0): a yellow square `StrategicIconSize` pixels
-/// across centred on the projectile, or its `StrategicIconName` texture at
-/// the texture's own size (moho also pulses a glow over those; not drawn
-/// yet). Under the units' strategic icons.
-pub fn projectile_icon_items(scene: &Sources, cache: &mut IconCache) -> Vec<rts_core_engine::ui::controls::DrawItem> {
-    let mut out = Vec::new();
-    let input = scene.input;
-    let vfs = scene.scene.vfs().cloned();
-    let px = input.ui_scale;
-    for view in &input.views {
-        let Some(cam) = input.cameras.get(&view.camera).filter(|c| c.zoom >= STRATEGIC_PROJECTILE_ZOOM) else { continue };
-        let [l, t, r, b] = view.rect;
-        let projector = view.projector(cam);
-        for e in scene.scene.frame_entities.iter().filter(|e| e.kind == crate::engine::snapshot::ViewKind::Projectile) {
-            let Some(Some(icon)) = input.overlays.projectile_icons.get(e.blueprint as usize) else { continue };
-            let Some([x, y]) = projector.project(glam::Vec3::from_array(e.position)) else { continue };
-            let (w, h, texture, color) = match &icon.texture {
-                Some(path) => {
-                    let (w, h) = match cache.sizes.get(path) {
-                        Some(&size) => size,
-                        None => {
-                            let header = vfs.as_ref().and_then(|v| v.read().ok()?.read(path).ok());
-                            let size = rts_core_engine::engine::assets::dds::image_size(header.as_deref().unwrap_or(&[])).unwrap_or((0, 0));
-                            cache.sizes.insert(path.clone(), size);
-                            size
-                        }
-                    };
-                    (w as f32, h as f32, Some(path.clone()), [1.0; 4])
-                }
-                None => (icon.size, icon.size, None, PROJECTILE_ICON_YELLOW),
-            };
-            // Sizes are logical pixels, as the interface's.
-            let (w, h) = (w * px, h * px);
-            if w <= 0.0 || x < l - w || y < t - h || x > r + w || y > b + h {
-                continue;
-            }
-            let (x, y) = (x.round(), y.round());
-            let Some((rect, uv)) = clip_quad([x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0], view.rect) else { continue };
-            out.push(rts_core_engine::ui::controls::DrawItem::Quad { rect, texture, uv, color, tiled: false });
-        }
-    }
-    out
-}
-
-
 #[cfg(test)]
 mod icon_tests {
     /// Moho halves the texture in whole texels before the patch's scale.
@@ -731,14 +688,13 @@ pub fn econ_items(scene: &Sources, text: &mut super::ui::UiRenderer, cache: &mut
     let line_h = (params.energy_top - params.mass_top).max(0.0) * px + font_size;
     let height = pieces.iter().flatten().map(|(_, (_, h))| *h).fold(line_h + 2.0 * px, f32::max);
     let side = |i: usize| pieces[i].as_ref().map_or(0.0, |(_, (w, _))| *w);
-    let entities = scene.entities();
     for view in &input.views {
         let Some(cam) = input.cameras.get(&view.camera) else { continue };
         let [l, t, r, b] = view.rect;
         let projector = view.projector(cam);
         for &(id, [mass, energy]) in econ {
-            let Ok(i) = entities.binary_search_by_key(&id, |e| e.id) else { continue };
-            let Some([x, y]) = projector.project(glam::Vec3::from_array(entities[i].position)) else { continue };
+            let Some(e) = scene.entity(id) else { continue };
+            let Some([x, y]) = projector.project(glam::Vec3::from_array(e.position)) else { continue };
             if x < l || y < t || x > r || y > b {
                 continue;
             }

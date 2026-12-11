@@ -1833,8 +1833,6 @@ pub struct MinimapPreview {
     pub pan: Option<[f32; 2]>,
     /// The deposit icons' texture sizes, by deposit type.
     resource_sizes: std::collections::BTreeMap<u8, (u32, u32)>,
-    /// Projectile icon textures' sizes.
-    projectile_sizes: std::collections::BTreeMap<String, (u32, u32)>,
 }
 
 impl MinimapPreview {
@@ -2015,40 +2013,14 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
             }
         }
     }
-    // Weapon fire: projectiles with a strategic icon as the zoomed-out
-    // view draws them (moho's `UI_forceWeaponsToYellow`, "Force all minimap
-    // weapon fire to yellow": a yellow square `StrategicIconSize` pixels
-    // across, or the icon's texture), under the units, while the minimap's
-    // zoom is past `UI_StrategicProjectileLOD`.
-    if cam.zoom >= crate::render::overlays::STRATEGIC_PROJECTILE_ZOOM {
-        let icons = s.world.projectile_icons.clone();
-        let vfs = s.world.models_vfs();
-        let px = s.ui_scale();
-        for (e, position) in s.world.drawn_projectiles() {
-            let Some(Some(icon)) = icons.get(e.blueprint as usize) else { continue };
-
-            let (w, h, texture, color) = match &icon.texture {
-                Some(path) => {
-                    let (w, h) = *s.minimap.projectile_sizes.entry(path.clone()).or_insert_with(|| crate::render::overlays::dds_size(vfs.as_ref(), path).unwrap_or((0, 0)));
-                    (w as f32, h as f32, Some(path.clone()), [1.0; 4])
-                }
-                None => (icon.size, icon.size, None, crate::render::overlays::PROJECTILE_ICON_YELLOW),
-            };
-            let (w, h) = (w * px, h * px);
-            if w <= 0.0 {
-                continue;
-            }
-            let [x, y] = to_mini(position[0], position[2]);
-            let (x, y) = (x.round(), y.round());
-            if let Some((r, uv)) = crate::render::overlays::clip_quad([x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0], map) {
-                out.push(quad(r, texture, uv, color));
-            }
-        }
-    }
     // The units as their strategic icons (the main view's: the texture at its
     // own size, its grey fill in the army's colour, `_selected` when selected;
-    // contacts as their grey generic shape), in the icon layers' order: drawn
-    // here from the entity table's minimap view (`frame_compute.rs`).
+    // contacts as their grey generic shape), in the icon layers' order, over
+    // the weapon fire (projectiles with a strategic icon as the zoomed-out
+    // view draws them, while the minimap's zoom is past
+    // `UI_StrategicProjectileLOD`: moho's `UI_forceWeaponsToYellow`, "Force
+    // all minimap weapon fire to yellow"): drawn here from the entity
+    // table's minimap view (`frame_compute.rs`).
     out.push(DrawItem::MinimapLayers { over: true });
     // What the main view sees: its corners' rays met with the level plane
     // through the camera's focus, outlined in yellow a pixel wide (a

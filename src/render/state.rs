@@ -427,8 +427,7 @@ impl RenderState {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("rts-core-engine"),
-                // BC sampling (when offered) lets unit textures upload as stored.
-                required_features: (adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC) | super::gpu_prof::features(&adapter, options.gpu_passes),
+                required_features: super::required_features(&adapter) | super::gpu_prof::features(&adapter, options.gpu_passes),
                 required_limits: super::required_limits(&adapter),
                 ..Default::default()
             })

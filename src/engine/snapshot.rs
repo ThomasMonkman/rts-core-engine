@@ -170,24 +170,6 @@ pub fn paired<'a>(latest: &'a [EntityView], previous: &'a [EntityView]) -> impl 
 /// sorted list would shift its tail for, each.
 pub type Props = std::collections::BTreeMap<u32, EntityView>;
 
-/// `entities` (a snapshot's, id order) and `props` (a copy of the props) as
-/// one list in id order; an id in both is the snapshot's view (a posed
-/// prop, sent with its pose ops).
-pub fn with_props<'a>(entities: &'a [EntityView], props: &'a Props) -> impl Iterator<Item = &'a EntityView> + 'a {
-    let (mut a, mut b) = (entities.iter().peekable(), props.values().peekable());
-    std::iter::from_fn(move || match (a.peek(), b.peek()) {
-        (Some(e), Some(p)) if p.id < e.id => b.next(),
-        (Some(e), Some(p)) => {
-            if p.id == e.id {
-                b.next();
-            }
-            a.next()
-        }
-        (Some(_), None) => a.next(),
-        (None, _) => b.next(),
-    })
-}
-
 /// Brings a copy of the props up to date with `snap`: every prop in a
 /// session's first snapshot, then the changes. Each side of the renderer
 /// keeps its own copy, so a snapshot carries props only as they change
@@ -994,7 +976,7 @@ pub struct Snapshot {
     /// map's entities are static props, so `entities` leaves them out
     /// (except props with pose ops or hidden bones) and each side of the
     /// renderer keeps its own copy ([`apply_props`]), apart from the
-    /// entities ([`with_props`] walks both).
+    /// entities (a posed prop is in both: the snapshot's view is drawn).
     pub props: Option<Arc<Vec<EntityView>>>,
     /// Props changed since the last snapshot (id order): the new view, or
     /// `None` for one gone. Applied to the renderer's copy.
@@ -3854,17 +3836,6 @@ mod prop_list_tests {
         apply_props(&mut props, &changes);
         assert_eq!(ids(&list(&props)), [1, 2, 6, 7, 8, 12]);
         assert_eq!(props[&6].position[0], 9.0);
-    }
-
-    /// The props with a snapshot's entities: one id-ordered list, a posed
-    /// prop (in both) once, as the snapshot has it.
-    #[test]
-    fn with_props_merges_by_id_the_snapshot_winning() {
-        let entities = [view(3, ViewKind::Unit, 0.0), view(5, ViewKind::Prop, 1.0), view(9, ViewKind::Unit, 0.0)];
-        let props: Props = [view(1, ViewKind::Prop, 0.0), view(5, ViewKind::Prop, 0.0), view(7, ViewKind::Prop, 0.0), view(12, ViewKind::Prop, 0.0)].map(|p| (p.id, p)).into();
-        let all: Vec<EntityView> = with_props(&entities, &props).copied().collect();
-        assert_eq!(ids(&all), [1, 3, 5, 7, 9, 12]);
-        assert_eq!(all[2].position[0], 1.0);
     }
 
     /// Each view with its last-tick self, blended as a frame draws it; a

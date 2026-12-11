@@ -721,25 +721,6 @@ impl World {
         rts_core_engine::engine::snapshot::paired(self.latest_entities(), previous).map(|(e, before)| self.blend_view(e, before))
     }
 
-    /// The projectiles of the latest snapshot (id order) and where this
-    /// frame draws them (their positions only: the minimap's weapon fire).
-    pub fn drawn_projectiles(&self) -> impl Iterator<Item = (&EntityView, [f32; 3])> + '_ {
-        let latest = self.latest.as_deref();
-        let previous = self.previous.as_ref().map_or(&[][..], |p| p.entities.as_slice());
-        let (alpha, mut j) = (self.alpha, 0);
-        self.latest_entities().iter().filter(|e| e.kind == ViewKind::Projectile).map(move |e| {
-            while j < previous.len() && previous[j].id < e.id {
-                j += 1;
-            }
-            let from = match previous.get(j).filter(|p| p.id == e.id) {
-                Some(p) => p.position,
-                // Launched since: from its muzzle.
-                None => latest.and_then(|l| l.launches.binary_search_by_key(&e.id, |l| l.0).ok().map(|i| l.launches[i].1)).unwrap_or(e.position),
-            };
-            (e, [0, 1, 2].map(|k| from[k] + (e.position[k] - from[k]) * alpha))
-        })
-    }
-
     /// What the interface reads of the world this beat: the snapshots,
     /// blended by this frame's [`Self::alpha`], and the blueprint tables it
     /// makes unit data with when Lua asks.

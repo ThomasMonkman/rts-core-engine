@@ -396,6 +396,25 @@ impl UiRenderer {
         e
     }
 
+    /// The atlas entry of the texture at `path` as it is (every state the
+    /// same: a projectile's strategic icon), made if new; `u32::MAX` when
+    /// there is no such texture.
+    pub fn texture_entry(&mut self, path: &str) -> u32 {
+        let key = format!("texture:{path}");
+        if let Some(&e) = self.icons.by_name.get(&key) {
+            return e;
+        }
+        let e = if super::overlays::dds_size(self.vfs.as_ref(), path).is_some_and(|(w, _)| w > 0) {
+            let p: Arc<str> = Arc::from(path);
+            self.icons.paths.push([p.clone(), p.clone(), p.clone(), p]);
+            self.icons.paths.len() as u32 - 1
+        } else {
+            u32::MAX
+        };
+        self.icons.by_name.insert(key, e);
+        e
+    }
+
     /// The icon entries' rectangles in the atlas (`table.wesl` `IconEntry`),
     /// a count of their changes, and the atlas's size in texels.
     pub fn icon_rects(&self) -> (&[[u32; 8]], u64, u32) {

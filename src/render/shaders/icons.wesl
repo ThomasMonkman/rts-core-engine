@@ -2,10 +2,11 @@
 // `IconPass`; in the interface's pass, `render/ui.rs`): an instance per
 // entry of a cull view's visible list (the frame's compute passes made it:
 // the view's icon layers bottom first, id order within a layer, the icon
-// under the cursor last). The vertex shader projects the entity's blended
+// under the cursor last; the projectiles' squares first, under them all).
+// The vertex shader projects the entity's blended
 // position, looks up its blueprint's icon and state, and makes the quad on
 // whole pixels, clipped to the view. Drawn by `ui.wesl` `fs_icon`.
-import package::table::{Row, Instance, Frame, CullView, Blueprint, IconEntry, NONE, ARMY_SHIFT, icon_shown, instance_position, view_pixel};
+import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, IconEntry, NONE, ARMY_SHIFT, KIND_PROJECTILE, icon_shown, instance_position, view_pixel, row_kind};
 
 // The interface's group 0 (`ui.wesl`): the target's size.
 struct Screen { size: vec2<f32>, linear_target: f32, pad: f32 };
@@ -18,13 +19,15 @@ struct Screen { size: vec2<f32>, linear_target: f32, pad: f32 };
 @group(1) @binding(3) var<storage, read> instances: array<Instance>;
 @group(1) @binding(4) var<storage, read> visible: array<u32>;
 @group(1) @binding(5) var<storage, read> blueprints: array<Blueprint>;
-@group(1) @binding(6) var<storage, read> families: array<f32>;
+@group(1) @binding(6) var<storage, read> families: array<Family>;
 @group(1) @binding(7) var<storage, read> selection: array<u32>;
 @group(1) @binding(8) var<storage, read> entries: array<IconEntry>;
-// Each army's colour (index = army; 0: none).
+// Each army's colour (index = army; 0: none; w: `frame_compute.wesl`).
 @group(1) @binding(9) var<storage, read> armies: array<vec4<f32>>;
 
-struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32> };
+// `mode`: `ui.wesl` `fs_icon`'s (0: a strategic icon, 1: a texture as it
+// is, 2: plain colour).
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>, @location(2) @interpolate(flat) mode: u32 };
 
 // Rust's `f32::round` (half away from zero; WGSL's rounds half to even).
 fn rnd(x: f32) -> f32 {
@@ -43,6 +46,9 @@ fn half_size(state: vec2<u32>) -> vec2<f32> {
 // MohoEngine.dll 0x100f2980). On screen their fill reads (128, 128, 128)
 // running; (94, 94, 94) under FAF's pause overlay.
 const UNIDENTIFIED: vec3<f32> = vec3<f32>(0.5019608, 0.5019608, 0.5019608);
+// A projectile's icon without a texture: moho's `UI_forceWeaponsToYellow`
+// (on by default) draws them `FromSolidColor(0xFFFFFF00)` (0x10427732).
+const PROJECTILE_YELLOW: vec4<f32> = vec4<f32>(1.0, 1.0, 0.0, 1.0);
 
 @vertex fn vs_icon(@builtin(vertex_index) k: u32, @builtin(instance_index) instance: u32) -> VOut {
     var o: VOut;
@@ -50,16 +56,51 @@ const UNIDENTIFIED: vec3<f32> = vec3<f32>(0.5019608, 0.5019608, 0.5019608);
     o.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     o.uv = vec2<f32>(0.0);
     o.color = vec4<f32>(0.0);
+    o.mode = 0u;
     let slot = visible[view.kind.y * frame.lists.y + instance];
     let row = rows[slot];
-    let bp = blueprints[row.blueprint];
+    let bp = blueprints[row.blueprint + select(0u, frame.lists.w, row_kind(row) == KIND_PROJECTILE)];
     var cutoff = 3.0e38;
-    if (row.mesh != NONE) {
-        cutoff = families[row.mesh];
+    if (row.mesh < frame.tables.x) {
+        cutoff = families[row.mesh].past.x;
     }
     let selected = (selection[slot >> 5u] & (1u << (slot & 31u))) != 0u;
     let show = icon_shown(frame, view, row, bp, cutoff, selected, slot == frame.counts.z);
-    if (show.entry == NONE) {
+    if (!show.shown) {
+        return o;
+    }
+    let right = k == 1u || k == 4u || k == 5u;
+    let bottom = k == 2u || k == 3u || k == 5u;
+    if (show.projectile) {
+        // A square `StrategicIconSize` interface pixels across, or the
+        // icon's texture at its own size, centred on the projectile's
+        // whole pixel.
+        let at = view_pixel(view, instance_position(instances[slot]));
+        if (at.z == 0.0) {
+            return o;
+        }
+        var size = vec2<f32>(bp.fade_zoom);
+        var texel = vec4<f32>(0.0);
+        if (show.entry != NONE) {
+            let state = entries[show.entry].states[0];
+            texel = vec4<f32>(f32(state.x & 0xffffu), f32(state.x >> 16u), f32(state.y & 0xffffu), f32(state.y >> 16u));
+            size = texel.zw;
+        }
+        size *= frame.blend.z;
+        let centre = vec2<f32>(rnd(at.x), rnd(at.y));
+        let lt = centre - size / 2.0;
+        let rb = centre + size / 2.0;
+        let a = max(lt, view.clip.xy);
+        let b = min(rb, view.clip.zw);
+        if (size.x <= 0.0 || b.x <= a.x || b.y <= a.y) {
+            return o;
+        }
+        let p = vec2<f32>(select(a.x, b.x, right), select(a.y, b.y, bottom));
+        let uv = (p - lt) / max(rb - lt, vec2<f32>(1e-6));
+        o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, 0.0, 1.0);
+        o.uv = (texel.xy + uv * texel.zw) / frame.blend.w;
+        o.color = select(PROJECTILE_YELLOW, vec4<f32>(1.0), show.entry != NONE);
+        o.mode = select(2u, 1u, show.entry != NONE);
         return o;
     }
     let entry = entries[show.entry];
@@ -86,8 +127,6 @@ const UNIDENTIFIED: vec3<f32> = vec3<f32>(0.5019608, 0.5019608, 0.5019608);
     if (b.x <= a.x || b.y <= a.y) {
         return o;
     }
-    let right = k == 1u || k == 4u || k == 5u;
-    let bottom = k == 2u || k == 3u || k == 5u;
     let p = vec2<f32>(select(a.x, b.x, right), select(a.y, b.y, bottom));
     let uv = (p - lt) / max(rb - lt, vec2<f32>(1e-6));
     let texel = vec2<f32>(f32(state.x & 0xffffu), f32(state.x >> 16u)) + uv * vec2<f32>(f32(state.y & 0xffffu), f32(state.y >> 16u));

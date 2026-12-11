@@ -149,7 +149,7 @@ pub mod world;
 /// - sampled textures: the terrain shader samples 33 (FA's 10 albedo + 9
 ///   normal strata, masks, water, ramp, waves, sky, the normal buffer, sun
 ///   shadows, horizon), above the default 16;
-/// - storage buffers: the entity table's passes bind 11 in a stage
+/// - storage buffers: the entity table's passes bind 14 in a stage
 ///   (`frame_compute.rs`), above the default 8. Metal offers 31 buffers of
 ///   all kinds, desktop Vulkan drivers far more.
 pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
@@ -159,6 +159,17 @@ pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
         max_storage_buffers_per_shader_stage: offered.max_storage_buffers_per_shader_stage.min(16),
         ..wgpu::Limits::default()
     }
+}
+
+/// The device features the renderer asks for:
+/// - BC sampling, when offered: unit textures upload as stored;
+/// - `INDIRECT_FIRST_INSTANCE`, required: meshes draw with
+///   `draw_indexed_indirect` from arguments the GPU writes, each bucket's
+///   first instance its place in the frame's lists (`frame_compute.rs`).
+///   Apple silicon has it; on Vulkan it is `drawIndirectFirstInstance`
+///   (near universal on desktop).
+pub fn required_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    (adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC) | wgpu::Features::INDIRECT_FIRST_INSTANCE
 }
 
 use crate::debug_ui::DebugUiState;

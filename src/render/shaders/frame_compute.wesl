@@ -16,10 +16,10 @@
 //
 // The compaction is stable: a view's visible list is its lists one after
 // another, each in the order list's order (entity id), whatever the GPU's
-// scheduling. Today the only order list is the strategic icons'; the mesh
-// order (sorted by family) adds its lists to B to D the same way, with the
-// LOD in the slot's top bits and indirect arguments per bucket.
-import package::table::{Row, Instance, Frame, CullView, Blueprint, VIEWS, ICON_LISTS, ALIVE, NEW, LAUNCHED, NONE, icon_shown, instance_position, view_pixel};
+// scheduling. Here B to D are the strategic icons'; the meshes' are the same
+// passes over the mesh order (`mesh_compute.wesl`), and the bones of what
+// they list are posed after them (`pose.wesl`).
+import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, OpRecord, VIEWS, ICON_LISTS, PROJECTILE_LIST, ALIVE, NEW, LAUNCHED, BUILDING, KIND_PROJECTILE, ARMY_SHIFT, NONE, icon_shown, instance_position, view_pixel, row_kind};
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> views: array<CullView, VIEWS>;
@@ -30,10 +30,17 @@ import package::table::{Row, Instance, Frame, CullView, Blueprint, VIEWS, ICON_L
 @group(1) @binding(1) var<storage, read> rows: array<Row>;
 @group(1) @binding(2) var<storage, read> icon_order: array<u32>;
 @group(1) @binding(3) var<storage, read> blueprints: array<Blueprint>;
-// Per mesh family: its last LOD cutoff.
-@group(1) @binding(4) var<storage, read> families: array<f32>;
+@group(1) @binding(4) var<storage, read> families: array<Family>;
 // A bit per slot.
 @group(1) @binding(5) var<storage, read> selection: array<u32>;
+// This tick's pose ops (an entity's block starts with its header).
+@group(1) @binding(6) var<storage, read> ops: array<OpRecord>;
+// Each army's colour (index = army; 0: none), w = its band of the
+// Seraphim falloff ramp (negative: none).
+@group(1) @binding(7) var<storage, read> armies: array<vec4<f32>>;
+// Per family this tick: where it starts in the mesh order, its entities,
+// its first bone matrix in the palette.
+@group(1) @binding(8) var<storage, read> family_ticks: array<vec4<u32>>;
 
 // What the passes write (per head).
 @group(2) @binding(0) var<storage, read_write> instances: array<Instance>;
@@ -46,7 +53,7 @@ import package::table::{Row, Instance, Frame, CullView, Blueprint, VIEWS, ICON_L
 // Per view: vertex count, instance count, first vertex, first instance.
 @group(2) @binding(4) var<storage, read_write> draw_args: array<u32>;
 
-// glam's `Quat::slerp`, as `Stage::run` blended rotations.
+// glam's `Quat::slerp`, as the CPU blends rotations (`EntityView::blended`).
 fn slerp(a: vec4<f32>, b_in: vec4<f32>, t: f32) -> vec4<f32> {
     var b = b_in;
     var d = dot(a, b);
@@ -75,13 +82,24 @@ fn slerp(a: vec4<f32>, b_in: vec4<f32>, t: f32) -> vec4<f32> {
     let t = frame.blend.x;
     var p = row.position;
     var q = row.rotation;
+    let launched = (row.flags & LAUNCHED) != 0u;
+    // Tread scroll, blended between the two ticks (kept to one turn: U
+    // wraps); a projectile has none (its words hold the launch point).
+    var scroll = vec2<f32>(0.0);
+    if (!launched) {
+        scroll = bitcast<vec2<f32>>(row.extra.xy);
+    }
     if ((row.flags & NEW) == 0u) {
         let before = rows_before[slot];
         if ((before.flags & ALIVE) != 0u) {
             p = before.position + (row.position - before.position) * t;
             q = slerp(before.rotation, row.rotation, t);
+            if (!launched && (before.flags & LAUNCHED) == 0u) {
+                let was = bitcast<vec2<f32>>(before.extra.xy);
+                scroll = was + (scroll - was) * t;
+            }
         }
-    } else if ((row.flags & LAUNCHED) != 0u) {
+    } else if (launched) {
         // Launched this tick: it already flew a tick, so from its muzzle.
         let muzzle = bitcast<vec3<f32>>(row.extra.xyz);
         p = muzzle + (row.position - muzzle) * t;
@@ -94,6 +112,38 @@ fn slerp(a: vec4<f32>, b_in: vec4<f32>, t: f32) -> vec4<f32> {
     o.m0 = vec4<f32>((1.0 - (q.y * y2 + q.z * z2)) * s.x, (q.x * y2 - q.w * z2) * s.y, (q.x * z2 + q.w * y2) * s.z, p.x);
     o.m1 = vec4<f32>((q.x * y2 + q.w * z2) * s.x, (1.0 - (q.x * x2 + q.z * z2)) * s.y, (q.y * z2 - q.w * x2) * s.z, p.y);
     o.m2 = vec4<f32>((q.x * z2 - q.w * y2) * s.x, (q.y * z2 + q.w * x2) * s.y, (1.0 - (q.x * x2 + q.y * y2)) * s.z, p.z);
+    // What the mesh passes read per instance. No army (props, effects):
+    // no team colour (rgb < 0 = off).
+    let army = (row.flags >> ARMY_SHIFT) & 0xffu;
+    var team = vec3<f32>(-1.0);
+    var ramp = NONE;
+    if (army != 0u) {
+        let a = armies[army];
+        team = a.rgb;
+        if (a.w >= 0.0) {
+            ramp = u32(a.w);
+        }
+    }
+    // The build-in techniques read the fraction complete (projectiles, the
+    // UEF cube: none, 0); shields the health.
+    let build = f32(row.health_build >> 16u) / 65535.0;
+    o.color = vec4<f32>(team, select(build, 0.0, row_kind(row) == KIND_PROJECTILE));
+    let health = f32(row.health_build & 0xffffu) / 65535.0;
+    // The mesh's age in ticks (moho's `time - material.x`), from the tick
+    // the entity took it, drawn or not.
+    let age = max(frame.time.x - f32(row.mesh_tick), 0.0);
+    o.misc = vec4<f32>(fract(scroll), health, age);
+    // Its run of the bone palette: its family's, by its place among the
+    // family's posed entities.
+    var palette = NONE;
+    if (!launched && row.extra.z != NONE && row.mesh < frame.tables.x) {
+        let fam = families[row.mesh];
+        let base = family_ticks[row.mesh].z;
+        if (fam.info.z > 0u && base != NONE) {
+            palette = base + ops[row.extra.z].a.y * fam.info.z;
+        }
+    }
+    o.bits = vec4<u32>(palette, ramp, select(0u, 1u, (row.flags & BUILDING) != 0u), 0u);
     instances[slot] = o;
 }
 
@@ -110,7 +160,7 @@ fn is_selected(slot: u32) -> bool {
     if (word >= frame.lists.x) {
         return;
     }
-    var out: array<u32, 25>;
+    var out: array<u32, 30>;
     for (var j = 0u; j < 32u; j++) {
         let entry = word * 32u + j;
         if (entry >= frame.counts.y) {
@@ -121,17 +171,18 @@ fn is_selected(slot: u32) -> bool {
         if ((row.flags & ALIVE) == 0u) {
             continue;
         }
-        let bp = blueprints[row.blueprint];
+        // (A projectile's blueprint is its icon's index.)
+        let bp = blueprints[row.blueprint + select(0u, frame.lists.w, row_kind(row) == KIND_PROJECTILE)];
         var cutoff = 3.0e38;
-        if (row.mesh != NONE) {
-            cutoff = families[row.mesh];
+        if (row.mesh < frame.tables.x) {
+            cutoff = families[row.mesh].past.x;
         }
         let selected = is_selected(slot);
         let at = instance_position(instances[slot]);
         for (var v = 0u; v < VIEWS; v++) {
             let view = views[v];
             let show = icon_shown(frame, view, row, bp, cutoff, selected, slot == frame.counts.z);
-            if (show.entry == NONE) {
+            if (!show.shown) {
                 continue;
             }
             // Off the view by more than an icon: not listed.
@@ -153,8 +204,12 @@ fn is_selected(slot: u32) -> bool {
     if (view >= VIEWS) {
         return;
     }
+    // The lists in draw order (`ICON_LIST_ORDER`): the projectiles' under
+    // the layers, bottom layer first, the icon under the cursor last.
+    var order = array<u32, 6>(PROJECTILE_LIST, 0u, 1u, 2u, 3u, 4u);
     var run = 0u;
-    for (var list = 0u; list < ICON_LISTS; list++) {
+    for (var k = 0u; k < ICON_LISTS; k++) {
+        let list = order[k];
         for (var w = 0u; w < frame.lists.x; w++) {
             let at = list_word(view, list, w);
             counts[at] = run;

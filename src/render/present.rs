@@ -429,16 +429,15 @@ impl Presenter {
             prepared();
         }
         let screen = [self.config.width as f32, self.config.height as f32];
-        // The interface's vertices. The world views' strategic icons draw
-        // under it from the entity table (no vertices: `ui.rs`), over the
-        // projectiles' quads and under the econ labels.
+        // The interface's vertices. The world views' strategic icons (the
+        // projectiles' under the units') draw under it from the entity
+        // table (no vertices: `ui.rs`), under the econ labels.
         {
             let _s = rts_core_engine::prof_span!("strategic icons");
             self.scene.sync_icons(&self.device, &self.queue, &mut self.ui_renderer);
             let sources = super::overlays::Sources { scene: &self.scene, input: self.scene.input() };
-            let mut items = super::overlays::projectile_icon_items(&sources, &mut self.icon_cache);
-            let at = items.len();
-            items.extend(super::overlays::econ_items(&sources, &mut self.ui_renderer, &mut self.icon_cache));
+            let items = super::overlays::econ_items(&sources, &mut self.ui_renderer, &mut self.icon_cache);
+            let at = 0;
             let _u = rts_core_engine::prof_span!("interface upload");
             self.ui_renderer.scale = late.ui_scale;
             let icons = super::ui::WorldIcons { at, views: self.scene.input().views.len().min(super::scene::MAX_VIEWS) };

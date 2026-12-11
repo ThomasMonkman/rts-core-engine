@@ -25,7 +25,8 @@ use super::super::globals::{self, Globals, CASCADES, FRAME_FORMAT, GLOW_FORMAT};
 use super::super::golden;
 use super::super::look::Look;
 use super::super::techniques::{self, Ps};
-use super::{texture_group, MeshInstance, MeshVertex, Models, NO_BONES, SHADER, VERTEX_LAYOUTS};
+use super::{texture_group, MeshVertex, Models, SHADER, VERTEX_LAYOUTS};
+use crate::render::frame_compute::{self, AssetRow, FrameCompute, Instance};
 use crate::engine::api::mesh::Shading;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -142,17 +143,26 @@ struct Lab {
     layout: wgpu::BindGroupLayout,
     models: Models,
     globals: wgpu::Buffer,
-    instance: wgpu::Buffer,
+    /// Group 2 of the models' pipelines (their instances).
+    mesh_layout: wgpu::BindGroupLayout,
 }
 
 impl Lab {
     fn new() -> Option<Self> {
         let (device, queue) = device()?;
         let layout = globals::layout(&device);
-        let models = Models::new(&device, &queue, &layout, FRAME_FORMAT, DEPTH_FORMAT);
+        let mesh_layout = frame_compute::mesh_layout(&device);
+        let models = Models::new(&device, &queue, &layout, &mesh_layout, FRAME_FORMAT, DEPTH_FORMAT);
         let globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("lab: globals"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let instance = device.create_buffer(&wgpu::BufferDescriptor { label: Some("lab: instance"), size: std::mem::size_of::<MeshInstance>() as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Some(Self { device, queue, layout, models, globals, instance })
+        Some(Self { device, queue, layout, models, globals, mesh_layout })
+    }
+
+    /// Group 2 for one instance at the origin in team colour `team`, drawn
+    /// with `technique` (a `Shading`'s number).
+    fn instance(&self, team: [f32; 3], technique: f32) -> wgpu::BindGroup {
+        let instance = Instance::authored(Mat4::IDENTITY, Some(team), 0.0, 0.0);
+        let asset = AssetRow { flags: frame_compute::asset::READY, technique, shading: technique, ..Default::default() };
+        FrameCompute::single(&self.device, &self.mesh_layout, instance, asset)
     }
 
     /// Group 0: the lab's uniforms with `around`, and nothing else switched
@@ -395,8 +405,7 @@ fn unit_shaders_match_their_sheet() {
     for (index, (ps, name)) in Ps::ALL.iter().enumerate() {
         let (look, fidelity, technique) = drawn_by(*ps).unwrap_or_else(|| panic!("{name}: no technique draws with it at any look or Fidelity"));
         lab.queue.write_buffer(&lab.globals, 0, bytemuck::bytes_of(&sheet_globals(look, fidelity)));
-        let instance = MeshInstance { model: Mat4::IDENTITY.to_cols_array_2d(), team: [0.1, 0.3, 0.8, 1.0], params: [0.0; 4], bones: [NO_BONES, 0, 0, 0], shading: [technique as u8 as f32, 0.0, 0.0, 0.0] };
-        lab.queue.write_buffer(&lab.instance, 0, bytemuck::bytes_of(&instance));
+        let instance = lab.instance([0.1, 0.3, 0.8], technique as u8 as f32);
         let mut enc = lab.device.create_command_encoder(&Default::default());
         {
             let attachment = |view, clear| Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store } });
@@ -411,9 +420,8 @@ fn unit_shaders_match_their_sheet() {
             pass.set_pipeline(&lab.models.pipeline);
             pass.set_bind_group(0, &group0, &[]);
             pass.set_bind_group(1, &group1, &[]);
-            pass.set_bind_group(2, &lab.models.palette_group, &[]);
+            pass.set_bind_group(2, &instance, &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
-            pass.set_vertex_buffer(1, lab.instance.slice(..));
             pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
             pass.draw_indexed(0..mesh_indices.len() as u32, 0, 0..1);
         }
@@ -548,15 +556,14 @@ fn lighting_matches_hand_worked_numbers() {
         ..bytemuck::Zeroable::zeroed()
     };
     q.write_buffer(&lab.globals, 0, bytemuck::bytes_of(&numbers));
-    let instance = MeshInstance { model: Mat4::IDENTITY.to_cols_array_2d(), team: [TEAM[0] as f32, TEAM[1] as f32, TEAM[2] as f32, 1.0], params: [0.0; 4], bones: [NO_BONES, 0, 0, 0], shading: [0.0; 4] };
-    q.write_buffer(&lab.instance, 0, bytemuck::bytes_of(&instance));
+    let instance = lab.instance([TEAM[0] as f32, TEAM[1] as f32, TEAM[2] as f32], 0.0);
 
     // The models' own vertex shader into `lab.wesl`'s fragment shader, a
     // float target one pixel per case.
     const CASES: u32 = 12;
     let vertex = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lab: models shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
     let fragment = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lab: numbers shader"), source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/lab.wgsl")).into()) });
-    let pipeline_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("lab: numbers layout"), bind_group_layouts: &[Some(&lab.layout), Some(&lab.models.layout), Some(&lab.models.palette_layout)], immediate_size: 0 });
+    let pipeline_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("lab: numbers layout"), bind_group_layouts: &[Some(&lab.layout), Some(&lab.models.layout), Some(&lab.mesh_layout)], immediate_size: 0 });
     let pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("lab: numbers"),
         layout: Some(&pipeline_layout),
@@ -585,9 +592,8 @@ fn lighting_matches_hand_worked_numbers() {
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group0, &[]);
         pass.set_bind_group(1, &group1, &[]);
-        pass.set_bind_group(2, &lab.models.palette_group, &[]);
+        pass.set_bind_group(2, &instance, &[]);
         pass.set_vertex_buffer(0, vertices.slice(..));
-        pass.set_vertex_buffer(1, lab.instance.slice(..));
         pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
         pass.draw_indexed(0..6, 0, 0..1);
     }

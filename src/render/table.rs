@@ -1,37 +1,48 @@
 //! The per-tick entity table: every entity of a snapshot as one 80-byte
 //! [`Row`] in a GPU storage buffer, at a slot it keeps for its life, with
-//! the few per-tick lists the frame's compute passes read
+//! the per-tick lists the frame's compute passes read
 //! (`frame_compute.rs`). Everything the frame draws from entities on the GPU
-//! starts here: the strategic icons and the minimap today, meshes, bones,
-//! lifebars and particles' anchors as they move over.
+//! starts here: the strategic icons, the minimap, the meshes and their
+//! shadows, the bones.
 //!
 //! **Once per tick, off every frame's path.** A snapshot is handed to a
 //! [`TickJob`] on the render pool. It gives new entities slots, packs each
 //! entity into a row, compares it with the CPU mirror, uploads the rows
 //! that changed and the per-tick lists, and builds the CPU cell grid picks
-//! use. The scene *commits* the tick when the job is done
-//! (`Scene::commit_ticks`): until then frames keep drawing the pair before.
+//! and the mesh draw lists use. The scene *commits* the tick when the job is
+//! done (`Scene::commit_ticks`): until then frames keep drawing the pair
+//! before.
 //!
 //! **Three buffers in a ring.** Frames draw the pair (T-1, T) while the job
 //! for T+1 writes, so T+1 goes into the buffer that held T-2 (`seq % 3`).
 //! Previous values are never stored in a row: they are the same slot of the
 //! previous tick's buffer. The delta rule is one number per slot in the
-//! mirror, the job that last changed the row (`changed`): writing job `S`
-//! into a buffer last written by job `B`, every row changed after `B` goes
-//! up. A row that moved once is so written three jobs running, a row that
-//! never moves is never written again, and a tick skipped (a burst: the
-//! newest pending snapshot wins) costs nothing extra.
+//! mirror, the job that last changed the row: writing job `S` into a buffer
+//! last written by job `B`, every row changed after `B` goes up
+//! ([`DeltaRing`]). A row that moved once is so written three jobs running,
+//! a row that never moves is never written again, and a tick skipped (a
+//! burst: the newest pending snapshot wins) costs nothing extra.
+//!
+//! **Props** are rows like any other, written when they change
+//! (`Snapshot::props`, `prop_changes`): a map's thousands of trees and
+//! rocks cost a tick nothing.
+//!
+//! **Pose ops** (`Snapshot::poses`) go up as [`OpRecord`]s, each holding
+//! last tick's value beside this tick's, in a second delta ring: each posed
+//! entity owns a block of it (a header, then its records), so one entity
+//! gaining an op moves nobody else's, an idle turret uploads nothing and a
+//! spinning radar 32 bytes a tick. The header names the entity's place
+//! among its family's posed entities: its run of the frame's bone palette.
+//!
+//! **The mesh order**: slots sorted by mesh family, then entity id (a
+//! family's props after its entities), uploaded whole. Each family is one
+//! run, which is what lets the frame's passes compact meshes per asset in
+//! entity order (`mesh_compute.wesl`).
 //!
 //! **What the job may write.** Only the ring's buffers at its own index (no
 //! frame reads them before the commit). Anything a frame in flight reads
 //! (uniforms, the tables beside this one) is written by the render thread
 //! at the commit.
-//!
-//! Extension points for what moves to the GPU next: [`Row`]'s reserved
-//! fields (the pose ops' block, see the field docs), a further per-tick
-//! list is another ring of three written by [`Table::run`] (`icon_order` is
-//! the model; the mesh order, sorted by family, goes beside it), and the
-//! [`CellGrid`] gains the per-cell family sets for the mesh draw list.
 //!
 //! Presentation only: nothing here is read by the sim.
 
@@ -39,7 +50,8 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::engine::snapshot::{EntityView, Sighting, Snapshot, ViewKind, VisionSource};
+use crate::engine::snapshot::{EntityView, PoseOp, Props, Sighting, Snapshot, ViewKind, VisionSource};
+use rts_core_engine::render_pose::OpRecord;
 
 /// One entity on the GPU (`table.wesl` `Row`): five `vec4`s.
 #[repr(C)]
@@ -65,19 +77,21 @@ pub struct Row {
     pub work_shield: u32,
     /// The sim tick the entity took this mesh (timed effect techniques).
     pub mesh_tick: u32,
-    /// `[0..2]`: this tick's tread scroll (two `f32`s as bits). `[2]`:
-    /// reserved for the entity's first pose op (its block of the op ring;
-    /// 0 until posing moves to the GPU; the op count goes in the block's
-    /// header or the spare flag bits: with a `u16` here the row would be 82
-    /// bytes). `[3]`: the collision box's half width (low 16 bits) and half
-    /// depth (high), as `f16`s: the lifebar's fallback size. A projectile
-    /// launched this tick ([`flags::LAUNCHED`]) holds its launch point in
-    /// `[0..3]` instead (projectiles neither scroll nor pose).
+    /// `[0..2]`: this tick's tread scroll (two `f32`s as bits). `[2]`: the
+    /// entity's block of the pose ops ([`NO_BLOCK`]: it has none): its
+    /// header, then its records. `[3]`: the collision box's half width (low
+    /// 16 bits) and half depth (high), as `f16`s: the lifebar's fallback
+    /// size. A projectile launched this tick ([`flags::LAUNCHED`]) holds
+    /// its launch point in `[0..3]` instead (a projectile doesn't scroll;
+    /// one with pose ops keeps them and starts where it is).
     pub extra: [u32; 4],
 }
 
 pub const ROW_BYTES: u64 = std::mem::size_of::<Row>() as u64;
 const _: () = assert!(ROW_BYTES == 80);
+
+/// [`Row::extra`]`[2]` of an entity without pose ops (`table.wesl` `NONE`).
+pub const NO_BLOCK: u32 = u32::MAX;
 
 /// [`Row::flags`] (`table.wesl` keeps the same constants).
 pub mod flags {
@@ -101,7 +115,7 @@ pub mod flags {
     /// Army (1-based, 0: none), 8 bits.
     pub const ARMY_SHIFT: u32 = 12;
     /// Its blueprint names a strategic icon (contacts and the minimap show
-    /// it whatever its box).
+    /// it whatever its box); a projectile: it has an icon.
     pub const NAMED: u32 = 1 << 20;
     /// A jammer's fake radar contact (no entity: a slot of its own).
     pub const FAKE: u32 = 1 << 21;
@@ -156,9 +170,10 @@ fn unorm16(v: f32) -> u32 {
 }
 
 /// Can `e` show a strategic icon somewhere (a world view or the minimap)?
-/// What puts it in the icon order. `named`: its blueprint names an icon.
+/// What puts it in the icon order. `named`: its blueprint names an icon (a
+/// projectile: it has one).
 pub fn in_icon_order(e: &EntityView, named: bool) -> bool {
-    named && (e.sighting == Sighting::Blip || (e.sighting == Sighting::Identified && e.kind != ViewKind::Structure) || (matches!(e.kind, ViewKind::Unit | ViewKind::Structure) && e.army != 0))
+    named && (e.kind == ViewKind::Projectile || e.sighting == Sighting::Blip || (e.sighting == Sighting::Identified && e.kind != ViewKind::Structure) || (matches!(e.kind, ViewKind::Unit | ViewKind::Structure) && e.army != 0))
 }
 
 /// `e`'s row, but for what depends on the tick before ([`flags::NEW`], the
@@ -187,34 +202,67 @@ fn pack(e: &EntityView, named: bool) -> Row {
         health_build: unorm16(e.health) | unorm16(e.build) << 16,
         work_shield: unorm16(e.work) | if e.shield < 0.0 { 0xffff } else { unorm16(e.shield).min(0xfffe) } << 16,
         mesh_tick: 0,
-        extra: [e.scroll[2].to_bits(), e.scroll[3].to_bits(), 0, f16_bits(e.half[0]) | f16_bits(e.half[2]) << 16],
+        extra: [e.scroll[2].to_bits(), e.scroll[3].to_bits(), NO_BLOCK, f16_bits(e.half[0]) | f16_bits(e.half[2]) << 16],
     }
 }
 
 /// Cells along each side of the [`CellGrid`].
 pub const GRID_CELLS: usize = 32;
 
-/// The map in [`GRID_CELLS`] x [`GRID_CELLS`] cells, each listing the
-/// entities (indices into its snapshot's `entities`) that stood in it at
-/// the tick or the tick before, so a blended position lies in a listed
-/// cell or between two. CPU only: it answers "what is near this ray"
-/// without a walk over every entity (picks; later the mesh draw list).
-/// Units, structures and props are listed (what a pick can hit).
+/// What stands in a cell of the [`CellGrid`] with a mesh: the lowest and
+/// highest (at either tick), the largest scale and the longest collision
+/// half extent. `y[0] > y[1]`: nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellBounds {
+    pub y: [f32; 2],
+    pub scale: f32,
+    pub half: f32,
+}
+
+impl CellBounds {
+    const EMPTY: Self = Self { y: [f32::MAX, f32::MIN], scale: 0.0, half: 0.0 };
+
+    fn add(&mut self, y: f32, scale: [f32; 3], half: [f32; 3]) {
+        self.y = [self.y[0].min(y), self.y[1].max(y)];
+        self.scale = self.scale.max(scale[0].abs()).max(scale[1].abs()).max(scale[2].abs());
+        self.half = self.half.max((half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt());
+    }
+
+    fn merge(&mut self, o: &Self) {
+        self.y = [self.y[0].min(o.y[0]), self.y[1].max(o.y[1])];
+        self.scale = self.scale.max(o.scale);
+        self.half = self.half.max(o.half);
+    }
+}
+
+/// The map in [`GRID_CELLS`] x [`GRID_CELLS`] cells. CPU only: it answers
+/// "what is near here" without a walk over every entity.
+/// - For picks: each cell lists the units, structures and posed props
+///   (indices into its snapshot's `entities`) that stood in it at the tick
+///   or the tick before, so a blended position lies in a listed cell or
+///   between two.
+/// - For the mesh draw lists (`Scene::mesh_draws`): each cell's set of mesh
+///   families (every entity with a mesh, and the props), and their bounds.
+///   An entity that changed cell is in every cell of the rectangle between
+///   the two, so wherever the frame blends it, its family is in the cell.
 #[derive(Debug, Default)]
 pub struct CellGrid {
     /// A cell's size in world units (x, z).
     pub cell: [f32; 2],
-    /// The lowest and highest its entities stand (at either tick).
+    /// The lowest and highest its listed entities stand (at either tick).
     pub heights: [f32; 2],
     /// `starts[c]..starts[c + 1]` of `items` is cell `c`'s (row-major).
     starts: Vec<u32>,
     items: Vec<u32>,
+    /// Per cell, `words` words: a bit per mesh family in it.
+    words: usize,
+    families: Vec<u64>,
+    bounds: Vec<CellBounds>,
 }
 
 impl CellGrid {
     fn cell_of(&self, x: f32, z: f32) -> usize {
-        let at = |v: f32, size: f32| ((v / size.max(1e-3)) as isize).clamp(0, GRID_CELLS as isize - 1) as usize;
-        at(z, self.cell[1]) * GRID_CELLS + at(x, self.cell[0])
+        cell_of(self.cell, x, z)
     }
 
     /// Calls `visit` with the entity indices of every cell touching the
@@ -235,6 +283,49 @@ impl CellGrid {
             }
         }
     }
+
+    /// Cell `c`'s listed entities (indices into the snapshot's `entities`).
+    pub fn cell_items(&self, c: usize) -> &[u32] {
+        match self.starts.get(c..c + 2) {
+            Some(range) => &self.items[range[0] as usize..range[1] as usize],
+            None => &[],
+        }
+    }
+
+    /// The cells with a mesh in them: (the cell's corner (x, z), its
+    /// bounds, its index).
+    pub fn mesh_cells(&self) -> impl Iterator<Item = ([f32; 2], CellBounds, usize)> + '_ {
+        self.bounds.iter().enumerate().filter(|(_, b)| b.y[0] <= b.y[1]).map(|(c, b)| ([(c % GRID_CELLS) as f32 * self.cell[0], (c / GRID_CELLS) as f32 * self.cell[1]], *b, c))
+    }
+
+    /// The mesh families in cell `c`, ascending.
+    pub fn families(&self, c: usize) -> impl Iterator<Item = u32> + '_ {
+        self.families[c * self.words..(c + 1) * self.words].iter().enumerate().flat_map(|(w, &bits)| {
+            let mut bits = bits;
+            std::iter::from_fn(move || {
+                (bits != 0).then(|| {
+                    let b = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    w as u32 * 64 + b
+                })
+            })
+        })
+    }
+}
+
+fn cell_of(cell: [f32; 2], x: f32, z: f32) -> usize {
+    let at = |v: f32, size: f32| ((v / size.max(1e-3)) as isize).clamp(0, GRID_CELLS as isize - 1) as usize;
+    at(z, cell[1]) * GRID_CELLS + at(x, cell[0])
+}
+
+/// The props' part of the [`CellGrid`]'s mesh families and bounds, made
+/// again only when a prop changes.
+#[derive(Default)]
+struct PropCells {
+    cell: [f32; 2],
+    words: usize,
+    families: Vec<u64>,
+    bounds: Vec<CellBounds>,
 }
 
 /// A tick's vision circles for the binning pass (`vision.rs`): how many,
@@ -282,7 +373,22 @@ pub fn pair_vision(latest: &[VisionSource], previous: &[VisionSource], out: &mut
     }
 }
 
-/// What a finished job hands the commit ([`Table::commit`]).
+/// A mesh family in a tick's mesh order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FamilyTick {
+    /// The family: its mesh blueprint's index (`EntityView::mesh`).
+    pub family: u32,
+    /// Its run of the mesh order.
+    pub start: u32,
+    pub count: u32,
+    /// Places its posed entities have had at most (each a run of the bone
+    /// palette as long as the family's skeleton).
+    pub posed: u32,
+    /// Some entity of it is not a prop (its model loads ahead of props').
+    pub units: bool,
+}
+
+/// What a finished job hands the commit (`Scene::commit_ticks`).
 pub struct Tick {
     pub snapshot: Arc<Snapshot>,
     /// The job's number: its buffers are the ring's at `seq % 3`.
@@ -300,42 +406,63 @@ pub struct Tick {
     /// The ring, with the first tick and whenever its buffers were remade
     /// larger (consumers bind them again).
     pub ring: Option<Ring>,
-    /// The snapshot's entities with the props (id order): what the CPU's
-    /// mesh prepare walks (`Stage::run`).
-    pub entities: Arc<Vec<EntityView>>,
+    /// The families in the mesh order, ascending, and per entry of the
+    /// order its entity (an index into the snapshot's `entities`;
+    /// `u32::MAX`: a prop).
+    pub families: Vec<FamilyTick>,
+    pub order_entities: Vec<u32>,
+    /// (Family, clip) pairs a pose op named for the first time: the
+    /// renderer loads the clip and binds it to the family's skeleton.
+    pub new_clips: Vec<(u32, u32)>,
     /// Units, structures, projectiles and props in it (the status bar's).
     pub counts: [usize; 4],
 }
 
-/// A tick's job: the table goes with it to the pool and comes back.
-pub struct TickJob {
-    pub table: Box<Table>,
+/// The props changed since the last job (`snapshot::apply_props` on the
+/// scene's copy): every one (a session's first snapshot), or these ids.
+#[derive(Default)]
+pub struct PropChanges {
+    pub all: bool,
+    pub ids: Vec<u32>,
+}
+
+impl PropChanges {
+    /// What `snap` changes, added.
+    pub fn add(&mut self, snap: &Snapshot) {
+        self.all |= snap.props.is_some();
+        self.ids.extend(snap.prop_changes.iter().map(|c| c.0));
+    }
+}
+
+/// What a tick's job reads.
+pub struct TickInput {
     pub snapshot: Arc<Snapshot>,
-    /// The scene's props as of the snapshot (`snapshot::apply_props`):
-    /// let go before the job returns, so the scene changes them in place.
-    pub props: Arc<rts_core_engine::engine::snapshot::Props>,
-    /// Each blueprint's strategic icon name (empty: none).
+    /// The scene's props as of the snapshot (`snapshot::apply_props`), and
+    /// which changed since the last job. Let go when the job returns, so
+    /// the scene changes them in place.
+    pub props: Arc<Props>,
+    pub prop_changes: PropChanges,
+    /// Each blueprint's strategic icon name (empty: none), and each
+    /// projectile icon index's icon.
     pub icon_names: Option<Arc<Vec<String>>>,
+    pub projectile_icons: Arc<Vec<Option<crate::engine::sim::projectile::ProjectileIcon>>>,
     pub map: Option<(f32, f32)>,
     /// Fog of war is on (the vision circles are drawn).
     pub fog: bool,
 }
 
+/// A tick's job: the table goes with it to the pool and comes back.
+pub struct TickJob {
+    pub table: Box<Table>,
+    pub input: TickInput,
+}
+
 impl TickJob {
     pub fn run(mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> (Box<Table>, Tick) {
         let _s = rts_core_engine::prof_span!("tick job");
-        let mut tick = self.table.run(device, queue, self.snapshot, self.icon_names.as_deref().map_or(&[], |n| n.as_slice()), self.map, self.fog);
-        let _p = rts_core_engine::prof_span!("tick job: with props");
-        let mut all = std::mem::take(&mut self.table.spare_entities);
-        all.clear();
-        all.extend(rts_core_engine::engine::snapshot::with_props(&tick.snapshot.entities, &self.props).copied());
-        // (The props the snapshot doesn't carry: posed ones are counted.)
-        tick.counts[3] += all.len() - tick.snapshot.entities.len();
-        tick.entities = Arc::new(all);
-        drop(self.props);
+        let tick = self.table.run(device, queue, &self.input);
         (self.table, tick)
     }
-
 }
 
 /// Entities from which packing rows splits across the pool's threads
@@ -354,51 +481,175 @@ fn ring(device: &wgpu::Device, label: &str, bytes: u64) -> [wgpu::Buffer; 3] {
     std::array::from_fn(|i| storage(device, &format!("{label} (ring {i})"), bytes))
 }
 
+/// Records in three buffers used in turn (job `seq` writes `seq % 3`), with
+/// their CPU mirror and, per record, the job that last changed it: a
+/// buffer is brought up to date with what changed since it was last
+/// written.
+struct DeltaRing<T: Pod> {
+    buffers: [wgpu::Buffer; 3],
+    label: &'static str,
+    capacity: usize,
+    /// The job that last wrote each buffer (0: never).
+    written: [u64; 3],
+    mirror: Vec<T>,
+    changed: Vec<u64>,
+}
+
+impl<T: Pod> DeltaRing<T> {
+    fn new(device: &wgpu::Device, label: &'static str, capacity: usize) -> Self {
+        Self { buffers: ring(device, label, (capacity * std::mem::size_of::<T>()) as u64), label, capacity, written: [0; 3], mirror: Vec::new(), changed: Vec::new() }
+    }
+
+    /// `n` more records (zeroed): the first's index.
+    fn extend(&mut self, n: usize) -> usize {
+        let at = self.mirror.len();
+        self.mirror.resize(at + n, T::zeroed());
+        self.changed.resize(at + n, 0);
+        at
+    }
+
+    fn store(&mut self, i: usize, v: T, seq: u64) {
+        let at = &mut self.mirror[i];
+        if bytemuck::bytes_of(at) != bytemuck::bytes_of(&v) {
+            *at = v;
+            self.changed[i] = seq;
+        }
+    }
+
+    /// Three larger buffers when the mirror outgrew them (true: consumers
+    /// bind them again). `keep_before`: the mirror as it is goes whole into
+    /// the buffer of the job before `seq` (frames blend from it).
+    fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, seq: u64, keep_before: bool) -> bool {
+        if self.mirror.len() <= self.capacity {
+            return false;
+        }
+        self.capacity = self.mirror.len().next_power_of_two();
+        self.buffers = ring(device, self.label, (self.capacity * std::mem::size_of::<T>()) as u64);
+        self.written = [0; 3];
+        if keep_before {
+            let before = ((seq + 2) % 3) as usize;
+            queue.write_buffer(&self.buffers[before], 0, bytemuck::cast_slice(&self.mirror));
+            self.written[before] = seq - 1;
+        }
+        tracing::debug!(records = self.capacity, "{} grown", self.label);
+        true
+    }
+
+    /// Writes into job `seq`'s buffer every record changed since it was
+    /// last written, as a few runs.
+    fn upload(&mut self, queue: &wgpu::Queue, seq: u64) {
+        let b = (seq % 3) as usize;
+        let since = std::mem::replace(&mut self.written[b], seq);
+        let n = self.mirror.len();
+        let size = std::mem::size_of::<T>();
+        let buffer = &self.buffers[b];
+        let write = |from: usize, to: usize| queue.write_buffer(buffer, (from * size) as u64, bytemuck::cast_slice(&self.mirror[from..to]));
+        if since == 0 {
+            if n > 0 {
+                write(0, n);
+            }
+            return;
+        }
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut records = 0;
+        for (i, &c) in self.changed.iter().enumerate() {
+            if c <= since {
+                continue;
+            }
+            records += 1;
+            match runs.last_mut() {
+                Some(r) if i - r.1 < RUN_GAP => r.1 = i + 1,
+                _ => runs.push((i, i + 1)),
+            }
+        }
+        if runs.len() > MAX_RUNS || records > n / 2 {
+            write(0, n);
+        } else {
+            for (from, to) in runs {
+                write(from, to);
+            }
+        }
+    }
+}
+
 /// The table's GPU side as the frames read it: handles to the ring
 /// (cheap clones; the job keeps writing its own index).
 #[derive(Clone)]
 pub struct Ring {
     pub rows: [wgpu::Buffer; 3],
+    /// [`OpRecord`]s: each posed entity's block (`Row::extra[2]`).
+    pub ops: [wgpu::Buffer; 3],
     /// Slots (`u32`) of the entities that can show an icon, in id order
     /// (the draw order within a layer), the jammers' fakes after them.
     pub icon_order: [wgpu::Buffer; 3],
+    /// Slots (`u32`) of everything with a mesh, by (family, entity id), a
+    /// family's props after its entities.
+    pub mesh_order: [wgpu::Buffer; 3],
     /// [`VisionPair`]s.
     pub vision: [wgpu::Buffer; 3],
 }
 
+/// No family ([`Table::posed`]).
+const NO_FAMILY: u32 = u32::MAX;
+
 /// The entity table: the CPU mirror, the slots, the ring.
 pub struct Table {
-    ring: Ring,
-    /// Rows, icon-order entries and vision pairs the buffers hold.
+    rows: DeltaRing<Row>,
+    ops: DeltaRing<OpRecord>,
+    icon_order: [wgpu::Buffer; 3],
+    mesh_order: [wgpu::Buffer; 3],
+    vision: [wgpu::Buffer; 3],
+    /// Entries the list buffers hold: icon order, mesh order, vision pairs.
     capacity: [usize; 3],
-    /// The job that last wrote each of the ring's row buffers (0: never).
-    written: [u64; 3],
     seq: u64,
-    /// The rows as last uploaded, by slot, and the job that last changed
-    /// each.
-    mirror: Vec<Row>,
-    changed: Vec<u64>,
     /// Free slots; those freed by a job join after it (a slot is reused
     /// from the tick after the death at the earliest).
     free: Vec<u32>,
     freed: Vec<u32>,
-    /// (id, slot) of the last tick's entities, in id order.
+    /// (id, slot) of the last tick's entities, in id order, and its
+    /// snapshot (its pose ops pair with the next tick's).
     ids: Vec<(u32, u32)>,
+    last: Option<Arc<Snapshot>>,
     /// The jammers' fakes' slots.
     fakes: Vec<u32>,
     /// Blueprints seen on an icon-order entity.
     seen: Vec<bool>,
     last_vision: Vec<VisionSource>,
+    /// Per slot: its block of the ops (first record, records it holds; 0:
+    /// none), and its place among its family's posed entities (family,
+    /// place; [`NO_FAMILY`]: none).
+    blocks: Vec<[u32; 2]>,
+    posed: Vec<[u32; 2]>,
+    /// Free op blocks by size (a power of two: by its log2).
+    free_blocks: Vec<Vec<u32>>,
+    /// Per family: places given so far, and those free again.
+    places: std::collections::BTreeMap<u32, (u32, Vec<u32>)>,
+    /// Per family: the clips its entities' ops have named.
+    clips_seen: Vec<Vec<u32>>,
+    /// The props' slots: id -> (slot, family), and (family, id) -> slot
+    /// (their part of the mesh order).
+    prop_slots: std::collections::BTreeMap<u32, (u32, u32)>,
+    prop_order: std::collections::BTreeMap<(u32, u32), u32>,
+    /// `prop_order` as a list (family, slot), and the props' cells: both
+    /// made again when a prop changed (`props_dirty`).
+    prop_run: Vec<(u32, u32)>,
+    prop_cells: PropCells,
+    props_dirty: bool,
+    /// Props drawn as entities this tick (posed: the snapshot carries
+    /// them), whose own rows are blank meanwhile. Ids, ascending.
+    hidden_props: Vec<u32>,
     // Reused per tick.
     packed: Vec<Row>,
     next_ids: Vec<(u32, u32)>,
     fresh: Vec<bool>,
+    before: Vec<u32>,
     order: Vec<u32>,
+    mesh: Vec<u32>,
+    records: Vec<OpRecord>,
+    family_counts: Vec<u32>,
     pairs: Vec<VisionPair>,
     cells: Vec<(u16, u32)>,
     spare_ids: Vec<(u32, u32)>,
-    /// A list [`Tick::entities`] gave back ([`Self::recycle_entities`]).
-    spare_entities: Vec<EntityView>,
     group: super::ranges::Group,
     /// The ring has gone out with a tick (the first carries it).
     announced: bool,
@@ -408,52 +659,53 @@ impl Table {
     pub fn new(device: &wgpu::Device) -> Self {
         let capacity = [1024, 1024, 64];
         Self {
-            ring: Self::make_ring(device, capacity),
+            rows: DeltaRing::new(device, "entity table: rows", 1024),
+            ops: DeltaRing::new(device, "entity table: pose ops", 1024),
+            icon_order: Self::list_ring(device, "entity table: icon order", capacity[0]),
+            mesh_order: Self::list_ring(device, "entity table: mesh order", capacity[1]),
+            vision: Self::vision_ring(device, capacity[2]),
             capacity,
-            written: [0; 3],
             seq: 0,
-            mirror: Vec::new(),
-            changed: Vec::new(),
             free: Vec::new(),
             freed: Vec::new(),
             ids: Vec::new(),
+            last: None,
             fakes: Vec::new(),
             seen: Vec::new(),
             last_vision: Vec::new(),
+            blocks: Vec::new(),
+            posed: Vec::new(),
+            free_blocks: Vec::new(),
+            places: Default::default(),
+            clips_seen: Vec::new(),
+            prop_slots: Default::default(),
+            prop_order: Default::default(),
+            prop_run: Vec::new(),
+            prop_cells: Default::default(),
+            props_dirty: false,
+            hidden_props: Vec::new(),
             packed: Vec::new(),
             next_ids: Vec::new(),
             fresh: Vec::new(),
+            before: Vec::new(),
             order: Vec::new(),
+            mesh: Vec::new(),
+            records: Vec::new(),
+            family_counts: Vec::new(),
             pairs: Vec::new(),
             cells: Vec::new(),
             spare_ids: Vec::new(),
-            spare_entities: Vec::new(),
             group: Default::default(),
             announced: false,
         }
     }
 
-    fn make_ring(device: &wgpu::Device, [rows, icons, vision]: [usize; 3]) -> Ring {
-        Ring { rows: Self::row_ring(device, rows), icon_order: Self::icon_ring(device, icons), vision: Self::vision_ring(device, vision) }
-    }
-
-    fn row_ring(device: &wgpu::Device, rows: usize) -> [wgpu::Buffer; 3] {
-        ring(device, "entity table: rows", rows as u64 * ROW_BYTES)
-    }
-
-    fn icon_ring(device: &wgpu::Device, entries: usize) -> [wgpu::Buffer; 3] {
-        ring(device, "entity table: icon order", entries as u64 * 4)
+    fn list_ring(device: &wgpu::Device, label: &str, entries: usize) -> [wgpu::Buffer; 3] {
+        ring(device, label, entries as u64 * 4)
     }
 
     fn vision_ring(device: &wgpu::Device, pairs: usize) -> [wgpu::Buffer; 3] {
         ring(device, "entity table: vision circle pairs", (pairs * std::mem::size_of::<VisionPair>()) as u64)
-    }
-
-    /// A tick's [`Tick::entities`], no longer read, back for reuse.
-    pub fn recycle_entities(&mut self, entities: Arc<Vec<EntityView>>) {
-        if let Ok(v) = Arc::try_unwrap(entities) {
-            self.spare_entities = v;
-        }
     }
 
     /// A list for the next tick's ids, once the frames have let go of it
@@ -464,43 +716,156 @@ impl Table {
 
     fn alloc(&mut self) -> u32 {
         self.free.pop().unwrap_or_else(|| {
-            self.mirror.push(Row::zeroed());
-            self.changed.push(0);
-            self.mirror.len() as u32 - 1
+            self.blocks.push([0; 2]);
+            self.posed.push([NO_FAMILY, 0]);
+            self.rows.extend(1) as u32
         })
     }
 
     fn release(&mut self, slot: u32) {
-        if self.mirror[slot as usize].flags != 0 {
-            self.mirror[slot as usize] = Row::zeroed();
-            self.changed[slot as usize] = self.seq;
-        }
+        self.rows.store(slot as usize, Row::zeroed(), self.seq);
+        self.drop_block(slot);
         self.freed.push(slot);
     }
 
-    fn store(&mut self, slot: u32, row: Row) {
-        let at = &mut self.mirror[slot as usize];
-        if bytemuck::bytes_of(at) != bytemuck::bytes_of(&row) {
-            *at = row;
-            self.changed[slot as usize] = self.seq;
+    /// `slot`'s block of the ops, for `records` records after its header,
+    /// and its place among `family`'s posed entities: kept while they fit,
+    /// so an entity's ops stay where they are. The block's first record.
+    fn block_for(&mut self, slot: u32, family: u32, records: usize) -> usize {
+        let need = records as u32 + 1;
+        if self.blocks[slot as usize][1] < need {
+            self.free_block(slot);
+            let size = need.next_power_of_two().max(2);
+            let class = size.trailing_zeros() as usize;
+            if self.free_blocks.len() <= class {
+                self.free_blocks.resize_with(class + 1, Vec::new);
+            }
+            let start = self.free_blocks[class].pop().unwrap_or_else(|| self.ops.extend(size as usize) as u32);
+            self.blocks[slot as usize] = [start, size];
+        }
+        if self.posed[slot as usize][0] != family {
+            self.free_place(slot);
+            let (given, free) = self.places.entry(family).or_default();
+            let place = free.pop().unwrap_or_else(|| {
+                *given += 1;
+                *given - 1
+            });
+            self.posed[slot as usize] = [family, place];
+        }
+        self.blocks[slot as usize][0] as usize
+    }
+
+    fn free_block(&mut self, slot: u32) {
+        let [start, size] = std::mem::take(&mut self.blocks[slot as usize]);
+        if size > 0 {
+            self.free_blocks[size.trailing_zeros() as usize].push(start);
         }
     }
 
-    /// One tick: slots, rows, lists, uploads into the ring at `seq % 3`,
-    /// the cell grid. Returns the tick without its snapshot.
-    fn run(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, snapshot: Arc<Snapshot>, names: &[String], map: Option<(f32, f32)>, fog: bool) -> Tick {
+    fn free_place(&mut self, slot: u32) {
+        let [family, place] = std::mem::replace(&mut self.posed[slot as usize], [NO_FAMILY, 0]);
+        if let Some((_, free)) = self.places.get_mut(&family) {
+            free.push(place);
+        }
+    }
+
+    fn drop_block(&mut self, slot: u32) {
+        self.free_block(slot);
+        self.free_place(slot);
+    }
+
+    /// A prop new or changed: its row, at its own slot.
+    fn set_prop(&mut self, v: &EntityView, sim_tick: u32) {
+        let (slot, family) = match self.prop_slots.get(&v.id) {
+            Some(&(slot, family)) => (slot, Some(family)),
+            None => (self.alloc(), None),
+        };
+        if family != Some(v.mesh) {
+            if let Some(f) = family {
+                self.prop_order.remove(&(f, v.id));
+            }
+            if v.mesh != u32::MAX {
+                self.prop_order.insert((v.mesh, v.id), slot);
+            }
+            self.prop_slots.insert(v.id, (slot, v.mesh));
+        }
+        let mut row = pack(v, false);
+        let old = self.rows.mirror[slot as usize];
+        row.mesh_tick = if old.flags != 0 && old.mesh == row.mesh { old.mesh_tick } else { sim_tick };
+        self.rows.store(slot as usize, row, self.seq);
+        self.props_dirty = true;
+    }
+
+    fn remove_prop(&mut self, id: u32) {
+        if let Some((slot, family)) = self.prop_slots.remove(&id) {
+            self.prop_order.remove(&(family, id));
+            self.release(slot);
+            self.props_dirty = true;
+        }
+    }
+
+    /// The props' rows brought up to date with what changed, and those the
+    /// snapshot carries as entities this tick (posed) blanked meanwhile.
+    fn sync_props(&mut self, input: &TickInput) {
+        let _s = rts_core_engine::prof_span!("tick job: props");
+        let snap = &*input.snapshot;
+        let tick = snap.sim_tick as u32;
+        if input.prop_changes.all {
+            for (_, (slot, _)) in std::mem::take(&mut self.prop_slots) {
+                self.release(slot);
+            }
+            self.prop_order.clear();
+            self.hidden_props.clear();
+            self.props_dirty = true;
+            for v in input.props.values() {
+                self.set_prop(v, tick);
+            }
+        } else {
+            for &id in &input.prop_changes.ids {
+                match input.props.get(&id) {
+                    Some(v) => self.set_prop(v, tick),
+                    None => self.remove_prop(id),
+                }
+            }
+        }
+        let hidden: Vec<u32> = snap.entities.iter().filter(|e| e.kind == ViewKind::Prop && self.prop_slots.contains_key(&e.id)).map(|e| e.id).collect();
+        for id in std::mem::take(&mut self.hidden_props) {
+            if hidden.binary_search(&id).is_err()
+                && let Some(v) = input.props.get(&id)
+            {
+                self.set_prop(v, tick);
+            }
+        }
+        for id in &hidden {
+            let slot = self.prop_slots[id].0;
+            self.rows.store(slot as usize, Row::zeroed(), self.seq);
+        }
+        self.hidden_props = hidden;
+    }
+
+    /// One tick: slots, rows, pose ops, lists, uploads into the ring at
+    /// `seq % 3`, the cell grid.
+    fn run(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, input: &TickInput) -> Tick {
         self.seq += 1;
         let seq = self.seq;
-        let snap = &*snapshot;
+        let snapshot = &input.snapshot;
+        let snap = &**snapshot;
         let entities = &snap.entities;
-        let named = |bp: u32| names.get(bp as usize).is_some_and(|n| !n.is_empty());
+        let names = input.icon_names.as_deref().map_or(&[][..], |n| n.as_slice());
+        let projectile_icons = &*input.projectile_icons;
+        let named = |e: &EntityView| match e.kind {
+            ViewKind::Projectile => projectile_icons.get(e.blueprint as usize).is_some_and(|i| i.is_some()),
+            _ => names.get(e.blueprint as usize).is_some_and(|n| !n.is_empty()),
+        };
         // 1. Slots: a walk over last tick's ids and this tick's, both in id
         // order. Gone entities' rows die; new ones take a free slot.
         let last = std::mem::take(&mut self.ids);
         let mut next = std::mem::take(&mut self.next_ids);
         let mut fresh = std::mem::take(&mut self.fresh);
+        let mut before = std::mem::take(&mut self.before);
         next.clear();
         fresh.clear();
+        before.clear();
         {
             let _s = rts_core_engine::prof_span!("tick job: slots");
             let mut j = 0;
@@ -512,11 +877,13 @@ impl Table {
                 if j < last.len() && last[j].0 == e.id {
                     next.push(last[j]);
                     fresh.push(false);
+                    before.push(j as u32);
                     j += 1;
                 } else {
                     let slot = self.alloc();
                     next.push((e.id, slot));
                     fresh.push(true);
+                    before.push(u32::MAX);
                 }
             }
             for &(_, slot) in &last[j..] {
@@ -534,49 +901,78 @@ impl Table {
         }
         // A table that outgrew its buffers gets three larger ones, with the
         // tick before written whole into its place first (the mirror still
-        // holds it: nothing of this tick is stored yet but the rows of the
-        // entities that just died, which a later job writes again).
-        let mut grown = false;
-        if self.mirror.len() > self.capacity[0] {
-            self.capacity[0] = self.mirror.len().next_power_of_two();
-            self.ring.rows = Self::row_ring(device, self.capacity[0]);
-            self.written = [0; 3];
-            let before = ((seq + 2) % 3) as usize;
-            queue.write_buffer(&self.ring.rows[before], 0, bytemuck::cast_slice(&self.mirror));
-            self.written[before] = seq - 1;
-            grown = true;
-            tracing::debug!(rows = self.capacity[0], "entity table grown");
-        }
+        // holds it: nothing of this tick's entities is stored yet but the
+        // rows of those that just died, which a later job writes again).
+        let mut grown = self.rows.grow(device, queue, seq, true);
+        self.sync_props(input);
+        grown |= self.rows.grow(device, queue, seq, true);
         // 2. Rows: packed in parallel, then compared with the mirror and
         // stored in entity order (with what needs the row before: new,
-        // launched, the mesh's tick), listing the icon order and the cells
-        // as it goes.
+        // launched, the mesh's tick; and its pose ops' block), listing the
+        // icon order and the cells as it goes.
         let mut packed = std::mem::take(&mut self.packed);
         {
             let _s = rts_core_engine::prof_span!("tick job: pack rows");
             packed.clear();
             if entities.len() >= PARALLEL_MIN {
                 use rayon::prelude::*;
-                packed.par_extend(entities.par_iter().with_min_len(1024).map(|e| pack(e, named(e.blueprint))));
+                packed.par_extend(entities.par_iter().with_min_len(1024).map(|e| pack(e, named(e))));
             } else {
-                packed.extend(entities.iter().map(|e| pack(e, named(e.blueprint))));
+                packed.extend(entities.iter().map(|e| pack(e, named(e))));
             }
         }
+        let cell = input.map.map_or([f32::MAX; 2], |(w, h)| [w / GRID_CELLS as f32, h / GRID_CELLS as f32]);
+        // (The families' bits: a word past the largest family here.)
+        let families = entities.iter().map(|e| e.mesh.wrapping_add(1)).max().unwrap_or(0).max(self.prop_order.keys().next_back().map_or(0, |k| k.0 + 1)) as usize;
+        let words = families.div_ceil(64).max(1);
+        let mut grid = CellGrid { cell, heights: [f32::MAX, f32::MIN], starts: Vec::new(), items: Vec::new(), words, families: vec![0; GRID_CELLS * GRID_CELLS * words], bounds: vec![CellBounds::EMPTY; GRID_CELLS * GRID_CELLS] };
         let mut order = std::mem::take(&mut self.order);
         let mut cells = std::mem::take(&mut self.cells);
-        let mut grid = CellGrid { cell: map.map_or([f32::MAX; 2], |(w, h)| [w / GRID_CELLS as f32, h / GRID_CELLS as f32]), heights: [f32::MAX, f32::MIN], starts: Vec::new(), items: Vec::new() };
+        let mut records = std::mem::take(&mut self.records);
         let mut new_blueprints = Vec::new();
+        let mut new_clips = Vec::new();
         let mut counts = [0usize; 4];
+        let previous = self.last.take();
         {
             let _s = rts_core_engine::prof_span!("tick job: store rows");
             order.clear();
             cells.clear();
             for (i, ((e, row), (&(_, slot), &is_new))) in entities.iter().zip(&mut packed).zip(next.iter().zip(&fresh)).enumerate() {
-                let old = self.mirror[slot as usize];
+                let old = self.rows.mirror[slot as usize];
+                // Its pose ops, each beside last tick's.
+                let ops = snap.poses.get(e.pose_start as usize..(e.pose_start + e.pose_len) as usize).unwrap_or(&[]);
+                if e.mesh != u32::MAX && !ops.is_empty() {
+                    let was = previous.as_deref().zip(previous.as_deref().and_then(|p| p.entities.get(before[i] as usize)));
+                    let ops_before = was.and_then(|(p, b)| p.poses.get(b.pose_start as usize..(b.pose_start + b.pose_len) as usize)).unwrap_or(&[]);
+                    records.clear();
+                    rts_core_engine::render_pose::records(ops, ops_before, &mut records);
+                    let start = self.block_for(slot, e.mesh, records.len());
+                    let header = OpRecord { a: [records.len() as u32, self.posed[slot as usize][1], 0, 0], b: [0; 4] };
+                    self.ops.store(start, header, seq);
+                    for (k, r) in records.iter().enumerate() {
+                        self.ops.store(start + 1 + k, *r, seq);
+                    }
+                    row.extra[2] = start as u32;
+                    for op in ops {
+                        if let PoseOp::Clip { clip, .. } = op.op {
+                            let family = e.mesh as usize;
+                            if self.clips_seen.len() <= family {
+                                self.clips_seen.resize_with(family + 1, Vec::new);
+                            }
+                            if !self.clips_seen[family].contains(&clip) {
+                                self.clips_seen[family].push(clip);
+                                new_clips.push((e.mesh, clip));
+                            }
+                        }
+                    }
+                } else {
+                    self.drop_block(slot);
+                }
                 if is_new {
                     row.flags |= flags::NEW;
                     row.mesh_tick = snap.sim_tick as u32;
                     if e.kind == ViewKind::Projectile
+                        && row.extra[2] == NO_BLOCK
                         && let Ok(l) = snap.launches.binary_search_by_key(&e.id, |l| l.0) {
                         let from = snap.launches[l].1;
                         row.flags |= flags::LAUNCHED;
@@ -585,7 +981,7 @@ impl Table {
                 } else {
                     row.mesh_tick = if old.mesh == row.mesh { old.mesh_tick } else { snap.sim_tick as u32 };
                 }
-                self.store(slot, *row);
+                self.rows.store(slot as usize, *row, seq);
                 match e.kind {
                     ViewKind::Unit => counts[0] += 1,
                     ViewKind::Structure => counts[1] += 1,
@@ -596,24 +992,41 @@ impl Table {
                 if row.flags & flags::NAMED != 0 && in_icon_order(e, true) {
                     order.push(slot);
                     let bp = e.blueprint as usize;
-                    if bp >= self.seen.len() {
-                        self.seen.resize(bp + 1, false);
-                    }
-                    if !self.seen[bp] {
-                        self.seen[bp] = true;
-                        new_blueprints.push(e.blueprint);
+                    if e.kind != ViewKind::Projectile {
+                        if bp >= self.seen.len() {
+                            self.seen.resize(bp + 1, false);
+                        }
+                        if !self.seen[bp] {
+                            self.seen[bp] = true;
+                            new_blueprints.push(e.blueprint);
+                        }
                     }
                 }
+                let c = grid.cell_of(e.position[0], e.position[2]);
+                let c_before = if is_new { c } else { grid.cell_of(old.position[0], old.position[2]) };
                 if matches!(e.kind, ViewKind::Unit | ViewKind::Structure | ViewKind::Prop) {
-                    let c = grid.cell_of(e.position[0], e.position[2]);
                     cells.push((c as u16, i as u32));
                     let low = if is_new { e.position[1] } else { e.position[1].min(old.position[1]) };
                     let high = if is_new { e.position[1] } else { e.position[1].max(old.position[1]) };
                     grid.heights = [grid.heights[0].min(low), grid.heights[1].max(high)];
-                    if !is_new {
-                        let before = grid.cell_of(old.position[0], old.position[2]);
-                        if before != c {
-                            cells.push((before as u16, i as u32));
+                    if c_before != c {
+                        cells.push((c_before as u16, i as u32));
+                    }
+                }
+                // Its mesh family in every cell the frame can blend it
+                // through: the rectangle between last tick's and this.
+                if e.mesh != u32::MAX {
+                    let (word, bit) = ((e.mesh / 64) as usize, 1u64 << (e.mesh % 64));
+                    let (x0, x1) = ((c % GRID_CELLS).min(c_before % GRID_CELLS), (c % GRID_CELLS).max(c_before % GRID_CELLS));
+                    let (z0, z1) = ((c / GRID_CELLS).min(c_before / GRID_CELLS), (c / GRID_CELLS).max(c_before / GRID_CELLS));
+                    for z in z0..=z1 {
+                        for x in x0..=x1 {
+                            let k = z * GRID_CELLS + x;
+                            grid.families[k * words + word] |= bit;
+                            grid.bounds[k].add(e.position[1], e.scale, e.half);
+                            if !is_new {
+                                grid.bounds[k].add(old.position[1], e.scale, e.half);
+                            }
                         }
                     }
                 }
@@ -622,9 +1035,9 @@ impl Table {
             // upload nothing), never blended.
             for (k, f) in snap.fake_blips.iter().enumerate() {
                 let slot = self.fakes[k];
-                let named = named(f.blueprint);
+                let named = names.get(f.blueprint as usize).is_some_and(|n| !n.is_empty());
                 let row = Row { position: f.position, flags: flags::ALIVE | flags::NEW | flags::FAKE | if named { flags::NAMED } else { 0 }, blueprint: f.blueprint, mesh: u32::MAX, ..Row::zeroed() };
-                self.store(slot, row);
+                self.rows.store(slot as usize, row, seq);
                 order.push(slot);
                 if named && !self.seen.get(f.blueprint as usize).copied().unwrap_or(false) {
                     if f.blueprint as usize >= self.seen.len() {
@@ -634,8 +1047,55 @@ impl Table {
                     new_blueprints.push(f.blueprint);
                 }
             }
+            counts[3] += input.props.len() - self.hidden_props.len();
         }
-        // 3. The cell grid: a counting sort of (cell, entity).
+        // 3. The mesh order: a counting sort of the entities by family (in
+        // id order within one), each family's props after them.
+        let mut mesh = std::mem::take(&mut self.mesh);
+        let mut order_entities = Vec::new();
+        let mut family_ticks = Vec::new();
+        {
+            let _s = rts_core_engine::prof_span!("tick job: mesh order");
+            if self.props_dirty {
+                self.prop_run.clear();
+                self.prop_run.extend(self.prop_order.iter().map(|(&(family, _), &slot)| (family, slot)));
+            }
+            let count = &mut self.family_counts;
+            count.clear();
+            count.resize(families + 1, 0);
+            let mut units = vec![false; families];
+            for e in entities.iter().filter(|e| e.mesh != u32::MAX) {
+                count[e.mesh as usize] += 1;
+                units[e.mesh as usize] |= e.kind != ViewKind::Prop;
+            }
+            for &(family, _) in &self.prop_run {
+                count[family as usize] += 1;
+            }
+            // (Counts become each family's cursor.)
+            let mut at = 0;
+            for (family, n) in count.iter_mut().enumerate().take(families) {
+                if *n > 0 {
+                    family_ticks.push(FamilyTick { family: family as u32, start: at, count: *n, posed: self.places.get(&(family as u32)).map_or(0, |p| p.0), units: units[family] });
+                }
+                at += std::mem::replace(n, at);
+            }
+            mesh.clear();
+            mesh.resize(at as usize, 0);
+            order_entities.resize(at as usize, u32::MAX);
+            for (i, (e, &(_, slot))) in entities.iter().zip(&next).enumerate().filter(|(_, (e, _))| e.mesh != u32::MAX) {
+                let k = &mut count[e.mesh as usize];
+                mesh[*k as usize] = slot;
+                order_entities[*k as usize] = i as u32;
+                *k += 1;
+            }
+            for &(family, slot) in &self.prop_run {
+                let k = &mut count[family as usize];
+                mesh[*k as usize] = slot;
+                *k += 1;
+            }
+        }
+        // 4. The cell grid: a counting sort of (cell, entity) for picks;
+        // the props' families and bounds beside the entities'.
         {
             let _s = rts_core_engine::prof_span!("tick job: cell grid");
             let mut starts = vec![0u32; GRID_CELLS * GRID_CELLS + 1];
@@ -655,11 +1115,31 @@ impl Table {
             if cells.is_empty() {
                 grid.heights = [0.0; 2];
             }
+            let props = &mut self.prop_cells;
+            if self.props_dirty || props.cell != cell || props.words != words {
+                (props.cell, props.words) = (cell, words);
+                props.families.clear();
+                props.families.resize(GRID_CELLS * GRID_CELLS * words, 0);
+                props.bounds.clear();
+                props.bounds.resize(GRID_CELLS * GRID_CELLS, CellBounds::EMPTY);
+                for p in input.props.values().filter(|p| p.mesh != u32::MAX) {
+                    let c = cell_of(cell, p.position[0], p.position[2]);
+                    props.families[c * words + (p.mesh / 64) as usize] |= 1 << (p.mesh % 64);
+                    props.bounds[c].add(p.position[1], p.scale, p.half);
+                }
+            }
+            for (a, b) in grid.families.iter_mut().zip(&props.families) {
+                *a |= b;
+            }
+            for (a, b) in grid.bounds.iter_mut().zip(&props.bounds) {
+                a.merge(b);
+            }
+            self.props_dirty = false;
         }
-        // 4. The vision circles, paired with last tick's.
+        // 5. The vision circles, paired with last tick's.
         let mut pairs = std::mem::take(&mut self.pairs);
         let mut vision = VisionTick::default();
-        if fog {
+        if input.fog {
             pair_vision(&snap.vision, &self.last_vision, &mut pairs);
             vision = super::vision::tick_grid(&pairs, &mut self.group);
         } else {
@@ -667,70 +1147,47 @@ impl Table {
         }
         self.last_vision.clear();
         self.last_vision.extend_from_slice(&snap.vision);
-        // 5. Uploads: the changed rows, and the lists whole (only their own
-        // tick reads them, so a list that outgrew its buffers just gets new
-        // ones).
+        // 6. Uploads: the changed rows and op records, and the lists whole
+        // (only their own tick reads them, so a list that outgrew its
+        // buffers just gets new ones).
         let _s = rts_core_engine::prof_span!("tick job: upload");
         let b = (seq % 3) as usize;
-        if order.len() > self.capacity[1] {
-            self.capacity[1] = order.len().next_power_of_two();
-            self.ring.icon_order = Self::icon_ring(device, self.capacity[1]);
+        if order.len() > self.capacity[0] {
+            self.capacity[0] = order.len().next_power_of_two();
+            self.icon_order = Self::list_ring(device, "entity table: icon order", self.capacity[0]);
+            grown = true;
+        }
+        if mesh.len() > self.capacity[1] {
+            self.capacity[1] = mesh.len().next_power_of_two();
+            self.mesh_order = Self::list_ring(device, "entity table: mesh order", self.capacity[1]);
             grown = true;
         }
         if pairs.len() > self.capacity[2] {
             self.capacity[2] = pairs.len().next_power_of_two();
-            self.ring.vision = Self::vision_ring(device, self.capacity[2]);
+            self.vision = Self::vision_ring(device, self.capacity[2]);
             grown = true;
         }
-        self.upload_rows(queue, b);
+        grown |= self.ops.grow(device, queue, seq, false);
+        self.rows.upload(queue, seq);
+        self.ops.upload(queue, seq);
         if !order.is_empty() {
-            queue.write_buffer(&self.ring.icon_order[b], 0, bytemuck::cast_slice(&order));
+            queue.write_buffer(&self.icon_order[b], 0, bytemuck::cast_slice(&order));
+        }
+        if !mesh.is_empty() {
+            queue.write_buffer(&self.mesh_order[b], 0, bytemuck::cast_slice(&mesh));
         }
         if !pairs.is_empty() {
-            queue.write_buffer(&self.ring.vision[b], 0, bytemuck::cast_slice(&pairs));
+            queue.write_buffer(&self.vision[b], 0, bytemuck::cast_slice(&pairs));
         }
         let mut ids = std::mem::take(&mut self.spare_ids);
         ids.clear();
         ids.extend_from_slice(&next);
-        let tick = Tick { seq, slots: self.mirror.len() as u32, icons: order.len() as u32, vision, grid: Arc::new(grid), ids, new_blueprints, ring: (grown || !std::mem::replace(&mut self.announced, true)).then(|| self.ring.clone()), snapshot: snapshot.clone(), entities: Arc::default(), counts };
+        let ring = (grown || !std::mem::replace(&mut self.announced, true)).then(|| Ring { rows: self.rows.buffers.clone(), ops: self.ops.buffers.clone(), icon_order: self.icon_order.clone(), mesh_order: self.mesh_order.clone(), vision: self.vision.clone() });
+        let tick = Tick { seq, slots: self.rows.mirror.len() as u32, icons: order.len() as u32, vision, grid: Arc::new(grid), ids, new_blueprints, ring, snapshot: snapshot.clone(), families: family_ticks, order_entities, new_clips, counts };
         self.free.append(&mut self.freed);
-        (self.ids, self.next_ids, self.fresh, self.packed, self.order, self.pairs, self.cells) = (next, last, fresh, packed, order, pairs, cells);
+        self.last = Some(snapshot.clone());
+        (self.ids, self.next_ids, self.fresh, self.before, self.packed, self.order, self.mesh, self.records, self.pairs, self.cells) = (next, last, fresh, before, packed, order, mesh, records, pairs, cells);
         tick
-    }
-
-    /// Writes into ring buffer `b` every row changed since it was last
-    /// written, as a few runs.
-    fn upload_rows(&mut self, queue: &wgpu::Queue, b: usize) {
-        let since = self.written[b];
-        self.written[b] = self.seq;
-        let n = self.mirror.len();
-        let buffer = &self.ring.rows[b];
-        let write = |from: usize, to: usize| queue.write_buffer(buffer, from as u64 * ROW_BYTES, bytemuck::cast_slice(&self.mirror[from..to]));
-        if since == 0 {
-            if n > 0 {
-                write(0, n);
-            }
-            return;
-        }
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        let mut rows = 0;
-        for (slot, &c) in self.changed.iter().enumerate() {
-            if c <= since {
-                continue;
-            }
-            rows += 1;
-            match runs.last_mut() {
-                Some(r) if slot - r.1 < RUN_GAP => r.1 = slot + 1,
-                _ => runs.push((slot, slot + 1)),
-            }
-        }
-        if runs.len() > MAX_RUNS || rows > n / 2 {
-            write(0, n);
-        } else {
-            for (from, to) in runs {
-                write(from, to);
-            }
-        }
     }
 }
 
@@ -762,7 +1219,7 @@ mod tests {
 
     #[test]
     fn the_cell_grid_lists_what_stands_in_a_rectangle() {
-        let mut g = CellGrid { cell: [32.0, 32.0], heights: [0.0; 2], starts: vec![0; GRID_CELLS * GRID_CELLS + 1], items: vec![7, 9] };
+        let mut g = CellGrid { cell: [32.0, 32.0], heights: [0.0; 2], starts: vec![0; GRID_CELLS * GRID_CELLS + 1], items: vec![7, 9], ..Default::default() };
         // Entity 7 in cell (1, 0), entity 9 in cell (3, 2).
         let (a, b) = (1, 2 * GRID_CELLS + 3);
         for c in 0..GRID_CELLS * GRID_CELLS {
