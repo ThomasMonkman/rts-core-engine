@@ -93,6 +93,7 @@ fn graphics(s: &RenderState) -> Vec<(String, String)> {
         ("fidelity", level(g.fidelity)),
         ("shadows", shadows),
         ("textures", level(2u32.saturating_sub(g.mip_skip) as u8)),
+        ("particle limit", g.max_particles.to_string()),
         ("bloom", on(g.bloom)),
         ("sky", on(g.sky)),
         ("look", g.look.map_or("auto", |l| l.name()).to_string()),

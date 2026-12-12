@@ -244,6 +244,12 @@ pub fn run(s: &mut RenderState, line: &str) {
             Some(look) => s.settings.look = look,
             None => tracing::warn!(value = rest, "eng_GraphicsLook: auto, classic, faf or loud"),
         },
+        // Ours: the most particles drawn at once (the Particle Limit
+        // option; `render/particles.rs`).
+        "eng_maxparticles" => match rest.trim().parse::<u32>() {
+            Ok(n) => s.settings.max_particles = n,
+            Err(_) => tracing::warn!(value = rest, "eng_MaxParticles: a number of particles"),
+        },
         // Ours: every mesh at one level of detail (`auto`: by distance).
         "eng_forcelod" => {
             s.settings.force_lod = rest.trim().parse::<u8>().ok();

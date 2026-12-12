@@ -130,6 +130,31 @@ table.insert(options.video.items, {
     },
 })
 
+-- Engine hook: the most particles drawn at once (Video tab;
+-- `eng_MaxParticles`). Past half of it effects thin out rather than go
+-- missing; a higher limit keeps the biggest battles' effects whole for
+-- more GPU memory (100 MB a million, used only as far as a battle needs)
+-- and more to draw.
+table.insert(options.video.items, {
+    title = "<LOC particles_0001>Particle Limit",
+    tip = "<LOC particles_0002>The most particles drawn at once. In the biggest battles effects thin out as the limit nears. A higher limit keeps them whole, for more GPU memory (about 100 MB a million) and lower frame rates in those battles.",
+    key = 'max_particles',
+    type = 'toggle',
+    default = 1048576,
+    set = function(key, value, startup)
+        ConExecute("eng_MaxParticles " .. tostring(value))
+    end,
+    custom = {
+        states = {
+            { text = "<LOC particles_0003>250,000", key = 262144 },
+            { text = "<LOC particles_0004>500,000", key = 524288 },
+            { text = "<LOC particles_0005>1 million", key = 1048576 },
+            { text = "<LOC particles_0006>2 million", key = 2097152 },
+            { text = "<LOC particles_0007>4 million", key = 4194304 },
+        },
+    },
+})
+
 -- Engine hook: whose unit shading is drawn (Video tab). The base game, FAF
 -- and LOUD each light units their own way, with textures made for it, so
 -- the engine follows the game data unless told otherwise

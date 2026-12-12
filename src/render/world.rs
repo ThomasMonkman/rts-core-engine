@@ -85,6 +85,9 @@ pub struct RenderSettings {
     pub range_highlighted: bool,
     /// `ren_MinimapRanges` (FAF's binary patch): range rings on the minimap.
     pub minimap_ranges: bool,
+    /// `eng_MaxParticles` (the Particle Limit option): the records the
+    /// particle pool may hold (`particles::Particles::set_max`).
+    pub max_particles: u32,
     /// `ren_Bloom` and its blur scale.
     pub bloom: bool,
     pub bloom_blur: f32,
@@ -113,6 +116,7 @@ impl Default for RenderSettings {
             range_selected: true,
             range_highlighted: true,
             minimap_ranges: true,
+            max_particles: super::particles::DEFAULT_MAX_PARTICLES,
             bloom: true,
             bloom_blur: super::bloom::BLUR_SCALE,
             render_bars: true,
@@ -234,6 +238,8 @@ pub struct FrameResults {
     pub model_draws: usize,
     pub particle_draws: usize,
     pub particles: usize,
+    /// How hard the particles' emitters are thinning (`particles::Thin`).
+    pub particle_pressure: f32,
     /// Units, structures, projectiles and props in the tick drawn
     /// (`Tick::counts`).
     pub entity_counts: [usize; 4],

@@ -287,6 +287,7 @@ struct EmitJob {
     no_cull: bool,
     terrain: Option<Arc<TerrainView>>,
     fidelity: super::particles::Fidelity,
+    pressure: f32,
     record: bool,
 }
 
@@ -294,7 +295,7 @@ impl EmitJob {
     /// (Everything lent to the job is let go before it returns: the scene
     /// changes its props in place between jobs.)
     fn run(self) -> (Box<super::particles::Emitter>, super::particles::Emitted) {
-        let Self { mut emitter, snapshot, previous, props, alpha, sight, meshes, no_cull, terrain, fidelity, record } = self;
+        let Self { mut emitter, snapshot, previous, props, alpha, sight, meshes, no_cull, terrain, fidelity, pressure, record } = self;
         let drawn = Drawn { latest: &snapshot, previous: previous.as_deref(), props: &props, alpha };
         let resolve = |entity: u32, bone: u32| bone_place(&drawn, meshes.as_ref(), &sight, no_cull, entity, bone);
         let ground = |x: f32, z: f32| ground_height(terrain.as_deref(), x, z);
@@ -311,6 +312,7 @@ impl EmitJob {
             water: terrain.as_ref().and_then(|t| t.water),
             ground: &ground,
             fidelity,
+            pressure,
             record,
         });
         (emitter, emitted)
@@ -1539,6 +1541,7 @@ impl Scene {
             no_cull: self.record_all_bones,
             terrain: self.terrain_view.clone(),
             fidelity: super::particles::Fidelity::of(self.input.settings.fidelity),
+            pressure: self.stage.particles.pressure(),
             record: self.stage.particles.record_anchors,
         }
     }
@@ -1589,6 +1592,7 @@ impl Scene {
             model_draws: self.stage.models.draws.get() as usize,
             particle_draws: self.stage.particles.draws.get() as usize,
             particles: self.stage.particles.live(),
+            particle_pressure: self.stage.particles.pressure(),
             entity_counts: self.counts,
         }
     }
@@ -1848,6 +1852,7 @@ impl Scene {
         // The Fidelity option picks which emitters show (their blueprints'
         // `LowFidelity` / `MedFidelity` / `HighFidelity`).
         self.stage.particles.fidelity = super::particles::Fidelity::of(self.input.settings.fidelity);
+        self.stage.particles.set_max(self.input.settings.max_particles);
         self.sync_meshes(device, queue);
         self.prepare_compute(device, queue);
         self.author_instances(device, queue);

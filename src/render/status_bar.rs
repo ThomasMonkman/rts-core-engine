@@ -45,6 +45,8 @@ pub struct Stats {
     pub entity_counts: [usize; 4],
     pub effects: usize,
     pub particles: usize,
+    /// How hard the emitters are thinning (`particles::Thin`: 0 to 1).
+    pub particle_pressure: f32,
     pub log_lines: usize,
     /// Recent frame intervals and tick costs (ms), oldest first.
     pub frame_history: Vec<f32>,
@@ -431,7 +433,8 @@ fn readout(ui: &mut Ui, i: usize, r: &Readouts, b: &Stats, control: &SimControl,
             ui.label(mono(&r.entities, weak)).on_hover_ui(|ui| {
                 let [u, s, p, pr] = b.entity_counts;
                 ui.label(format!("{u} units, {s} structures, {p} projectiles, {pr} props"));
-                ui.label(format!("{} effects ({} particles)", b.effects, b.particles));
+                let thinning = if b.particle_pressure > 0.0 { format!(", thinning {:.0}%", b.particle_pressure * 100.0) } else { String::new() };
+                ui.label(format!("{} effects ({} particles{thinning})", b.effects, b.particles));
                 ui.weak("Ctrl+` opens the debug windows.");
             });
         }
@@ -676,6 +679,7 @@ mod tests {
             entity_counts: [units, 0, 0, 0],
             effects: 0,
             particles: 0,
+            particle_pressure: 0.0,
             log_lines: 0,
             frame_history: Vec::new(),
             tick_history: Vec::new(),

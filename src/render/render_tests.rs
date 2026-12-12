@@ -4714,3 +4714,10 @@ fn projectile_icons_are_listed_zoomed_out() {
         }
     }
 }
+
+/// The particle pool and its order, on the GPU (`Particles::check_pool`).
+#[test]
+fn particles_are_pooled_in_runs_freed_together() {
+    let Some((device, queue, _errors)) = device() else { return };
+    super::particles::Particles::check_pool(&device, &queue);
+}
