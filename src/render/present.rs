@@ -402,12 +402,16 @@ impl Presenter {
         let icon_rects = {
             let _s = rts_core_engine::prof_span!("strategic icons");
             let sources = super::overlays::Sources { scene: &self.scene, input: &input };
+            // (The projectiles' quads, then the icons: instanced, under
+            // the econ labels and the interface.)
             let (mut items, rects) = super::overlays::icon_items(&sources, &mut self.icon_cache);
+            let at = items.len();
             items.extend(super::overlays::econ_items(&sources, &mut self.ui_renderer, &mut self.icon_cache));
             items.extend(late.ui_items);
             let _u = rts_core_engine::prof_span!("interface upload");
             self.ui_renderer.scale = late.ui_scale;
-            self.ui_renderer.prepare(&self.device, &self.queue, &items, screen);
+            let icons = super::ui::Icons { draws: self.icon_cache.draws(), textures: self.icon_cache.textures(), at };
+            self.ui_renderer.prepare(&self.device, &self.queue, &items, icons, screen);
             rects
         };
         // The world overlays, in their own egui context (logical points).

@@ -84,6 +84,20 @@ pub struct IconInfo {
 pub struct IconCache {
     info: std::collections::HashMap<String, IconInfo>,
     sizes: std::collections::HashMap<String, (u32, u32)>,
+    /// Icons by name (index into `entries`, or `NO_ICON`), each looked up
+    /// once; their textures, which `IconDraw::texture` indexes.
+    by_name: std::collections::HashMap<String, u32>,
+    entries: Vec<IconEntry>,
+    textures: Vec<Arc<str>>,
+    /// Per blueprint: its own icon's entry and its contact shape's
+    /// (`UNSEEN` until first drawn), and the tables they were made for (the
+    /// icon names' and layers' addresses).
+    full: Vec<u32>,
+    contact: Vec<u32>,
+    tables: (usize, usize),
+    /// The frame's icons laid out and drawn, kept to reuse their memory.
+    laid: Vec<Laid>,
+    draws: Vec<super::ui::IconDraw>,
     /// The frame's icon layers and draw order ([`draw_order`]), kept to
     /// reuse their memory.
     layers: Vec<u8>,
@@ -153,7 +167,8 @@ pub fn draw_world_overlays(ctx: &egui::Context, scene: &Sources) {
         let [l, t, r, b] = view.rect.map(|v| v / ppp);
         let clip = egui::Rect::from_min_max(egui::Pos2::new(l, t), egui::Pos2::new(r, b));
         let painter = ctx.layer_painter(egui::LayerId::background()).with_clip_rect(clip);
-        let to_screen = |p: glam::Vec3| view.project(cam, p).map(|[x, y]| egui::Pos2::new(x / ppp, y / ppp));
+        let projector = view.projector(cam);
+        let to_screen = |p: glam::Vec3| projector.project(p).map(|[x, y]| egui::Pos2::new(x / ppp, y / ppp));
         let started_here = |p: Option<(f64, f64)>| p.is_some_and(|(x, y)| scene.view_at(x as f32, y as f32).is_some_and(|(v, _)| std::ptr::eq(v, view)));
         let here = [started_here(player.left_press), started_here(player.right_press.map(|p| p.0))];
         draw_view_overlays(&painter, clip, scene, index, cam, &to_screen, player, cursor, rules, here);
@@ -354,9 +369,14 @@ fn draw_orders(
 /// cutoff) as their strategic icons (FA's
 /// `/textures/ui/common/game/strategicicons/<StrategicIconName>_rest.dds`,
 /// `_selected` when selected), at the texture's own pixel size, centred on
-/// the unit, its grey fill in its army's colour (`DrawItem::Icon`).
+/// the unit, its grey fill in its army's colour. Returns the projectiles'
+/// quads (drawn under the icons) and the icons' rectangles for picking; the
+/// icons themselves go to `cache.draws()` in draw order, for the
+/// interface's instanced icon path (`ui::Icons`). Each blueprint's icon is
+/// looked up once (`IconCache::full_entry`), not by name per icon.
 pub fn icon_items(scene: &Sources, cache: &mut IconCache) -> (Vec<rts_core_engine::ui::controls::DrawItem>, Vec<(u32, [f32; 4])>) {
-    let mut out = projectile_icon_items(scene, cache);
+    let out = projectile_icon_items(scene, cache);
+    cache.draws.clear();
     let input = scene.input;
     let Some(names) = input.blueprint_icons.clone() else { return (out, Vec::new()) };
     let vfs = scene.scene.vfs().cloned();
@@ -368,20 +388,9 @@ pub fn icon_items(scene: &Sources, cache: &mut IconCache) -> (Vec<rts_core_engin
     let scale = input.ui_scale;
     let icon_scale = input.settings.icon_scale;
     let margin = 32.0 * scale * icon_scale;
-    // Icon names (blips: their generic shape), borrowed or made per kind.
-    let layers = input.blueprint_icon_layer.as_deref();
-    let layer_of = |bp: u32| layers.and_then(|l| l.get(bp as usize).copied()).unwrap_or(0);
-    let blip_names: std::collections::BTreeMap<u32, &'static str> = scene
-        .scene
-        .icons
-        .iter()
-        .flatten()
-        .filter(|i| i.4 == super::scene::IconKind::Blip)
-        .map(|i| i.3)
-        .chain(fakes.iter().map(|f| f.blueprint))
-        .filter_map(|bp| Some((bp, unidentified_icon(names.get(bp as usize).filter(|n| !n.is_empty())?, layer_of(bp) == AIR_LAYER))))
-        .collect();
-    let info_of = |icon_info: &mut std::collections::HashMap<String, IconInfo>, name: &str| icon_info_of(icon_info, vfs.as_ref(), name).sizes[0];
+    let layers = input.blueprint_icon_layer.clone();
+    let layer_of = |bp: u32| layers.as_deref().and_then(|l| l.get(bp as usize).copied()).unwrap_or(0);
+    cache.tables_for(&names, layers.as_ref());
     // Each view's icons (the lists the frame posed, by camera), clipped to
     // the view. Laid out first (at the resting state's size: what the
     // cursor picks), so the one under the cursor (the topmost: drawn last)
@@ -393,66 +402,181 @@ pub fn icon_items(scene: &Sources, cache: &mut IconCache) -> (Vec<rts_core_engin
         .enumerate()
         .filter_map(|(i, name)| Some((input.views.iter().find(|v| v.camera == *name)?.clone(), *input.cameras.get(name)?, i)))
         .collect();
-    // Laid out: (id, icon name, tint, rect, alpha, the view's rect, draw layer).
-    let mut laid: Vec<(u32, &str, Option<[f32; 3]>, [f32; 4], f32, [f32; 4], u8)> = Vec::new();
-    for (view, cam, i) in &lists {
-        let shown = scene.scene.icons[*i].iter().filter_map(|&(id, pos, army, bp, kind, alpha)| {
-            let name = names.get(bp as usize).filter(|n| !n.is_empty())?;
-            // (A contact's layer would give its kind away: the bottom one.)
-            Some(match kind {
-                super::scene::IconKind::Blip => (id, pos, Some(UNIDENTIFIED), *blip_names.get(&bp)?, alpha, 0),
+    let mut laid = std::mem::take(&mut cache.laid);
+    laid.clear();
+    for (v, (view, cam, i)) in lists.iter().enumerate() {
+        let projector = view.projector(cam);
+        let [l, t, r, b] = view.rect;
+        let mut lay = |cache: &IconCache, id: u32, pos: [f32; 3], entry: u32, color: [f32; 3], alpha: f32, layer: u8| {
+            let Some(e) = cache.entries.get(entry as usize) else { return };
+            let Some([x, y]) = projector.project(glam::Vec3::from_array(pos)) else { return };
+            if x < l - margin || y < t - margin || x > r + margin || y > b + margin {
+                return;
+            }
+            // The icon's texture size is logical pixels.
+            let (hw, hh) = icon_half_size(e.sizes[0], icon_scale, scale);
+            laid.push(Laid { id, entry, color, rect: [x - hw, y - hh, x + hw, y + hh], alpha, view: v as u8, layer });
+        };
+        for &(id, pos, army, bp, kind, alpha) in &scene.scene.icons[*i] {
+            match kind {
+                // (A contact's layer would give its kind away: the bottom one.)
+                super::scene::IconKind::Blip => {
+                    let entry = cache.contact_entry(bp, &names, &layer_of, vfs.as_ref());
+                    lay(cache, id, pos, entry, UNIDENTIFIED, alpha, 0);
+                }
                 // Its real shape in its army's colour: scouted, so known
                 // (probe_re3_intel: remembered structures stay army-coloured
                 // after radar loss).
-                super::scene::IconKind::Remembered => (id, pos, Some(crate::render::scene::army_color(&input.army_rgb, army)), name.as_str(), alpha, layer_of(bp)),
-                super::scene::IconKind::Full => (id, pos, Some(crate::render::scene::army_color(&input.army_rgb, army)), name.as_str(), alpha, layer_of(bp)),
-            })
-        });
-        let fake = fakes.iter().map(|f| (u32::MAX, f.position, Some(UNIDENTIFIED), blip_names.get(&f.blueprint).copied().unwrap_or(LAND_CONTACT), 1.0, 0));
-        let [l, t, r, b] = view.rect;
-        for (id, pos, army, name, alpha, layer) in shown.chain(fake) {
-            let Some([x, y]) = view.project(cam, glam::Vec3::from_array(pos)) else { continue };
-            if x < l - margin || y < t - margin || x > r + margin || y > b + margin {
-                continue;
+                super::scene::IconKind::Remembered | super::scene::IconKind::Full => {
+                    let entry = cache.full_entry(bp, &names, vfs.as_ref());
+                    lay(cache, id, pos, entry, crate::render::scene::army_color(&input.army_rgb, army), alpha, layer_of(bp));
+                }
             }
-            let (w, h) = info_of(&mut cache.info, name);
-            if w == 0 {
-                continue;
-            }
-            // The icon's texture size is logical pixels.
-            let (hw, hh) = icon_half_size((w, h), icon_scale, scale);
-            laid.push((id, name, army, [x - hw, y - hh, x + hw, y + hh], alpha, view.rect, layer));
+        }
+        for f in fakes.iter() {
+            // (A blueprint without an icon name: the land contact.)
+            let entry = match names.get(f.blueprint as usize).is_some_and(|n| !n.is_empty()) {
+                true => cache.contact_entry(f.blueprint, &names, &layer_of, vfs.as_ref()),
+                false => cache.entry_of(vfs.as_ref(), LAND_CONTACT),
+            };
+            lay(cache, u32::MAX, f.position, entry, UNIDENTIFIED, 1.0, 0);
         }
     }
     let (mut layered, mut order) = (std::mem::take(&mut cache.layers), std::mem::take(&mut cache.order));
     layered.clear();
-    layered.extend(laid.iter().map(|l| if input.selection.binary_search(&l.0).is_ok() { SELECTED_LAYER } else { l.6 }));
+    layered.extend(laid.iter().map(|l| if input.selection.binary_search(&l.id).is_ok() { SELECTED_LAYER } else { l.layer }));
     draw_order(&layered, &mut order);
     let inside = |r: &[f32; 4], x: f32, y: f32| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+    let clip_of = |l: &Laid| lists[l.view as usize].0.rect;
     let over = input.cursor.and_then(|[cx, cy]| {
-        order.iter().rev().map(|&i| &laid[i as usize]).find(|(id, _, _, r, _, v, _)| *id != u32::MAX && inside(r, cx, cy) && inside(v, cx, cy)).map(|l| l.0)
+        order.iter().rev().map(|&i| &laid[i as usize]).find(|l| l.id != u32::MAX && inside(&l.rect, cx, cy) && inside(&clip_of(l), cx, cy)).map(|l| l.id)
     });
-    out.reserve(laid.len());
-    for &(id, name, army, rect, alpha, clip, _) in hovered_last(&order, |i| over == Some(laid[i as usize].0)).map(|i| &laid[i as usize]) {
-        let selected = input.selection.binary_search(&id).is_ok();
-        let state = match (selected, over == Some(id)) {
+    cache.draws.reserve(laid.len());
+    for l in hovered_last(&order, |i| over == Some(laid[i as usize].id)).map(|i| &laid[i as usize]) {
+        let selected = input.selection.binary_search(&l.id).is_ok();
+        let state = match (selected, over == Some(l.id)) {
             (false, false) => 0,
             (false, true) => 1,
             (true, false) => 2,
             (true, true) => 3,
         };
-        let [r, g, b] = army.unwrap_or(UNIDENTIFIED);
-        let Some(info) = cache.info.get(name) else { continue };
+        let [r, g, b] = l.color;
+        let e = &cache.entries[l.entry as usize];
         // The state's texture at its own size, on the resting icon's centre.
-        let (w, h) = info.sizes[state];
-        let (cx, cy) = ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0);
-        let (hw, hh) = icon_half_size((w, h), icon_scale, scale);
-        let Some((rect, uv)) = clip_quad(pixel_rect(cx, cy, hw, hh), clip) else { continue };
-        out.push(rts_core_engine::ui::controls::DrawItem::Icon { rect, texture: info.paths[state].clone(), uv, color: [r, g, b, alpha] });
+        let (cx, cy) = ((l.rect[0] + l.rect[2]) / 2.0, (l.rect[1] + l.rect[3]) / 2.0);
+        let (hw, hh) = icon_half_size(e.sizes[state], icon_scale, scale);
+        let Some((rect, uv)) = clip_quad(pixel_rect(cx, cy, hw, hh), clip_of(l)) else { continue };
+        cache.draws.push(super::ui::IconDraw { rect, uv, color: [r, g, b, l.alpha], texture: e.textures[state] });
     }
-    let rects = laid.iter().filter(|l| l.0 != u32::MAX).filter_map(|l| Some((l.0, clip_quad(l.3, l.5)?.0))).collect();
-    (cache.layers, cache.order) = (layered, order);
+    let rects = laid.iter().filter(|l| l.id != u32::MAX).filter_map(|l| Some((l.id, clip_quad(l.rect, clip_of(l))?.0))).collect();
+    (cache.layers, cache.order, cache.laid) = (layered, order, laid);
     (out, rects)
+}
+
+/// An icon laid out (`icon_items`): its unit (`u32::MAX`: a jammer's fake),
+/// its `IconCache::entries` entry, tint, resting rectangle, alpha, the view
+/// it is in (index into the frame's icon lists) and its draw layer.
+#[derive(Clone, Copy)]
+struct Laid {
+    id: u32,
+    entry: u32,
+    color: [f32; 3],
+    rect: [f32; 4],
+    alpha: f32,
+    view: u8,
+    layer: u8,
+}
+
+/// A strategic icon's four states' texture sizes (as [`IconInfo`]) and
+/// textures (indices into `IconCache::textures`).
+#[derive(Clone, Copy)]
+struct IconEntry {
+    sizes: [(u32, u32); 4],
+    textures: [u32; 4],
+}
+
+/// A blueprint's icon not looked up yet; and one that has none (no name,
+/// or its resting texture is missing).
+const UNSEEN: u32 = u32::MAX;
+const NO_ICON: u32 = u32::MAX - 1;
+
+impl IconCache {
+    /// The textures the icon draws (`IconDraw::texture`) index.
+    pub fn textures(&self) -> &[Arc<str>] {
+        &self.textures
+    }
+
+    /// The frame's icons, in draw order (`icon_items`).
+    pub fn draws(&self) -> &[super::ui::IconDraw] {
+        &self.draws
+    }
+
+    /// Forgets the per-blueprint lookups when the blueprints' icon names or
+    /// layers are new (another session's); the entries by name stay.
+    fn tables_for(&mut self, names: &Arc<Vec<String>>, layers: Option<&Arc<Vec<u8>>>) {
+        let key = (Arc::as_ptr(names) as usize, layers.map_or(0, |l| Arc::as_ptr(l) as usize));
+        if self.tables != key {
+            self.tables = key;
+            self.full.clear();
+            self.contact.clear();
+            self.full.resize(names.len(), UNSEEN);
+            self.contact.resize(names.len(), UNSEEN);
+        }
+    }
+
+    /// The entry of icon `name` (`NO_ICON` if its resting texture is
+    /// missing), read once.
+    fn entry_of(&mut self, vfs: Option<&Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>, name: &str) -> u32 {
+        if let Some(&e) = self.by_name.get(name) {
+            return e;
+        }
+        let info = icon_info_of(&mut self.info, vfs, name).clone();
+        let e = if info.sizes[0].0 == 0 {
+            NO_ICON
+        } else {
+            let first = self.textures.len() as u32;
+            self.textures.extend(info.paths.iter().cloned());
+            self.entries.push(IconEntry { sizes: info.sizes, textures: [first, first + 1, first + 2, first + 3] });
+            self.entries.len() as u32 - 1
+        };
+        self.by_name.insert(name.to_owned(), e);
+        e
+    }
+
+    /// Blueprint `bp`'s own icon's entry.
+    #[inline]
+    fn full_entry(&mut self, bp: u32, names: &[String], vfs: Option<&Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>) -> u32 {
+        match self.full.get(bp as usize) {
+            Some(&e) if e != UNSEEN => e,
+            Some(_) => {
+                let e = match names.get(bp as usize).filter(|n| !n.is_empty()) {
+                    Some(name) => self.entry_of(vfs, name),
+                    None => NO_ICON,
+                };
+                self.full[bp as usize] = e;
+                e
+            }
+            None => NO_ICON,
+        }
+    }
+
+    /// Blueprint `bp`'s contact shape's entry (`unidentified_icon`; none
+    /// for a blueprint without an icon name).
+    #[inline]
+    fn contact_entry(&mut self, bp: u32, names: &[String], layer_of: &dyn Fn(u32) -> u8, vfs: Option<&Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>) -> u32 {
+        match self.contact.get(bp as usize) {
+            Some(&e) if e != UNSEEN => e,
+            Some(_) => {
+                let e = match names.get(bp as usize).filter(|n| !n.is_empty()) {
+                    Some(name) => self.entry_of(vfs, unidentified_icon(name, layer_of(bp) == AIR_LAYER)),
+                    None => NO_ICON,
+                };
+                self.contact[bp as usize] = e;
+                e
+            }
+            None => NO_ICON,
+        }
+    }
 }
 
 /// A DDS texture's width and height from its header.
@@ -583,15 +707,21 @@ fn projectile_icon_items(scene: &Sources, cache: &mut IconCache) -> Vec<rts_core
     for view in &input.views {
         let Some(cam) = input.cameras.get(&view.camera).filter(|c| c.zoom >= STRATEGIC_PROJECTILE_ZOOM) else { continue };
         let [l, t, r, b] = view.rect;
+        let projector = view.projector(cam);
         for e in scene.scene.frame_entities.iter().filter(|e| e.kind == crate::engine::snapshot::ViewKind::Projectile) {
             let Some(Some(icon)) = input.overlays.projectile_icons.get(e.blueprint as usize) else { continue };
-            let Some([x, y]) = view.project(cam, glam::Vec3::from_array(e.position)) else { continue };
+            let Some([x, y]) = projector.project(glam::Vec3::from_array(e.position)) else { continue };
             let (w, h, texture, color) = match &icon.texture {
                 Some(path) => {
-                    let (w, h) = *cache.sizes.entry(path.clone()).or_insert_with(|| {
-                        let header = vfs.as_ref().and_then(|v| v.read().ok()?.read(path).ok());
-                        rts_core_engine::engine::assets::dds::image_size(header.as_deref().unwrap_or(&[])).unwrap_or((0, 0))
-                    });
+                    let (w, h) = match cache.sizes.get(path) {
+                        Some(&size) => size,
+                        None => {
+                            let header = vfs.as_ref().and_then(|v| v.read().ok()?.read(path).ok());
+                            let size = rts_core_engine::engine::assets::dds::image_size(header.as_deref().unwrap_or(&[])).unwrap_or((0, 0));
+                            cache.sizes.insert(path.clone(), size);
+                            size
+                        }
+                    };
                     (w as f32, h as f32, Some(path.clone()), [1.0; 4])
                 }
                 None => (icon.size, icon.size, None, PROJECTILE_ICON_YELLOW),
@@ -773,9 +903,10 @@ pub fn econ_items(scene: &Sources, text: &mut super::ui::UiRenderer, cache: &mut
     for view in &input.views {
         let Some(cam) = input.cameras.get(&view.camera) else { continue };
         let [l, t, r, b] = view.rect;
+        let projector = view.projector(cam);
         for &(id, [mass, energy]) in econ {
             let Ok(i) = entities.binary_search_by_key(&id, |e| e.id) else { continue };
-            let Some([x, y]) = view.project(cam, glam::Vec3::from_array(entities[i].position)) else { continue };
+            let Some([x, y]) = projector.project(glam::Vec3::from_array(entities[i].position)) else { continue };
             if x < l || y < t || x > r || y > b {
                 continue;
             }

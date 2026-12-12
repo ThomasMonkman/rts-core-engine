@@ -12,25 +12,20 @@ fn result(c: vec4<f32>) -> vec4<f32> {
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
-struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>, @location(2) icon: f32 };
-@vertex fn vs(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>, @location(3) icon: f32) -> VOut {
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32> };
+@vertex fn vs(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>) -> VOut {
     var o: VOut;
     o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, 0.0, 1.0);
     o.uv = uv;
     o.color = color;
-    o.icon = icon;
     return o;
 }
+// A quad: texel x colour, both sRGB.
 @fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
-    // (Sampled before the branch: `textureSample` wants uniform control flow.)
-    let t = textureSample(atlas, samp, i.uv);
-    if (i.icon > 0.0) {
-        return strategic_icon(i);
-    }
-    return result(t * i.color);
+    return result(textureSample(atlas, samp, i.uv) * i.color);
 }
 
-// A strategic icon (`DrawItem::Icon`), moho's `primbatcher.fx`
+// A strategic icon (`DrawItem::Icon`, `ui::IconDraw`), moho's `primbatcher.fx`
 // `StrategicIconPS`: the texel under the pixel (`PointSampler`); one within
 // 0.5 of mid-grey (its fill and bevel) becomes the vertex colour (the army's,
 // or the contacts' grey), any other (the black outline, the glyph, the white
@@ -48,6 +43,25 @@ fn strategic_icon(i: VOut) -> vec4<f32> {
     let d = (c - vec3<f32>(0.5)) * (c - vec3<f32>(0.5));
     let rgb = select(c, i.color.rgb, dot(d, vec3<f32>(1.0)) < 0.25);
     return result(vec4<f32>(rgb, texel.a * i.color.a));
+}
+
+// Strategic icons, instanced (`ui.rs` `push_icon`: the world's and the
+// minimap's): an instance per icon (its pixel rectangle, atlas rectangle
+// and colour), its quad's six vertices made here in a quad's order (top
+// left, top right, bottom left; bottom left, top right, bottom right),
+// drawn as `strategic_icon`.
+@vertex fn vs_icon(@builtin(vertex_index) k: u32, @location(0) rect: vec4<f32>, @location(1) uv: vec4<f32>, @location(2) color: vec4<f32>) -> VOut {
+    let right = k == 1u || k == 4u || k == 5u;
+    let bottom = k == 2u || k == 3u || k == 5u;
+    let p = vec2<f32>(select(rect.x, rect.z, right), select(rect.y, rect.w, bottom));
+    var o: VOut;
+    o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(select(uv.x, uv.z, right), select(uv.y, uv.w, bottom));
+    o.color = color;
+    return o;
+}
+@fragment fn fs_icon(i: VOut) -> @location(0) vec4<f32> {
+    return strategic_icon(i);
 }
 
 // Movies (`DrawItem::Movie`): MPEG-1's YCbCr 4:2:0 planes, BT.601 studio

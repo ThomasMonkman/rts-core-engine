@@ -1470,7 +1470,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             tracing::warn!("UI sync: {e}");
         }
     }
-    let _ = sync_span;
+    drop(sync_span);
     // The game ended: after the beat's Sync, as moho's DoBeat.
     if s.world.game_over
         && let Err(e) = vm.set_game_over() {

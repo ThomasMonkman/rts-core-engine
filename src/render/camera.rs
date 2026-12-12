@@ -530,12 +530,29 @@ impl Camera {
 
     /// World position -> screen pixels (`None` if behind the camera).
     pub fn project(&self, p: Vec3, screen: [f32; 2]) -> Option<[f32; 2]> {
-        let clip = self.view_proj() * p.extend(1.0);
+        Projector { view_proj: self.view_proj(), size: screen, origin: [0.0; 2] }.project(p)
+    }
+}
+
+/// A camera's projection made once, for projecting many points (the
+/// strategic icons): `Camera::project` builds its matrices per call.
+#[derive(Clone, Copy, Debug)]
+pub struct Projector {
+    view_proj: Mat4,
+    size: [f32; 2],
+    origin: [f32; 2],
+}
+
+impl Projector {
+    /// World position -> pixels (`None` if behind the camera).
+    #[inline]
+    pub fn project(&self, p: Vec3) -> Option<[f32; 2]> {
+        let clip = self.view_proj * p.extend(1.0);
         if clip.w <= 0.0 {
             return None;
         }
         let ndc = clip.truncate() / clip.w;
-        Some([(ndc.x * 0.5 + 0.5) * screen[0], (0.5 - ndc.y * 0.5) * screen[1]])
+        Some([(ndc.x * 0.5 + 0.5) * self.size[0] + self.origin[0], (0.5 - ndc.y * 0.5) * self.size[1] + self.origin[1]])
     }
 }
 
@@ -621,6 +638,11 @@ impl View {
     /// World position -> window pixels through `cam` (`None` if behind it).
     pub fn project(&self, cam: &Camera, p: Vec3) -> Option<[f32; 2]> {
         cam.project(p, self.size()).map(|[x, y]| [x + self.rect[0], y + self.rect[1]])
+    }
+
+    /// `project` through `cam` for many points, its matrices made once.
+    pub fn projector(&self, cam: &Camera) -> Projector {
+        Projector { view_proj: cam.view_proj(), size: self.size(), origin: [self.rect[0], self.rect[1]] }
     }
 
     /// Draws `pass` into this view only.
