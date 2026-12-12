@@ -3,6 +3,7 @@ mod forin;
 mod hash_comment;
 mod lexscan;
 mod long_bracket;
+mod lua50;
 mod neq;
 mod numeral;
 mod prealloc;
