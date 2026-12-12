@@ -623,6 +623,7 @@ fn main() -> std::process::ExitCode {
         screenshot: cli.screenshot.clone().map(|p| (p, cli.screenshot_tick)),
         exit_when_sim_ends: cli.ticks.is_some(),
         camera: cli.camera,
+        camera_path: cli.camera_path.clone(),
         prefs,
         player: cli.player.filter(|&a| a > 0),
         select: cli.select.clone(),

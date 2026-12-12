@@ -1116,7 +1116,8 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     // made yet (its view opened this frame) waits a few frames for it.
     if let Some(Ok(requests)) = s.world.camera().is_some().then(|| vm.take_camera_requests()) {
         use crate::render::camera::MAIN;
-        let start_up = s.camera_override.is_some() && s.world.tick < CAMERA_OVERRIDE_TICKS;
+        // (A scripted camera holds it the whole run.)
+        let start_up = !s.camera_path.is_empty() || (s.camera_override.is_some() && s.world.tick < CAMERA_OVERRIDE_TICKS);
         let requests: Vec<(u32, rts_core_engine::ui::CameraRequest)> = std::mem::take(&mut s.camera_waiting).into_iter().chain(requests.into_iter().map(|r| (0, r))).collect();
         for (_, r) in &requests {
             if let (Some(m), Some(cam)) = (r.max_zoom_mult, s.world.cameras.get_mut(r.camera.as_deref().unwrap_or(MAIN))) {
@@ -2357,13 +2358,16 @@ pub fn render_frame(s: &mut RenderState) {
     } else if !s.second_decided {
         s.second_stash.extend(deltas.iter().cloned());
     }
-    let start_up = s.world.tick < CAMERA_OVERRIDE_TICKS;
-    let override_y = s.camera_override.map(|(x, z, _)| s.world.look_at_height(x, z));
-    if let Some(cam) = s.world.camera_mut() {
-        // Held through start-up, so the interface's opening camera move
-        // (FAF restores its saved view) doesn't replace it.
-        if let Some((x, z, d)) = s.camera_override.filter(|_| start_up) {
-            cam.target = glam::Vec3::new(x, override_y.unwrap_or(0.0), z);
+    // `--camera`, held through start-up, so the interface's opening camera
+    // move (FAF restores its saved view) doesn't replace it; or the bench's
+    // scripted camera, at the tick this frame draws, all the way through.
+    // The drawn tick: between the last two snapshots, as the units are.
+    let drawn = (s.world.tick as f64 - 1.0 + f64::from(s.world.blend())).max(0.0);
+    let view = super::camera_path::at(&s.camera_path, drawn).or(s.camera_override.filter(|_| s.world.tick < CAMERA_OVERRIDE_TICKS));
+    if let Some((x, z, d)) = view {
+        let y = s.world.look_at_height(x, z);
+        if let Some(cam) = s.world.camera_mut() {
+            cam.target = glam::Vec3::new(x, y, z);
             cam.zoom = d.clamp(cam.min_zoom, cam.max_zoom);
         }
     }

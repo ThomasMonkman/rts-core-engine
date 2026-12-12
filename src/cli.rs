@@ -431,8 +431,8 @@ pub struct Cli {
     /// With --bench: run the case in a window rather than headless, and
     /// record each head's frames (FPS, frame time, what limits it) with its
     /// resolution, mode and the graphics settings. The speed defaults to max
-    /// and the camera to a wide shot of the case's battle (--speed and
-    /// --camera change them); the saved preferences are only read from
+    /// and the camera to a path over the case's battle, by sim tick (--speed
+    /// sets the speed, --camera pins one view); the saved preferences are only read from
     /// --prefs, and without it vsync is off. Combines with --second-head and
     /// --window-size.
     #[arg(long, requires = "bench", conflicts_with = "headless")]
@@ -460,6 +460,10 @@ pub struct Cli {
     /// were dropped (see [`moho_args`]), logged at startup.
     #[arg(skip)]
     pub ignored_moho_args: Vec<String>,
+
+    /// `--bench-window`'s scripted camera (`bench::apply` sets it).
+    #[arg(skip)]
+    pub camera_path: Vec<crate::render::camera_path::Key>,
 }
 
 /// Translates the real game's command line (`SupremeCommander.exe /log
