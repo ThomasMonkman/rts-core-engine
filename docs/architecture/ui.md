@@ -92,8 +92,12 @@ While an edit has the focus, the renderer's own keys (game speed, camera) stand 
 
 **Units.** The interface sees units as `UserUnit`s (`src/ui/units.lua`), one Lua object per entity
 id. Their methods read the latest snapshot (blueprint, army, health, position, work progress) and the
-blueprints. Selected units also get their details (`snapshot::UnitDetail`: queue, economy, fire state,
-script bits, build restrictions, stats), so FAF's panels answer from the sim. A detail's tables are
+blueprints. Each beat the interface is handed the snapshots themselves (`ui::UiWorld`), not a list of
+units: a unit's data is made when Lua asks (`GetUnitById`, the selection queries, `GetArmyAvatars`),
+and a held unit's basics are written again the first time Lua reads them in a later beat (their
+`stamp`), so a beat costs what the interface touches, not the number of units. The beat only drops
+held units that are gone, and updates now the few with details (the construction panel's factory).
+Selected units also get their details (`snapshot::UnitDetail`: queue, economy, fire state, script bits, build restrictions, stats), so FAF's panels answer from the sim. A detail's tables are
 only rebuilt when that part changed, so a big selection doesn't make thousands of tables a beat.
 
 **Selection.** When the renderer's selection changes, `UserVm::set_selection` runs FAF's

@@ -38,6 +38,9 @@ pub mod user_api;
 pub mod world_draw;
 pub mod world_mesh;
 pub mod world_pick;
+mod world_units;
+
+pub use world_units::UiWorld;
 
 use std::sync::{Arc, RwLock};
 
@@ -202,24 +205,18 @@ pub fn command_kind(name: &str) -> Option<crate::engine::sim::command::CommandKi
     })
 }
 
-/// The units the interface can look up but hasn't been sent (moho's
-/// `GetUnitById` answers for any unit the player knows): the latest frame's,
-/// sorted by id, refreshed each beat.
-#[derive(Default)]
-struct UiWorld(Vec<UnitInfo>);
-
 /// The map's deposits, for `GetDepositsAroundPoint`.
 struct UiDeposits(Arc<Vec<(u8, f64, f64, f64)>>);
 
-/// Units with orders (sorted), for `GetIdleEngineers` / `GetIdleFactories`.
+/// The units the interface holds a data table for (`__engine_unit_data`:
+/// selected, or looked up), and the beat their basics were last written
+/// for. A held unit's basics are written again when Lua next reads them
+/// in a later beat (`units.lua`'s `d`), not every beat for every unit.
 #[derive(Default)]
-struct UiBusy(Vec<u32>);
-
-/// Units that can't be selected (sorted): cargo in a transport, units still
-/// being built inside their factory, upgrades' unfinished structures.
-/// `UISelectionByCategory` skips them.
-#[derive(Default)]
-struct UiUnselectable(Vec<u32>);
+struct HeldUnits {
+    ids: std::collections::BTreeSet<u32>,
+    beat: u64,
+}
 
 /// What `UISelectionByCategory` needs of the renderer's view this frame
 /// ([`UserVm::set_select_scope`]): whether a point is on screen
@@ -265,6 +262,8 @@ fn avatar_priority(lua: &Lua, blueprint: &str) -> LuaResult<Option<i64>> {
 #[derive(crate::lua_api::LuaTable)]
 #[lua(name = "EngineUnitData", write_only)]
 struct UnitBasics<'a> {
+    /// The beat these were written for ([`HeldUnits`]).
+    stamp: u64,
     bp: &'a str,
     army: u32,
     /// 0..1.
@@ -291,13 +290,19 @@ fn write_unit_basics(lua: &Lua, data: &LuaTable, u: &UnitInfo) -> LuaResult<(Lua
     let (t, fresh) = match data.raw_get::<Option<LuaTable>>(u.id)? {
         Some(t) => (t, false),
         None => {
-            let t = lua.create_table_with_capacity(0, 11)?;
+            let t = lua.create_table_with_capacity(0, 12)?;
             data.raw_set(u.id, t.clone())?;
             (t, true)
         }
     };
+    let stamp = {
+        let mut held = lua.app_data_mut::<HeldUnits>();
+        let held = held.as_mut().ok_or_else(|| LuaError::runtime("no held units"))?;
+        held.ids.insert(u.id);
+        held.beat
+    };
     let [x, y, z] = u.position;
-    UnitBasics { bp: &u.blueprint, army: u.army, health: u.health, max_health: u.max_health, build_rate: u.build_rate, build: u.build, x, y, z, work: u.work, shield: u.shield }.write_into(lua, &t)?;
+    UnitBasics { stamp, bp: &u.blueprint, army: u.army, health: u.health, max_health: u.max_health, build_rate: u.build_rate, build: u.build, x, y, z, work: u.work, shield: u.shield }.write_into(lua, &t)?;
     Ok((t, fresh))
 }
 
@@ -535,17 +540,39 @@ impl UserVm {
         replay::register(&lua)?;
         user_api::register_method_stubs(&lua)?;
         lua.set_app_data(UiWorld::default());
+        lua.set_app_data(HeldUnits::default());
         lua.set_app_data(DamagedUnits::default());
         lua_fn!(&lua, global_raw,
-            /// `GetUnitById`'s fallback (units.lua): a unit of the latest frame
-            /// the interface has no data for yet.
+            /// `GetUnitById`'s fallback (units.lua): a unit of the latest
+            /// snapshot the interface has no data for yet, its data made now.
             #[lua(internal)]
             __engine_find_unit = |lua, id: u32| {
-                let found = lua.app_data_ref::<UiWorld>().and_then(|w| w.0.binary_search_by_key(&id, |u| u.id).ok().map(|i| w.0[i].clone()));
+                let found = lua.app_data_ref::<UiWorld>().and_then(|w| w.unit(id));
                 let Some(u) = found else { return Ok(false) };
                 let data: LuaTable = lua.globals().raw_get("__engine_unit_data")?;
                 write_unit_basics(lua, &data, &u)?;
                 Ok(true)
+            })?;
+        lua_fn!(&lua, global_raw,
+            /// A held unit's basics, written in an earlier beat, are read
+            /// (units.lua's `d`): written again from this beat's snapshot
+            /// while it is still an interface unit. A selected unit that is
+            /// gone keeps its last (the beat drops held units once they're
+            /// neither selected nor interface units).
+            #[lua(internal)]
+            __engine_refresh_unit = |lua, id: u32| {
+                let data: LuaTable = lua.globals().raw_get("__engine_unit_data")?;
+                let found = lua.app_data_ref::<UiWorld>().and_then(|w| w.held(id));
+                match found {
+                    Some(u) => drop(write_unit_basics(lua, &data, &u)?),
+                    None => {
+                        let beat = lua.app_data_ref::<HeldUnits>().map_or(0, |h| h.beat);
+                        if let Some(t) = data.raw_get::<Option<LuaTable>>(id)? {
+                            t.raw_set("stamp", beat)?;
+                        }
+                    }
+                }
+                Ok(())
             })?;
         lua.set_app_data(AvatarPriorities::default());
         lua_fn!(&lua, global_raw,
@@ -556,7 +583,7 @@ impl UserVm {
             __engine_avatars = |lua, ()| {
                 let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
                 let units: Vec<(u32, std::sync::Arc<str>)> = match lua.app_data_ref::<UiWorld>() {
-                    Some(w) if focus >= 1 => w.0.iter().filter(|u| i64::from(u.army) == focus).map(|u| (u.id, u.blueprint.clone())).collect(),
+                    Some(w) if focus >= 1 => w.units().filter(|u| i64::from(u.army) == focus).map(|u| (u.id, w.name(u.blueprint))).collect(),
                     _ => Vec::new(),
                 };
                 let mut avatars = Vec::new();
@@ -583,11 +610,11 @@ impl UserVm {
                 let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
                 let units: Vec<(u32, std::sync::Arc<str>)> = match lua.app_data_ref::<UiWorld>() {
                     Some(w) if focus >= 1 => {
-                        let busy = lua.app_data_ref::<UiBusy>();
-                        w.0.iter()
+                        let busy = w.busy();
+                        w.units()
                             .filter(|u| i64::from(u.army) == focus && u.build >= 1.0)
-                            .filter(|u| busy.as_ref().is_none_or(|b| b.0.binary_search(&u.id).is_err()))
-                            .map(|u| (u.id, u.blueprint.clone()))
+                            .filter(|u| busy.binary_search(&u.id).is_err())
+                            .map(|u| (u.id, w.name(u.blueprint)))
                             .collect()
                     }
                     _ => Vec::new(),
@@ -613,27 +640,28 @@ impl UserVm {
             #[lua(internal)]
             __engine_select_by_category = |lua, (expr, add, in_view, nearest, idle): (String, bool, bool, bool, bool)| {
                 let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
-                let units: Vec<(u32, std::sync::Arc<str>, [f32; 3])> = match lua.app_data_ref::<UiWorld>() {
-                    Some(w) if focus >= 1 => {
-                        let skip = lua.app_data_ref::<UiUnselectable>();
-                        w.0.iter()
-                            .filter(|u| i64::from(u.army) == focus)
-                            .filter(|u| skip.as_ref().is_none_or(|s| s.0.binary_search(&u.id).is_err()))
-                            .map(|u| (u.id, u.blueprint.clone(), u.position))
-                            .collect()
-                    }
-                    _ => Vec::new(),
+                // (The world's handles, so no app data is borrowed while
+                // the category filter's Lua runs.)
+                let world = lua.app_data_ref::<UiWorld>().map(|w| w.clone()).unwrap_or_default();
+                let units: Vec<(u32, std::sync::Arc<str>)> = if focus >= 1 {
+                    world.units().filter(|u| i64::from(u.army) == focus && !world.unselectable(u)).map(|u| (u.id, world.name(u.blueprint))).collect()
+                } else {
+                    Vec::new()
                 };
                 let list = lua.create_table_with_capacity(units.len() * 2, 0)?;
-                for (id, bp, _) in &units {
+                for (id, bp) in &units {
                     list.push(*id)?;
                     list.push(&**bp)?;
                 }
                 let f: LuaFunction = lua.globals().get("__engine_filter_category")?;
                 let mut ids: Vec<u32> = f.call((list, expr))?;
-                let position = |id: u32| units.binary_search_by_key(&id, |u| u.0).ok().map(|i| units[i].2);
-                if idle && let Some(busy) = lua.app_data_ref::<UiBusy>() {
-                    ids.retain(|id| busy.0.binary_search(id).is_err());
+                let position = |id: u32| {
+                    let e = world.entities();
+                    e.binary_search_by_key(&id, |e| e.id).ok().map(|i| world.position(&e[i]))
+                };
+                if idle {
+                    let busy = world.busy();
+                    ids.retain(|id| busy.binary_search(id).is_err());
                 }
                 let scope = lua.app_data_ref::<SelectScope>();
                 if in_view && let Some(scope) = scope.as_ref() {
@@ -1114,32 +1142,41 @@ impl UserVm {
         self.lua.globals().raw_get::<Option<u32>>("__engine_queue_factory").ok().flatten()
     }
 
-    /// Units gone from the game (their UserUnits read as dead).
-    /// The latest frame's units, for `GetUnitById` on units the interface
-    /// hasn't been sent (moho answers for any unit the player knows).
-    pub fn set_world(&self, mut units: Vec<UnitInfo>) {
-        units.sort_unstable_by_key(|u| u.id);
-        // The focus army's units that lost health since the last frame:
-        // the next beat tells `gamemain.OnFocusArmyUnitDamaged` (FAF's
-        // battle music counts them).
+    /// The world for this beat ([`UiWorld`]): what `GetUnitById`, the
+    /// selection queries and held units' data are made from when Lua asks
+    /// (moho answers `GetUnitById` for any unit the player knows). Held
+    /// units' basics are written again on their next read.
+    pub fn set_world(&self, world: UiWorld) {
+        // The focus army's units that lost health since the last beat: the
+        // next beat tells `gamemain.OnFocusArmyUnitDamaged` (FAF's battle
+        // music counts them).
         let focus = self.lua.named_registry_value::<Option<i64>>("user.focus_army").ok().flatten().unwrap_or(-1);
         if focus >= 1
             && let Some(old) = self.lua.app_data_ref::<UiWorld>() {
             let mut damaged = self.lua.app_data_mut::<DamagedUnits>();
             // Both lists are in id order: one walk pairs them up.
-            let mut j = 0;
-            for u in units.iter().filter(|u| i64::from(u.army) == focus) {
-                while j < old.0.len() && old.0[j].id < u.id {
-                    j += 1;
-                }
-                let hurt = j < old.0.len() && old.0[j].id == u.id && u.health < old.0[j].health;
+            let mut before = old.units().peekable();
+            for u in world.units().filter(|u| i64::from(u.army) == focus) {
+                while before.next_if(|o| o.id < u.id).is_some() {}
+                let hurt = before.peek().is_some_and(|o| o.id == u.id && u.health < o.health);
                 if let (true, Some(d)) = (hurt, damaged.as_mut())
                     && d.0.len() < MAX_DAMAGE_NOTICES {
                     d.0.push(u.id);
                 }
             }
         }
-        self.lua.set_app_data(UiWorld(units));
+        self.lua.set_app_data(world);
+        let beat = match self.lua.app_data_mut::<HeldUnits>() {
+            Some(mut h) => {
+                h.beat += 1;
+                h.beat
+            }
+            None => return,
+        };
+        if let Ok(f) = self.lua.globals().raw_get::<LuaFunction>("__engine_units_beat")
+            && let Err(e) = f.call::<()>(beat) {
+            tracing::warn!("UI units beat: {e}");
+        }
     }
 
     /// The active build template's structures (blueprint, x / z offset from
@@ -1213,15 +1250,6 @@ impl UserVm {
         controls::over_interface(&self.lua, x, y)
     }
 
-    /// The units with orders this tick (sorted): the rest are idle.
-    pub fn set_busy(&self, busy: &[u32]) {
-        self.lua.set_app_data(UiBusy(busy.to_vec()));
-    }
-
-    /// Units that can't be selected this tick (sorted; see [`UiUnselectable`]).
-    pub fn set_unselectable(&self, ids: Vec<u32>) {
-        self.lua.set_app_data(UiUnselectable(ids));
-    }
 
     /// The renderer's view for this frame's `UISelectionByCategory` calls.
     pub fn set_select_scope(&self, scope: SelectScope) {
@@ -1229,36 +1257,56 @@ impl UserVm {
     }
 
     /// Units the interface holds data for (selected, or looked up), sorted.
-    pub fn known_units(&self) -> LuaResult<Vec<u32>> {
-        let data: LuaTable = self.lua.globals().raw_get("__engine_unit_data")?;
-        let mut ids: Vec<u32> = data.pairs::<u32, LuaValue>().filter_map(|p| p.ok().map(|(k, _)| k)).collect();
-        ids.sort_unstable();
-        Ok(ids)
+    pub fn known_units(&self) -> Vec<u32> {
+        self.lua.app_data_ref::<HeldUnits>().map_or_else(Vec::new, |h| h.ids.iter().copied().collect())
     }
 
     /// The beat's refresh of units the interface holds beyond `selection`
-    /// (sorted): `present` gives the ones still interface units (see
-    /// [`crate::engine::snapshot::EntityView::is_interface_unit`]), which are
-    /// updated; the rest (destroyed, killed and dying, out of sight) are
-    /// dropped, so `UserUnit:IsDead()` is true for them.
-    pub fn refresh_held_units(&self, selection: &[u32], present: impl FnOnce(&[u32]) -> Vec<UnitInfo>) -> LuaResult<()> {
-        let others: Vec<u32> = self.known_units()?.into_iter().filter(|id| selection.binary_search(id).is_err()).collect();
-        let present = present(&others);
-        let gone: Vec<u32> = others.iter().copied().filter(|id| present.binary_search_by_key(id, |u| u.id).is_err()).collect();
-        self.update_units(&present)?;
+    /// (sorted), from this beat's world ([`Self::set_world`]): the ones no
+    /// longer interface units (see
+    /// [`crate::engine::snapshot::EntityView::is_interface_unit`]:
+    /// destroyed, killed and dying, out of sight) are dropped, so
+    /// `UserUnit:IsDead()` is true for them; those the snapshot has details
+    /// for (the construction panel's factory) are updated now; the rest's
+    /// basics when Lua next reads them.
+    pub fn refresh_held_units(&self, selection: &[u32]) -> LuaResult<()> {
+        let world = self.lua.app_data_ref::<UiWorld>().map(|w| w.clone()).unwrap_or_default();
+        let (mut gone, mut detailed) = (Vec::new(), Vec::new());
+        if let Some(held) = self.lua.app_data_ref::<HeldUnits>() {
+            // Both in id order: one walk over the held and the snapshot.
+            let entities = world.entities();
+            let mut j = 0;
+            for &id in held.ids.iter().filter(|id| selection.binary_search(id).is_err()) {
+                while j < entities.len() && entities[j].id < id {
+                    j += 1;
+                }
+                if !entities.get(j).is_some_and(|e| e.id == id && e.is_interface_unit()) {
+                    gone.push(id);
+                }
+            }
+            detailed.extend(world.details().iter().map(|d| d.id).filter(|id| held.ids.contains(id) && selection.binary_search(id).is_err()));
+            detailed.sort_unstable();
+            detailed.dedup();
+        }
+        self.update_units(&world.interface_units(&detailed))?;
         self.remove_units(&gone)
     }
 
     pub fn remove_units(&self, ids: &[u32]) -> LuaResult<()> {
         let data: LuaTable = self.lua.globals().raw_get("__engine_unit_data")?;
         let mut written = self.lua.app_data_mut::<WrittenDetails>();
+        let mut held = self.lua.app_data_mut::<HeldUnits>();
         for &id in ids {
             data.raw_set(id, LuaNil)?;
             if let Some(w) = written.as_mut() {
                 w.0.remove(&id);
             }
+            if let Some(h) = held.as_mut() {
+                h.ids.remove(&id);
+            }
         }
-        drop(written);
+        drop((written, held));
+
         if let Some(mut p) = self.lua.app_data_mut::<PredictedOrders>() {
             for id in ids {
                 p.0.remove(id);

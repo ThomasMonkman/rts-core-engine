@@ -25,7 +25,7 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @lo
     return result(textureSample(atlas, samp, i.uv) * i.color);
 }
 
-// A strategic icon (`DrawItem::Icon`, `ui::IconDraw`), moho's `primbatcher.fx`
+// A strategic icon (`icons.wesl`), moho's `primbatcher.fx`
 // `StrategicIconPS`: the texel under the pixel (`PointSampler`); one within
 // 0.5 of mid-grey (its fill and bevel) becomes the vertex colour (the army's,
 // or the contacts' grey), any other (the black outline, the glyph, the white
@@ -45,23 +45,39 @@ fn strategic_icon(i: VOut) -> vec4<f32> {
     return result(vec4<f32>(rgb, texel.a * i.color.a));
 }
 
-// Strategic icons, instanced (`ui.rs` `push_icon`: the world's and the
-// minimap's): an instance per icon (its pixel rectangle, atlas rectangle
-// and colour), its quad's six vertices made here in a quad's order (top
-// left, top right, bottom left; bottom left, top right, bottom right),
-// drawn as `strategic_icon`.
-@vertex fn vs_icon(@builtin(vertex_index) k: u32, @location(0) rect: vec4<f32>, @location(1) uv: vec4<f32>, @location(2) color: vec4<f32>) -> VOut {
-    let right = k == 1u || k == 4u || k == 5u;
-    let bottom = k == 2u || k == 3u || k == 5u;
-    let p = vec2<f32>(select(rect.x, rect.z, right), select(rect.y, rect.w, bottom));
-    var o: VOut;
-    o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, 0.0, 1.0);
-    o.uv = vec2<f32>(select(uv.x, uv.z, right), select(uv.y, uv.w, bottom));
-    o.color = color;
-    return o;
+// The strategic icons' fragment stage: their quads come from the entity
+// table (`icons.wesl` `vs_icon`, an instance per icon of a view's visible
+// list), the projectiles' among them.
+struct IconIn { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>, @location(2) @interpolate(flat) mode: u32 };
+@fragment fn fs_icon(i: IconIn) -> @location(0) vec4<f32> {
+    // A projectile's icon: its texture as it is, or a plain square.
+    if (i.mode == 2u) {
+        return result(i.color);
+    }
+    if (i.mode == 1u) {
+        return result(textureSampleLevel(atlas, samp, i.uv, 0.0) * i.color);
+    }
+    var v: VOut;
+    v.pos = i.pos;
+    v.uv = i.uv;
+    v.color = i.color;
+    return strategic_icon(v);
 }
-@fragment fn fs_icon(i: VOut) -> @location(0) vec4<f32> {
-    return strategic_icon(i);
+
+// The icons' occluders (`icons.wesl`): depth only, where `fs_icon` would
+// draw a texel that replaces what is under it (alpha 1).
+@fragment fn fs_icon_occluder(i: IconIn) -> @location(0) vec4<f32> {
+    var alpha = i.color.a;
+    if (i.mode == 1u) {
+        alpha = textureSampleLevel(atlas, samp, i.uv, 0.0).a * i.color.a;
+    } else if (i.mode == 0u) {
+        let size = vec2<f32>(textureDimensions(atlas));
+        alpha = textureLoad(atlas, vec2<i32>(floor(i.uv * size)), 0).a * i.color.a;
+    }
+    if (alpha < 1.0) {
+        discard;
+    }
+    return vec4<f32>(0.0);
 }
 
 // Movies (`DrawItem::Movie`): MPEG-1's YCbCr 4:2:0 planes, BT.601 studio

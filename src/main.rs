@@ -37,6 +37,10 @@ fn tracy_layer() -> Option<tracing_subscriber::layer::Identity> {
 /// watchdog's).
 const EXIT_START_FAILED: u8 = 2;
 
+/// How long after a windowed `--ticks` run's sim ends the process may still
+/// be there (see the sim thread in `main`).
+const RUN_END_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Asks with folder pickers for what `install::locate` couldn't find,
 /// saving the answer to the settings file for next time. `None`: cancelled.
 fn ask_for_install(overrides: &install::Overrides, mut missing: install::Missing) -> Option<install::Install> {
@@ -591,11 +595,25 @@ fn main() -> std::process::ExitCode {
     // Windowed, the engine runs beside the window: a failed start ends the
     // process from its thread (after a moment for the log writer to flush;
     // the window would otherwise stay open on nothing).
+    //
+    // And a `--ticks` run ends when its sim has: the window closes itself
+    // at the next frame, but frames come from the present thread, and one
+    // stuck in the graphics driver asks for none (Windows, a queue that
+    // never finished its work: the run stayed up until it was killed). A
+    // minute on (a last `--screenshot` frame is waited for half that), the
+    // process ends from here, with the stall watchdog's exit code.
+    let ticks_run = cli.ticks.is_some();
     std::thread::Builder::new().name("sim".into()).spawn(move || {
         engine::tracy::name_thread("sim");
         if !run_engine() {
             std::thread::sleep(std::time::Duration::from_millis(200));
             std::process::exit(EXIT_START_FAILED as i32);
+        }
+        if ticks_run {
+            std::thread::sleep(RUN_END_GRACE);
+            tracing::error!("the run's sim ended a minute ago and the window never closed (the present thread asks for no frames): exiting");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::process::exit(3);
         }
     }).expect("sim thread");
     engine::tracy::name_thread("render");

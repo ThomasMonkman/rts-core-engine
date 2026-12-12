@@ -1,11 +1,21 @@
 //! The 3D scene drawn from sim snapshots: terrain heightfield, water, and
-//! every entity as its model (`models`), instanced per mesh, or as a box
-//! (its collision volume) in army colour while it has none loaded.
+//! every entity as its model (`models`), or as a box (its collision volume)
+//! in army colour when its model failed to load.
 //!
 //! Entities are interpolated between the last two snapshots: snapshots
 //! arrive every sim tick (100 ms) and the frame shows the state `alpha` of
 //! the way from the previous one to the latest, so motion is smooth at any
 //! frame rate (one tick of display latency).
+//!
+//! The GPU does that per entity: each tick's entities go up once as the
+//! entity table (`table.rs`), and each frame its compute passes blend them,
+//! pick each view's meshes and their levels of detail, list them per mesh
+//! asset and pose their bones (`frame_compute.rs`). The CPU's part of a
+//! frame's meshes is the draw list: which mesh assets a view might draw,
+//! from the tick's cell grid ([`Scene::mesh_draws`]), each one texture bind
+//! and one indirect draw. Where the CPU needs an entity as the frame draws
+//! it (a selected unit's bracket, an effect's bone) it blends
+//! that one on demand ([`Drawn`]).
 
 use super::gpu_prof::Timed;
 use std::sync::Arc;
@@ -15,9 +25,10 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 use wgpu::util::DeviceExt;
 
-use crate::engine::snapshot::{EntityView, Snapshot, TerrainView, ViewKind};
+use crate::engine::snapshot::{EntityView, Props, Sighting, Snapshot, TerrainView, ViewKind};
 
 use super::camera::{Camera, LodPlane};
+use super::frame_compute::MAIN_LIST;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -94,7 +105,7 @@ fn entity_color(e: &EntityView, army_rgb: &[[f32; 3]]) -> [f32; 4] {
     [r * k, g * k, b * k, a]
 }
 
-/// What the prepare worker reads of the camera.
+/// What the prepare reads of a view's camera.
 #[derive(Clone, Copy, Debug)]
 pub struct CamView {
     pub eye: Vec3,
@@ -120,124 +131,249 @@ impl CamView {
     }
 }
 
-/// A strategic icon this frame: entity, position, army, blueprint index,
-/// what it draws as, alpha.
-pub type Icon = (u32, [f32; 3], u32, u32, IconKind, f32);
-
-/// How an icon draws: at the unit, in its army's colour (`Full`); an
-/// unidentified radar / sonar contact (`Blip`: a generic shape, grey); or
-/// a scouted structure now out of sight (`Remembered`: its own icon in its
-/// army's colour, as the real game draws it after radar loss; the mesh
-/// keeps its last-seen look, darkened by the fog).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum IconKind {
-    Full,
-    Blip,
-    Remembered,
-}
-
-/// World views a frame poses for: past this many, a view shows meshes but no
-/// strategic icons (FAF makes at most three: split view's two, a second
-/// head's).
+/// World views a frame lists strategic icons for (the entity table's cull
+/// views, `frame_compute.rs`): past this many, a view shows meshes but no
+/// icons (FAF makes at most three: split view's two, a second head's).
 pub const MAX_VIEWS: usize = 4;
 
-/// A value lent to the prepare worker for part of the frame: taken out of
-/// the scene before the worker starts and put back when it joins, so the
-/// interface, which runs meanwhile on the main thread, keeps the scene.
-/// Dereferencing it while it is out panics; no interface path does, and
-/// `Scene::set_input`, which runs while it is out, asks first.
-pub struct Lent<T>(Option<T>);
+/// The latest snapshot's entities as the frame draws them, blended on
+/// demand between the last two snapshots (position and rotation: as the
+/// GPU's blend pass makes every one, `frame_compute.wesl`), and the props.
+#[derive(Clone, Copy)]
+pub(crate) struct Drawn<'a> {
+    pub latest: &'a Snapshot,
+    previous: Option<&'a Snapshot>,
+    props: &'a Props,
+    pub alpha: f32,
+}
 
-impl<T> Lent<T> {
-    fn new(v: T) -> Self {
-        Self(Some(v))
+impl<'a> Drawn<'a> {
+    pub fn before(&self, id: u32) -> Option<&'a EntityView> {
+        let previous = &self.previous?.entities;
+        previous.binary_search_by_key(&id, |e| e.id).ok().map(|i| &previous[i])
     }
 
-    fn take(&mut self) -> T {
-        self.0.take().expect("lent to the prepare worker")
+    /// `e` (of the latest snapshot) as drawn, from its view last tick.
+    pub fn blend(&self, e: &EntityView, before: Option<&EntityView>) -> EntityView {
+        let launches = &self.latest.launches;
+        let launched = || launches.binary_search_by_key(&e.id, |l| l.0).ok().map(|i| launches[i].1);
+        e.blended(before, if before.is_none() { launched() } else { None }, self.alpha)
     }
 
-    /// Whether it is out with the worker.
-    fn is_lent(&self) -> bool {
-        self.0.is_none()
+    /// Entity (or prop) `id` as drawn.
+    pub fn get(&self, id: u32) -> Option<EntityView> {
+        let latest = &self.latest.entities;
+        match latest.binary_search_by_key(&id, |e| e.id) {
+            Ok(i) => Some(self.blend(&latest[i], self.before(id))),
+            Err(_) => self.props.get(&id).copied(),
+        }
     }
 
-    fn put(&mut self, v: T) {
-        debug_assert!(self.0.is_none(), "put back twice");
-        self.0 = Some(v);
+    /// Entity `index` of the latest snapshot, as drawn.
+    pub fn at(&self, index: usize) -> EntityView {
+        let e = &self.latest.entities[index];
+        self.blend(e, self.before(e.id))
+    }
+
+    /// `e`'s pose ops this tick (`e` of the latest snapshot), and last
+    /// tick's (`before`: its view then).
+    pub fn ops(&self, e: &EntityView) -> &'a [crate::engine::snapshot::Pose] {
+        self.latest.poses.get(e.pose_start as usize..(e.pose_start + e.pose_len) as usize).unwrap_or(&[])
+    }
+
+    pub fn ops_before(&self, before: Option<&EntityView>) -> &'a [crate::engine::snapshot::Pose] {
+        before.zip(self.previous).and_then(|(b, p)| p.poses.get(b.pose_start as usize..(b.pose_start + b.pose_len) as usize)).unwrap_or(&[])
+    }
+
+    /// The latest snapshot's entities (id order, no props), each with its
+    /// view last tick: for a walk that blends only those it keeps.
+    pub fn pairs(&self) -> impl Iterator<Item = (&'a EntityView, Option<&'a EntityView>)> + 'a {
+        rts_core_engine::engine::snapshot::paired(&self.latest.entities, self.previous.map_or(&[][..], |p| p.entities.as_slice()))
     }
 }
 
-impl<T> std::ops::Deref for Lent<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        self.0.as_ref().expect("lent to the prepare worker")
+/// A view as the mesh rules read it: its frustum's planes and its LOD
+/// plane.
+pub(super) type Sight = ([glam::Vec4; 6], LodPlane);
+
+/// Whether some view of `views` draws `e`'s mesh (`e` as drawn; `at_tick`
+/// its position this tick, which the level of detail is measured at): the
+/// CPU's twin of the frame's mesh classify (`table.wesl` `mesh_level`,
+/// `mesh_compute.wesl`), for what follows the drawn meshes on the CPU (an
+/// effect on a bone, a lifebar).
+/// - A radar or sonar contact, or a unit seen before and on radar now (a
+///   structure shows as remembered): never the mesh.
+/// - Past its last LOD cutoff along the view: not drawn (moho shows nothing
+///   there but the icon).
+/// - Not until its model loads (a level still loading: the first stands
+///   in), nor outside the view.
+/// `no_cull`: wherever it is (tests that read every entity's bones).
+/// `grow`: that much nearer, in world units and LOD depth (0; a test asks
+/// with slack either way where the GPU's arithmetic may round differently).
+pub(super) fn mesh_shown(e: &EntityView, at_tick: [f32; 3], models: &impl super::models::Meshes, views: &[Sight], no_cull: bool, grow: f32) -> bool {
+    if e.mesh == u32::MAX || e.sighting == Sighting::Blip || (e.sighting == Sighting::Identified && e.kind != ViewKind::Structure) {
+        return false;
+    }
+    let centre = Vec3::from_array(e.position).extend(1.0);
+    let scale = e.scale[0].abs().max(e.scale[1].abs()).max(e.scale[2].abs());
+    views.iter().any(|(planes, lod)| {
+        let level = if no_cull { Some(e.mesh) } else { models.level(e.mesh, lod.metric(Vec3::from_array(at_tick)) - grow) };
+        let Some(mesh_radius) = level.and_then(|l| models.radius(l).or_else(|| models.radius(e.mesh))) else { return false };
+        let radius = (mesh_radius * scale).max(Vec3::from_array(e.half).length()) + CULL_MARGIN + grow;
+        no_cull || planes.iter().all(|p| p.dot(centre) >= -radius)
+    })
+}
+
+/// Where `entity`'s bone `bone` is as `drawn` draws it (`u32::MAX`: the
+/// entity itself): the entity blended, and the bone's chain of parents
+/// evaluated from the snapshots' pose ops (`render_pose::bone_chain`; the
+/// frame's own bone matrices are the GPU's). `None` for a bone of a mesh no
+/// view of `sight` draws (the sim's anchor then), and for an entity that is
+/// gone and no prop.
+fn bone_place(drawn: &Drawn, models: &impl super::models::Meshes, sight: &[Sight], no_cull: bool, entity: u32, bone: u32) -> Option<(Vec3, Quat)> {
+    let latest = &drawn.latest.entities;
+    let Ok(i) = latest.binary_search_by_key(&entity, |e| e.id) else {
+        // A prop stands still in its rest pose; anything else gone
+        // has no model to pose (collision beams, script entities):
+        // a bone is then the sim's anchor.
+        let e = drawn.props.get(&entity).filter(|_| bone == u32::MAX)?;
+        return Some((Vec3::from_array(e.position), Quat::from_array(e.rotation).normalize()));
+    };
+    let at_tick = &latest[i];
+    // Past its mesh's last cutoff in every view (`mesh_shown`'s
+    // first question, which needs no blend): no posed bone. Zoomed
+    // out over a battle that is every unit's effects, and finding
+    // each entity's view last tick to blend it was most of the
+    // tick's placement.
+    if bone != u32::MAX && !no_cull && !sight.iter().any(|(_, lod)| models.level(at_tick.mesh, lod.metric(Vec3::from_array(at_tick.position))).is_some()) {
+        return None;
+    }
+    let before = drawn.before(entity);
+    let e = drawn.blend(at_tick, before);
+    let base = Mat4::from_scale_rotation_translation(Vec3::from_array(e.scale), Quat::from_array(e.rotation).normalize(), Vec3::from_array(e.position));
+    let m = if bone == u32::MAX {
+        base
+    } else {
+        // Only on a mesh some view draws; else the sim's anchor.
+        if !mesh_shown(&e, at_tick.position, models, sight, no_cull, 0.0) {
+            return None;
+        }
+        let sk = models.skeleton(e.mesh)?;
+        let ops = drawn.ops(at_tick);
+        let posed = if ops.is_empty() || sk.is_empty() {
+            sk.bone(bone as usize, None)?
+        } else {
+            let ops_before = drawn.ops_before(before);
+            rts_core_engine::render_pose::bone_chain(sk, ops.iter().map(|op| rts_core_engine::render_pose::interpolate(op, ops_before, drawn.alpha)), |c| models.clip_for(e.mesh, c), bone)?
+        };
+        base * posed
+    };
+    let (_, r, t) = m.to_scale_rotation_translation();
+    Some((t, r))
+}
+
+/// A tick's particle emission, run beside its table job on the render
+/// pool: the emitter goes with it and comes back with what it emitted.
+struct EmitJob {
+    emitter: Box<super::particles::Emitter>,
+    snapshot: Arc<Snapshot>,
+    /// The tick drawn when the job starts (the one before, once this one
+    /// is committed).
+    previous: Option<Arc<Snapshot>>,
+    props: Arc<Props>,
+    alpha: f32,
+    sight: Vec<Sight>,
+    meshes: Arc<super::models::MeshLookup>,
+    no_cull: bool,
+    terrain: Option<Arc<TerrainView>>,
+    fidelity: super::particles::Fidelity,
+    record: bool,
+}
+
+impl EmitJob {
+    /// (Everything lent to the job is let go before it returns: the scene
+    /// changes its props in place between jobs.)
+    fn run(self) -> (Box<super::particles::Emitter>, super::particles::Emitted) {
+        let Self { mut emitter, snapshot, previous, props, alpha, sight, meshes, no_cull, terrain, fidelity, record } = self;
+        let drawn = Drawn { latest: &snapshot, previous: previous.as_deref(), props: &props, alpha };
+        let resolve = |entity: u32, bone: u32| bone_place(&drawn, meshes.as_ref(), &sight, no_cull, entity, bone);
+        let ground = |x: f32, z: f32| ground_height(terrain.as_deref(), x, z);
+        let emitted = emitter.tick(&super::particles::EmitInput {
+            tick: snapshot.sim_tick,
+            effects: &snapshot.effects,
+            curves: &snapshot.effect_curves,
+            prev: previous.as_deref().map_or(&[], |p| p.effects.as_slice()),
+            prev_curves: previous.as_deref().map_or(&[], |p| p.effect_curves.as_slice()),
+            alpha,
+            sight: &sight,
+            resolve: &resolve,
+            launches: &snapshot.launches,
+            water: terrain.as_ref().and_then(|t| t.water),
+            ground: &ground,
+            fidelity,
+            record,
+        });
+        (emitter, emitted)
     }
 }
 
-impl<T> std::ops::DerefMut for Lent<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        self.0.as_mut().expect("lent to the prepare worker")
-    }
+/// The terrain's height at a sample (0 without a map).
+fn ground_height(terrain: Option<&TerrainView>, x: f32, z: f32) -> f32 {
+    let Some(t) = terrain else { return 0.0 };
+    let xi = (x.max(0.0) as u32).min(t.width);
+    let zi = (z.max(0.0) as u32).min(t.height);
+    t.heights[(zi * (t.width + 1) + xi) as usize]
 }
 
-/// The scene's per-frame work and the stores it needs (`Stage::run`),
-/// lent to a worker thread while the interface runs (`Scene::stage`). Its
-/// inputs are filled by `Scene::prepare_begin`; its entity and icon lists
-/// are this frame's, swapped with the scene's published ones (which the
-/// interface reads meanwhile) by `Scene::prepare_finish`.
+/// The model and particle stores, and the part of a frame's prepare that
+/// is theirs (`Stage::run`): finished model loads uploaded, the particles
+/// emitted and placed. Its inputs are filled by `Scene::prepare_begin`.
 pub struct Stage {
     pub models: super::models::Models,
-    pub particles: Lent<super::particles::Particles>,
+    pub particles: super::particles::Particles,
     latest: Option<Arc<Snapshot>>,
     previous: Option<Arc<Snapshot>>,
+    /// The props (an effect can sit on one).
+    props: Arc<Props>,
     alpha: f32,
     /// What each world view's camera sees, in view order (none before the
     /// world shows).
     views: Vec<CamView>,
-    blueprint_icons: Option<Arc<Vec<String>>>,
-    blueprint_icon_zoom: Option<Arc<Vec<f32>>>,
-    army_rgb: Vec<[f32; 3]>,
-    /// Each army's Seraphim falloff ramp band (`FrameInput::army_ramp`).
-    army_ramp: Vec<u32>,
+    /// Every mesh counts as drawn wherever it is (tests that read bones).
     record_all_bones: bool,
-    always_icons: bool,
     terrain_view: Option<Arc<TerrainView>>,
-    /// This frame's interpolated entities (swapped into the scene).
-    pub frame_entities: Vec<EntityView>,
-    /// This frame's strategic icons per view, and each view's camera
-    /// (swapped into the scene).
-    pub icons: Vec<Vec<Icon>>,
-    icon_cameras: Vec<String>,
-    /// Indices into `frame_entities` of the on-screen units and structures
-    /// that show a health or build bar (swapped into the scene: the world
-    /// overlays draw those rather than test every entity each frame).
-    pub bars: Vec<u32>,
-    frame_prev_pose: Vec<(u32, u32)>,
-    frame_lod: Vec<Option<u32>>,
-    /// With more than one view: per frame entity, the views (bits) it is
-    /// past its mesh's last LOD cutoff in.
-    frame_past: Vec<u8>,
-    model_list: Vec<(u32, super::models::MeshInstance)>,
-    palette: Vec<[[f32; 4]; 4]>,
-    /// The posed entities whose bones effects follow (all, when recording):
-    /// (id, (model matrix, palette base or `NO_BONES`, mesh)), in id order.
-    frame_bones: Vec<(u32, (Mat4, u32, u32))>,
-    /// The pose pass's plan per entity, and its slot lists (reused).
-    plans: Vec<Plan>,
-    instance_entities: Vec<u32>,
-    posed: Vec<u32>,
-    bone_entities: Vec<u32>,
-    pub boxed: Vec<u32>,
-    /// Box instances for units whose model failed to load.
-    boxes: Vec<Instance>,
-    effect_entities: Vec<u32>,
-    effect_ages: std::collections::BTreeMap<u32, (u32, f32, u32)>,
-    age_generation: u32,
-    pub culled: usize,
 }
 
+/// A mesh draw of a world view's list ([`Scene::mesh_draws`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MeshDraw {
+    /// A mesh's bucket of the frame's lists (`frame_compute.rs`): one
+    /// indirect draw of whatever the GPU listed for it.
+    Bucket(u32),
+    /// Instances the CPU authored (the interface's meshes): the mesh and
+    /// its run of them.
+    Authored(u32, u32, u32),
+}
+
+impl MeshDraw {
+    fn mesh(&self) -> u32 {
+        match *self {
+            MeshDraw::Bucket(m) | MeshDraw::Authored(m, ..) => m,
+        }
+    }
+}
+
+/// What a tick's job sends back: the table and its tick, the emitter and
+/// what it emitted.
+type TickDone = (Box<super::table::Table>, super::table::Tick, Box<super::particles::Emitter>, super::particles::Emitted);
+
 pub struct Scene {
+    /// The heads drawing this scene ([`Head`]): the one whose part is in
+    /// the scene's own fields (the last to draw a frame: [`Scene::enter`]),
+    /// the others' parts by head, and how many were ever made.
+    current: u32,
+    parked: Vec<(u32, Head)>,
+    heads: u32,
     /// Group 0's layout; each view binds its own globals with the shared
     /// textures (`ViewGpu::bind_group`), remade when those change
     /// (`bind_generation`).
@@ -255,7 +391,7 @@ pub struct Scene {
     /// f32, group 0 binding 10): decals and splats build their
     /// ground-hugging grids from it in the vertex shader.
     heights: wgpu::Buffer,
-    pub stage: Lent<Stage>,
+    pub stage: Stage,
     /// How far into the files changed on disk this scene has reloaded
     /// (`--enable-disk-watch`: `engine::disk_watch`).
     disk_watch_cursor: usize,
@@ -300,40 +436,66 @@ pub struct Scene {
     pub frozen_time: Option<f32>,
     /// What each world view draws with this frame, by view (`prepare_view`).
     views_gpu: Vec<Option<ViewGpu>>,
-    /// This frame's model instances (grouped by mesh) and draw ranges.
-    model_instances: wgpu::Buffer,
-    model_capacity: usize,
-    model_draws: Vec<(u32, std::ops::Range<u32>)>,
+    /// This frame's sun shadow cascades, by view (none: no camera).
+    cascades: Vec<Option<super::shadows::Cascades>>,
+    /// The mesh instances the CPU authors this frame (the interface's
+    /// meshes, the ghosts) with their mesh assets (`FrameCompute::
+    /// set_authored`), and the interface's draws of them (mesh, first,
+    /// end) with whether each casts a shadow.
+    authored: Vec<super::frame_compute::Instance>,
+    authored_assets: Vec<u32>,
+    interface_draws: Vec<(u32, u32, u32)>,
+    /// The mesh tables as last given to the frame's passes
+    /// (`Models::tables`), what they were made from (the models' version,
+    /// `eng_ForceLOD`, the tests' first-level-only), each family's largest
+    /// radius among its loaded levels, and the tick and pose data the
+    /// families' places were written for.
+    families: Vec<super::frame_compute::FamilyRow>,
+    assets: Vec<super::frame_compute::AssetRow>,
+    family_radius: Vec<f32>,
+    meshes_from: Option<(u64, Option<u8>, bool)>,
+    ticks_from: Option<(u64, u64)>,
+    pose_generation: u64,
+    /// The committed tick's mesh order: its families, and each entry's
+    /// entity (`Tick::order_entities`); its number.
+    mesh_families: Vec<super::table::FamilyTick>,
+    order_entities: Vec<u32>,
+    tick_seq: u64,
+    /// The rest of the committed tick that each head's passes take
+    /// (`FrameCompute::commit`, at the commit or when the head next
+    /// draws): the ring's buffers as last made (counted), the slots in
+    /// use, the icon order's entries, the entities' (id, slot) in id
+    /// order, and every blueprint seen on an entity that can show an icon
+    /// (ascending).
+    ring: Option<(super::table::Ring, u64)>,
+    tick_slots: u32,
+    tick_icons: u32,
+    tick_ids: Arc<Vec<(u32, u32)>>,
+    seen_blueprints: Vec<u32>,
+    /// Scratch for the draw lists: a bit per mesh asset and list.
+    marks: Vec<u64>,
     /// Timed splats (tread marks, footprints) since the last frame, for
     /// the terrain renderer.
     pending_splats: Vec<super::terrain::Splat>,
     frame_game_seconds: f32,
-    /// Its mesh and instance slot (after the models') once prepared.
+    /// Its mesh and authored instance once prepared.
     ghost_draw: Option<(u32, u32)>,
-    /// Where the ghosts start in this frame's model list (none casts a
-    /// shadow).
-    ghosts_from: usize,
-    /// Queued builds' ghosts (mesh, instance slots): the army's build
+    /// Queued builds' ghosts (mesh, authored instances): the army's build
     /// orders whose structure isn't started (`DebugData::queued_builds`).
     queued_ghost_draws: Vec<(u32, std::ops::Range<u32>)>,
     /// This frame's queued-build ghosts (mesh, model), kept for the
     /// allocation.
     queued_ghost_models: Vec<(u32, Mat4)>,
     template_ghost_draws: Vec<(u32, u32)>,
-    /// Per frame entity: its pose slice in the previous snapshot.
-    /// This frame's bone matrices.
-    /// Per drawn model entity: its model matrix, first palette entry
-    /// (`NO_BONES` = rest pose) and mesh, for effects on its bones.
     /// Render-state tests: a fixed interpolation fraction (else from the
-    /// wall clock), and bone lookups for every drawn model, not only those
-    /// carrying effects.
+    /// wall clock), and every mesh drawn at its first level of detail
+    /// wherever it is (so every drawn model's bones can be read).
     pub fixed_alpha: Option<f32>,
+    /// When the frame about to be prepared was made (`present::Frame::at`):
+    /// its entities are blended as of then. `None`: now (a frame drawn
+    /// again, the tests).
+    pub blend_at: Option<Instant>,
     pub record_all_bones: bool,
-    /// Entities with a mesh still drawn as boxes this frame (loading or
-    /// failed).
-    /// Entities outside the view this frame (not posed or drawn).
-    /// Per frame entity: the mesh level of detail to draw (`None` = beyond
-    /// its last cutoff, `Some(u32::MAX)` = no mesh).
     water: Option<(wgpu::Buffer, f32)>,
     cube: (wgpu::Buffer, wgpu::Buffer, u32),
     instances: wgpu::Buffer,
@@ -357,23 +519,53 @@ pub struct Scene {
     /// The frame and glow targets, and the bloom that finishes the frame.
     pub bloom: super::bloom::Bloom,
     smaa: super::smaa::Smaa,
-    /// Latest and previous snapshot, and when the latest arrived.
+    /// The committed pair of snapshots the frames draw between (the
+    /// latest's tick job is done: `commit_ticks`), and when the latest
+    /// arrived.
     pub latest: Option<Arc<Snapshot>>,
-    /// `latest` has been through `prepare` (its effects emitted). A
-    /// snapshot replaced before that (two taken in one slow frame) hands
-    /// the effects only it had to the particle system.
-    latest_prepared: bool,
     previous: Option<Arc<Snapshot>>,
+    /// The frame's blend fraction between them.
+    alpha: f32,
+    /// The props by id, kept apart from the snapshots' entities and
+    /// brought up to date as each snapshot is taken for a tick job
+    /// (`snapshot::apply_props`), and which changed since the last job
+    /// (their rows of the entity table are written then).
+    props: Arc<Props>,
+    prop_changes: super::table::PropChanges,
     arrived: Instant,
+    /// Snapshots taken and not yet committed, oldest first, with their
+    /// arrival times.
+    pending: std::collections::VecDeque<(Arc<Snapshot>, Instant)>,
+    /// The entity table (`table.rs`): home, or away with the tick job on
+    /// the render pool, whose snapshot's arrival time is kept here.
+    pub(super) table: Option<Box<super::table::Table>>,
+    tick_job: Option<(std::sync::mpsc::Receiver<TickDone>, Instant)>,
+    /// The particles' emit side (`particles.rs`): home, or away with the
+    /// tick job like the table; what the snapshots brought for it
+    /// meanwhile (asset names, files changed on disk); and whether a tick
+    /// was committed since the last frame's prepare.
+    emitter: Option<Box<super::particles::Emitter>>,
+    effect_feed: super::particles::Feed,
+    tick_committed: bool,
+    /// Every frame waits for its snapshots' tick jobs (`commit_ticks`), so
+    /// a tick is drawn in the frame that takes it: `--screenshot` runs,
+    /// whose frame at the tick the sim holds at is then of exactly that
+    /// tick whatever the jobs' timing.
+    pub wait_for_ticks: bool,
+    /// Whether the last [`Scene::draw`] gave its scene pass's and its
+    /// terrain normals pass's timestamps to a pass (neither with no world
+    /// view; no normals pass before the map or the view is ready): queries
+    /// no pass wrote must not be resolved ([`super::gpu_prof`]).
+    pub stamped: std::cell::Cell<(bool, bool)>,
+    /// The frame's compute passes over the table, and what they draw.
+    pub compute: super::frame_compute::FrameCompute,
+    /// The committed tick's cell grid (picks), and what kinds of entity
+    /// it has (`Tick::counts`).
+    grid: Arc<super::table::CellGrid>,
+    counts: [usize; 4],
+    /// What the table's army colours were last written from.
+    armies_from: Option<(Arc<Vec<[f32; 3]>>, Arc<Vec<u32>>)>,
     pub map_size: Option<(f32, f32)>,
-    /// Units drawn as strategic icons this frame, per view, and the camera
-    /// each list is for (the views the frame posed for).
-    pub icons: Vec<Vec<Icon>>,
-    pub icon_cameras: Vec<String>,
-    /// Interpolated entities this frame (for overlays / picking).
-    pub frame_entities: Vec<EntityView>,
-    /// See `Stage::bars`.
-    pub bars: Vec<u32>,
     arrivals: std::collections::VecDeque<(Instant, u64)>,
     /// Terrain heights kept for camera height and overlays.
     pub terrain_view: Option<Arc<TerrainView>>,
@@ -389,6 +581,73 @@ pub struct Scene {
     user_decals: Option<Arc<Vec<crate::engine::assets::scmap::Decal>>>,
 }
 
+
+/// A head's own part of the scene (a head: a window, or a picture drawn
+/// offscreen, with its present thread). Every head draws the one scene:
+/// the entity table and its tick job, the models, the particles, the
+/// terrain and the map are there once, and a tick is taken in once. What
+/// a head has to itself is what is the size of its frame, what its passes
+/// write each frame, and what it was last asked to draw:
+///
+/// - the frame's targets: depth, the shield fill's depth, the water's
+///   reflection, the range rings' depth copy, the bloom's and SMAA's, the
+///   terrain's normals and light and the frame behind the water
+///   (`terrain::Targets`), the command graph's line layer;
+/// - its views (`ViewGpu`: globals, draw lists) and their shadow cascades;
+/// - the frame's compute passes and everything they write
+///   (`FrameCompute`), with what its tables were last written from;
+/// - its input (cameras, views, selection), and when its frame was made.
+///
+/// One head's part is in the scene's own fields at a time: the head whose
+/// frame is being drawn ([`Scene::enter`], which changes the parts over
+/// when another head drew last). A head's frame is drawn whole with the
+/// scene held (`present.rs`: from its snapshots to its submit), so what a
+/// frame writes into buffers the heads share (the particles', the
+/// models', the map's) is drawn by that frame and no other.
+pub struct Head {
+    screen: [f32; 2],
+    depth_texture: wgpu::Texture,
+    depth: wgpu::TextureView,
+    shield_depth: (wgpu::Texture, wgpu::TextureView),
+    reflection: Option<[wgpu::TextureView; 3]>,
+    ranges: super::ranges::Ranges,
+    bloom: super::bloom::Bloom,
+    smaa: super::smaa::Smaa,
+    map: super::terrain::Targets,
+    graph: super::command_graph::Screen,
+    views_gpu: Vec<Option<ViewGpu>>,
+    cascades: Vec<Option<super::shadows::Cascades>>,
+    compute: super::frame_compute::FrameCompute,
+    families: Vec<super::frame_compute::FamilyRow>,
+    assets: Vec<super::frame_compute::AssetRow>,
+    family_radius: Vec<f32>,
+    meshes_from: Option<(u64, Option<u8>, bool)>,
+    ticks_from: Option<(u64, u64)>,
+    pose_generation: u64,
+    armies_from: Option<(Arc<Vec<[f32; 3]>>, Arc<Vec<u32>>)>,
+    input: super::world::FrameInput,
+    blend_at: Option<Instant>,
+    alpha: f32,
+}
+
+impl Head {
+    /// Another session's scene (`scene`): the head keeps its frame-sized
+    /// targets (they fit any scene) and nothing of the last session's
+    /// (its views, its passes' tables, its input).
+    fn start_over(&mut self, device: &wgpu::Device, scene: &Scene) {
+        let [w, h] = self.screen.map(|v| v as u32);
+        self.map = scene.map.make_targets(device, w, h);
+        self.graph = super::command_graph::Screen::new(w, h);
+        self.reflection = None;
+        self.views_gpu.clear();
+        self.cascades.clear();
+        self.compute = scene.compute.for_head(device);
+        (self.families, self.assets, self.family_radius) = Default::default();
+        (self.meshes_from, self.ticks_from, self.pose_generation, self.armies_from) = (None, None, u64::MAX, None);
+        self.input = Default::default();
+        self.blend_at = None;
+    }
+}
 
 /// What a world view draws with that its camera decides, written by
 /// `Scene::prepare_view` and read by `Scene::draw_view`. Each view has its
@@ -417,15 +676,36 @@ struct ViewGpu {
     ranges: super::ranges::RangesFrame,
     cascades: Option<super::shadows::Cascades>,
     lights: super::shadows::Lights,
-    /// Per cascade: the shadow casters in it (instances in
-    /// `shadow_instances`, draw ranges by mesh).
-    shadow_instances: wgpu::Buffer,
-    shadow_capacity: usize,
-    shadow_draws: Vec<Vec<(u32, std::ops::Range<u32>)>>,
+    /// What the view draws of meshes, in draw order (`Scene::mesh_draws`),
+    /// and per cascade its shadow casters.
+    meshes: Vec<MeshDraw>,
+    casters: [Vec<MeshDraw>; super::globals::CASCADES],
+}
+
+/// Whose lifebars the frame shows, from the input (`overlays::BarRules`,
+/// the alliances): what `table.wesl` `bar_shown` reads.
+fn bar_params(input: &super::world::FrameInput) -> super::frame_compute::BarParams {
+    use crate::engine::sim::army::Alliance;
+    let rules = input.overlays.rules;
+    let mut allies = [0u32; 8];
+    if let Some(viewer) = rules.viewer {
+        let mut own = |army: u32| {
+            if army < 256 {
+                allies[army as usize / 32] |= 1 << (army % 32);
+            }
+        };
+        own(viewer);
+        for &(from, to, alliance) in input.overlays.alliances.as_deref().map_or(&[][..], |a| a.as_slice()) {
+            if from == viewer && alliance == Alliance::Ally {
+                own(to);
+            }
+        }
+    }
+    super::frame_compute::BarParams { on: rules.render, show_attached: rules.show_attached, force_enemy: rules.force_enemy, observer: rules.viewer.is_none(), hovered: rules.hovered, allies }
 }
 
 /// A unit or structure that can carry a lifebar (whose bars show is
-/// `frame::bar_visible`, moho's rule): not a blip or a remembered
+/// `overlays::bar_visible`, moho's rule): not a blip or a remembered
 /// structure (only its icon shows), not an upgrade's unit (no collision
 /// while it's built inside the old structure: the structure's own bar
 /// shows its progress), not a killed one (no health left: an aircraft
@@ -440,62 +720,13 @@ pub fn shows_bar(e: &EntityView) -> bool {
     e.health > 0.0
 }
 
-/// Entities from which the interpolation and pose passes split across
-/// threads (rayon's wake-up is ~100 us).
-const PARALLEL_MIN: usize = 4096;
-/// Posed entities per bone-matrix group (each group writes one run of the
-/// palette).
-const POSE_GROUP: usize = 1024;
-
-/// What the pose pass makes of an entity, decided and sized in a first,
-/// parallel pass so the second writes straight into the slots.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum What {
-    #[default]
-    Skip,
-    Blip,
-    Icon,
-    Culled,
-    Instance,
-    Box,
-}
-
-#[derive(Clone, Copy)]
-struct Plan {
-    what: What,
-    mesh: u32,
-    /// Bone matrices it needs, and where its run starts in the palette.
-    bones: u32,
-    offset: u32,
-    /// Its bones are recorded for the effects it carries.
-    effect: bool,
-    /// A timed effect technique (its age goes in the instance).
-    timed: bool,
-    bar: bool,
-    /// A box: its model failed to load.
-    failed: bool,
-    /// Its strategic icon shows too, per view, at this alpha (`NO_ICON`:
-    /// not in that view): that view's camera is zoomed out past the
-    /// blueprint's `IconFadeInZoom`, or past the mesh's last LOD cutoff.
-    icons: [f32; MAX_VIEWS],
-}
-
-impl Default for Plan {
-    fn default() -> Self {
-        Self { what: What::Skip, mesh: 0, bones: 0, offset: 0, effect: false, timed: false, bar: false, failed: false, icons: [NO_ICON; MAX_VIEWS] }
-    }
-}
-
-/// `Plan::icons` for a view that shows none.
-const NO_ICON: f32 = -1.0;
-
-/// World units an entity may lie outside the view and still be drawn: its
-/// shadow (cast into view by the low sun) and interpolation slack.
+/// World units an entity may lie outside the view and still be drawn:
+/// interpolation and animation slack (`table.wesl` `CULL_MARGIN`).
 const CULL_MARGIN: f32 = 12.0;
 
 /// The six planes of a view-projection's frustum (wgpu depth 0..1), each
 /// `(n, d)` with `n . p + d >= 0` inside, normalised.
-fn frustum_planes(m: Mat4) -> [glam::Vec4; 6] {
+pub(super) fn frustum_planes(m: Mat4) -> [glam::Vec4; 6] {
     let r = |i: usize| m.row(i);
     let planes = [r(3) + r(0), r(3) - r(0), r(3) + r(1), r(3) - r(1), r(2), r(3) - r(2)];
     planes.map(|p| p / p.truncate().length().max(1e-6))
@@ -633,10 +864,6 @@ pub struct Ghost {
 /// 216), the same as the placement ghost's (MohoEngine.dll 0x103efa29).
 const QUEUED_GHOST: [f32; 3] = [0.0, 216.0 / 255.0, 0.0];
 
-fn instance_buffer(device: &wgpu::Device, label: &str, size: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
-}
-
 /// The scene's depth buffer (copied for the range overlays: the ground's
 /// depth before units draw).
 fn depth_target(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
@@ -690,569 +917,34 @@ fn cube(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer, u32) {
 
 impl Stage {
     fn new(models: super::models::Models, particles: super::particles::Particles) -> Self {
-        Self {
-            models,
-            particles: Lent::new(particles),
-            latest: None,
-            previous: None,
-            alpha: 0.0,
-            views: Vec::new(),
-            blueprint_icons: None,
-            blueprint_icon_zoom: None,
-            army_rgb: Vec::new(),
-            army_ramp: Vec::new(),
-            always_icons: false,
-            record_all_bones: false,
-            terrain_view: None,
-            frame_entities: Vec::new(),
-            icons: Vec::new(),
-            icon_cameras: Vec::new(),
-            bars: Vec::new(),
-            frame_prev_pose: Vec::new(),
-            frame_lod: Vec::new(),
-            frame_past: Vec::new(),
-            model_list: Vec::new(),
-            palette: Vec::new(),
-            frame_bones: Default::default(),
-            boxed: Vec::new(),
-            boxes: Vec::new(),
-            effect_entities: Vec::new(),
-            effect_ages: std::collections::BTreeMap::new(),
-            age_generation: 0,
-            culled: 0,
-            plans: Vec::new(),
-            instance_entities: Vec::new(),
-            posed: Vec::new(),
-            bone_entities: Vec::new(),
-        }
+        Self { models, particles, latest: None, previous: None, props: Arc::default(), alpha: 0.0, views: Vec::new(), record_all_bones: false, terrain_view: None }
     }
 
-    /// The pose passes (see `run`): plan, slots, instances, bones.
-    fn pose_passes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, latest: &Snapshot, prev_poses: &[crate::engine::snapshot::Pose], alpha: f32) {
-        let poses: &[crate::engine::snapshot::Pose] = &latest.poses;
-        let pose_span = rts_core_engine::prof_span!("pose bones + instances");
-        self.model_list.clear();
-        self.age_generation = self.age_generation.wrapping_add(1);
-        self.palette.clear();
-        self.frame_bones.clear();
-        self.boxed.clear();
-        for icons in &mut self.icons {
-            icons.clear();
-        }
-        self.bars.clear();
-        self.boxes.clear();
-        // Entities that carry effects (their bones are recorded below).
-        self.effect_entities.clear();
-        self.effect_entities.extend(latest.effects.iter().map(|e| e.entity).filter(|&id| id != u32::MAX));
-        self.effect_entities.sort_unstable();
-        self.effect_entities.dedup();
-        // Each view's frustum (planes facing in), for culling entities no
-        // view can see before they're posed and instanced. Off in tests that
-        // want every entity's bones.
-        let frustums: Vec<[glam::Vec4; 6]> = if self.record_all_bones { Vec::new() } else { self.views.iter().map(|c| frustum_planes(c.view_proj())).collect() };
-        let now = latest.sim_tick as f32 - 1.0 + alpha;
-        let n = self.frame_entities.len();
-        let models = self.models.view();
-        let views = &self.views[..self.views.len().min(MAX_VIEWS)];
-        // 1. Plan (parallel): what each entity becomes and how many bone
-        // matrices it needs. The model store is read through a shared view.
-        {
-            let (effect_entities, blueprint_icons, icon_zoom, record_all_bones, always_icons) = (&self.effect_entities, self.blueprint_icons.as_deref(), self.blueprint_icon_zoom.as_deref(), self.record_all_bones, self.always_icons);
-            let plan_of = |e: &EntityView, lod: Option<u32>, past: u8| -> Plan {
-                let mut p = Plan::default();
-                // A radar / sonar contact: an unidentified strategic icon
-                // at any zoom, never the mesh.
-                if e.sighting == crate::engine::snapshot::Sighting::Blip {
-                    p.what = What::Blip;
-                    return p;
-                }
-                // A unit seen before, on radar now: its own icon in army
-                // colour at any zoom, no mesh (a structure shows as
-                // remembered, its icon in colour).
-                if e.sighting == crate::engine::snapshot::Sighting::Identified && e.kind != ViewKind::Structure {
-                    p.what = What::Icon;
-                    return p;
-                }
-                let unit = matches!(e.kind, ViewKind::Unit | ViewKind::Structure);
-                // An upgrade being built inside its structure (no box) shows
-                // no icon of its own: the structure's stands for both.
-                let iconic = unit && e.army != 0 && e.half != [0.0; 3];
-                let has_icon = iconic && blueprint_icons.and_then(|i| i.get(e.blueprint as usize)).is_some_and(|n| !n.is_empty());
-                // Past its last LOD cutoff in every view the mesh isn't
-                // drawn: the icon stands alone, and a unit without one draws
-                // nothing (moho shows nothing there); props aren't
-                // drawn either.
-                // (A timed mesh ages whether or not it's drawn: moho times it
-                // from when the entity took the mesh.)
-                p.timed = e.mesh != u32::MAX && models.ready(e.mesh).is_some_and(|m| m.timed());
-                if lod.is_none() {
-                    p.what = if has_icon { What::Icon } else { What::Skip };
-                    return p;
-                }
-                // Per view: past the mesh's last cutoff there (another view
-                // is near enough to draw it), the icon at full strength;
-                // zoomed out past the blueprint's `IconFadeInZoom` (130 for
-                // nearly every unit; the mesh's last LOD cutoff is further,
-                // 215 for most), the icon over the mesh, fading in over the
-                // next 15% of zoom (the width is inferred: moho fades, the
-                // wiki gives only where it begins); with Always Show
-                // Strategic Icons, over the mesh at any zoom.
-                if has_icon {
-                    let fade = icon_zoom.and_then(|z| z.get(e.blueprint as usize)).copied();
-                    for (v, c) in views.iter().enumerate() {
-                        p.icons[v] = if always_icons || past & (1 << v) != 0 {
-                            1.0
-                        } else {
-                            match fade {
-                                Some(fade) if c.zoom >= fade => ((c.zoom - fade) / (fade * 0.15).max(1.0)).clamp(0.0, 1.0),
-                                _ => NO_ICON,
-                            }
-                        };
-                    }
-                }
-                let mesh = lod.filter(|&l| l != u32::MAX && models.ready(l).is_some()).unwrap_or(e.mesh);
-                let model_ready = (e.mesh != u32::MAX).then(|| models.ready(mesh)).flatten();
-                if !frustums.is_empty() {
-                    let scale = e.scale[0].abs().max(e.scale[1].abs()).max(e.scale[2].abs());
-                    let radius = model_ready.map_or(0.0, |m| m.radius * scale).max(Vec3::from_array(e.half).length()) + CULL_MARGIN;
-                    let centre = Vec3::from_array(e.position).extend(1.0);
-                    if !frustums.iter().any(|planes| planes.iter().all(|p| p.dot(centre) >= -radius)) {
-                        p.what = What::Culled;
-                        return p;
-                    }
-                }
-                p.bar = shows_bar(e);
-                match model_ready {
-                    Some(m) => {
-                        p.what = What::Instance;
-                        p.mesh = mesh;
-                        p.bones = if e.pose_len == 0 || m.skeleton.is_empty() { 0 } else { m.skeleton.len() as u32 };
-                        p.effect = record_all_bones || effect_entities.binary_search(&e.id).is_ok();
-                        p.timed |= m.timed();
-                    }
-                    // Not drawn until its model loads (moho shows no
-                    // stand-in); mesh-less entities (FAF's script helpers:
-                    // beam ends, effect anchors) are invisible. Only a unit
-                    // whose model failed to load shows as a box, so missing
-                    // assets stay noticeable.
-                    None if e.mesh != u32::MAX => {
-                        p.what = What::Box;
-                        p.failed = unit && models.failed(e.mesh);
-                    }
-                    None => {}
-                }
-                p
-            };
-            // (One view: no per-view LOD flags.)
-            let past = |i: usize| self.frame_past.get(i).copied().unwrap_or(0);
-            self.plans.clear();
-            if n >= PARALLEL_MIN {
-                use rayon::prelude::*;
-                self.plans.par_extend(self.frame_entities.par_iter().zip(self.frame_lod.par_iter()).enumerate().with_min_len(1024).map(|(i, (e, &lod))| plan_of(e, lod, past(i))));
-            } else {
-                self.plans.extend(self.frame_entities.iter().zip(&self.frame_lod).enumerate().map(|(i, (e, &lod))| plan_of(e, lod, past(i))));
-            }
-        }
-        // 2. Slots (serial, in entity order): each drawn instance's place,
-        // each posed entity's run of the palette; the icons, boxes and bars
-        // (cheap) as they come.
-        self.culled = 0;
-        self.instance_entities.clear();
-        self.posed.clear();
-        self.bone_entities.clear();
-        let mut palette_len = 0u32;
-        let n_views = views.len();
-        self.icons.resize_with(n_views, Vec::new);
-        for (i, (p, e)) in self.plans.iter_mut().zip(&self.frame_entities).enumerate() {
-            match p.what {
-                What::Skip => {}
-                // A blip: its generic shape, grey, at any zoom. The icon
-                // standing alone (past the mesh's last LOD cutoff, or a
-                // remembered scouted structure): its own icon in its army's
-                // colour.
-                What::Blip => {
-                    for icons in &mut self.icons {
-                        icons.push((e.id, e.position, e.army, e.blueprint, IconKind::Blip, 1.0));
-                    }
-                }
-                What::Icon => {
-                    let kind = if e.sighting == crate::engine::snapshot::Sighting::Remembered { IconKind::Remembered } else { IconKind::Full };
-                    for icons in &mut self.icons {
-                        icons.push((e.id, e.position, e.army, e.blueprint, kind, 1.0));
-                    }
-                }
-                What::Culled => self.culled += 1,
-                What::Instance => {
-                    if p.bones > 0 {
-                        p.offset = palette_len;
-                        palette_len += p.bones;
-                        self.posed.push(i as u32);
-                    }
-                    self.instance_entities.push(i as u32);
-                    if p.effect {
-                        self.bone_entities.push(i as u32);
-                    }
-                }
-                What::Box => {
-                    self.boxed.push(e.id);
-                    if p.failed {
-                        let half = Vec3::from_array(e.half);
-                        let model = Mat4::from_translation(Vec3::from_array(e.position))
-                            * Mat4::from_quat(Quat::from_array(e.rotation).normalize())
-                            * Mat4::from_translation(Vec3::from_array(e.center))
-                            * Mat4::from_scale((half * 2.0).max(Vec3::splat(0.15)));
-                        self.boxes.push(Instance { model: model.to_cols_array_2d(), color: entity_color(e, &self.army_rgb) });
-                    }
-                }
-            }
-            if p.bar {
-                self.bars.push(i as u32);
-            }
-            for (icons, &alpha) in self.icons.iter_mut().zip(&p.icons) {
-                if alpha != NO_ICON {
-                    // A remembered structure keeps its icon (army colour).
-                    let kind = if e.sighting == crate::engine::snapshot::Sighting::Remembered { IconKind::Remembered } else { IconKind::Full };
-                    icons.push((e.id, e.position, e.army, e.blueprint, kind, alpha));
-                }
-            }
-        }
-        let (plans, entities, prev_pose, army_rgb, army_ramp, effect_ages) = (&self.plans, &self.frame_entities, &self.frame_prev_pose, &self.army_rgb, &self.army_ramp, &self.effect_ages);
-        let model_of = |e: &EntityView| Mat4::from_translation(Vec3::from_array(e.position)) * Mat4::from_quat(Quat::from_array(e.rotation).normalize()) * Mat4::from_scale(Vec3::from_array(e.scale));
-        // 3. Instances (parallel), each into its slot.
-        {
-            let build = |i: u32| -> (u32, super::models::MeshInstance) {
-                let (e, p) = (&entities[i as usize], &plans[i as usize]);
-                let m = models.ready(p.mesh).expect("planned this frame");
-                let bones = if p.bones > 0 { p.offset } else { super::models::NO_BONES };
-                let model = model_of(e);
-                let [r, g, b] = army_color(army_rgb, e.army);
-                // The falloff ramp's band (`MeshInstance::bones` w).
-                let ramp = e.army.checked_sub(1).and_then(|i| army_ramp.get(i as usize)).copied().unwrap_or(u32::MAX);
-                let (wreck, cutout, effect) = (m.wreck, m.cutout, m.effect);
-                // No army (props, effects): no team colour (rgb < 0 = off).
-                let [r, g, b] = if e.army == 0 { [-1.0; 3] } else { [r, g, b] };
-                // Effect techniques read their mesh's age in ticks (moho's
-                // `time - material.x`): from the frame the entity was first
-                // seen with this mesh, drawn or not (a new or changed
-                // entry: 0).
-                let age = if p.timed {
-                    match effect_ages.get(&e.id) {
-                        Some(&(seen, since, _)) if seen == e.mesh => (now - since).max(0.0),
-                        _ => 0.0,
-                    }
-                } else {
-                    0.0
-                };
-                let instance = match m.build {
-                    // Build-in techniques read the fraction complete from
-                    // `team.a` (projectiles, the UEF cube: none, 0), the
-                    // technique from `params.x` and (the cube) the age.
-                    Some(style) => {
-                        let fraction = if e.kind == ViewKind::Projectile { 0.0 } else { e.build };
-                        super::models::MeshInstance { model: model.to_cols_array_2d(), team: [r, g, b, fraction], params: [style as u8 as f32, 0.0, 0.0, 0.0], bones: [bones, 0, 0, 0], shading: [m.shading as u8 as f32, 0.0, 0.0, age] }
-                    }
-                    // Shields: `team.a` carries the health fraction.
-                    None if m.shading.is_shield() => super::models::MeshInstance {
-                        model: model.to_cols_array_2d(),
-                        team: [r, g, b, e.health],
-                        params: [0.0; 4],
-                        bones: [bones, 0, 0, 0],
-                        shading: [m.shading as u8 as f32, 0.0, 0.0, 0.0],
-                    },
-                    None => {
-                        let team = [r, g, b, if under_construction(e) { 0.45 } else { 1.0 }];
-                        // Tread scroll, blended between the last two ticks
-                        // (kept to one turn: U wraps).
-                        let (s1, s2) = if m.scrolling {
-                            let [p1, p2, c1, c2] = e.scroll;
-                            ((p1 + (c1 - p1) * alpha).rem_euclid(1.0), (p2 + (c2 - p2) * alpha).rem_euclid(1.0))
-                        } else {
-                            (0.0, 0.0)
-                        };
-                        super::models::MeshInstance { model: model.to_cols_array_2d(), team, params: [wreck as u32 as f32, cutout as u32 as f32, 0.0, effect as u32 as f32], bones: [bones, m.vertex_motion as u32, 0, ramp], shading: [m.technique_value(), s1, s2, age] }
-                    }
-                };
-                (p.mesh, instance)
-            };
-            self.model_list.resize(self.instance_entities.len(), (0, bytemuck::Zeroable::zeroed()));
-            if self.instance_entities.len() >= PARALLEL_MIN {
-                use rayon::prelude::*;
-                self.model_list.par_iter_mut().zip(self.instance_entities.par_iter()).with_min_len(512).for_each(|(slot, &i)| *slot = build(i));
-            } else {
-                for (slot, &i) in self.model_list.iter_mut().zip(&self.instance_entities) {
-                    *slot = build(i);
-                }
-            }
-        }
-        // 4. Bone matrices (parallel): the posed entities in groups, each
-        // group writing its own run of the palette.
-        self.palette.resize(palette_len as usize, [[0.0; 4]; 4]);
-        if !self.posed.is_empty() {
-            let posed = &self.posed;
-            let groups = posed.len().div_ceil(POSE_GROUP).max(1);
-            let per_group = posed.len().div_ceil(groups).max(1);
-            let mut tasks: Vec<(&[u32], &mut [[[f32; 4]; 4]])> = Vec::with_capacity(groups);
-            let mut rest: &mut [[[f32; 4]; 4]] = &mut self.palette;
-            let mut consumed = 0usize;
-            for ids in posed.chunks(per_group) {
-                let last = &plans[*ids.last().expect("non-empty chunk") as usize];
-                let end = (last.offset + last.bones) as usize;
-                let (mine, after) = rest.split_at_mut(end - consumed);
-                tasks.push((ids, mine));
-                rest = after;
-                consumed = end;
-            }
-            let pose_group = |(ids, out): (&[u32], &mut [[[f32; 4]; 4]])| {
-                let mut scratch = rts_core_engine::render_pose::Scratch::default();
-                let mut matrices = Vec::new();
-                let base = plans[ids[0] as usize].offset as usize;
-                for &i in ids {
-                    let (e, p) = (&entities[i as usize], &plans[i as usize]);
-                    let Some(m) = models.ready(p.mesh) else { continue };
-                    let ops = &poses[e.pose_start as usize..(e.pose_start + e.pose_len) as usize];
-                    let (ps, pl) = prev_pose[i as usize];
-                    let prev = &prev_poses[(ps as usize).min(prev_poses.len())..((ps + pl) as usize).min(prev_poses.len())];
-                    matrices.clear();
-                    rts_core_engine::render_pose::evaluate(&m.skeleton, ops.iter().map(|op| rts_core_engine::render_pose::interpolate(op, prev, alpha)), |c| models.clip_for(p.mesh, c), &mut scratch, &mut matrices);
-                    let at = p.offset as usize - base;
-                    let len = matrices.len().min(p.bones as usize);
-                    out[at..at + len].copy_from_slice(&matrices[..len]);
-                }
-            };
-            if posed.len() >= PARALLEL_MIN {
-                use rayon::prelude::*;
-                tasks.into_par_iter().for_each(pose_group);
-            } else {
-                tasks.into_iter().for_each(pose_group);
-            }
-        }
-        // 5. The bones effects follow, in id order (the entities are).
-        {
-            let bone_of = |i: u32| {
-                let (e, p) = (&entities[i as usize], &plans[i as usize]);
-                (e.id, (model_of(e), if p.bones > 0 { p.offset } else { super::models::NO_BONES }, p.mesh))
-            };
-            if self.bone_entities.len() >= PARALLEL_MIN {
-                use rayon::prelude::*;
-                self.frame_bones.par_extend(self.bone_entities.par_iter().with_min_len(1024).map(|&i| bone_of(i)));
-            } else {
-                self.frame_bones.extend(self.bone_entities.iter().map(|&i| bone_of(i)));
-            }
-        }
-        // Timed effect techniques: their age entries, after the reads.
-        let generation = self.age_generation;
-        for (p, e) in self.plans.iter().zip(&self.frame_entities) {
-            // By the entity's mesh, not the level of detail drawn, and
-            // off screen too: a shield's pulse doesn't start again when the
-            // camera comes back or zooms.
-            if p.timed {
-                let entry = self.effect_ages.entry(e.id).or_insert((e.mesh, now, generation));
-                if entry.0 != e.mesh {
-                    *entry = (e.mesh, now, generation);
-                }
-                entry.2 = generation;
-            }
-        }
-        drop(pose_span);
-        self.effect_ages.retain(|_, a| a.2 == generation);
-        self.models.upload_palette(device, queue, &self.palette);
-    }
-
-    /// The heavy part of a frame's prepare, off the main thread while the
-    /// interface runs: entities interpolated between the two snapshots,
-    /// levels of detail and loads requested, bones posed and instances
-    /// built (sorted by draw order), the particles emitted and placed.
-    /// Only the queue is touched (buffer writes): no interface state.
+    /// Finished model loads uploaded and clips bound; the particles'
+    /// frame: the tick's beams on the bones their entities are drawn with,
+    /// new records uploaded (a tick's emission is its job's:
+    /// `Scene::commit_ticks`).
     pub fn run(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let _s = rts_core_engine::prof_span!("prepare scene: models + particles");
         let Some(latest) = self.latest.clone() else { return };
         let previous = self.previous.clone();
         let alpha = self.alpha;
-        // The LOD planes: moho measures detail by depth along the view, as
-        // for decals and resource icons, not by distance to the eye, which
-        // made meshes pop in a circle round the camera.
-        let lod_planes: Vec<LodPlane> = self.views.iter().map(|c| c.lod_plane()).collect();
-        let frustums: Vec<[glam::Vec4; 6]> = self.views.iter().map(|c| frustum_planes(c.view_proj())).collect();
         // Finished loads in before anything reads the store.
         self.models.upload(device, queue);
-        // Interpolation beside the LOD pass: the LOD only needs a depth
-        // along the view, for which the snapshot's position (a tick stale at
-        // most) serves, so it reads that while the entities are blended.
-        {
-            let (frame_entities, frame_prev_pose, frame_lod, frame_past, models) = (&mut self.frame_entities, &mut self.frame_prev_pose, &mut self.frame_lod, &mut self.frame_past, &mut self.models);
-            let (lod_planes, frustums) = (&lod_planes, &frustums);
-            let record_all_bones = self.record_all_bones;
-            let (latest, previous) = (&latest, previous.as_deref());
-            rayon::join(
-                || {
-                    let _s = rts_core_engine::prof_span!("interpolate entities");
-                    // Each entity finds its last-tick self by binary search
-                    // (both lists are in id order) and is blended in place,
-                    // so the walk splits across threads with nothing to
-                    // merge.
-                    let prev = previous.map(|p| p.entities.as_slice()).unwrap_or(&[]);
-                    frame_entities.clear();
-                    frame_entities.extend_from_slice(&latest.entities);
-                    frame_prev_pose.clear();
-                    frame_prev_pose.resize(latest.entities.len(), (0, 0));
-                    let interpolate = |v: &mut EntityView, pp: &mut (u32, u32)| {
-                        if let Ok(j) = prev.binary_search_by_key(&v.id, |p| p.id) {
-                            let p = &prev[j];
-                            let lerp = |a: f32, b: f32| a + (b - a) * alpha;
-                            v.position = [lerp(p.position[0], v.position[0]), lerp(p.position[1], v.position[1]), lerp(p.position[2], v.position[2])];
-                            v.rotation = Quat::from_array(p.rotation).slerp(Quat::from_array(v.rotation), alpha).to_array();
-                            *pp = (p.pose_start, p.pose_len);
-                        } else if let Ok(j) = latest.launches.binary_search_by_key(&v.id, |l| l.0) {
-                            // Launched this tick: it already flew a tick, so
-                            // lerp it from its muzzle.
-                            let from = latest.launches[j].1;
-                            let lerp = |a: f32, b: f32| a + (b - a) * alpha;
-                            v.position = [lerp(from[0], v.position[0]), lerp(from[1], v.position[1]), lerp(from[2], v.position[2])];
-                        }
-                    };
-                    if latest.entities.len() >= PARALLEL_MIN {
-                        use rayon::prelude::*;
-                        frame_entities.par_iter_mut().zip(frame_prev_pose.par_iter_mut()).with_min_len(1024).for_each(|(v, pp)| interpolate(v, pp));
-                    } else {
-                        for (v, pp) in frame_entities.iter_mut().zip(frame_prev_pose.iter_mut()) {
-                            interpolate(v, pp);
-                        }
-                    }
-                },
-                || {
-                    let _s = rts_core_engine::prof_span!("LOD + asset requests");
-                    let poses: &[crate::engine::snapshot::Pose] = &latest.poses;
-                    // Level of detail per entity by view depth, the finest
-                    // any view needs (tests that inspect bones keep LOD0):
-                    // `None` = beyond the last cutoff in every view. With
-                    // more views, which of them each is past it in.
-                    frame_lod.clear();
-                    frame_past.clear();
-                    let split = lod_planes.len() > 1 && !record_all_bones;
-                    for e in &latest.entities {
-                        let at = Vec3::from_array(e.position);
-                        let lod = match e.mesh {
-                            u32::MAX => Some(u32::MAX),
-                            m if record_all_bones || lod_planes.is_empty() => Some(m),
-                            m if !split => models.lod(m, lod_planes[0].metric(at)),
-                            // The nearest of the views that can see it (a view
-                            // close to the ground elsewhere would otherwise give
-                            // every unit of the map its mesh in a zoomed-out one).
-                            m => {
-                                let scale = e.scale[0].abs().max(e.scale[1].abs()).max(e.scale[2].abs());
-                                let radius = models.ready(m).map_or(0.0, |r| r.radius * scale).max(Vec3::from_array(e.half).length()) + CULL_MARGIN;
-                                let seen = |v: usize| frustums[v].iter().all(|p| p.dot(at.extend(1.0)) >= -radius);
-                                let nearest = |all: bool| lod_planes.iter().enumerate().filter(|&(v, _)| all || seen(v)).map(|(_, p)| p.metric(at)).fold(f32::INFINITY, f32::min);
-                                let metric = match nearest(false) {
-                                    f32::INFINITY => nearest(true),
-                                    d => d,
-                                };
-                                models.lod(m, metric)
-                            }
-                        };
-                        frame_lod.push(lod);
-                        if split {
-                            let past = lod_planes.iter().take(MAX_VIEWS).enumerate().filter(|(_, p)| e.mesh != u32::MAX && models.lod(e.mesh, p.metric(at)).is_none()).fold(0u8, |bits, (v, _)| bits | 1 << v);
-                            frame_past.push(past);
-                        }
-                    }
-                    // Units and structures queue their loads ahead of props:
-                    // the loader takes requests in order, and at game start
-                    // a map's hundreds of trees and rocks would otherwise
-                    // hold back the commanders.
-                    for e in latest.entities.iter().filter(|e| e.kind != crate::engine::snapshot::ViewKind::Prop && e.mesh != u32::MAX) {
-                        let _ = models.get(e.mesh);
-                    }
-                    for (e, lod) in latest.entities.iter().zip(frame_lod.iter()) {
-                        let lod_mesh = lod.filter(|&l| l != u32::MAX && l != e.mesh);
-                        if let Some(l) = lod_mesh {
-                            // Load the level it should be drawn at (LOD0 stands in meanwhile).
-                            let _ = models.get(l);
-                        }
-                        if e.mesh == u32::MAX || models.get(e.mesh).is_none() {
-                            continue;
-                        }
-                        for p in &poses[e.pose_start as usize..(e.pose_start + e.pose_len) as usize] {
-                            if let crate::engine::snapshot::PoseOp::Clip { clip, .. } = p.op {
-                                models.request_clip(clip);
-                                models.bind(e.mesh, clip);
-                                if let Some(l) = lod_mesh.filter(|&l| models.ready(l).is_some()) {
-                                    models.bind(l, clip);
-                                }
-                            }
-                        }
-                    }
-                },
-            );
-        }
-        // The pose passes, and beside them the particle step's bookkeeping
-        // (its state merge and asset resolution need no bones).
-        {
-            let mut particles = self.particles.take();
-            let (latest, previous) = (&latest, previous.as_deref());
-            rayon::join(
-                || self.pose_passes(device, queue, latest, previous.map_or(&[], |p| p.poses.as_slice()), alpha),
-                || particles.begin(latest.sim_tick, &latest.effects, previous.map_or(&[], |p| p.effects.as_slice()), previous.map_or(&[], |p| p.effect_curves.as_slice())),
-            );
-            self.particles.put(particles);
-        }
-        // Opaque models, then units under construction (blended), then
-        // effects, then order feedback (drawn over everything); by the
-        // mesh blueprint's `SortOrder` within each (moho's order for the
-        // after-water meshes: shield fills 999 before shields 1000), then
-        // by mesh.
-        let models = &self.models;
-        self.model_list.sort_by_key(|(m, _)| models.ready(*m).map_or((0, 0, *m), |g| (draw_order(g), g.sort_order, *m)));
-        if let Some(c) = self.views.first() {
-            let prev: &[crate::engine::snapshot::EffectView] = self.previous.as_ref().map_or(&[], |p| p.effects.as_slice());
-            let now = latest.sim_tick as f32 - 1.0 + alpha;
-            // Attached effects sit on the posed, interpolated bone the model
-            // is drawn with (the sim only knows rest poses).
-            let (bones, palette, entities) = (&self.frame_bones, &self.palette, &self.frame_entities);
-            // The skeletons of the meshes drawn this frame, looked up once
-            // (the model store isn't shareable across the threads placing
-            // effects).
-            let mut skeletons: std::collections::HashMap<u32, &rts_core_engine::render_pose::Skeleton> = std::collections::HashMap::new();
-            for &(_, (_, _, mesh)) in bones.iter() {
-                if let std::collections::hash_map::Entry::Vacant(v) = skeletons.entry(mesh)
-                    && let Some(m) = self.models.ready(mesh) {
-                    v.insert(&m.skeleton);
-                }
-            }
-            let resolve = |entity: u32, bone: u32| -> Option<(Vec3, Quat)> {
-                let base = || {
-                    let e = &entities[entities.binary_search_by_key(&entity, |e| e.id).ok()?];
-                    Some(Mat4::from_scale_rotation_translation(Vec3::from_array(e.scale), Quat::from_array(e.rotation).normalize(), Vec3::from_array(e.position)))
-                };
-                let found = bones.binary_search_by_key(&entity, |b| b.0).ok().map(|i| bones[i].1);
-                let m = match found {
-                    Some((model, base_index, mesh)) if bone != u32::MAX => {
-                        let sk = *skeletons.get(&mesh)?;
-                        let skin = (base_index != super::models::NO_BONES).then(|| palette.get(base_index as usize + bone as usize)).flatten();
-                        model * sk.bone(bone as usize, skin)?
-                    }
-                    Some((model, _, _)) => model,
-                    // No model to pose (collision beams, script entities): a
-                    // bone is the sim's anchor (a beam's bone 1 is its far end).
-                    None if bone != u32::MAX => return None,
-                    None => base()?,
-                };
-                let (_, r, t) = m.to_scale_rotation_translation();
-                Some((t, r))
-            };
-            // Waterline snapping and over-water emission read the map.
-            let terrain = self.terrain_view.as_ref();
-            let water = terrain.and_then(|t| t.water);
-            let ground = |x: f32, z: f32| -> f32 {
-                let Some(t) = terrain else { return 0.0 };
-                let xi = (x.max(0.0) as u32).min(t.width);
-                let zi = (z.max(0.0) as u32).min(t.height);
-                t.heights[(zi * (t.width + 1) + xi) as usize]
-            };
-            // Emitters in any view emit; the first view's camera faces the
-            // billboards until each view sets its own (`Scene::prepare_view`).
-            let sight: Vec<([glam::Vec4; 6], LodPlane)> = self.views.iter().map(|v| (frustum_planes(v.view_proj()), v.lod_plane())).collect();
-            self.particles.finish(device, queue, now, &latest.effects, prev, &latest.effect_curves, alpha, &sight, &resolve, &latest.launches, water, &ground, c.zoom);
-        }
+        self.models.bind_pending(device, queue);
+        let Some(c) = self.views.first().copied() else { return };
+        let prev: &[crate::engine::snapshot::EffectView] = previous.as_deref().map_or(&[], |p| p.effects.as_slice());
+        let now = latest.sim_tick as f32 - 1.0 + alpha;
+        // The first view's camera faces the billboards until each view
+        // sets its own (`Scene::prepare_view`).
+        let sight: Vec<Sight> = self.views.iter().map(|v| (frustum_planes(v.view_proj()), v.lod_plane())).collect();
+        // An attached beam sits on the posed, interpolated bone the model
+        // is drawn with (the sim only knows rest poses).
+        let models = self.models.view();
+        let drawn = Drawn { latest: &latest, previous: previous.as_deref(), props: &self.props, alpha };
+        let no_cull = self.record_all_bones;
+        let resolve = |entity: u32, bone: u32| bone_place(&drawn, &models, &sight, no_cull, entity, bone);
+        self.particles.frame(device, queue, now, &latest.effects, prev, alpha, &sight, &resolve, c.zoom);
     }
 }
 
@@ -1325,8 +1017,9 @@ impl Scene {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let models = super::models::Models::new(device, queue, &layout, format, DEPTH_FORMAT);
-        let shadows = super::shadows::Shadows::new(device, &models.layout, &models.palette_layout, &super::models::VERTEX_LAYOUTS);
+        let compute = super::frame_compute::FrameCompute::new(device);
+        let models = super::models::Models::new(device, queue, &layout, compute.mesh_layout(), format, DEPTH_FORMAT);
+        let shadows = super::shadows::Shadows::new(device, &models.layout, compute.mesh_layout(), &super::models::VERTEX_LAYOUTS);
         let env = EnvBindings::new(device, queue);
         let heights = device.create_buffer(&wgpu::BufferDescriptor { label: Some("terrain: heights"), size: 4, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
         let map = super::terrain::TerrainRenderer::new(device, queue, &layout, format, DEPTH_FORMAT, w, h);
@@ -1338,10 +1031,17 @@ impl Scene {
         let bloom = super::bloom::Bloom::new(device, surface_format, w, h);
         let smaa = super::smaa::Smaa::new(device, queue, surface_format, w, h);
         particles.set_background(device, &bloom.background);
-        let model_capacity = 1024;
-        let model_instances = instance_buffer(device, "models: instances", model_capacity * std::mem::size_of::<super::models::MeshInstance>());
+        let emitter = Box::new(particles.emitter());
         let depth = depth_target(device, w, h);
         Self {
+            current: 0,
+            parked: Vec::new(),
+            heads: 1,
+            ring: None,
+            tick_slots: 0,
+            tick_icons: 0,
+            tick_ids: Arc::default(),
+            seen_blueprints: Vec::new(),
             views_gpu: Vec::new(),
             shadows,
             overlay_view,
@@ -1360,22 +1060,31 @@ impl Scene {
             screen: [w as f32, h as f32],
             started: Instant::now(),
             frozen_time: None,
-            stage: Lent::new(Stage::new(models, particles)),
+            stage: Stage::new(models, particles),
             disk_watch_cursor: rts_core_engine::engine::disk_watch::change_count(),
             vfs: None,
             data_look: super::look::Look::Faf,
-            model_instances,
-            model_capacity,
-            model_draws: Vec::new(),
+            cascades: Vec::new(),
+            authored: Vec::new(),
+            authored_assets: Vec::new(),
+            interface_draws: Vec::new(),
+            families: Vec::new(),
+            assets: Vec::new(),
+            family_radius: Vec::new(),
+            meshes_from: None,
+            ticks_from: None,
+            pose_generation: u64::MAX,
+            mesh_families: Vec::new(),
+            order_entities: Vec::new(),
+            tick_seq: 0,
+            marks: Vec::new(),
             pending_splats: Vec::new(),
             frame_game_seconds: 0.0,
             ghost_draw: None,
-            ghosts_from: 0,
             queued_ghost_draws: Vec::new(),
             queued_ghost_models: Vec::new(),
             template_ghost_draws: Vec::new(),
             fixed_alpha: None,
-            latest_prepared: false,
             record_all_bones: false,
             bind_generation: 0,
             layout,
@@ -1402,12 +1111,24 @@ impl Scene {
             smaa,
             latest: None,
             previous: None,
+            alpha: 0.0,
+            props: Arc::default(),
+            prop_changes: Default::default(),
             arrived: Instant::now(),
+            blend_at: None,
+            pending: Default::default(),
+            table: Some(Box::new(super::table::Table::new(device))),
+            tick_job: None,
+            emitter: Some(emitter),
+            effect_feed: Default::default(),
+            tick_committed: false,
+            wait_for_ticks: false,
+            stamped: Default::default(),
+            compute,
+            grid: Default::default(),
+            counts: [0; 4],
+            armies_from: None,
             map_size: None,
-            icons: Vec::new(),
-            icon_cameras: Vec::new(),
-            frame_entities: Vec::new(),
-            bars: Vec::new(),
             arrivals: Default::default(),
             terrain_view: None,
             terrain_patch: None,
@@ -1416,6 +1137,118 @@ impl Scene {
             applied: None,
             user_decals: None,
         }
+    }
+
+    /// Another head for this scene, its frame `w` x `h` in `surface_format`:
+    /// its number, to [`Self::enter`] with before it draws.
+    pub fn add_head(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, surface_format: wgpu::TextureFormat, w: u32, h: u32) -> u32 {
+        let depth = depth_target(device, w, h);
+        let head = Head {
+            screen: [w as f32, h as f32],
+            depth_texture: depth.0,
+            depth: depth.1,
+            shield_depth: depth_texture(device, "scene: depth + shield fill", w, h, wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING),
+            reflection: None,
+            ranges: super::ranges::Ranges::new(device, DEPTH_FORMAT, w, h),
+            bloom: super::bloom::Bloom::new(device, surface_format, w, h),
+            smaa: super::smaa::Smaa::new(device, queue, surface_format, w, h),
+            map: self.map.make_targets(device, w, h),
+            graph: super::command_graph::Screen::new(w, h),
+            views_gpu: Vec::new(),
+            cascades: Vec::new(),
+            compute: self.compute.for_head(device),
+            families: Vec::new(),
+            assets: Vec::new(),
+            family_radius: Vec::new(),
+            meshes_from: None,
+            ticks_from: None,
+            pose_generation: u64::MAX,
+            armies_from: None,
+            input: Default::default(),
+            blend_at: None,
+            alpha: 0.0,
+        };
+        let id = self.heads;
+        self.heads += 1;
+        self.parked.push((id, head));
+        id
+    }
+
+    /// Head `id` is about to draw: its part into the scene's own fields
+    /// (the part there until now waits in its place), the committed tick
+    /// taken by its passes if it came while the head waited, and the
+    /// shared drawers that read a head's targets pointed at this one's.
+    /// Nothing when it drew the last frame too (one head: always).
+    pub fn enter(&mut self, device: &wgpu::Device, id: u32) {
+        if self.current == id {
+            return;
+        }
+        let Some(i) = self.parked.iter().position(|(h, _)| *h == id) else { return };
+        let (_, mut head) = self.parked.swap_remove(i);
+        self.swap_head(&mut head);
+        self.parked.push((std::mem::replace(&mut self.current, id), head));
+        drop(self.commit_compute(device));
+        self.stage.particles.set_background(device, &self.bloom.background);
+    }
+
+    /// Head `id` is gone (its window closed): its part is dropped.
+    pub fn remove_head(&mut self, device: &wgpu::Device, id: u32) {
+        if self.current == id {
+            // (Its part leaves the scene's own fields for another's.)
+            let Some(&(other, _)) = self.parked.first() else { return };
+            self.enter(device, other);
+        }
+        self.parked.retain(|(h, _)| *h != id);
+    }
+
+    /// A new session's scene takes over the heads of the last one's
+    /// (`old`): the head drawing keeps its number, with this scene's fresh
+    /// part (made at its size); the others keep their frame-sized targets
+    /// and start over with the rest ([`Head::start_over`]).
+    pub fn adopt_heads(&mut self, device: &wgpu::Device, old: &mut Scene) {
+        (self.current, self.heads) = (old.current, old.heads);
+        let mut parked = std::mem::take(&mut old.parked);
+        for (_, head) in &mut parked {
+            head.start_over(device, self);
+        }
+        self.parked = parked;
+    }
+
+    /// The scene's own fields that are a head's, and `head`'s, changed
+    /// over.
+    fn swap_head(&mut self, head: &mut Head) {
+        use std::mem::swap;
+        swap(&mut self.screen, &mut head.screen);
+        swap(&mut self.depth_texture, &mut head.depth_texture);
+        swap(&mut self.depth, &mut head.depth);
+        swap(&mut self.shield_depth, &mut head.shield_depth);
+        swap(&mut self.reflection, &mut head.reflection);
+        swap(&mut self.ranges, &mut head.ranges);
+        swap(&mut self.bloom, &mut head.bloom);
+        swap(&mut self.smaa, &mut head.smaa);
+        self.map.swap_targets(&mut head.map);
+        self.command_graph.swap_screen(&mut head.graph);
+        swap(&mut self.views_gpu, &mut head.views_gpu);
+        swap(&mut self.cascades, &mut head.cascades);
+        swap(&mut self.compute, &mut head.compute);
+        swap(&mut self.families, &mut head.families);
+        swap(&mut self.assets, &mut head.assets);
+        swap(&mut self.family_radius, &mut head.family_radius);
+        swap(&mut self.meshes_from, &mut head.meshes_from);
+        swap(&mut self.ticks_from, &mut head.ticks_from);
+        swap(&mut self.pose_generation, &mut head.pose_generation);
+        swap(&mut self.armies_from, &mut head.armies_from);
+        swap(&mut self.input, &mut head.input);
+        swap(&mut self.blend_at, &mut head.blend_at);
+        swap(&mut self.alpha, &mut head.alpha);
+    }
+
+    /// The committed tick, taken by the passes of the head drawing if they
+    /// are behind it. Returns the ids' list they held before.
+    fn commit_compute(&mut self, device: &wgpu::Device) -> Option<Arc<Vec<(u32, u32)>>> {
+        let (ring, ring_generation) = self.ring.as_ref().map(|(r, n)| (r, *n))?;
+        let tick = super::frame_compute::Committed { ring, ring_generation, seq: self.tick_seq, slots: self.tick_slots, icons: self.tick_icons, meshes: self.order_entities.len() as u32, ids: &self.tick_ids, seen: &self.seen_blueprints };
+        self.compute.commit(device, &tick)
     }
 
     /// The water's inputs, the size of the frame: the reflection pass's
@@ -1463,18 +1296,11 @@ impl Scene {
         if self.applied.is_none_or(|a| a.shadow_size != s.shadow_size) {
             self.set_shadow_size(device, s.shadow_size);
         }
-        // The texture detail goes to the models, which are with the prepare
-        // worker during the frame's second half (`Present::late` hands over
-        // the interface's input before it takes the stage back): a change
-        // the interface made this frame waits for the next input, when the
-        // stage is home.
-        let mip_applied = self.applied.map_or(0, |a| a.mip_skip);
-        let mip_waits = s.mip_skip != mip_applied && self.stage.is_lent();
-        if s.mip_skip != mip_applied && !mip_waits {
+        if s.mip_skip != self.applied.map_or(0, |a| a.mip_skip) {
             self.set_mip_skip(s.mip_skip);
         }
         (self.bloom.enabled, self.bloom.blur_scale) = (s.bloom, s.bloom_blur);
-        self.applied = Some(super::world::RenderSettings { mip_skip: if mip_waits { mip_applied } else { s.mip_skip }, ..s });
+        self.applied = Some(s);
         if let Some(d) = input.user_decals.as_ref().filter(|d| !self.user_decals.as_ref().is_some_and(|u| Arc::ptr_eq(u, d))) {
             self.map.set_user_decals(d.clone());
             self.user_decals = Some(d.clone());
@@ -1505,13 +1331,18 @@ impl Scene {
         }
         {
             let _s = rts_core_engine::prof_span!("snapshot: new effect assets");
-            let mut assets = delta.effect_assets;
-            self.stage.particles.receive(&mut assets, delta.effect_sources, self.vfs.as_ref());
+            self.stage.particles.set_vfs(self.vfs.as_ref());
+            if self.effect_feed.vfs.is_none() {
+                self.effect_feed.vfs = self.vfs.clone();
+            }
+            self.effect_feed.assets.extend(delta.effect_assets);
+            self.effect_feed.sources.extend(delta.effect_sources);
         }
         let changed = rts_core_engine::engine::disk_watch::changes_since(&mut self.disk_watch_cursor);
         if !changed.is_empty() {
             self.stage.models.reload(&changed);
             self.stage.particles.reload(&changed);
+            self.effect_feed.changed.extend(changed);
         }
         self.command_graph.set_vfs(self.stage.models.vfs());
         self.resource_icons.set_vfs(self.stage.models.vfs());
@@ -1535,39 +1366,209 @@ impl Scene {
         if let Some(d) = delta.decals {
             self.map.set_script_decals(d);
         }
-        let snap = delta.snapshot;
-        // A snapshot never prepared (more than one taken this frame): the
-        // effects only it had (born and gone within it, such as a one-tick
-        // impact flash) would never emit, so the particle system emits them
-        // backdated.
-        if !self.latest_prepared
-            && let Some(old) = &self.latest {
-            let mut i = 0;
-            let mut only = Vec::new();
-            for e in &old.effects {
-                while i < snap.effects.len() && snap.effects[i].id < e.id {
-                    i += 1;
-                }
-                if i >= snap.effects.len() || snap.effects[i].id != e.id {
-                    only.push(*e);
-                }
+        // The snapshot itself waits for its tick job (`commit_ticks`).
+        self.pending.push_back((delta.snapshot, delta.arrived));
+    }
+
+    /// The effects only `old` had, for the particle system to emit
+    /// backdated: `old` is never drawn (the tick after it was taken before
+    /// its job could start), and an effect born and gone within it (a
+    /// one-tick impact flash) would otherwise never show.
+    fn carry_effects(&mut self, old: &Snapshot, next: &Snapshot) {
+        let mut i = 0;
+        let mut only = Vec::new();
+        for e in &old.effects {
+            while i < next.effects.len() && next.effects[i].id < e.id {
+                i += 1;
             }
-            if !only.is_empty() {
-                tracing::debug!(tick = old.tick, effects = only.len(), "snapshot never drawn: its effects carried");
-                self.stage.particles.carry_missed(&only, &old.effect_curves);
+            if i >= next.effects.len() || next.effects[i].id != e.id {
+                only.push(*e);
             }
         }
-        self.latest_prepared = false;
-        self.arrivals.push_back((delta.arrived, snap.tick));
-        while self.arrivals.len() > 2 && delta.arrived.duration_since(self.arrivals[0].0).as_secs_f32() > 1.0 {
-            self.arrivals.pop_front();
+        if !only.is_empty() {
+            tracing::debug!(tick = old.tick, effects = only.len(), "snapshot never drawn: its effects carried");
+            // (Between jobs: the emitter is home.)
+            if let Some(emitter) = self.emitter.as_mut() {
+                emitter.carry_missed(&only, &old.effect_curves);
+            }
         }
-        // Replacing drops the snapshot before the previous one: its entity,
-        // effect and projectile vectors.
-        let _s = rts_core_engine::prof_span!("snapshot: replace (drop old)");
-        self.previous = self.latest.replace(snap);
-        drop(_s);
-        self.arrived = delta.arrived;
+    }
+
+    /// Commits the tick whose job is done, and starts the next pending
+    /// snapshot's job on the render pool. A tick is drawn from the frame
+    /// after its job finishes: until then the frames keep the pair before
+    /// (blended to its end), so no frame waits for a tick's work. One job
+    /// runs at a time, each into the ring buffer no frame reads; when
+    /// snapshots come faster than jobs finish, the newest pending one is
+    /// next and the ones before it are never drawn. `wait` (tests, the
+    /// one-call `prepare`, `wait_for_ticks`): every pending snapshot in
+    /// order, each waited for.
+    fn commit_ticks(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, wait: bool) {
+        loop {
+            if let Some((rx, arrived)) = self.tick_job.take() {
+                let done = if wait {
+                    Some(rx.recv().expect("tick job panicked"))
+                } else {
+                    match rx.try_recv() {
+                        Ok(done) => Some(done),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("tick job panicked"),
+                    }
+                };
+                let Some((mut table, mut tick, emitter, emitted)) = done else {
+                    self.tick_job = Some((rx, arrived));
+                    return;
+                };
+                let _s = rts_core_engine::prof_span!("commit tick");
+                // The tick's records wait for this frame's upload.
+                self.emitter = Some(emitter);
+                self.stage.particles.take(emitted);
+                self.tick_committed = true;
+                if self.vision.commit(device, queue, tick.ring.as_ref(), tick.seq, tick.vision) {
+                    self.rebind();
+                }
+                if let Some(ring) = tick.ring.take() {
+                    self.ring = Some((ring, self.ring.as_ref().map_or(1, |(_, n)| n + 1)));
+                }
+                if !tick.new_blueprints.is_empty() {
+                    self.seen_blueprints.append(&mut tick.new_blueprints);
+                    self.seen_blueprints.sort_unstable();
+                    self.seen_blueprints.dedup();
+                }
+                let before = std::mem::replace(&mut self.tick_ids, Arc::new(std::mem::take(&mut tick.ids)));
+                (self.tick_slots, self.tick_icons) = (tick.slots, tick.icons);
+                self.grid = tick.grid;
+                self.counts = tick.counts;
+                (self.mesh_families, self.order_entities, self.tick_seq) = (tick.families, tick.order_entities, tick.seq);
+                // The head drawing takes the tick now; another when it
+                // next draws (`enter`). The ids' list goes back to the
+                // table once no head's passes hold it.
+                drop(self.commit_compute(device));
+                if let Ok(ids) = Arc::try_unwrap(before) {
+                    table.recycle(ids);
+                }
+                self.table = Some(table);
+                self.stage.models.want_clips(&tick.new_clips);
+                let snap = tick.snapshot;
+                self.arrivals.push_back((arrived, snap.tick));
+                while self.arrivals.len() > 2 && arrived.duration_since(self.arrivals[0].0).as_secs_f32() > 1.0 {
+                    self.arrivals.pop_front();
+                }
+                // Replacing drops the snapshot before the previous one: its
+                // entity, effect and projectile vectors.
+                let _d = rts_core_engine::prof_span!("snapshot: replace (drop old)");
+                self.previous = self.latest.replace(snap);
+                self.arrived = arrived;
+            }
+            if self.pending.is_empty() || self.table.is_none() || self.emitter.is_none() {
+                return;
+            }
+            // (Skipped snapshots' one-tick effects are carried.)
+            while !wait && self.pending.len() > 1 {
+                let (old, _) = self.pending.pop_front().expect("checked");
+                rts_core_engine::engine::snapshot::apply_props(Arc::make_mut(&mut self.props), &old);
+                self.prop_changes.add(&old);
+                let next = self.pending[0].0.clone();
+                self.carry_effects(&old, &next);
+            }
+            let (snapshot, arrived) = self.pending.pop_front().expect("checked");
+            // (No job holds the props now: changed in place.)
+            rts_core_engine::engine::snapshot::apply_props(Arc::make_mut(&mut self.props), &snapshot);
+            self.prop_changes.add(&snapshot);
+            let input = super::table::TickInput {
+                snapshot,
+                props: self.props.clone(),
+                prop_changes: std::mem::take(&mut self.prop_changes),
+                icon_names: self.input.blueprint_icons.clone(),
+                projectile_icons: self.input.overlays.projectile_icons.clone(),
+                map: self.map_size,
+                fog: self.fog_extent.is_some(),
+            };
+            let emit = self.emit_job(input.snapshot.clone(), self.latest.clone(), input.props.clone());
+            let job = super::table::TickJob { table: self.table.take().expect("checked"), input };
+            let (device_, queue_) = (device.clone(), queue.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            super::pool().spawn(move || {
+                // A lost device: nothing to write the tick to (and its
+                // staging buffers gone: wgpu panics on their mapped
+                // bytes). The job gives up; no frame asks for it again
+                // (`Presenter::lost`).
+                if super::device_lost() {
+                    return;
+                }
+                // The table and the particles side by side (each splits
+                // its own work over the pool).
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rayon::join(|| job.run(&device_, &queue_), || emit.run())));
+                match run {
+                    Ok(((table, tick), (emitter, emitted))) => {
+                        let _ = tx.send((table, tick, emitter, emitted));
+                    }
+                    // (Lost while the job ran.)
+                    Err(_) if super::device_lost() => {}
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            });
+            self.tick_job = Some((rx, arrived));
+            if !wait {
+                return;
+            }
+        }
+    }
+
+    /// The emission of `snapshot`'s tick, for its job: the emitter with
+    /// what the snapshots brought for it, the pair of ticks it places
+    /// effects between (`previous`, the drawn one, and `snapshot`), the views as they
+    /// are now and the models as they are loaded now. Effects are placed
+    /// where their entities are drawn when the tick is first shown (the
+    /// start of the pair; render tests: at their fraction).
+    fn emit_job(&mut self, snapshot: Arc<Snapshot>, previous: Option<Arc<Snapshot>>, props: Arc<Props>) -> EmitJob {
+        let mut emitter = self.emitter.take().expect("the emitter is home between jobs");
+        emitter.feed(std::mem::take(&mut self.effect_feed));
+        // (Every head's views: an effect sits on its bone if any shows it.)
+        let inputs = std::iter::once(&self.input).chain(self.parked.iter().map(|(_, h)| &h.input));
+        let sight = inputs.flat_map(|i| i.views.iter().filter_map(|v| i.cameras.get(&v.camera))).map(CamView::of).map(|v| (frustum_planes(v.view_proj()), v.lod_plane())).collect();
+        self.stage.models.force_lod = self.input.settings.force_lod;
+        EmitJob {
+            emitter,
+            snapshot,
+            previous,
+            props,
+            alpha: self.fixed_alpha.unwrap_or(0.0),
+            sight,
+            meshes: self.stage.models.lookup(),
+            no_cull: self.record_all_bones,
+            terrain: self.terrain_view.clone(),
+            fidelity: super::particles::Fidelity::of(self.input.settings.fidelity),
+            record: self.stage.particles.record_anchors,
+        }
+    }
+
+    /// Between ticks, with the emitter home: the blueprint loads finished
+    /// since are taken in, so their textures start loading without waiting
+    /// for a tick. Render tests (`record_anchors`) emit again for the
+    /// drawn tick on a frame that brought none: at the frame's fraction,
+    /// with what loaded since.
+    fn emitter_between_ticks(&mut self) {
+        let committed = std::mem::take(&mut self.tick_committed);
+        if self.emitter.is_none() {
+            return;
+        }
+        let again = self.stage.particles.record_anchors && !committed;
+        let emitted = match self.latest.clone().filter(|_| again) {
+            Some(latest) => {
+                // (The drawn pair again.)
+                let job = self.emit_job(latest, self.previous.clone(), self.props.clone());
+                let (emitter, emitted) = job.run();
+                self.emitter = Some(emitter);
+                emitted
+            }
+            None => {
+                let emitter = self.emitter.as_mut().expect("checked");
+                emitter.feed(std::mem::take(&mut self.effect_feed));
+                emitter.loads()
+            }
+        };
+        self.stage.particles.take(emitted);
     }
 
     /// The input the frame is being drawn with.
@@ -1575,23 +1576,20 @@ impl Scene {
         &self.input
     }
 
-    /// What this frame worked out that the main thread reads.
-    /// The sim's meshes' bounds loaded since the last call (none while the
-    /// stage is out with the prepare worker: they wait for the next call).
+    /// The sim's meshes' bounds loaded since the last call.
     pub fn take_new_mesh_bounds(&mut self) -> Vec<(u32, [f32; 6])> {
-        match self.stage.0.as_mut() {
-            Some(stage) => stage.models.take_new_bounds(),
-            None => Vec::new(),
-        }
+        self.stage.models.take_new_bounds()
     }
 
+    /// What this frame worked out that the main thread reads.
     pub fn results(&self) -> super::world::FrameResults {
-        let _s = rts_core_engine::prof_span!("frame results");
         super::world::FrameResults {
-            entities: Arc::new(self.frame_entities.clone()),
+            grid: self.grid.clone(),
+            grid_of: self.latest.clone(),
             model_draws: self.stage.models.draws.get() as usize,
             particle_draws: self.stage.particles.draws.get() as usize,
             particles: self.stage.particles.live(),
+            entity_counts: self.counts,
         }
     }
 
@@ -1606,23 +1604,28 @@ impl Scene {
         self.views_gpu.get(index).and_then(Option::as_ref).map_or(0, |v| v.icons.count())
     }
 
-    /// Starts a frame's prepare: the fog and overlay updates, the
-    /// interpolation phase, splats, then the stage for the worker
-    /// (`Stage::run`), loaded with everything it reads: the two snapshots,
-    /// the camera's view, the map. `None` before the first snapshot.
-    pub fn prepare_begin(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Stage> {
+    /// Starts a frame's prepare: the fog and overlay updates, a finished
+    /// tick committed, the blend fraction, splats, then the stage
+    /// (`Stage::run`) loaded with everything it reads: the two snapshots,
+    /// the cameras' views, the map. False before the first snapshot.
+    fn prepare_begin(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         self.poll_terrain(device, queue);
         self.update_overlay(device, queue);
         self.update_fog(device, queue);
-        let Some(latest) = &self.latest else { return None };
-        self.latest_prepared = true;
+        self.commit_ticks(device, queue, self.wait_for_ticks);
+        self.emitter_between_ticks();
+        let Some(latest) = &self.latest else { return false };
         // Blend over the measured snapshot interval (shorter at higher game
         // speeds; 100 ms at 1x).
         let interval = match (self.arrivals.front(), self.arrivals.back()) {
             (Some(a), Some(b)) if b.1 > a.1 => b.0.duration_since(a.0).as_secs_f32() / (b.1 - a.1) as f32,
             _ => TICK_SECONDS,
         };
-        let alpha = self.fixed_alpha.unwrap_or_else(|| (self.arrived.elapsed().as_secs_f32() / interval.max(1e-3)).clamp(0.0, 1.0));
+        // As of when the main thread made the frame: its camera follows a
+        // unit by the blend it took then (`World::blend`).
+        let at = self.blend_at.take().unwrap_or_else(Instant::now);
+        let alpha = self.fixed_alpha.unwrap_or_else(|| (at.saturating_duration_since(self.arrived).as_secs_f32() / interval.max(1e-3)).clamp(0.0, 1.0));
+        self.alpha = alpha;
         // Game seconds the frame shows: splats are born and fade by it.
         self.frame_game_seconds = (latest.sim_tick as f32 - 1.0 + alpha) * TICK_SECONDS;
         if !self.pending_splats.is_empty() || self.map.splats_waiting() {
@@ -1630,160 +1633,225 @@ impl Scene {
             self.map.lay_splats(device, queue, &splats, self.frame_game_seconds);
         }
         {
-            let stage = &mut *self.stage;
+            let stage = &mut self.stage;
             stage.latest = self.latest.clone();
             stage.previous = self.previous.clone();
+            stage.props = self.props.clone();
             stage.alpha = alpha;
-            // Last frame's views (the interface lays this frame's out while
-            // the stage runs).
+
             stage.views.clear();
-            stage.icon_cameras.clear();
             for v in &self.input.views {
                 if let Some(c) = self.input.cameras.get(&v.camera) {
                     stage.views.push(CamView::of(c));
-                    stage.icon_cameras.push(v.camera.clone());
                 }
             }
-            stage.blueprint_icons = self.input.blueprint_icons.clone();
-            stage.blueprint_icon_zoom = self.input.blueprint_icon_zoom.clone();
-            stage.army_rgb.clone_from(&*self.input.army_rgb);
-            stage.army_ramp.clone_from(&*self.input.army_ramp);
             stage.record_all_bones = self.record_all_bones;
-            stage.always_icons = self.input.settings.always_icons;
             stage.models.force_lod = self.input.settings.force_lod;
             stage.terrain_view = self.terrain_view.clone();
         }
-        Some(self.stage.take())
+        self.sync_tables(device, queue);
+        true
     }
 
-    /// The whole prepare in one go (tests, headless): begin, run, finish.
+    /// A frame's prepare, with the input it is drawn with set
+    /// (`set_input`): everything `draw` needs. False before the first
+    /// snapshot (nothing prepared).
+    pub fn prepare_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if !self.prepare_begin(device, queue) {
+            return false;
+        }
+        self.stage.run(device, queue);
+        self.prepare_finish(device, queue);
+        true
+    }
+
+    /// [`Self::prepare_frame`] with every pending snapshot's tick committed
+    /// first, each waited for (tests).
     #[allow(dead_code)]
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if let Some(mut stage) = self.prepare_begin(device, queue) {
-            stage.run(device, queue);
-            self.prepare_finish(stage, device, queue);
+        self.commit_ticks(device, queue, true);
+        self.prepare_frame(device, queue);
+    }
+
+    /// The armies' colours beside the entity table, written when the input's
+    /// change: each army's colour and its band of the Seraphim falloff ramp
+    /// (the base game's `colorLookup`).
+    fn sync_tables(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let (rgb, ramp) = (&self.input.army_rgb, &self.input.army_ramp);
+        if !self.armies_from.as_ref().is_some_and(|(a, b)| Arc::ptr_eq(a, rgb) && Arc::ptr_eq(b, ramp)) {
+            self.armies_from = Some((rgb.clone(), ramp.clone()));
+            let colors: Vec<[f32; 4]> = (0..256u32)
+                .map(|army| {
+                    let [r, g, b] = army_color(rgb, army);
+                    let band = army.checked_sub(1).and_then(|i| ramp.get(i as usize)).copied().filter(|&b| b != u32::MAX);
+                    [r, g, b, band.map_or(-1.0, |b| b as f32)]
+                })
+                .collect();
+            self.compute.set_armies(device, queue, &colors);
         }
     }
 
-    /// The worker's stage back, last frame's entity and icon lists
-    /// replaced by this frame's, then what needs the interface's output
-    /// (its meshes, the placement ghosts) and the cheap passes: instance
-    /// uploads, map, command graph, overlays, shadows, globals.
-    pub fn prepare_finish(&mut self, stage: Stage, device: &wgpu::Device, queue: &wgpu::Queue) {
-        self.stage.put(stage);
+    /// The mesh tables the frame's passes read, brought up to date with the
+    /// model store (with the stage home, after its run uploaded what
+    /// loaded): the families and assets when the store changed
+    /// (`Models::tables`), each family's place in the tick's mesh order and
+    /// in the bone palette when the tick or a skeleton did, the pose data's
+    /// buffers when they were remade. Asks for the models of the families
+    /// on the map (units' ahead of props': the loader takes requests in
+    /// order, and at game start a map's hundreds of trees and rocks would
+    /// otherwise hold back the commanders).
+    fn sync_meshes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        for units in [true, false] {
+            for f in self.mesh_families.iter().filter(|f| f.units == units) {
+                let _ = self.stage.models.get(f.family);
+            }
+        }
+        let models = &self.stage.models;
+        let (data, index, generation) = models.pose.buffers();
+        if generation != self.pose_generation {
+            self.pose_generation = generation;
+            self.compute.set_pose_buffers(data, index);
+        }
+        let from = (models.version(), models.force_lod, self.record_all_bones);
+        if self.meshes_from != Some(from) {
+            self.meshes_from = Some(from);
+            (self.families, self.assets) = models.tables(self.record_all_bones);
+            self.compute.set_meshes(device, queue, &self.families, &self.assets);
+            self.family_radius.clear();
+            self.family_radius.extend(self.families.iter().map(|f| (0..f.meta[0] as usize).map(|l| self.assets[f.assets[l] as usize].radius).fold(0.0, f32::max)));
+            self.ticks_from = None;
+        }
+        if self.ticks_from != Some((self.tick_seq, from.0)) {
+            self.ticks_from = Some((self.tick_seq, from.0));
+            // Each family's run of the bone palette: a place per posed
+            // entity it has had at once, each as long as its skeleton.
+            let mut ticks = vec![[0, 0, super::frame_compute::NONE, 0]; self.families.len()];
+            let mut bones = 0u64;
+            for f in &self.mesh_families {
+                let Some(row) = self.families.get(f.family as usize) else { continue };
+                let palette = if f.posed > 0 && row.meta[2] > 0 { bones as u32 } else { super::frame_compute::NONE };
+                bones += u64::from(f.posed) * u64::from(row.meta[2]);
+                ticks[f.family as usize] = [f.start, f.count, palette, 0];
+            }
+            self.compute.set_family_ticks(device, queue, &ticks, bones);
+        }
+    }
+
+    /// The entity table's blueprint icons, when they are behind
+    /// (`FrameCompute::sync_icons`): their textures are the interface
+    /// atlas's.
+    pub fn sync_icons(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ui: &mut super::ui::UiRenderer) {
+        self.compute.sync_icons(device, queue, &self.input, ui);
+    }
+
+    /// What the minimap's layers draw from (`minimap_gpu.rs`): its range
+    /// rings this frame (what a main view draws: filters' rings, the
+    /// selection's and the hovered unit's, the placement ghost's; the line
+    /// widths follow the minimap's zoom as a view's follow its camera's;
+    /// none without `ren_MinimapRanges`), and the frame's vision circles.
+    pub fn minimap_layers(&self) -> (Vec<super::ranges::Group>, &super::vision::VisionCircles) {
+        let groups = match (self.input.minimap.as_ref().filter(|m| m.ranges), self.map_size) {
+            (Some(m), Some(map)) => {
+                let size = [m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]];
+                let zoom = (m.camera.zoom / m.camera.max_zoom(size, map).max(1e-3)).clamp(0.0, 1.0);
+                self.drawn().map_or_else(Vec::new, |drawn| range_groups(&self.input, &drawn, Some(map), zoom, (f32::MIN, f32::MAX)))
+            }
+            _ => Vec::new(),
+        };
+        (groups, &self.vision)
+    }
+
+    /// The latest snapshot's entities as this frame draws them, on demand.
+    pub(crate) fn drawn(&self) -> Option<Drawn<'_>> {
+        Some(Drawn { latest: self.latest.as_deref()?, previous: self.previous.as_deref(), props: &self.props, alpha: self.alpha })
+    }
+
+    /// This frame's interpolated entities with the props, in id order
+    /// (tests; the frame itself never makes the list).
+    #[cfg(test)]
+    pub fn frame_entities(&self) -> Vec<EntityView> {
+        let Some(drawn) = self.drawn() else { return Vec::new() };
+        let mut all: Vec<EntityView> = drawn.pairs().map(|(e, before)| drawn.blend(e, before)).collect();
+        all.extend(self.props.values().filter(|p| drawn.latest.entities.binary_search_by_key(&p.id, |e| e.id).is_err()).copied());
+        all.sort_by_key(|e| e.id);
+        all
+    }
+
+    /// World view `c`'s sun shadow cascades this frame.
+    fn fit_cascades(&self, c: &Camera) -> super::shadows::Cascades {
+        // Units are lit from the map's sun once it is known.
+        let light = self.sun();
+        let ground = super::shadows::ground_under_view(c, self.height_range, |x, z| self.height_at(x, z));
+        super::shadows::fit(c, -light, ground, self.shadows.size, self.input.settings.shadow_lod / c.lod_factor().max(1e-3), self.shadow_cascades())
+    }
+
+    /// The direction the sun shines in.
+    fn sun(&self) -> Vec3 {
+        self.map.sun_direction().map_or(Vec3::new(-0.4, -1.0, -0.3), |s| -Vec3::from_array(s)).normalize()
+    }
+
+    /// The world views the frame's passes list meshes for: the first
+    /// [`MAX_VIEWS`] (FAF makes at most three).
+    fn world_views(&self) -> usize {
+        self.input.views.len().min(MAX_VIEWS)
+    }
+
+    /// The frame's cull views (the world views with a camera and their sun
+    /// shadow cascades, then the minimap) and the rest of what the compute
+    /// passes take from the input, which is final here (the interface has
+    /// run).
+    fn prepare_compute(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        use super::frame_compute::{CullView, FrameParams, MINIMAP_VIEW, VIEWS};
+        self.cascades.clear();
+        for v in &self.input.views {
+            let cascades = self.input.cameras.get(&v.camera).map(|c| self.fit_cascades(c));
+            self.cascades.push(cascades);
+        }
+        let input = &self.input;
+        let margin = 32.0 * input.ui_scale * input.settings.icon_scale;
+        let shadows = self.shadows_on();
+        let mut views = [CullView::off(); VIEWS];
+        for (i, (out, v)) in views.iter_mut().zip(input.views.iter().take(MAX_VIEWS)).enumerate() {
+            if let Some(c) = input.cameras.get(&v.camera) {
+                *out = CullView::world(c.view_proj(), v.rect, &CamView::of(c).lod_plane(), c.zoom, margin, self.cascades[i].as_ref().filter(|_| shadows));
+            }
+        }
+        if let Some(m) = &input.minimap {
+            let size = [m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]];
+            views[MINIMAP_VIEW] = CullView::minimap(m.camera.view_proj(size), m.rect, m.camera.zoom, margin);
+        }
+        // A mesh's age counts from the tick it was taken on (render tests:
+        // from the frame it was first drawn at, as they hold the fraction).
+        let time = self.latest.as_ref().map_or(0.0, |l| l.sim_tick as f32) + if self.fixed_alpha.is_some() { 0.0 } else { self.alpha };
+        let params = FrameParams {
+            alpha: self.alpha,
+            views,
+            world_views: self.world_views(),
+            selection: &input.selection,
+            hovered: input.icon_hover,
+            icon_scale: input.settings.icon_scale,
+            ui_scale: input.ui_scale,
+            always_icons: input.settings.always_icons,
+            no_cull: self.record_all_bones,
+            time,
+            bars: bar_params(input),
+        };
+        self.compute.set_bars(device, queue, input.overlays.lifebars.as_ref());
+        self.compute.prepare(device, queue, &params);
+    }
+
+    /// The worker's stage back, then what needs the interface's output (its
+    /// meshes, the placement ghosts) and the cheap passes: the frame's
+    /// uniforms and tables for the compute passes, each view's draw lists,
+    /// map, command graph, overlays, shadows, globals.
+    fn prepare_finish(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         // The Fidelity option picks which emitters show (their blueprints'
         // `LowFidelity` / `MedFidelity` / `HighFidelity`).
         self.stage.particles.fidelity = super::particles::Fidelity::of(self.input.settings.fidelity);
-        std::mem::swap(&mut self.frame_entities, &mut self.stage.frame_entities);
-        std::mem::swap(&mut self.icons, &mut self.stage.icons);
-        std::mem::swap(&mut self.icon_cameras, &mut self.stage.icon_cameras);
-        std::mem::swap(&mut self.bars, &mut self.stage.bars);
-        // The interface's meshes (order feedback, rally flags), by path.
-        for m in &self.input.interface_meshes {
-            use crate::engine::api::mesh::{technique_name, Shading};
-            let shading = Shading::from_shader(technique_name(&m.shader));
-            let mesh = self.stage.models.interface_mesh(&m.mesh, &m.texture, shading);
-            if self.stage.models.get(mesh).is_none() {
-                continue;
-            }
-            let model = Mat4::from_scale_rotation_translation(Vec3::from_array(m.scale), Quat::from_array(m.orientation).normalize(), Vec3::from_array(m.position));
-            self.stage.model_list.push((
-                mesh,
-                super::models::MeshInstance {
-                    model: model.to_cols_array_2d(),
-                    team: [-1.0, -1.0, -1.0, 1.0],
-                    params: [0.0, 0.0, m.lifetime, 0.0],
-                    bones: [super::models::NO_BONES, 0, 0, 0],
-                    shading: [shading as u8 as f32, 0.0, 0.0, m.age],
-                },
-            ));
-        }
-        self.model_draws.clear();
-        for (i, (m, _)) in self.stage.model_list.iter().enumerate() {
-            match self.model_draws.last_mut() {
-                Some((last, r)) if last == m => r.end = i as u32 + 1,
-                _ => self.model_draws.push((*m, i as u32..i as u32 + 1)),
-            }
-        }
-        // Queued builds' ghosts: every build order of the army's (selected
-        // or not) whose structure isn't started, as the base game draws them;
-        // one draw per mesh. (Every ghost from here on: `UnitPlace` has no
-        // depth technique, so they cast no shadow.)
-        self.ghosts_from = self.stage.model_list.len();
-        self.queued_ghost_draws.clear();
-        self.queued_ghost_models.clear();
-        if let (Some(latest), Some(meshes)) = (&self.latest, self.input.blueprint_meshes.as_deref()) {
-            // (A site being dragged shows as the placement ghost; let go,
-            // it's where it went.)
-            let dragged = self.input.command_drag;
-            // And builds just ordered, ahead of the sim (`pending_orders`).
-            let pending = self.input.pending_orders.builds().map(|(blueprint, position)| crate::engine::snapshot::QueuedBuild { command: u32::MAX, blueprint, position });
-            for q in latest.debug.queued_builds.iter().copied().chain(pending) {
-                let at = match dragged {
-                    Some((c, _, true)) if c == q.command => continue,
-                    Some((c, node, false)) if c == q.command => Vec3::from_array(node),
-                    _ => Vec3::from_array(q.position),
-                };
-                let Some(&(mesh, scale)) = meshes.get(q.blueprint as usize).filter(|&&(m, _)| m != u32::MAX) else { continue };
-                let position = Vec3::new(at.x, self.height_at(at.x, at.z), at.z);
-                self.queued_ghost_models.push((mesh, Mat4::from_translation(position) * Mat4::from_scale(Vec3::splat(scale))));
-            }
-        }
-        self.queued_ghost_models.sort_by_key(|&(mesh, _)| mesh);
-        for &(mesh, model) in &self.queued_ghost_models {
-            if self.stage.models.get(mesh).is_none() {
-                continue;
-            }
-            let slot = self.stage.model_list.len() as u32;
-            match self.queued_ghost_draws.last_mut() {
-                Some((m, r)) if *m == mesh && r.end == slot => r.end += 1,
-                _ => self.queued_ghost_draws.push((mesh, slot..slot + 1)),
-            }
-            let c = QUEUED_GHOST;
-            self.stage.model_list.push((mesh, super::models::MeshInstance { model: model.to_cols_array_2d(), team: [c[0], c[1], c[2], 1.0], params: [0.0; 4], bones: [super::models::NO_BONES, 0, 0, 0], shading: [0.0; 4] }));
-        }
-        // The placement ghost last, in its own pass (with a template's
-        // other structures).
-        self.template_ghost_draws.clear();
-        for g in &self.input.template_ghosts {
-            let Some((mesh, scale)) = self.input.blueprint_meshes.as_ref().and_then(|m| m.get(g.blueprint as usize).copied()).filter(|&(m, _)| m != u32::MAX) else { continue };
-            if self.stage.models.get(mesh).is_none() {
-                continue;
-            }
-            let model = Mat4::from_translation(g.position) * Mat4::from_scale(Vec3::splat(scale));
-            self.template_ghost_draws.push((mesh, self.stage.model_list.len() as u32));
-            self.stage.model_list.push((mesh, super::models::MeshInstance { model: model.to_cols_array_2d(), team: [g.color[0], g.color[1], g.color[2], 1.0], params: [0.0; 4], bones: [super::models::NO_BONES, 0, 0, 0], shading: [0.0; 4] }));
-        }
-        self.ghost_draw = None;
-        if let Some(g) = &self.input.ghost {
-            let mesh = self.input.blueprint_meshes.as_ref().and_then(|m| m.get(g.blueprint as usize).copied()).filter(|&(m, _)| m != u32::MAX);
-            if let Some((mesh, scale)) = mesh
-                && self.stage.models.get(mesh).is_some() {
-                let model = Mat4::from_translation(g.position) * Mat4::from_scale(Vec3::splat(scale));
-                self.ghost_draw = Some((mesh, self.stage.model_list.len() as u32));
-                self.stage.model_list.push((mesh, super::models::MeshInstance { model: model.to_cols_array_2d(), team: [g.color[0], g.color[1], g.color[2], 1.0], params: [0.0; 4], bones: [super::models::NO_BONES, 0, 0, 0], shading: [0.0; 4] }));
-            }
-        }
-        let upload_span = rts_core_engine::prof_span!("upload instances");
-        if self.stage.model_list.len() > self.model_capacity {
-            self.model_capacity = self.stage.model_list.len().next_power_of_two();
-            self.model_instances = instance_buffer(device, "models: instances", self.model_capacity * std::mem::size_of::<super::models::MeshInstance>());
-        }
-        let model_data: Vec<super::models::MeshInstance> = self.stage.model_list.iter().map(|(_, i)| *i).collect();
-        queue.write_buffer(&self.model_instances, 0, bytemuck::cast_slice(&model_data));
-        let instances: Vec<Instance> = std::mem::take(&mut self.stage.boxes);
-        if instances.len() > self.instance_capacity {
-            self.instance_capacity = instances.len().next_power_of_two();
-            self.instances = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("scene: box instances"),
-                size: (self.instance_capacity * std::mem::size_of::<Instance>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&instances));
-        self.instance_count = instances.len() as u32;
-        drop(upload_span);
+        self.sync_meshes(device, queue);
+        self.prepare_compute(device, queue);
+        self.author_instances(device, queue);
+        self.list_boxes(device, queue);
         {
             let _s = rts_core_engine::prof_span!("map prepare");
             self.map.prepare(device, queue);
@@ -1812,30 +1880,279 @@ impl Scene {
         }
         self.bloom.prepare(queue);
         self.smaa.prepare(queue);
-        self.prepare_vision(device, queue);
+        self.vision.prepare(queue, self.alpha);
         for i in 0..self.input.views.len() {
             self.prepare_view(device, queue, i);
         }
         self.views_gpu.truncate(self.input.views.len());
     }
 
-    /// This frame's vision circles while fog of war is on: the latest
-    /// snapshot's, blended from the one before as the units are, those that
-    /// can reach a view (rebinding group 0 when their buffers grow).
-    fn prepare_vision(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let _s = rts_core_engine::prof_span!("vision circles");
-        let planes: Vec<[glam::Vec4; 6]> = self.input.views.iter().filter_map(|v| self.input.cameras.get(&v.camera)).map(|c| frustum_planes(c.view_proj())).collect();
-        match self.latest.as_deref().filter(|_| self.fog_extent.is_some()) {
-            Some(latest) => {
-                let previous = self.previous.as_deref().map_or(&[][..], |p| p.vision.as_slice());
-                let keep = |c: [f32; 3]| planes.iter().any(|p| super::vision::circle_in_view(p, c));
-                crate::engine::snapshot::blend_vision(&latest.vision, previous, self.stage.alpha, keep, &mut self.vision.circles);
+    /// The mesh instances the CPU authors this frame, in the form the
+    /// frame's lists give the vertex shaders theirs (`frame_compute::
+    /// Instance`): the interface's meshes (order feedback, rally flags), by
+    /// path, and the ghosts.
+    fn author_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        use super::frame_compute::Instance;
+        self.authored.clear();
+        self.authored_assets.clear();
+        self.interface_draws.clear();
+        for m in &self.input.interface_meshes {
+            use crate::engine::api::mesh::{technique_name, Shading};
+            let shading = Shading::from_shader(technique_name(&m.shader));
+            let mesh = self.stage.models.interface_mesh(&m.mesh, &m.texture, shading);
+            if self.stage.models.get(mesh).is_none() {
+                continue;
             }
-            None => self.vision.circles.clear(),
+            let model = Mat4::from_scale_rotation_translation(Vec3::from_array(m.scale), Quat::from_array(m.orientation).normalize(), Vec3::from_array(m.position));
+            let at = self.authored.len() as u32;
+            match self.interface_draws.last_mut() {
+                Some((last, _, end)) if *last == mesh => *end = at + 1,
+                _ => self.interface_draws.push((mesh, at, at + 1)),
+            }
+            self.authored.push(Instance::authored(model, None, m.age, m.lifetime));
+            self.authored_assets.push(mesh);
         }
-        if self.vision.prepare(device, queue) {
-            self.rebind();
+        // Queued builds' ghosts: every build order of the army's (selected
+        // or not) whose structure isn't started, as the base game draws them;
+        // one draw per mesh. (No ghost casts a shadow: `UnitPlace` has no
+        // depth technique.)
+        self.queued_ghost_draws.clear();
+        self.queued_ghost_models.clear();
+        if let (Some(latest), Some(meshes)) = (&self.latest, self.input.blueprint_meshes.as_deref()) {
+            // (A site being dragged shows as the placement ghost; let go,
+            // it's where it went.)
+            let dragged = self.input.command_drag;
+            // And builds just ordered, ahead of the sim (`pending_orders`).
+            let pending = self.input.pending_orders.builds().map(|(blueprint, position)| crate::engine::snapshot::QueuedBuild { command: u32::MAX, blueprint, position });
+            for q in latest.debug.queued_builds.iter().copied().chain(pending) {
+                let at = match dragged {
+                    Some((c, _, true)) if c == q.command => continue,
+                    Some((c, node, false)) if c == q.command => Vec3::from_array(node),
+                    _ => Vec3::from_array(q.position),
+                };
+                let Some(&(mesh, scale)) = meshes.get(q.blueprint as usize).filter(|&&(m, _)| m != u32::MAX) else { continue };
+                let position = Vec3::new(at.x, self.height_at(at.x, at.z), at.z);
+                self.queued_ghost_models.push((mesh, Mat4::from_translation(position) * Mat4::from_scale(Vec3::splat(scale))));
+            }
         }
+        self.queued_ghost_models.sort_by_key(|&(mesh, _)| mesh);
+        for &(mesh, model) in &self.queued_ghost_models {
+            if self.stage.models.get(mesh).is_none() {
+                continue;
+            }
+            let slot = self.authored.len() as u32;
+            match self.queued_ghost_draws.last_mut() {
+                Some((m, r)) if *m == mesh && r.end == slot => r.end += 1,
+                _ => self.queued_ghost_draws.push((mesh, slot..slot + 1)),
+            }
+            self.authored.push(Instance::authored(model, Some(QUEUED_GHOST), 0.0, 0.0));
+            self.authored_assets.push(mesh);
+        }
+        // The placement ghost last, in its own pass (with a template's
+        // other structures).
+        self.template_ghost_draws.clear();
+        self.ghost_draw = None;
+        let ghosts = self.input.template_ghosts.iter().map(|g| (g, false)).chain(self.input.ghost.iter().map(|g| (g, true)));
+        for (g, placing) in ghosts {
+            let Some((mesh, scale)) = self.input.blueprint_meshes.as_ref().and_then(|m| m.get(g.blueprint as usize).copied()).filter(|&(m, _)| m != u32::MAX) else { continue };
+            if self.stage.models.get(mesh).is_none() {
+                continue;
+            }
+            let model = Mat4::from_translation(g.position) * Mat4::from_scale(Vec3::splat(scale));
+            let slot = self.authored.len() as u32;
+            if placing {
+                self.ghost_draw = Some((mesh, slot));
+            } else {
+                self.template_ghost_draws.push((mesh, slot));
+            }
+            self.authored.push(Instance::authored(model, Some(g.color), 0.0, 0.0));
+            self.authored_assets.push(mesh);
+        }
+        // (Each with its place in the asset table, which a mesh first
+        // asked for this frame has from the next.)
+        let models = &self.stage.models;
+        let rows = self.assets.len() as u32;
+        for a in &mut self.authored_assets {
+            *a = models.asset_index(*a).min(rows.saturating_sub(1));
+        }
+        self.compute.set_authored(device, queue, &self.authored, &self.authored_assets);
+        self.compute.ensure_binds(device);
+    }
+
+    /// Each view as the mesh rules read it (`mesh_shown`).
+    pub(super) fn sights(&self) -> Vec<Sight> {
+        self.input.views.iter().take(MAX_VIEWS).filter_map(|v| self.input.cameras.get(&v.camera)).map(|c| (frustum_planes(c.view_proj()), CamView::of(c).lod_plane())).collect()
+    }
+
+    /// The box pass's instances: a unit whose model failed to load shows as
+    /// its collision box in its army's colour, so missing assets stay
+    /// noticeable (a model still loading shows nothing, as in moho; a
+    /// mesh-less entity, FAF's script helpers, is invisible). Rare: only
+    /// the entities of failed families are looked at, through the tick's
+    /// mesh order.
+    fn list_boxes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let mut boxes: Vec<Instance> = Vec::new();
+        let models = self.stage.models.view();
+        if let Some(drawn) = self.drawn().filter(|_| self.mesh_families.iter().any(|f| models.failed(f.family))) {
+            let sights = self.sights();
+            for f in self.mesh_families.iter().filter(|f| models.failed(f.family)) {
+                for &i in &self.order_entities[f.start as usize..(f.start + f.count) as usize] {
+                    let Some(at_tick) = drawn.latest.entities.get(i as usize).filter(|e| matches!(e.kind, ViewKind::Unit | ViewKind::Structure)) else { continue };
+                    let e = drawn.at(i as usize);
+                    // (Where its mesh would draw: in a view, within its
+                    // levels of detail, not a contact.)
+                    let seen = e.sighting != Sighting::Blip && (e.sighting != Sighting::Identified || e.kind == ViewKind::Structure);
+                    let radius = Vec3::from_array(e.half).length() + CULL_MARGIN;
+                    let centre = Vec3::from_array(e.position).extend(1.0);
+                    let near = sights.iter().any(|(planes, lod)| (self.record_all_bones || models.level(e.mesh, lod.metric(Vec3::from_array(at_tick.position))).is_some()) && (self.record_all_bones || planes.iter().all(|p| p.dot(centre) >= -radius)));
+                    if !seen || !near {
+                        continue;
+                    }
+                    let half = Vec3::from_array(e.half);
+                    let model = Mat4::from_translation(Vec3::from_array(e.position)) * Mat4::from_quat(Quat::from_array(e.rotation).normalize()) * Mat4::from_translation(Vec3::from_array(e.center)) * Mat4::from_scale((half * 2.0).max(Vec3::splat(0.15)));
+                    boxes.push(Instance { model: model.to_cols_array_2d(), color: entity_color(&e, &self.input.army_rgb) });
+                }
+            }
+        }
+        if boxes.len() > self.instance_capacity {
+            self.instance_capacity = boxes.len().next_power_of_two();
+            self.instances = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scene: box instances"),
+                size: (self.instance_capacity * std::mem::size_of::<Instance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !boxes.is_empty() {
+            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&boxes));
+        }
+        self.instance_count = boxes.len() as u32;
+    }
+
+    /// World view `index`'s mesh draws this frame: the mesh assets the
+    /// frame's lists might hold something of for it, in draw order, then
+    /// the interface's meshes; and per sun shadow cascade its casters'. The
+    /// GPU decides what each bucket holds (`mesh_compute.wesl`); this
+    /// decides which buckets are worth a draw, without looking at an
+    /// entity: the tick's cell grid has each cell's mesh families and
+    /// bounds, so a cell in the view (or in a cascade's column) marks each
+    /// family's levels of detail that the cell's range of LOD depth can
+    /// reach. Zoomed out past every cutoff that is no draw at all. A level
+    /// not loaded yet is asked for here, its first level marked to stand
+    /// in.
+    fn mesh_draws(&mut self, index: usize, c: &Camera, cascades: Option<&super::shadows::Cascades>, v: &mut ViewGpu) {
+        use super::frame_compute::{asset, MESH_LISTS};
+        v.meshes.clear();
+        v.casters.iter_mut().for_each(Vec::clear);
+        if index >= MAX_VIEWS {
+            return;
+        }
+        let words = self.assets.len().div_ceil(64).max(1);
+        let mut marks = std::mem::take(&mut self.marks);
+        marks.clear();
+        marks.resize(words * MESH_LISTS, 0);
+        let mut wanted: Vec<u32> = Vec::new();
+        let no_cull = self.record_all_bones;
+        let planes = frustum_planes(c.view_proj());
+        let lod = c.lod_plane();
+        let cascades = cascades.filter(|_| self.shadows_on());
+        let ready = |a: u32| self.assets.get(a as usize).is_some_and(|r| r.flags & asset::READY != 0);
+        let grid = &self.grid;
+        for (corner, bounds, cell) in grid.mesh_cells() {
+            let (lo, hi) = (Vec3::new(corner[0], bounds.y[0], corner[1]), Vec3::new(corner[0] + grid.cell[0], bounds.y[1], corner[1] + grid.cell[1]));
+            let radius = grid.families(cell).map(|f| self.family_radius.get(f as usize).copied().unwrap_or(0.0)).fold(0.0, f32::max) * bounds.scale;
+            let corners = box_corners(lo, hi);
+            // The lists the cell can be in: the view's, each cascade's.
+            let mut lists = [false; MESH_LISTS];
+            lists[0] = no_cull || box_in_planes(&planes, lo, hi, radius.max(bounds.half) + CULL_MARGIN);
+            if let Some(cascades) = cascades {
+                let reach = radius + 2.0;
+                for k in 0..cascades.count {
+                    let ([mut x0, mut y0], [mut x1, mut y1]) = ([f32::MAX; 2], [f32::MIN; 2]);
+                    for p in corners {
+                        let l = cascades.view[k].transform_point3(p);
+                        (x0, y0, x1, y1) = (x0.min(l.x), y0.min(l.y), x1.max(l.x), y1.max(l.y));
+                    }
+                    let [cx, cy, half] = cascades.area[k];
+                    lists[1 + k] = x1 >= cx - half - reach && x0 <= cx + half + reach && y1 >= cy - half - reach && y0 <= cy + half + reach;
+                }
+            }
+            if !lists.contains(&true) {
+                continue;
+            }
+            // The LOD metric over the cell (it is linear: its range is the
+            // corners'), with slack for the GPU's own arithmetic.
+            let (mut near, mut far) = (f32::MAX, f32::MIN);
+            for p in corners {
+                let m = lod.metric(p);
+                (near, far) = (near.min(m), far.max(m));
+            }
+            let slack = 1e-3 * (1.0 + near.abs().max(far.abs()));
+            for f in grid.families(cell) {
+                let Some(family) = self.families.get(f as usize) else { continue };
+                let levels = family.meta[0] as usize;
+                for l in 0..levels {
+                    let from = if l == 0 { f32::MIN } else { family.cutoffs[l - 1] };
+                    if !no_cull && (far + slack <= from || near - slack > family.cutoffs[l]) {
+                        continue;
+                    }
+                    let mut drawn = family.assets[l];
+                    if !ready(drawn) {
+                        wanted.push(drawn);
+                        drawn = family.assets[0];
+                        if !ready(drawn) {
+                            continue;
+                        }
+                    }
+                    for (k, _) in lists.iter().enumerate().filter(|(_, on)| **on) {
+                        marks[k * words + (drawn / 64) as usize] |= 1 << (drawn % 64);
+                    }
+                }
+            }
+        }
+        for a in wanted {
+            let _ = self.stage.models.get(a);
+        }
+        // Opaque models, then units under construction (blended), then
+        // effects, then order feedback (drawn over everything); by the
+        // mesh blueprint's `SortOrder` within each (moho's order for the
+        // after-water meshes: shield fills 999 before shields 1000), then
+        // by mesh. Within a mesh the GPU keeps entity order.
+        let models = &self.stage.models;
+        let marked = |list: usize| {
+            marks[list * words..(list + 1) * words].iter().enumerate().flat_map(|(w, &bits)| {
+                let mut bits = bits;
+                std::iter::from_fn(move || {
+                    (bits != 0).then(|| {
+                        let b = bits.trailing_zeros();
+                        bits &= bits - 1;
+                        w as u32 * 64 + b
+                    })
+                })
+            })
+        };
+        let order = |draws: &mut Vec<MeshDraw>| draws.sort_by_key(|d| models.ready(d.mesh()).map_or((0, 0, d.mesh()), |g| (draw_order(g), g.sort_order, d.mesh())));
+        v.meshes.extend(marked(0).map(MeshDraw::Bucket));
+        order(&mut v.meshes);
+        v.meshes.extend(self.interface_draws.iter().map(|&(mesh, from, to)| MeshDraw::Authored(mesh, from, to)));
+        for (k, casters) in v.casters.iter_mut().enumerate().take(cascades.map_or(0, |c| c.count)) {
+            casters.extend(marked(1 + k).filter(|&m| models.ready(m).is_some_and(|g| !g.shadowless())).map(MeshDraw::Bucket));
+            order(casters);
+            // The interface's meshes cast where they stand in the cascade.
+            let cascades = cascades.expect("counted");
+            for &(mesh, from, to) in &self.interface_draws {
+                let Some(m) = models.ready(mesh).filter(|m| !m.shadowless()) else { continue };
+                for i in from..to {
+                    let rows = self.authored[i as usize].rows;
+                    let position = Vec3::new(rows[0][3], rows[1][3], rows[2][3]);
+                    let reach = Vec3::new(rows[0][0], rows[1][0], rows[2][0]).length() * m.radius + 2.0;
+                    if cascades.casts_into(k, position, reach) {
+                        casters.push(MeshDraw::Authored(mesh, i, i + 1));
+                    }
+                }
+            }
+        }
+        self.marks = marks;
     }
 
     /// Prepares world view `index` for drawing: all its camera decides (the
@@ -1923,12 +2240,13 @@ impl Scene {
             // the unit's height; the collision box until the mesh loads).
             let boxes = self.input.blueprint_selection.as_deref();
             let models = &self.stage.models;
+            let drawn = self.latest.as_deref().map(|latest| Drawn { latest, previous: self.previous.as_deref(), props: &self.props, alpha: self.alpha });
             let brackets: Vec<super::command_graph::Bracket> = self
                 .input
                 .selection
                 .iter()
                 .filter_map(|id| {
-                    let e = &self.frame_entities[self.frame_entities.binary_search_by_key(id, |e| e.id).ok()?];
+                    let e = &drawn.as_ref()?.get(*id)?;
                     let [sx, sz, thickness, ox, oy, oz] = boxes.and_then(|b| b.get(e.blueprint as usize).copied()).unwrap_or([0.0; 6]);
                     let mesh = super::selection_box::unit_box(e.position, e.rotation, e.scale, e.center, e.half, models.bounds(e.mesh));
                     Some(super::command_graph::Bracket {
@@ -1943,7 +2261,8 @@ impl Scene {
             // Every placement ghost's skirt (a drag's or a template's too).
             let ghost_sites: Vec<([f32; 4], [f32; 3])> = self.input.ghost.iter().chain(&self.input.template_ghosts).filter_map(|g| Some((g.site?, g.color))).collect();
             let nearby = self.nearby_skirts();
-            self.command_graph.update(device, queue, orders, &brackets, &ghost_sites, &nearby, &self.frame_entities, &view, &mut v.graph);
+            let position = |id: u32| Some(Vec3::from_array(drawn.as_ref()?.get(id)?.position));
+            self.command_graph.update(device, queue, orders, &brackets, &ghost_sites, &nearby, &position, &view, &mut v.graph);
             // Deposits stand on the ground (moho's `GetElevation`), under
             // water too.
             let height = |x: f32, z: f32| {
@@ -1961,57 +2280,15 @@ impl Scene {
         }
         {
             let water = self.water.as_ref().map_or(-1e9, |w| w.1);
-            // Units are lit from the map's sun once it is known.
-            let light = self.map.sun_direction().map_or(Vec3::new(-0.4, -1.0, -0.3), |s| -Vec3::from_array(s)).normalize();
-            // Sun shadow cascades around what the camera sees.
-            let ground = super::shadows::ground_under_view(c, self.height_range, |x, z| self.height_at(x, z));
-            let cascades = super::shadows::fit(c, -light, ground, self.shadows.size, self.input.settings.shadow_lod / c.lod_factor().max(1e-3), self.shadow_cascades());
+            let light = self.sun();
+            // Sun shadow cascades around what the camera sees (fitted with
+            // the frame's cull views: `prepare_compute`), and the draws.
+            let cascades = self.cascades.get(index).copied().flatten().unwrap_or_else(|| self.fit_cascades(c));
             v.lights.write(queue, &cascades, self.frame_game_seconds / TICK_SECONDS);
             v.cascades = Some(cascades);
-            // Casters per cascade: only those in its column along the sun.
-            let _s = rts_core_engine::prof_span!("cull shadow casters");
-            let mut list: Vec<super::models::MeshInstance> = Vec::new();
-            let on = self.shadows_on();
-            for (c, draws) in v.shadow_draws.iter_mut().enumerate() {
-                draws.clear();
-                if !on || c >= cascades.count {
-                    continue;
-                }
-                for (mesh, inst) in &self.stage.model_list[..self.ghosts_from.min(self.stage.model_list.len())] {
-                    let Some(m) = self.stage.models.ready(*mesh) else { continue };
-                    // Shield bubbles are see-through: no shadow (moho's
-                    // shield techniques have no shadow pass); nor the effect
-                    // techniques but the cloaks.
-                    use crate::engine::api::mesh::Shading;
-                    // (Nor does the border round the map.)
-                    if m.effect || matches!(m.shading, Shading::NormalMappedGlow | Shading::MapImager | Shading::ShieldFill) || (m.shading.effect_only() && !m.shading.effect_casts_shadow()) || m.shading.is_shield() {
-                        continue;
-                    }
-                    let model = Mat4::from_cols_array_2d(&inst.model);
-                    let pos = model.w_axis.truncate();
-                    // Reach: the model's scale times a generous mesh radius.
-                    let reach = model.x_axis.truncate().length() * m.radius + 2.0;
-                    if !cascades.casts_into(c, pos, reach) {
-                        continue;
-                    }
-                    let i = list.len() as u32;
-                    let mut inst = *inst;
-                    // A Seraphim unit being built casts the shadow of what
-                    // is drawn of it (`bones.z`: see `vs_shadow`).
-                    inst.bones[2] = (m.build == Some(crate::engine::api::mesh::BuildShader::Seraphim)) as u32;
-                    list.push(inst);
-                    match draws.last_mut() {
-                        Some((last, r)) if last == mesh && r.end == i => r.end = i + 1,
-                        _ => draws.push((*mesh, i..i + 1)),
-                    }
-                }
-            }
-            if list.len() > v.shadow_capacity {
-                v.shadow_capacity = list.len().next_power_of_two();
-                v.shadow_instances = instance_buffer(device, "shadows: instances", v.shadow_capacity * std::mem::size_of::<super::models::MeshInstance>());
-            }
-            if !list.is_empty() {
-                queue.write_buffer(&v.shadow_instances, 0, bytemuck::cast_slice(&list));
+            {
+                let _s = rts_core_engine::prof_span!("mesh draw lists");
+                self.mesh_draws(index, c, Some(&cascades), &mut v);
             }
             let (mw, mh) = self.map_size.unwrap_or((1.0, 1.0));
             let lighting = self.map.lighting();
@@ -2092,9 +2369,8 @@ impl Scene {
             ranges: Default::default(),
             cascades: None,
             lights: self.shadows.lights(device),
-            shadow_instances: instance_buffer(device, "shadows: instances", 1024 * std::mem::size_of::<super::models::MeshInstance>()),
-            shadow_capacity: 1024,
-            shadow_draws: vec![Vec::new(); super::globals::CASCADES],
+            meshes: Vec::new(),
+            casters: Default::default(),
         }
     }
 
@@ -2104,10 +2380,61 @@ impl Scene {
         make_bind_group(device, &self.layout, globals, &self.overlay_view, &self.fog_view, &self.sampler, &self.shadows, horizon, &self.env, &self.heights, &self.vision)
     }
 
-    /// Shadow casters drawn into each cascade this frame.
-    #[allow(dead_code)]
-    pub fn shadow_caster_counts(&self) -> Vec<u32> {
-        self.views_gpu.first().and_then(Option::as_ref).map_or_else(Vec::new, |v| v.shadow_draws.iter().map(|d| d.iter().map(|(_, r)| r.end - r.start).sum()).collect())
+    /// Shadow casters drawn into each cascade of the first view this frame
+    /// (tests: the frame's lists read back, and the interface's casters).
+    #[cfg(test)]
+    pub fn shadow_caster_counts(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u32> {
+        let Some(v) = self.views_gpu.first().and_then(Option::as_ref) else { return Vec::new() };
+        let lists = self.compute.read_meshes(device, queue);
+        v.casters
+            .iter()
+            .enumerate()
+            .map(|(k, draws)| {
+                draws
+                    .iter()
+                    .map(|d| match *d {
+                        MeshDraw::Bucket(mesh) => lists.first().map_or(0, |l| l[1 + k].iter().filter(|&&(_, a)| a == mesh).count() as u32),
+                        MeshDraw::Authored(_, from, to) => to - from,
+                    })
+                    .sum()
+            })
+            .collect()
+    }
+
+    /// What the first view draws of meshes this frame (tests: the frame's
+    /// main list read back, kept to the buckets the view draws): (entity
+    /// id, the mesh drawn), props as `u32::MAX`.
+    #[cfg(test)]
+    pub fn drawn_meshes(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<(u32, u32)> {
+        let Some(v) = self.views_gpu.first().and_then(Option::as_ref) else { return Vec::new() };
+        let lists = self.compute.read_meshes(device, queue);
+        let Some(main) = lists.first().map(|l| &l[0]) else { return Vec::new() };
+        let mut id_of = std::collections::HashMap::new();
+        if let Some(latest) = &self.latest {
+            id_of.extend(latest.entities.iter().filter_map(|e| Some((self.compute.slot_of(e.id)?, e.id))));
+        }
+        main.iter().filter(|(_, a)| v.meshes.contains(&MeshDraw::Bucket(*a))).map(|&(slot, a)| (id_of.get(&slot).copied().unwrap_or(u32::MAX), a)).collect()
+    }
+
+    /// The lifebars each cull view shows, as the frame's passes list them
+    /// (tests): the entities' ids, in draw order.
+    #[cfg(test)]
+    pub fn shown_bars(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<Vec<u32>> {
+        self.compute.read_bars(device, queue).into_iter().collect()
+    }
+
+    /// Each mesh family's last LOD cutoff, by mesh index, as the frame's
+    /// passes have it (tests).
+    #[cfg(test)]
+    pub fn last_cutoffs(&self) -> Vec<f32> {
+        self.families.iter().map(|f| f.past[0]).collect()
+    }
+
+    /// Families on the map whose model isn't loaded (loading or failed):
+    /// their entities draw nothing yet (tests).
+    #[cfg(test)]
+    pub fn unloaded_meshes(&self) -> Vec<u32> {
+        self.mesh_families.iter().map(|f| f.family).filter(|&f| self.stage.models.ready(f).is_none()).collect()
     }
 
     /// Any model, map texture or effect asset still loading.
@@ -2131,13 +2458,21 @@ impl Scene {
     }
 
     /// World transform of `bone` of `entity` as drawn this frame (posed and
-    /// interpolated), for entities whose bones were recorded.
+    /// interpolated), where its mesh is loaded: the bone's chain evaluated
+    /// on the CPU, as effects' anchors are (tests).
     #[allow(dead_code)]
     pub fn bone_world(&self, entity: u32, bone: u32) -> Option<Mat4> {
-        let (model, base, mesh) = self.stage.frame_bones[self.stage.frame_bones.binary_search_by_key(&entity, |b| b.0).ok()?].1;
-        let sk = &self.stage.models.ready(mesh)?.skeleton;
-        let skin = (base != super::models::NO_BONES).then(|| self.stage.palette.get(base as usize + bone as usize)).flatten();
-        Some(model * sk.bone(bone as usize, skin)?)
+        let drawn = self.drawn()?;
+        let e = drawn.get(entity)?;
+        let models = self.stage.models.view();
+        let sk = &models.family_model(e.mesh)?.skeleton;
+        let model = Mat4::from_translation(Vec3::from_array(e.position)) * Mat4::from_quat(Quat::from_array(e.rotation).normalize()) * Mat4::from_scale(Vec3::from_array(e.scale));
+        let ops = drawn.ops(&e);
+        if ops.is_empty() || sk.is_empty() {
+            return Some(model * sk.bone(bone as usize, None)?);
+        }
+        let ops_before = drawn.ops_before(drawn.before(entity));
+        Some(model * rts_core_engine::render_pose::bone_chain(sk, ops.iter().map(|op| rts_core_engine::render_pose::interpolate(op, ops_before, self.alpha)), |c| models.clip_for(e.mesh, c), bone)?)
     }
 
     /// `ren_MipSkipLevels` (FAF's Texture Detail: 0 high, 1 medium, 2 low):
@@ -2389,46 +2724,58 @@ impl Scene {
         });
     }
 
-    /// Interpolates the entities to now and fills the instance buffer.
-    /// Was the placement ghost prepared for drawing this frame (its mesh
-    /// known and loaded)?
-    /// The build-in technique and fraction complete of each model drawn
-    /// with one this frame (render-state tests).
     /// The shaders' clock (seconds).
     fn time(&self) -> f32 {
         self.frozen_time.unwrap_or_else(|| self.started.elapsed().as_secs_f32())
     }
 
-    /// The vertex motion (`VertexMotion` as u32) of each model drawn.
-    #[allow(dead_code)]
-    pub fn drawn_vertex_motions(&self) -> Vec<u32> {
-        self.stage.model_list.iter().map(|(_, i)| i.bones[1]).collect()
+    /// The vertex motion of each model the first view draws (tests).
+    #[cfg(test)]
+    pub fn drawn_vertex_motions(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u32> {
+        self.drawn_meshes(device, queue).iter().filter_map(|&(_, m)| Some(self.stage.models.ready(m)?.vertex_motion as u32)).collect()
     }
 
-    #[allow(dead_code)]
-    pub fn drawn_build_models(&self) -> Vec<(crate::engine::api::mesh::BuildShader, f32)> {
-        self.stage.model_list.iter().filter_map(|(m, i)| self.stage.models.ready(*m)?.build.map(|b| (b, i.team[3]))).collect()
+    /// The build-in technique and fraction complete of each model the
+    /// first view draws with one (tests).
+    #[cfg(test)]
+    pub fn drawn_build_models(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<(crate::engine::api::mesh::BuildShader, f32)> {
+        let Some(latest) = &self.latest else { return Vec::new() };
+        self.drawn_meshes(device, queue)
+            .iter()
+            .filter_map(|&(id, m)| {
+                let build = self.stage.models.ready(m)?.build?;
+                let e = &latest.entities[latest.entities.binary_search_by_key(&id, |e| e.id).ok()?];
+                Some((build, if e.kind == ViewKind::Projectile { 0.0 } else { e.build }))
+            })
+            .collect()
     }
 
-    /// Whether entity `id`'s mesh draws this frame (render tests: its LOD).
-    #[allow(dead_code)]
-    pub fn mesh_drawn(&self, id: u32) -> bool {
-        self.stage.instance_entities.iter().any(|&i| self.frame_entities.get(i as usize).is_some_and(|e| e.id == id))
+    /// Whether entity `id`'s mesh draws in the first view this frame
+    /// (render tests: its LOD).
+    #[cfg(test)]
+    pub fn mesh_drawn(&self, device: &wgpu::Device, queue: &wgpu::Queue, id: u32) -> bool {
+        self.drawn_meshes(device, queue).iter().any(|&(e, _)| e == id)
     }
 
     /// This frame's vision circles (`[x, z, radius]`; fog of war).
     #[allow(dead_code)]
-    pub fn vision_circles(&self) -> &[[f32; 3]] {
-        &self.vision.circles
+    pub fn vision_circles(&self) -> Vec<[f32; 3]> {
+        let Some(latest) = self.latest.as_deref().filter(|_| self.vision.count() > 0) else { return Vec::new() };
+        let mut pairs = Vec::new();
+        super::table::pair_vision(&latest.vision, self.previous.as_deref().map_or(&[], |p| p.vision.as_slice()), &mut pairs);
+        let lerp = |a: f32, b: f32| a + (b - a) * self.alpha;
+        pairs.iter().map(|p| [lerp(p.from[0], p.to[0]), lerp(p.from[1], p.to[1]), lerp(p.from[2], p.to[2])]).collect()
     }
 
     /// How many instances the box pass draws this frame (render tests:
-    /// failed-mesh boxes; the LOD markers used to reach it too).
+    /// failed-mesh boxes).
     #[allow(dead_code)]
     pub fn drawn_box_instances(&self) -> u32 {
         self.instance_count
     }
 
+    /// Was the placement ghost prepared for drawing this frame (its mesh
+    /// known and loaded)?
     #[allow(dead_code)]
     pub fn ghost_drawn(&self) -> bool {
         self.ghost_draw.is_some()
@@ -2441,6 +2788,14 @@ impl Scene {
     }
 
 
+    /// The entity table's passes (what each view shows this frame), and fog
+    /// of war's vision circles, blended (and binned, once a tick): before anything draws
+    /// from either (the world views, the interface's icons and minimap).
+    pub fn encode_tables(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.compute.encode(encoder);
+        self.vision.bin(encoder);
+    }
+
     /// Draws the world views (prepared: `prepare_finish`) into `target`,
     /// each inside its own rectangle (the first clears the frame), through
     /// the bloom. Returns the encoders unfinished, in order: finishing is
@@ -2451,11 +2806,11 @@ impl Scene {
         self.stage.models.draws.set(0);
         self.stage.particles.draws.set(0);
         let (mut timestamps, mut normal_timestamps) = (timestamps, normal_timestamps);
+        self.stamped.set((false, false));
         let mut encoders = Vec::new();
-        // Fog of war's vision circles, binned before anything fogs.
-        let mut vision = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: vision circles") });
-        self.vision.bin(&mut vision);
-        encoders.push(vision);
+        let mut tables = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame: entity table + vision circles") });
+        self.encode_tables(&mut tables);
+        encoders.push(tables);
         for i in 0..self.input.views.len() {
             encoders.extend(self.draw_view(device, i, timestamps.take(), normal_timestamps.take()));
         }
@@ -2485,25 +2840,31 @@ impl Scene {
             (Some(m), Some(v)) => Some((&m.vertices, &m.lods[v.terrain_lod.min(m.lods.len() - 1)].indices, v.terrain_draws.as_slice())),
             _ => None,
         };
+        // The frame's mesh lists (none before the first tick is committed).
+        let meshes = self.compute.mesh_data();
+        let models = &self.stage.models;
         // Sun shadows first: every model casts (effects and glows don't).
-        if let (true, Some(v), Some(cascades)) = (self.shadows_on(), v, v.and_then(|v| v.cascades)) {
+        if let (true, Some(v), Some(cascades), Some(data)) = (self.shadows_on(), v, v.and_then(|v| v.cascades), meshes) {
             let _s = rts_core_engine::prof_span!("shadow casters");
-            for (c, draws) in v.shadow_draws.iter().enumerate().take(cascades.count) {
+            for (c, draws) in v.casters.iter().enumerate().take(cascades.count) {
                 let mut pass = self.shadows.begin(encoder, c, &v.lights);
-                let mut bound = self.stage.models.begin(&mut pass, &v.shadow_instances);
+                let mut bound = models.begin(data);
                 let mut current = None;
-                for (mesh, range) in draws {
-                    let Some(m) = self.stage.models.ready(*mesh) else { continue };
+                for d in draws {
+                    let Some(m) = models.ready(d.mesh()) else { continue };
                     if current != Some(m.cutout) {
                         pass.set_pipeline(if m.cutout { &self.shadows.cutout } else { &self.shadows.opaque });
                         current = Some(m.cutout);
                     }
-                    self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
+                    self.draw_mesh(&mut pass, &mut bound, d, index, 1 + c);
                 }
             }
         }
         if let (Some(t), Some(v)) = (map_terrain, v) {
             let _s = rts_core_engine::prof_span!("terrain normals");
+            if normal_timestamps.is_some() {
+                self.stamped.set((self.stamped.get().0, true));
+            }
             self.map.draw_normals(encoder, &self.depth, &v.bind_group, t, normal_timestamps, shown, &v.decals);
         }
         let ranges = v.map(|v| &v.ranges).filter(|r| r.active() && map_terrain.is_some());
@@ -2516,6 +2877,9 @@ impl Scene {
         // The first view clears the frame; later ones draw over the cleared
         // frame inside their own rectangles.
         let clear = |color: wgpu::Color| if index == 0 { wgpu::LoadOp::Clear(color) } else { wgpu::LoadOp::Load };
+        if timestamps.is_some() {
+            self.stamped.set((true, self.stamped.get().1));
+        }
         'scene: {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world"),
@@ -2576,13 +2940,13 @@ impl Scene {
                 pass.draw_indexed(0..self.cube.2, 0, 0..self.instance_count);
                 pass.timed_pop();
             }
-            if !self.model_draws.is_empty() {
+            if let Some(data) = meshes.filter(|_| !v.meshes.is_empty()) {
                 let _s = rts_core_engine::prof_span!("draw models");
                 pass.timed_push("models");
-                let mut bound = self.stage.models.begin(&mut pass, &self.model_instances);
+                let mut bound = models.begin(data);
                 let mut current = None;
-                for (mesh, range) in &self.model_draws {
-                    let Some(m) = self.stage.models.ready(*mesh) else { continue };
+                for d in &v.meshes {
+                    let Some(m) = models.ready(d.mesh()) else { continue };
                     if m.build.is_some() {
                         continue; // after the other models, below
                     }
@@ -2592,13 +2956,13 @@ impl Scene {
                     let kind = if m.effect { 2 } else { m.cutout as u8 };
                     if current != Some(kind) {
                         pass.set_pipeline(match kind {
-                            2 => &self.stage.models.effect_pipeline,
-                            1 => &self.stage.models.cutout_pipeline,
-                            _ => &self.stage.models.pipeline,
+                            2 => &models.effect_pipeline,
+                            1 => &models.cutout_pipeline,
+                            _ => &models.pipeline,
                         });
                         current = Some(kind);
                     }
-                    self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
+                    self.draw_mesh(&mut pass, &mut bound, d, index, MAIN_LIST);
                 }
                 // Moho's build techniques, after the other models: the UEF
                 // build cubes first (no depth written; at Low written, as
@@ -2609,19 +2973,19 @@ impl Scene {
                 // it); the other way round the cube's haze and its bloom lay
                 // over the structure.
                 use crate::engine::api::mesh::BuildShader;
-                let cube_pipeline = if self.input.settings.fidelity == 0 { &self.stage.models.build_cube_low_pipeline } else { &self.stage.models.build_cube_pipeline };
+                let cube_pipeline = if self.input.settings.fidelity == 0 { &models.build_cube_low_pipeline } else { &models.build_cube_pipeline };
                 for cubes in [true, false] {
-                    for (mesh, range) in &self.model_draws {
-                        let Some(style) = self.stage.models.ready(*mesh).and_then(|m| m.build) else { continue };
+                    for d in &v.meshes {
+                        let Some(style) = models.ready(d.mesh()).and_then(|m| m.build) else { continue };
                         if cubes != (style == BuildShader::UefBuildCube) {
                             continue;
                         }
-                        pass.set_pipeline(if cubes { cube_pipeline } else { &self.stage.models.build_pipeline });
-                        self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
+                        pass.set_pipeline(if cubes { cube_pipeline } else { &models.build_pipeline });
+                        self.draw_mesh(&mut pass, &mut bound, d, index, MAIN_LIST);
                         if !cubes && style != BuildShader::Seraphim {
                             let glows = matches!(style, BuildShader::Uef | BuildShader::Cybran);
-                            pass.set_pipeline(if glows { &self.stage.models.build_overlay_glow_pipeline } else { &self.stage.models.build_overlay_pipeline });
-                            self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
+                            pass.set_pipeline(if glows { &models.build_overlay_glow_pipeline } else { &models.build_overlay_pipeline });
+                            self.draw_mesh(&mut pass, &mut bound, d, index, MAIN_LIST);
                         }
                     }
                 }
@@ -2651,14 +3015,17 @@ impl Scene {
                     });
                     shown.bind(&mut mirror);
                     mirror.set_bind_group(0, &v.mirror_bind_group, &[]);
-                    let mut bound = self.stage.models.begin(&mut mirror, &self.model_instances);
-                    for (mesh, range) in &self.model_draws {
-                        let Some(m) = self.stage.models.ready(*mesh) else { continue };
-                        if m.build.is_some() || m.effect || m.shading.is_shield() || m.shading == crate::engine::api::mesh::Shading::ShieldFill || m.shading.effect_only() {
-                            continue;
+                    // (The view's own list, through the mirrored globals.)
+                    if let Some(data) = meshes {
+                        let mut bound = models.begin(data);
+                        for d in &v.meshes {
+                            let Some(m) = models.ready(d.mesh()) else { continue };
+                            if m.build.is_some() || m.effect || m.shading.is_shield() || m.shading == crate::engine::api::mesh::Shading::ShieldFill || m.shading.effect_only() {
+                                continue;
+                            }
+                            mirror.set_pipeline(if m.cutout { &models.mirror_cutout_pipeline } else { &models.mirror_pipeline });
+                            self.draw_mesh(&mut mirror, &mut bound, d, index, MAIN_LIST);
                         }
-                        mirror.set_pipeline(if m.cutout { &self.stage.models.mirror_cutout_pipeline } else { &self.stage.models.mirror_pipeline });
-                        self.stage.models.draw(&mut mirror, &mut bound, *mesh, range.clone());
                     }
                 }
                 self.bloom.copy_background(encoder);
@@ -2684,28 +3051,27 @@ impl Scene {
             // write into (moho's fill stays in its depth buffer; ours is
             // dropped after the shields so it hides none of the passes
             // below).
-            if !self.model_draws.is_empty() {
+            if let Some(data) = meshes.filter(|_| !v.meshes.is_empty()) {
                 use crate::engine::api::mesh::Shading;
-                let models = &self.stage.models;
-                let fill = self.model_draws.iter().position(|(mesh, _)| models.ready(*mesh).is_some_and(|m| m.shading == Shading::ShieldFill)).unwrap_or(self.model_draws.len());
+                let fill = v.meshes.iter().position(|d| models.ready(d.mesh()).is_some_and(|m| m.shading == Shading::ShieldFill)).unwrap_or(v.meshes.len());
                 // (The water pass binds its own group 0.)
                 pass.timed_push("models: shields + effect techniques");
                 pass.set_bind_group(0, &v.bind_group, &[]);
-                let mut bound = models.begin(&mut pass, &self.model_instances);
-                for (mesh, range) in &self.model_draws[..fill] {
-                    self.draw_after_water(&mut pass, &mut bound, *mesh, range.clone());
+                let mut bound = models.begin(data);
+                for d in &v.meshes[..fill] {
+                    self.draw_after_water(&mut pass, &mut bound, d, index);
                 }
                 pass.timed_pop();
-                if fill < self.model_draws.len() {
+                if fill < v.meshes.len() {
                     drop(pass);
                     encoder.copy_texture_to_texture(self.depth_texture.as_image_copy(), self.shield_depth.0.as_image_copy(), self.depth_texture.size());
                     let mut shields = self.resume_pass_with(encoder, "world (shields: fill depth)", &self.shield_depth.1);
                     shown.bind(&mut shields);
                     shields.set_bind_group(0, &v.bind_group, &[]);
                     shields.timed_push("models: shield fills + shields");
-                    let mut bound = models.begin(&mut shields, &self.model_instances);
-                    for (mesh, range) in &self.model_draws[fill..] {
-                        self.draw_after_water(&mut shields, &mut bound, *mesh, range.clone());
+                    let mut bound = models.begin(data);
+                    for d in &v.meshes[fill..] {
+                        self.draw_after_water(&mut shields, &mut bound, d, index);
                     }
                     shields.timed_pop();
                     drop(shields);
@@ -2742,12 +3108,12 @@ impl Scene {
                 pass.timed_pop();
             }
             // Queued builds' ghosts (FAF's `UnitPlace`), under their lines.
-            if !self.queued_ghost_draws.is_empty() {
+            if let Some(data) = meshes.filter(|_| !self.queued_ghost_draws.is_empty()) {
                 pass.timed_push("ghosts: queued builds");
-                pass.set_pipeline(&self.stage.models.place_pipeline);
-                let mut bound = self.stage.models.begin(&mut pass, &self.model_instances);
+                pass.set_pipeline(&models.place_pipeline);
+                let mut bound = models.begin(data);
                 for (mesh, range) in &self.queued_ghost_draws {
-                    self.stage.models.draw(&mut pass, &mut bound, *mesh, range.clone());
+                    models.draw(&mut pass, &mut bound, *mesh, range.clone());
                 }
                 pass.timed_pop();
             }
@@ -2780,12 +3146,12 @@ impl Scene {
             self.debug_lines.draw(&mut pass, &v.lines);
             pass.timed_pop();
             // FAF's `UnitPlace` renders after water and effects.
-            if self.ghost_draw.is_some() || !self.template_ghost_draws.is_empty() {
+            if let Some(data) = meshes.filter(|_| self.ghost_draw.is_some() || !self.template_ghost_draws.is_empty()) {
                 pass.timed_push("ghosts: placement");
-                pass.set_pipeline(&self.stage.models.place_pipeline);
-                let mut bound = self.stage.models.begin(&mut pass, &self.model_instances);
+                pass.set_pipeline(&models.place_pipeline);
+                let mut bound = models.begin(data);
                 for &(mesh, slot) in self.ghost_draw.iter().chain(&self.template_ghost_draws) {
-                    self.stage.models.draw(&mut pass, &mut bound, mesh, slot..slot + 1);
+                    models.draw(&mut pass, &mut bound, mesh, slot..slot + 1);
                 }
                 pass.timed_pop();
             }
@@ -2801,8 +3167,10 @@ impl Scene {
         const NEAR: f32 = 64.0;
         let ghosts: Vec<Vec3> = self.input.ghost.iter().chain(&self.input.template_ghosts).map(|g| g.position).collect();
         let Some(skirts) = self.input.blueprint_skirts.as_deref().filter(|_| !ghosts.is_empty()) else { return Vec::new() };
-        self.frame_entities
+        // (Structures stand still: where the tick has them.)
+        self.latest
             .iter()
+            .flat_map(|l| &l.entities)
             .filter(|e| e.kind == ViewKind::Structure)
             .filter(|e| ghosts.iter().any(|g| (g.x - e.position[0]).abs() < NEAR && (g.z - e.position[2]).abs() < NEAR))
             .filter_map(|e| {
@@ -2838,7 +3206,7 @@ impl Scene {
         let low = water.map_or(self.height_range.0, |w| w.min(self.height_range.0)) - 5.0;
         let high = self.height_range.1.max(water.unwrap_or(f32::MIN)) + 1.0;
         let zoom = (c.zoom / c.max_zoom.max(1e-3)).clamp(0.0, 1.0);
-        range_groups(&self.input, &self.frame_entities, self.map_size, zoom, (low, high))
+        self.drawn().map_or_else(Vec::new, |drawn| range_groups(&self.input, &drawn, self.map_size, zoom, (low, high)))
     }
 
     /// The scene pass again, keeping what it drew (frame, glow, depth).
@@ -2862,32 +3230,58 @@ impl Scene {
 }
 
 impl Scene {
+    /// One mesh draw of world view `view`'s list `list` (pipeline set): a
+    /// bucket of the frame's lists, or the CPU's own instances.
+    fn draw_mesh<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bound: &mut super::models::Bound<'a>, draw: &MeshDraw, view: usize, list: usize) {
+        match *draw {
+            MeshDraw::Bucket(mesh) => self.stage.models.draw_bucket(pass, bound, mesh, view, list),
+            MeshDraw::Authored(mesh, from, to) => self.stage.models.draw(pass, bound, mesh, from..to),
+        }
+    }
+
     /// One after-water model draw: an effect technique (or a two-pass
     /// one's overlay), a shield fill (depth only) or a shield's colour.
-    fn draw_after_water<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bound: &mut super::models::Bound, mesh: u32, range: std::ops::Range<u32>) {
+    fn draw_after_water<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bound: &mut super::models::Bound<'a>, draw: &MeshDraw, view: usize) {
         use crate::engine::api::mesh::Shading;
         let models = &self.stage.models;
-        let Some(m) = models.ready(mesh) else { return };
+        let Some(m) = models.ready(draw.mesh()) else { return };
         if let Some(effect) = m.shading.effect_pass() {
             pass.set_pipeline(models.effect_pipeline(effect));
-            models.draw(pass, bound, mesh, range);
+            self.draw_mesh(pass, bound, draw, view, MAIN_LIST);
             return;
         }
         if m.shading == Shading::ShieldFill {
             pass.set_pipeline(&models.shield_fill_pipeline);
-            models.draw(pass, bound, mesh, range);
+            self.draw_mesh(pass, bound, draw, view, MAIN_LIST);
             return;
         }
         if !m.shading.is_shield() {
             return;
         }
         pass.set_pipeline(if m.shading == Shading::ShieldSeraphim { &models.shield_add_pipeline } else { &models.shield_pipeline });
-        models.draw(pass, bound, mesh, range.clone());
+        self.draw_mesh(pass, bound, draw, view, MAIN_LIST);
         if m.shading == Shading::ShieldCybran {
             pass.set_pipeline(&models.shield_offset_pipeline);
-            models.draw(pass, bound, mesh, range);
+            self.draw_mesh(pass, bound, draw, view, MAIN_LIST);
         }
     }
+}
+
+/// The corners of the box `lo`..`hi`.
+fn box_corners(lo: Vec3, hi: Vec3) -> [Vec3; 8] {
+    std::array::from_fn(|i| Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }))
+}
+
+/// Whether anything within `reach` of the box `lo`..`hi` can be inside the
+/// frustum `planes` (facing in): no plane has the whole grown box behind
+/// it.
+fn box_in_planes(planes: &[glam::Vec4; 6], lo: Vec3, hi: Vec3, reach: f32) -> bool {
+    planes.iter().all(|p| {
+        let n = p.truncate();
+        // The box's corner farthest along the plane's normal.
+        let far = Vec3::select(n.cmpge(Vec3::ZERO), hi, lo);
+        n.dot(far) + p.w >= -reach
+    })
 }
 
 /// Range kinds (bits by `snapshot::RANGE_KINDS`) selected and hovered units
@@ -3077,9 +3471,10 @@ const SPAN_GAP: u32 = 16;
 /// hovered units' own, the placement ghost's), in groups by colour: `zoom` is
 /// the view camera's zoom over its largest (the ring lines' width follows
 /// it), `band` the height band the rings' volumes span. The main views' and
-/// the minimap's (`frame.rs`, `ren_MinimapRanges`) rings. `entities` sorted
-/// by id.
-pub(crate) fn range_groups(input: &super::world::FrameInput, entities: &[EntityView], map_size: Option<(f32, f32)>, zoom: f32, band: (f32, f32)) -> Vec<super::ranges::Group> {
+/// the minimap's (`frame.rs`, `ren_MinimapRanges`) rings. `drawn`: the
+/// entities as the frame draws them (a filter's units are blended as they
+/// are taken; a filter is a walk over the latest snapshot's entities).
+pub(crate) fn range_groups(input: &super::world::FrameInput, drawn: &Drawn, map_size: Option<(f32, f32)>, zoom: f32, band: (f32, f32)) -> Vec<super::ranges::Group> {
     use super::ranges::{Group, Ring};
     let Some(ranges) = &input.blueprint_ranges else { return Vec::new() };
     // The placement ghost's ranges, and its assist ring (moho's ghost
@@ -3107,7 +3502,7 @@ pub(crate) fn range_groups(input: &super::world::FrameInput, entities: &[EntityV
     for f in input.range_filters.iter() {
         let (outer, inner) = (lerp(f.outer), lerp(f.inner));
         let mut groups = [Vec::new(), Vec::new(), Vec::new()];
-        for e in entities {
+        for (e, before) in drawn.pairs() {
             // A blip's ranges would identify it, a remembered one's
             // would describe a structure that may be gone; a unit still
             // being built (an upgrade inside its structure, a factory's
@@ -3116,6 +3511,7 @@ pub(crate) fn range_groups(input: &super::world::FrameInput, entities: &[EntityV
                 continue;
             }
             let Some(list) = ranges.get(e.blueprint as usize) else { continue };
+            let e = drawn.blend(e, before);
             let state = if hovered == Some(e.id) {
                 2
             } else if input.selection.contains(&e.id) {
@@ -3142,7 +3538,7 @@ pub(crate) fn range_groups(input: &super::world::FrameInput, entities: &[EntityV
     if own {
         let mut add = |ids: &mut dyn Iterator<Item = u32>, state: usize| {
             for id in ids {
-                let Some(e) = entities.binary_search_by_key(&id, |e| e.id).ok().map(|i| entities[i]) else { continue };
+                let Some(e) = drawn.get(id) else { continue };
                 if !matches!(e.kind, ViewKind::Unit | ViewKind::Structure) || e.sighting != crate::engine::snapshot::Sighting::Seen || e.build < 1.0 {
                     continue;
                 }

@@ -1220,9 +1220,9 @@ fn intel(c: &mut Criterion) {
     });
 
     // The view's vision circles (per snapshot, `snapshot::fog`): one side's
-    // sources at their positions; then the renderer's per-frame blend of
-    // two snapshots' lists (`blend_vision`).
-    use rts_core_engine::engine::snapshot::{blend_vision, VisionSource};
+    // sources at their positions. (The renderer pairs two snapshots' lists
+    // per tick and blends them on the GPU: `render/vision.rs`.)
+    use rts_core_engine::engine::snapshot::VisionSource;
     let sources = |world: &rts_core_engine::engine::sim::entity::EntityWorld| -> Vec<VisionSource> {
         grids
             .vision_sources(1)
@@ -1234,24 +1234,6 @@ fn intel(c: &mut Criterion) {
     };
     let previous = sources(&world);
     c.bench_function(&format!("intel/vision circles per snapshot ({} of 2000 units)", previous.len()), |b| b.iter(|| sources(black_box(&world))));
-    let mut latest = previous.clone();
-    latest.iter_mut().for_each(|s| s.position[0] += 0.4);
-    let mut out = Vec::new();
-    c.bench_function(&format!("render/blend vision circles ({})", latest.len()), |b| {
-        b.iter(|| {
-            blend_vision(black_box(&latest), &previous, 0.5, |c| c[0] > 0.0, &mut out);
-            out.len()
-        })
-    });
-    let (many_latest, many_previous): (Vec<VisionSource>, Vec<VisionSource>) =
-        (0..20_000u32).map(|i| (VisionSource { id: i * 3, position: [(i % 200) as f32 * 5.0 + 0.4, (i / 200) as f32 * 5.0], radius: 26.0 }, VisionSource { id: i * 3, position: [(i % 200) as f32 * 5.0, (i / 200) as f32 * 5.0], radius: 26.0 })).unzip();
-    c.bench_function("render/blend vision circles (20000)", |b| {
-        b.iter(|| {
-            blend_vision(black_box(&many_latest), &many_previous, 0.5, |c| c[0] > 0.0, &mut out);
-            out.len()
-        })
-    });
-
     // The 16-army stress shape: 1000 units per army in a block at its own
     // spot on an 81 km map, a third of them moving. Here the per-army
     // detection pass (16 sides x 16k units) dominates, not stamping.

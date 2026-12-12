@@ -218,6 +218,7 @@ In the main menu (no session), `--screenshot-tick` counts interface time (10 = 1
 `--ui-lua` code can use the mouse: `ConExecute('dev_mouse X Y')` moves it to a window point
 (physical pixels, as `--cursor`) and `ConExecute('dev_click X Y')` left-clicks there, through the
 same path as a real click (the interface first, then the world).
+`ConExecute('dev_close_second_head')` closes the second head as its window's close button does.
 
 ## Replays
 

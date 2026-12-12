@@ -207,6 +207,9 @@ pub fn run(s: &mut RenderState, line: &str) {
         // not supported, so its only choice is Disabled
         // (`list_display_modes`); FAF sends this to refill that list.
         "sc_secondaryadapter" => {}
+        // The second head closed as by its window's close button (a
+        // `--ui-lua` test of the game running on with one head).
+        "dev_close_second_head" => s.close_second_head(),
         // Lifebars: the `Render_Unit_Bars` key action (bare: a toggle), and
         // Interface > Always Show Enemy Lifebars (`0` / `1`; FAF also sends
         // it at game start, `launchconsolecommands.lua`).
@@ -355,9 +358,12 @@ pub fn apply_profile(s: &mut RenderState) {
     if let Some(mode) = read("primary_adapter").filter(|m| m != DEFAULT_ADAPTER && s.screenshot.is_none()) {
         lines.push(format!("SC_PrimaryAdapter {mode}"));
     }
-    // `--bench-window`: the frame rate the machine makes, not its display's.
+    // `--bench-window`: the frame rate the machine makes, not its
+    // display's or the Frametime option's (FAF's default is 8 ms a frame:
+    // 125 a second at most, and every frame under it reads as waiting).
     if s.bench_vsync_off {
         lines.push("SC_VerticalSync 0".into());
+        lines.push("sc_FrameTimeClamp 0".into());
     }
     for line in lines {
         run(s, &line);
@@ -563,8 +569,7 @@ fn dump_frame(s: &mut RenderState, folder: &str) {
 fn own_units(s: &RenderState, army: Option<u32>) -> Vec<(u32, String, [f32; 3])> {
     let Some(blueprints) = s.world.blueprints.as_ref() else { return Vec::new() };
     s.world
-        .entities()
-        .iter()
+        .drawn()
         .filter(|e| matches!(e.kind, ViewKind::Unit | ViewKind::Structure) && !e.attached && !e.in_builder)
         .filter(|e| army.is_none_or(|a| a == e.army))
         .filter_map(|e| Some((e.id, blueprints.get(e.blueprint as usize)?.clone(), e.position)))

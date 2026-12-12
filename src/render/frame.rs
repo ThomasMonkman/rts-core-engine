@@ -224,7 +224,7 @@ fn update_camera(s: &mut RenderState, head: usize, dt: f32) {
         if let Some(i) = follows.iter().position(|f| f.camera.eq_ignore_ascii_case(name)) {
             // (Not pruned: the projectile shows in the frame a tick after
             // the launch reaches us.)
-            let alive = ids.iter().any(|i| s.world.entities().binary_search_by_key(i, |e| e.id).is_ok());
+            let alive = ids.iter().any(|&i| s.world.entity(i).is_some());
             match follows[i].step(ids, alive, dt) {
                 FollowStep::Following => {}
                 FollowStep::Waiting | FollowStep::Holding => return true,
@@ -561,7 +561,7 @@ fn to_physical(item: rts_core_engine::ui::controls::DrawItem, scale: f32) -> rts
         D::World { rect, camera, shapes } => D::World { rect: r(rect), camera, shapes },
         D::Text { rect, text, family, size, color, shadow, vertical } => D::Text { rect: r(rect), text, family, size: size * scale, color, shadow, vertical },
         D::Movie { rect, movie, frame, color } => D::Movie { rect: r(rect), movie, frame, color },
-        D::Icon { rect, texture, uv, color } => D::Icon { rect: r(rect), texture, uv, color },
+        D::MinimapLayers { over } => D::MinimapLayers { over },
     }
 }
 
@@ -633,7 +633,7 @@ fn update_command_drag(s: &mut RenderState) {
         let (px, py) = (x as f32, y as f32);
         drag.to = match (drag.marker.target, &drag.marker.blueprint) {
             (Some(target), _) => {
-                let view = |id: u32| s.world.entities().binary_search_by_key(&id, |e| e.id).ok().map(|i| &s.world.entities()[i]);
+                let view = |id: u32| s.world.entity(id);
                 let army = view(target).map(|e| e.army);
                 s.world.pick(px, py).and_then(view).filter(|e| e.kind.is_unit() && Some(e.army) == army).map(|e| (CommandTarget::Entity(e.id), glam::Vec3::from_array(e.position)))
             }
@@ -1057,7 +1057,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         let (Some(armies), Some(scenario)) = (s.world.armies.clone(), s.world.scenario.clone()) else { return };
         // And once the armies' units are in the frame (or a second in, for
         // a game without any): FAF's first update zooms to the ACU.
-        if s.world.tick < 10 && !s.world.entities().iter().any(|e| e.army != 0) {
+        if s.world.tick < 10 && !s.world.latest_entities().iter().any(|e| e.army != 0) {
             return;
         }
         let Some(vm) = s.ui_booting.take() else { return };
@@ -1627,32 +1627,24 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     // A new sim tick: the UI's beat.
     if s.world.tick != s.ui_tick {
         let _s = rts_core_engine::prof_span!("interface beat");
-        // Every unit of the frame, for GetUnitById; units the interface
-        // holds beyond the selection are refreshed, and gone ones dropped.
+        // The snapshots, for GetUnitById and the selection queries (a
+        // unit's data is made when Lua asks); units the interface holds
+        // beyond the selection that are gone are dropped.
         let world_span = rts_core_engine::prof_span!("beat: world units");
-        vm.set_world(
-            s.world
-                .entities()
-                .iter()
-                // Blips and dying units aren't units to the interface.
-                .filter(|e| e.army != 0 && e.is_interface_unit())
-                .map(|e| rts_core_engine::ui::UnitInfo::from_view(e, s.world.blueprint_name(e.blueprint)))
-                .collect(),
-        );
-        vm.set_busy(s.world.latest.as_ref().map_or(&[][..], |l| l.busy.as_slice()));
+        vm.set_world(s.world.ui_world());
         if let Some(l) = &s.world.latest
             && let Err(e) = vm.set_engine_counts(&l.engine_counts)
         {
             tracing::warn!("UI engine stats: {e}");
         }
-        vm.set_unselectable(s.world.entities().iter().filter(|e| e.attached || e.in_builder || s.world.unselectable(e)).map(|e| e.id).collect());
         if let Some(d) = &s.world.deposits {
             vm.set_deposits(d.clone());
         }
         drop(world_span);
         let known_span = rts_core_engine::prof_span!("beat: held units refresh");
-        let _ = vm.refresh_held_units(&s.ui_selection, |others| s.world.interface_units(others));
+        let _ = vm.refresh_held_units(&s.ui_selection);
         drop(known_span);
+
         {
             let _s = rts_core_engine::prof_span!("beat: selection refresh");
             // Their command data changed: OnSelectionChanged again, paced
@@ -1687,9 +1679,9 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             tracing::warn!("UI frame: {e}");
         }
     }
-    // The interface (its minimap expanded into the map image, unit dots and
-    // the camera's view); the strategic icons go under it once the frame's
-    // positions are known (`overlays::icon_items`).
+    // The interface (its minimap expanded into the map image and the
+    // markers for what the GPU draws on it); the strategic icons go under
+    // it from the entity table (`frame_compute.rs`).
     let mut items = Vec::new();
     let Some(vm) = &s.ui else { return };
     let draw_list_span = rts_core_engine::prof_span!("interface draw list");
@@ -1706,6 +1698,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     s.minimap_rect = None;
     s.minimap_map_rect = None;
     s.world.minimap = None;
+    s.minimap_view = None;
     // The world views the interface shows (back to front), drawn under it.
     let mut views = Vec::new();
     for item in ui {
@@ -1816,10 +1809,7 @@ fn lost_only(old: &[u32], new: &[u32], live: impl Fn(u32) -> bool) -> bool {
 
 /// Is `id` a selectable unit in the scene (see [`lost_only`])?
 fn selectable_unit(scene: &crate::render::world::World, id: u32) -> bool {
-    scene.entities().binary_search_by_key(&id, |e| e.id).is_ok_and(|i| {
-        let e = &scene.entities()[i];
-        e.kind.is_unit() && !e.in_builder
-    })
+    scene.entity(id).is_some_and(|e| e.kind.is_unit() && !e.in_builder)
 }
 
 /// The minimap's pictures of the map, made once a session: the
@@ -1834,16 +1824,6 @@ pub struct MinimapPreview {
     /// The cartographic image's pixel rectangle and the world rectangle it
     /// shows, once drawn.
     pub drawn: Option<([f32; 4], [f32; 4])>,
-    /// Strategic icons' textures and sizes.
-    pub icons: std::collections::HashMap<String, crate::render::overlays::IconInfo>,
-    /// The fog image's pixels, and the snapshot tick, pixel rectangle and
-    /// world rectangle it was drawn for.
-    fog: Vec<u8>,
-    fog_drawn: Option<(u64, [f32; 4], [f32; 4])>,
-    /// The range rings' image, and the rings, pixel rectangle and world
-    /// rectangle it was drawn for.
-    ranges: Vec<u8>,
-    ranges_drawn: Option<(Vec<crate::render::ranges::Group>, [f32; 4], [f32; 4])>,
     /// The minimap's camera (`GetCamera('MiniMap')`).
     pub camera: crate::render::minimap::MinimapCamera,
     /// A left drag that started on the minimap moves the main camera.
@@ -1853,8 +1833,6 @@ pub struct MinimapPreview {
     pub pan: Option<[f32; 2]>,
     /// The deposit icons' texture sizes, by deposit type.
     resource_sizes: std::collections::BTreeMap<u8, (u32, u32)>,
-    /// Projectile icon textures' sizes.
-    projectile_sizes: std::collections::BTreeMap<String, (u32, u32)>,
 }
 
 impl MinimapPreview {
@@ -1967,7 +1945,7 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
     out.push(quad(rect, None, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]));
     let Some(map) = cam.map_rect(rect, (mw, mh)) else {
         s.minimap_map_rect = None;
-        s.world.minimap = Some(crate::render::minimap::MinimapPointer { rect, camera: cam, map: (mw, mh), icons: Vec::new() });
+        s.world.minimap = Some(crate::render::minimap::MinimapPointer { rect, camera: cam, map: (mw, mh) });
         return out;
     };
     s.minimap_map_rect = Some(map);
@@ -2006,48 +1984,15 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
             }
         }
     }
-    // Fog of war: moho's vision pass darkens what no vision circle of the
-    // view army's side reaches (black at alpha 0.33, a hard edge per pixel),
-    // on the minimap as on the main view (FAF probe `probe_gfx_minimapfog`:
-    // 0.67 of the lit colour outside, a destroyer's 32 radius exact).
-    if s.world.fog_on {
-        let tick = s.world.latest.as_ref().map_or(0, |l| l.tick);
-        if s.minimap.fog_drawn.is_none_or(|(t, px, wd)| (t != tick || px != map || wd != world) && (settled || (px == map && wd == world))) {
-            let _f = rts_core_engine::prof_span!("minimap fog image");
-            let vision = s.world.latest.as_ref().map(|l| l.vision.clone()).unwrap_or_default();
-            let circles: Vec<[f32; 3]> = vision.iter().map(|v| [v.position[0], v.position[1], v.radius]).collect();
-            crate::render::minimap::fog_image(&mut s.minimap.fog, world, w, h, &circles);
-            s.presenter.command(crate::render::present::Command::Image { name: "#minimap-fog".into(), w, h, rgba: s.minimap.fog.clone(), replace: false });
-            s.ui_images.insert("#minimap-fog".into());
-            s.minimap.fog_drawn = Some((tick, map, world));
-        }
-        if let Some((r, uv)) = s.minimap.fog_drawn.and_then(|(_, _, wd)| placed(wd)) {
-            out.push(quad(r, Some("#minimap-fog".into()), uv, [1.0; 4]));
-        }
-    }
-    // Range rings (`ren_MinimapRanges`): what the main view draws (filters'
-    // rings, the selection's and the hovered unit's, the placement ghost's),
-    // through the minimap's camera, under the icons (FAF probe
-    // `probe_gfx_minimap` `mm_select`). The line widths follow the
-    // minimap's zoom as a view's follow its camera's.
-    if s.settings.minimap_ranges {
-        let zoom = (cam.zoom / cam.max_zoom(size, (mw, mh)).max(1e-3)).clamp(0.0, 1.0);
-        let groups = crate::render::scene::range_groups(&s.frame_input, s.world.entities(), Some((mw, mh)), zoom, (f32::MIN, f32::MAX));
-        if groups.iter().any(|g| !g.rings.is_empty()) {
-            if s.minimap.ranges_drawn.as_ref().is_none_or(|(g, px, wd)| *g != groups || *px != map || *wd != world) {
-                let _r = rts_core_engine::prof_span!("minimap range rings");
-                crate::render::minimap::range_image(&mut s.minimap.ranges, world, w, h, &groups);
-                s.presenter.command(crate::render::present::Command::Image { name: "#minimap-ranges".into(), w, h, rgba: s.minimap.ranges.clone(), replace: false });
-                s.ui_images.insert("#minimap-ranges".into());
-                s.minimap.ranges_drawn = Some((groups, map, world));
-            }
-            if let Some((r, uv)) = s.minimap.ranges_drawn.as_ref().and_then(|(_, _, wd)| placed(*wd)) {
-                out.push(quad(r, Some("#minimap-ranges".into()), uv, [1.0; 4]));
-            }
-        }
-    }
+    // Over the terrain, drawn by the GPU from its own data
+    // (`minimap_gpu.rs`): fog of war (moho's vision pass darkens what no
+    // vision circle of the view army's side reaches: black at alpha 0.33, a
+    // hard edge per pixel, on the minimap as on the main view; FAF probe
+    // `probe_gfx_minimapfog`), then the range rings (`ren_MinimapRanges`:
+    // what the main view draws, through the minimap's camera, under the
+    // icons; FAF probe `probe_gfx_minimap` `mm_select`).
+    out.push(DrawItem::MinimapLayers { over: false });
     let to_mini = |x: f32, z: f32| cam.to_screen(rect, [x, z]);
-    let mut icon_rects = Vec::new();
     // `EnableResourceRendering`: each deposit as the zoomed-out view's
     // icon (`mass_strategic` / `hydrocarbon_strategic` at half the
     // texture's size, centred on a whole pixel), under the units (FAF probe
@@ -2068,110 +2013,20 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
             }
         }
     }
-    // Weapon fire: projectiles with a strategic icon as the zoomed-out
-    // view draws them (moho's `UI_forceWeaponsToYellow`, "Force all minimap
-    // weapon fire to yellow": a yellow square `StrategicIconSize` pixels
-    // across, or the icon's texture), under the units, while the minimap's
-    // zoom is past `UI_StrategicProjectileLOD`.
-    if cam.zoom >= crate::render::overlays::STRATEGIC_PROJECTILE_ZOOM {
-        let icons = s.world.projectile_icons.clone();
-        let vfs = s.world.models_vfs();
-        let px = s.ui_scale();
-        for e in s.world.entities().iter().filter(|e| e.kind == crate::engine::snapshot::ViewKind::Projectile) {
-            let Some(Some(icon)) = icons.get(e.blueprint as usize) else { continue };
-            let (w, h, texture, color) = match &icon.texture {
-                Some(path) => {
-                    let (w, h) = *s.minimap.projectile_sizes.entry(path.clone()).or_insert_with(|| crate::render::overlays::dds_size(vfs.as_ref(), path).unwrap_or((0, 0)));
-                    (w as f32, h as f32, Some(path.clone()), [1.0; 4])
-                }
-                None => (icon.size, icon.size, None, crate::render::overlays::PROJECTILE_ICON_YELLOW),
-            };
-            let (w, h) = (w * px, h * px);
-            if w <= 0.0 {
-                continue;
-            }
-            let [x, y] = to_mini(e.position[0], e.position[2]);
-            let (x, y) = (x.round(), y.round());
-            if let Some((r, uv)) = crate::render::overlays::clip_quad([x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0], map) {
-                out.push(quad(r, texture, uv, color));
-            }
-        }
-    }
     // The units as their strategic icons (the main view's: the texture at its
     // own size, its grey fill in the army's colour, `_selected` when selected;
-    // contacts as their grey generic shape), drawn in the icon layers' order.
-    {
-        let _i = rts_core_engine::prof_span!("minimap icons");
-        let names = s.world.blueprint_icons.clone();
-        let layers = s.world.blueprint_icon_layer.clone();
-        let vfs = s.world.models_vfs();
-        let (scale, icon_scale) = (s.ui_scale(), s.settings.icon_scale);
-        let mut selection = s.player.selection.clone();
-        selection.sort_unstable();
-        let layer_of = |bp: u32| layers.as_deref().and_then(|l| l.get(bp as usize).copied()).unwrap_or(0);
-        // Each blueprint's (and each contact shape's) icon is looked up once
-        // a frame: `slot` indexes `infos` (a big battle has tens of thousands
-        // of units and a few dozen icons).
-        const UNSEEN: u32 = u32::MAX;
-        const NONE: u32 = u32::MAX - 1;
-        let mut infos: Vec<crate::render::overlays::IconInfo> = Vec::new();
-        let mut by_blueprint: Vec<u32> = vec![UNSEEN; names.as_deref().map_or(0, |n| n.len())];
-        let mut by_contact = [UNSEEN; 2];
-        let mut slot = |cell: &mut u32, name: &str, icons: &mut std::collections::HashMap<String, crate::render::overlays::IconInfo>| {
-            if *cell == UNSEEN {
-                let info = crate::render::overlays::icon_info_of(icons, vfs.as_ref(), name);
-                *cell = if info.sizes[0].0 == 0 { NONE } else {
-                    infos.push(info.clone());
-                    infos.len() as u32 - 1
-                };
-            }
-            *cell
-        };
-        let mut laid: Vec<(u32, u32, [f32; 3], [f32; 2], bool)> = Vec::new();
-        let mut layer = Vec::new();
-        if let Some(names) = names.as_deref() {
-            for e in s.world.entities() {
-                use crate::engine::snapshot::{Sighting, ViewKind};
-                if e.army == 0 || !matches!(e.kind, ViewKind::Unit | ViewKind::Structure) {
-                    continue;
-                }
-                let Some(name) = names.get(e.blueprint as usize).filter(|n| !n.is_empty()) else { continue };
-                let (info, rgb) = if e.sighting == Sighting::Blip {
-                    let air = layer_of(e.blueprint) == crate::render::overlays::AIR_LAYER;
-                    (slot(&mut by_contact[air as usize], crate::render::overlays::unidentified_icon(name, air), &mut s.minimap.icons), crate::render::overlays::UNIDENTIFIED)
-                } else {
-                    (slot(&mut by_blueprint[e.blueprint as usize], name, &mut s.minimap.icons), crate::render::scene::army_color(&s.world.army_rgb, e.army))
-                };
-                if info == NONE {
-                    continue;
-                }
-                let selected = e.sighting != Sighting::Blip && selection.binary_search(&e.id).is_ok();
-                layer.push(if selected { crate::render::overlays::SELECTED_LAYER } else if e.sighting == Sighting::Blip { 0 } else { layer_of(e.blueprint) });
-                laid.push((e.id, info, rgb, to_mini(e.position[0], e.position[2]), selected));
-            }
-        }
-        let mut order = Vec::new();
-        crate::render::overlays::draw_order(&layer, &mut order);
-        out.reserve(order.len());
-        icon_rects.reserve(order.len());
-        for i in order {
-            let &(id, info, [r, g, b], [x, y], selected) = &laid[i as usize];
-            let info = &infos[info as usize];
-            let state = if selected { 2 } else { 0 };
-            let (iw, ih) = info.sizes[state];
-            if iw == 0 {
-                continue;
-            }
-            let (hw, hh) = crate::render::overlays::icon_half_size((iw, ih), icon_scale, scale);
-            let Some((rect, uv)) = crate::render::overlays::clip_quad(crate::render::overlays::pixel_rect(x, y, hw, hh), rect) else { continue };
-            icon_rects.push((id, rect));
-            out.push(DrawItem::Icon { rect, texture: info.paths[state].clone(), uv, color: [r, g, b, 1.0] });
-        }
-    }
+    // contacts as their grey generic shape), in the icon layers' order, over
+    // the weapon fire (projectiles with a strategic icon as the zoomed-out
+    // view draws them, while the minimap's zoom is past
+    // `UI_StrategicProjectileLOD`: moho's `UI_forceWeaponsToYellow`, "Force
+    // all minimap weapon fire to yellow"): drawn here from the entity
+    // table's minimap view (`frame_compute.rs`).
+    out.push(DrawItem::MinimapLayers { over: true });
     // What the main view sees: its corners' rays met with the level plane
     // through the camera's focus, outlined in yellow a pixel wide (a
     // trapezoid when the camera is tilted; the real game's top and bottom
-    // edges are level whatever the ground, so not the terrain).
+    // edges are level whatever the ground, so not the terrain): four thin
+    // quads the GPU makes from the corners (`minimap.wesl`).
     let main = s.world.head_views(0).iter().find(|v| v.camera.eq_ignore_ascii_case(crate::render::camera::MAIN));
     let corners: Vec<glam::Vec3> = match main.and_then(|v| Some((v, s.world.cameras.get(&v.camera)?))) {
         Some((v, cam)) => {
@@ -2180,19 +2035,9 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
         }
         None => Vec::new(),
     };
-    if corners.len() == 4 {
-        let pts: Vec<[f32; 2]> = corners.iter().map(|c| to_mini(c.x, c.z)).collect();
-        let line = s.ui_scale().round().max(1.0);
-        for k in 0..4 {
-            for [x, y] in crate::render::minimap::line_pixels(pts[k], pts[(k + 1) % 4]) {
-                let (x, y) = (x as f32, y as f32);
-                if x >= map[0] && y >= map[1] && x < map[2] && y < map[3] {
-                    out.push(quad([x, y, x + line, y + line], None, [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0]));
-                }
-            }
-        }
-    }
-    s.world.minimap = Some(crate::render::minimap::MinimapPointer { rect, camera: cam, map: (mw, mh), icons: icon_rects });
+    let outline = (corners.len() == 4).then(|| std::array::from_fn(|k| to_mini(corners[k].x, corners[k].z)));
+    s.world.minimap = Some(crate::render::minimap::MinimapPointer { rect, camera: cam, map: (mw, mh) });
+    s.minimap_view = Some(crate::render::minimap::MinimapView { rect, map, camera: cam, fog: s.world.fog_on, ranges: s.settings.minimap_ranges, outline, line: s.ui_scale().round().max(1.0) });
     out
 }
 
@@ -2232,6 +2077,14 @@ fn fill_input(s: &mut RenderState) {
     let cursor = s.input.cursor.filter(|_| s.cursor_head == 0);
     input.cursor = cursor.map(|(x, y)| [x as f32, y as f32]);
     input.hovered = s.rollover;
+    // What decides the strategic icons the views show, for the picks; the
+    // icon under the cursor draws its `_over` state.
+    let rules = &mut s.world.icon_rules;
+    rules.selection.clone_from(&s.player.selection);
+    rules.selection.sort_unstable();
+    (rules.icon_scale, rules.ui_scale, rules.always, rules.force_lod) = (s.settings.icon_scale, s.scale_factor.max(0.25), s.settings.always_icons, s.settings.force_lod.is_some());
+    input.icon_hover = input.cursor.and_then(|[x, y]| s.world.icon_over(x, y));
+    input.minimap.clone_from(&s.minimap_view);
     input.ui_scale = s.scale_factor.max(0.25);
     input.selection.clone_from(&s.player.selection);
     input.show_orders = show_orders;
@@ -2247,8 +2100,7 @@ fn fill_input(s: &mut RenderState) {
 /// A frame for the second head, when its present thread asks: the
 /// snapshots taken since its last, the main frame's latest input with its
 /// own views (and the cursor, while it's on its window), root frame 1's
-/// draw list. Both halves at once: the interface runs with the main
-/// window's frames.
+/// draw list (the interface runs with the main window's frames).
 pub fn second_frame(s: &mut RenderState) {
     let _frame = rts_core_engine::prof_span!("frame (head 2)");
     // Its cameras at its own rate (the main window's frames step the rest).
@@ -2267,13 +2119,15 @@ pub fn second_frame(s: &mut RenderState) {
     let RenderState { second, world, frame_input, cursor_head, input, player, show_status, .. } = s;
     let Some(h) = second.as_mut() else { return };
     if let Some(out) = h.presenter.take_out() {
-        world.set_icon_rects(1, out.icon_rects);
         world.add_mesh_bounds(&out.mesh_bounds);
         h.cpu_ms = out.cpu_ms;
         h.gpu_ms = out.gpu_last_ms;
+        h.gpu_wait_ms = out.gpu_wait_ms;
         h.captured |= out.captured;
     }
     let mut frame = frame_input.clone();
+    // (The minimap draws on the main window only.)
+    frame.minimap = None;
     world.fill_input(1, &mut frame);
     frame.ui_scale = h.scale_factor.max(0.25);
     // The main frame's cursor and drags are its window's: on this one only
@@ -2282,7 +2136,6 @@ pub fn second_frame(s: &mut RenderState) {
     frame.cursor = input.cursor.filter(|_| here).map(|(x, y)| [x as f32, y as f32]);
     frame.overlays.cursor = input.cursor.filter(|_| here);
     (frame.overlays.left_press, frame.overlays.right_press) = if here { (player.left_press, player.right_press) } else { (None, None) };
-    h.presenter.early(crate::render::present::Early { deltas: std::mem::take(&mut h.deltas), input: frame });
     // `--screenshot`: this head's frame first (the main window's exits).
     let capture = match &h.capture {
         Some(path) if h.capture_requested && !h.capture_sent => {
@@ -2292,9 +2145,9 @@ pub fn second_frame(s: &mut RenderState) {
         _ => None,
     };
     let (egui, egui_textures) = fps_readout(h, *show_status);
-    // (Its input is the first half's: the interface's part was in it.)
-    h.presenter.late(crate::render::present::Late {
-        input: None,
+    h.presenter.frame(crate::render::present::Frame {
+        at: frame_start,
+        input: Some(frame),
         ui_items: h.ui_items.clone(),
         ui_scale: h.scale_factor.max(0.25),
         egui: std::sync::Arc::new(egui),
@@ -2334,8 +2187,8 @@ fn fps_readout(h: &crate::render::state::SecondHead, show: bool) -> (Vec<egui::C
 const CAMERA_OVERRIDE_TICKS: u64 = 10;
 
 /// Makes one frame on the main thread, when the present thread asks for it:
-/// snapshots, input and the camera, then the frame's first half to the
-/// present thread; the interface's Lua and egui, then the second half.
+/// snapshots, input and the camera, the interface's Lua and egui, then the
+/// whole frame to the present thread.
 pub fn render_frame(s: &mut RenderState) {
     // Keep up with the sim even when nothing can be drawn (window hidden).
     let _frame = rts_core_engine::prof_span!("frame");
@@ -2351,14 +2204,13 @@ pub fn render_frame(s: &mut RenderState) {
         let _s = rts_core_engine::prof_span!("receive snapshots");
         s.world.receive(&s.snapshots, aspect)
     };
-    update_seek(s);
-    // Each head's scene takes every snapshot (a head decided on later
-    // takes the ones it missed).
-    if let Some(h) = &mut s.second {
-        h.deltas.extend(deltas.iter().cloned());
-    } else if !s.second_decided {
-        s.second_stash.extend(deltas.iter().cloned());
+    // To the scene every head draws: the next frame of any takes them in.
+    if !deltas.is_empty() {
+        s.gpu.scene.snapshots.lock().extend(deltas);
     }
+    // (When the world's blend was taken: the scene draws as of then.)
+    let received = std::time::Instant::now();
+    update_seek(s);
     // `--camera`, held through start-up, so the interface's opening camera
     // move (FAF restores its saved view) doesn't replace it; or the bench's
     // scripted camera, at the tick this frame draws, all the way through.
@@ -2612,7 +2464,7 @@ pub fn render_frame(s: &mut RenderState) {
         let issued = std::mem::take(&mut s.player.issued);
         // Drawn at once, ahead of the sim (`pending_orders`).
         for o in &issued {
-            s.pending_orders.add(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.sent, s.world.blueprints.as_deref().map(|b| b.as_slice()), s.world.blueprint_skirts.as_deref().map(|b| b.as_slice()), s.world.entities());
+            s.pending_orders.add(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.sent, s.world.blueprints.as_deref().map(|b| b.as_slice()), s.world.blueprint_skirts.as_deref().map(|b| b.as_slice()), |id| s.world.drawn_position(id));
         }
         if let Some(vm) = &s.ui {
             for o in issued {
@@ -2656,11 +2508,8 @@ pub fn render_frame(s: &mut RenderState) {
         let _s = rts_core_engine::prof_span!("camera");
         update_camera(s, 0, dt);
     }
-    // The frame's first half to the presenter (the snapshots and this
-    // frame's cameras): its heavy prepare (interpolation, posing, particles)
-    // runs on the render pool while the interface runs here.
+    // (The interface reads this frame's cameras from the input.)
     fill_input(s);
-    s.presenter.early(crate::render::present::Early { deltas, input: s.frame_input.clone() });
     // The user layer: boot it once the game's files arrive, then lay out and
     // draw its controls this frame.
     update_ui(s, dt);
@@ -2686,19 +2535,20 @@ pub fn render_frame(s: &mut RenderState) {
         cpu_p99: s.cpu_times.get(0.99),
         render_ms: s.present_out.cpu_ms,
         gpu_ms: s.gpu_frame_ms,
+        gpu_wait_ms: s.gpu_wait_ms,
         ram: s.memory.ram,
         vram: s.memory.vram,
-        model_draws: s.world.frame.model_draws,
-        particle_draws: s.world.frame.particle_draws,
+        model_draws: s.world.frame().model_draws,
+        particle_draws: s.world.frame().particle_draws,
         ui_draws: s.present_out.ui_draws,
         tick_ms: s.world.tick_ms,
         tick_p50: s.tick_times.get(0.5),
         tick_p99: s.tick_times.get(0.99),
         tick_rate: s.world.tick_rate(),
         tick: s.world.tick,
-        entity_counts: s.world.entity_counts,
+        entity_counts: s.world.frame().entity_counts,
         effects: s.world.effect_count(),
-        particles: s.world.frame.particles,
+        particles: s.world.frame().particles,
         log_lines: s.collector.len(),
         frame_history: s.frame_times.samples().collect(),
         // The last 10 game seconds, about the span of the frame graph (all 300
@@ -2797,8 +2647,10 @@ pub fn render_frame(s: &mut RenderState) {
     use crate::render::present::Capture;
     // Else `Dump_Frame` (Ctrl-F): this frame, written in the background.
     let capture = capture.map(|path| Capture::Run { path, exit: true }).or_else(|| s.screenshot_request.take());
-    // The second half: the interface's draw list, egui's output.
-    let late = crate::render::present::Late {
+    // The frame to the presenter: the snapshots, the input, the
+    // interface's draw list, egui's output.
+    let frame = crate::render::present::Frame {
+        at: received,
         input: Some(s.frame_input.clone()),
         ui_items: std::sync::Arc::new(std::mem::take(&mut s.ui_items)),
         ui_scale: s.ui_scale(),
@@ -2807,7 +2659,7 @@ pub fn render_frame(s: &mut RenderState) {
         pixels_per_point: full_output.pixels_per_point,
         capture,
     };
-    s.presenter.late(late);
+    s.presenter.frame(frame);
     let cpu = frame_start.elapsed().as_secs_f32() * 1000.0;
     s.cpu_frame_ms += (cpu - s.cpu_frame_ms) * 0.1;
     s.cpu_times.push(cpu);
@@ -2815,15 +2667,15 @@ pub fn render_frame(s: &mut RenderState) {
     crate::engine::tracy::frame_mark();
 }
 
-/// What a frame worked out, for the main thread: its entities and icons'
-/// rectangles (picking, selection, the interface's units), its timings.
+/// What a frame worked out, for the main thread: its entities and their
+/// cell grid (picking, selection, the interface's units), its timings.
 fn take_present_out(s: &mut RenderState, mut out: crate::render::present::PresentOut) {
     if let Some(r) = out.results.take() {
-        s.world.frame = r;
+        s.world.set_frame(r);
     }
-    s.world.set_icon_rects(0, std::mem::take(&mut out.icon_rects));
     s.world.add_mesh_bounds(&std::mem::take(&mut out.mesh_bounds));
     s.gpu_frame_ms = out.gpu_ms;
+    s.gpu_wait_ms += (out.gpu_wait_ms - s.gpu_wait_ms) * 0.1;
     s.present_out = out;
 }
 

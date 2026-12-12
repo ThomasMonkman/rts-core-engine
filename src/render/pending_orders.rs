@@ -19,7 +19,7 @@
 //! Render-side only: the sim never sees any of it.
 
 use crate::engine::sim::command::{CommandKind, CommandTarget};
-use crate::engine::snapshot::{EntityView, OrderMarker, Snapshot};
+use crate::engine::snapshot::{OrderMarker, Snapshot};
 
 /// Command ids for drawn-ahead orders, counting down from the top (the
 /// sim's count up from 1).
@@ -46,10 +46,10 @@ pub struct PendingOrders {
 impl PendingOrders {
     /// An order just sent (`sent`: `OrderSender::sent` just after): drawn
     /// from now on. `blueprints` and `skirts` are
-    /// the snapshot's blueprint list and build skirts; `entities` the
-    /// latest entities (an order on a unit starts at it).
+    /// the snapshot's blueprint list and build skirts; `position_of` where
+    /// an entity is drawn (an order on a unit starts at it).
     #[allow(clippy::too_many_arguments)]
-    pub fn add(&mut self, kind: CommandKind, target: CommandTarget, queue: bool, blueprint: Option<&str>, units: &[u32], sent: u64, blueprints: Option<&[String]>, skirts: Option<&[Option<[f32; 4]>]>, entities: &[EntityView]) {
+    pub fn add(&mut self, kind: CommandKind, target: CommandTarget, queue: bool, blueprint: Option<&str>, units: &[u32], sent: u64, blueprints: Option<&[String]>, skirts: Option<&[Option<[f32; 4]>]>, position_of: impl Fn(u32) -> Option<[f32; 3]>) {
         if units.is_empty() || matches!(kind, CommandKind::Stop | CommandKind::Script) {
             return;
         }
@@ -58,9 +58,9 @@ impl PendingOrders {
                 let (x, y, z) = p.to_f64();
                 ([x as f32, y as f32, z as f32], None)
             }
-            CommandTarget::Entity(id) => match entities.binary_search_by_key(&id, |e| e.id) {
-                Ok(i) => (entities[i].position, Some(id)),
-                Err(_) => return,
+            CommandTarget::Entity(id) => match position_of(id) {
+                Some(at) => (at, Some(id)),
+                None => return,
             },
             CommandTarget::None => return,
         };
@@ -138,11 +138,11 @@ mod tests {
     #[test]
     fn a_move_shows_until_its_tick_runs() {
         let mut p = PendingOrders::default();
-        p.add(CommandKind::Move, ground(10.0, 20.0), true, None, &[3, 5], 1, None, None, &[]);
+        p.add(CommandKind::Move, ground(10.0, 20.0), true, None, &[3, 5], 1, None, None, |_| None);
         let old = OrderMarker { kind: CommandKind::Move as u8, command: 1, at: [0.0; 3], node: [0.0; 3], site: None, blueprint: None, eta: 0.0, target: None, movable: true };
         let drawn = p.apply(&[(3, vec![old.clone()])]);
         assert_eq!(drawn.iter().map(|(u, m)| (*u, m.len())).collect::<Vec<_>>(), vec![(3, 2), (5, 1)], "queued after unit 3's move; unit 5 gets one");
-        p.add(CommandKind::Move, ground(30.0, 20.0), false, None, &[3], 2, None, None, &[]);
+        p.add(CommandKind::Move, ground(30.0, 20.0), false, None, &[3], 2, None, None, |_| None);
         let drawn = p.apply(&[(3, vec![old])]);
         assert_eq!(drawn[0].1.len(), 1, "not queued: in place of the rest");
         assert_eq!(drawn[0].1[0].node, [30.0, 0.0, 20.0]);
@@ -164,7 +164,7 @@ mod tests {
     fn a_build_ghost_shows_until_its_tick_runs() {
         let blueprints = vec!["uel0105".to_owned(), "ueb1101".to_owned()];
         let mut p = PendingOrders::default();
-        p.add(CommandKind::BuildMobile, ground(40.0, 50.0), false, Some("UEB1101"), &[2], 7, Some(&blueprints), None, &[]);
+        p.add(CommandKind::BuildMobile, ground(40.0, 50.0), false, Some("UEB1101"), &[2], 7, Some(&blueprints), None, |_| None);
         assert_eq!(p.builds().collect::<Vec<_>>(), vec![(1, [40.0, 0.0, 50.0])]);
         p.resolve(Some(&Snapshot { local_acked: 6, ..Default::default() }));
         assert_eq!(p.builds().count(), 1);

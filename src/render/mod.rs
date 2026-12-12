@@ -1,7 +1,7 @@
 mod app;
-/// The render thread's own rayon pool: the prepare worker runs on it and
-/// its parallel passes (interpolation, posing, particle placement and
-/// emission) split over it. The global pool is the sim's (and background
+/// The render thread's own rayon pool: the tick jobs run on it, and the
+/// frame's parallel work (a tick's particle placement and emission, the
+/// encoders' finishing) splits over it. The global pool is the sim's (and background
 /// loading's: scripts, models, effects, textures): in a big battle the sim
 /// keeps it full for most of every tick, and rayon tasks run to completion,
 /// so frame work queued there would wait behind the sim's stages.
@@ -104,7 +104,10 @@ pub mod camera_path;
 pub mod command_graph;
 pub mod console;
 pub mod debug_lines;
+#[cfg(target_os = "macos")]
+mod drawables;
 pub mod frame;
+pub mod frame_compute;
 pub mod globals;
 #[cfg(test)]
 mod gpu_budget;
@@ -113,6 +116,7 @@ pub mod gpu_prof;
 pub mod look;
 pub mod memory;
 pub mod minimap;
+pub mod minimap_gpu;
 pub mod mod_shaders;
 pub mod models;
 pub mod overlays;
@@ -135,12 +139,40 @@ pub mod sky;
 pub mod smaa;
 pub mod state;
 pub mod status_bar;
+pub mod table;
 pub mod techniques;
 pub mod terrain;
 pub mod texture_load;
 pub mod ui;
 pub mod vision;
 pub mod world;
+
+/// The device limits the renderer asks for, over wgpu's defaults:
+/// - sampled textures: the terrain shader samples 33 (FA's 10 albedo + 9
+///   normal strata, masks, water, ramp, waves, sky, the normal buffer, sun
+///   shadows, horizon), above the default 16;
+/// - storage buffers: the entity table's passes bind 14 in a stage
+///   (`frame_compute.rs`), above the default 8. Metal offers 31 buffers of
+///   all kinds, desktop Vulkan drivers far more.
+pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let offered = adapter.limits();
+    wgpu::Limits {
+        max_sampled_textures_per_shader_stage: offered.max_sampled_textures_per_shader_stage.min(64),
+        max_storage_buffers_per_shader_stage: offered.max_storage_buffers_per_shader_stage.min(16),
+        ..wgpu::Limits::default()
+    }
+}
+
+/// The device features the renderer asks for:
+/// - BC sampling, when offered: unit textures upload as stored;
+/// - `INDIRECT_FIRST_INSTANCE`, required: meshes draw with
+///   `draw_indexed_indirect` from arguments the GPU writes, each bucket's
+///   first instance its place in the frame's lists (`frame_compute.rs`).
+///   Apple silicon has it; on Vulkan it is `drawIndirectFirstInstance`
+///   (near universal on desktop).
+pub fn required_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    (adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC) | wgpu::Features::INDIRECT_FIRST_INSTANCE
+}
 
 use crate::debug_ui::DebugUiState;
 use std::sync::{Arc, Mutex};
@@ -196,9 +228,29 @@ pub struct Options {
     pub second_head: Option<state::SecondHeadSpec>,
     /// Where player orders go (the sim's command stream).
     pub orders: Option<crate::engine::sim::input::OrderSender>,
-    /// `--bench-window` without `--prefs`: vsync off, whatever the
-    /// options' defaults say.
+    /// `--bench-window` without `--prefs`: vsync off and no frame cap,
+    /// whatever the options' defaults say.
     pub bench_vsync_off: bool,
+}
+
+/// The graphics device was lost (its driver reset it, the GPU was
+/// removed): set by the device's callback, for good. Nothing can be drawn
+/// with it from then on ([`present::Presenter`] stops; a tick's job gives
+/// up).
+static DEVICE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn device_lost() -> bool {
+    DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the device calls when it is lost. (Not when it is dropped: a
+/// device let go of, as each test's is, is not a lost one.)
+pub fn note_device_lost(reason: wgpu::DeviceLostReason, message: &str) {
+    if reason == wgpu::DeviceLostReason::Destroyed {
+        return;
+    }
+    DEVICE_LOST.store(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::error!(target: "graphics", ?reason, "graphics device lost: {message}");
 }
 
 pub fn run(

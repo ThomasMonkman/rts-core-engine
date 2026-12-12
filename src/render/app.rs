@@ -99,6 +99,13 @@ impl ApplicationHandler<UserEvent> for App {
             Some(s) => s,
             None => return,
         };
+        // The player is at a window: a surface the present thread is
+        // leaving alone (one that held a frame up: its display asleep) is
+        // asked again (`Command::Wake`), a few times a second at most.
+        if matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::Focused(true)) && s.last_wake.elapsed() >= WAKE_EVERY {
+            s.last_wake = std::time::Instant::now();
+            s.command_heads(|| crate::render::present::Command::Wake);
+        }
         // The second head's window: its own size and scale; the cursor
         // moves onto it; keys and buttons are shared (one keyboard focus).
         let second = s.second.as_ref().and_then(|h| h.window.as_ref()).is_some_and(|w| w.id() == id);
@@ -343,6 +350,11 @@ impl ApplicationHandler<UserEvent> for App {
         // (the window closed, the interface's Exit, a `--ticks` run done,
         // the app quit without a `CloseRequested`), key bindings and
         // options set this run are kept.
+        //
+        // And however it ends, it ends: what follows is the GPU's objects
+        // let go of, which waits on the device (a queue that never
+        // finished its work held a `--ticks` run's exit for good).
+        exit_soon();
         if let Some(s) = &self.state
             && let Some(vm) = &s.ui
         {
@@ -382,6 +394,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 }
+
+/// The shortest time between two `Command::Wake`s (input comes a thousand
+/// times a second).
+const WAKE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How much to enlarge a cursor image so it shows at its logical size: macOS
 /// (winit makes the cursor's image `width x height` points) and Wayland (the
@@ -692,15 +708,16 @@ impl ScrollState {
 
 }
 
-/// The window was closed: the process ends within [`EXIT_GRACE`] even if a
-/// thread holds it up (the engine thread stuck in a stalled networked
-/// game kept a closed game running until it was killed). A clean shutdown
-/// finishes well before.
+/// The window was closed, or the run is over (`exiting`): the process
+/// ends within [`EXIT_GRACE`] even if a thread holds it up (the engine
+/// thread stuck in a stalled networked game kept a closed game running
+/// until it was killed; a graphics device that never finishes its work
+/// holds whoever lets go of it). A clean shutdown finishes well before.
 fn exit_soon() {
     const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
     let _ = std::thread::Builder::new().name("exit".into()).spawn(|| {
         std::thread::sleep(EXIT_GRACE);
-        tracing::warn!("the window closed but the process didn't end: exiting");
+        tracing::warn!("the game closed but the process didn't end: exiting");
         std::process::exit(0);
     });
 }
