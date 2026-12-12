@@ -64,10 +64,15 @@ use crate::engine::vfs::Vfs;
 /// Emitter `Gravity`: ogrids per tick per tick (`CEfxEmitter::Emit`,
 /// `MohoEngine.dll` 0x1076c768).
 const GRAVITY: f32 = -0.02;
-/// Records the pool may hold at most. Emitters start to thin at half of
-/// it ([`Thin`]): 262,144, where records used to be dropped (moho logs
-/// "Particle cap exceeded" at its own cap).
-const MAX_PARTICLES: u32 = 524_288;
+/// Records the pool may hold at most, unless the Particle Limit option
+/// (`eng_MaxParticles`) says otherwise: 100 MB of GPU memory when full (a
+/// record and its order entry are 100 bytes; the buffers only grow as far
+/// as a battle needs). Emitters start to thin at half of the limit
+/// ([`Thin`]). Moho logs "Particle cap exceeded" at its own cap and drops
+/// the rest.
+pub const DEFAULT_MAX_PARTICLES: u32 = 1_048_576;
+/// The least and most the option may set.
+const MAX_PARTICLES_RANGE: (u32, u32) = (65_536, 4_194_304);
 /// Records the pool starts with room for (it doubles up to the cap).
 const POOL_START: u32 = 16_384;
 /// Thinning ([`Thin`]): the part of the pool in use where it starts, and
@@ -632,6 +637,8 @@ pub struct Particles {
     /// room, and when the next run is freed (nothing is looked at before).
     records: wgpu::Buffer,
     cap: u32,
+    /// The most records it may hold ([`Particles::set_max`]).
+    max: u32,
     pool: Pool,
     next_free: f32,
     /// Instance -> record slot: every live batch's records, the batches
@@ -1036,6 +1043,7 @@ impl Particles {
             uniforms,
             records,
             cap,
+            max: DEFAULT_MAX_PARTICLES,
             pool,
             next_free: f32::INFINITY,
             order,
@@ -1462,12 +1470,14 @@ impl Particles {
         if self.pool.room < needed {
             self.grow(device, queue, needed - self.pool.room);
         }
-        if self.pool.room < needed {
+        // (The limit may have been lowered under a pool already grown.)
+        let room = self.pool.room.min(self.max.saturating_sub(self.cap - self.pool.room));
+        if room < needed {
             if !self.over_cap {
                 self.over_cap = true;
-                tracing::warn!(cap = MAX_PARTICLES, "particles: the pool is full, thinning new particles to fit");
+                tracing::warn!(limit = self.max, "particles: the pool is full, thinning new particles to fit");
             }
-            squeeze(&mut self.batches, self.pool.room);
+            squeeze(&mut self.batches, room);
         }
         let total: u32 = self.batches.iter().map(|b| b.pending.len() as u32).sum();
         let pieces = self.pool.take(total);
@@ -1532,10 +1542,10 @@ impl Particles {
     /// Grows the pool by at least `more` records (doubling), keeping the
     /// records in it, up to the cap.
     fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, more: u32) {
-        if self.cap >= MAX_PARTICLES {
+        if self.cap >= self.max {
             return;
         }
-        let cap = (self.cap * 2).max((self.cap + more).next_power_of_two()).min(MAX_PARTICLES);
+        let cap = (self.cap * 2).max((self.cap + more).next_power_of_two()).min(self.max);
         let buffer = record_buffer(device, cap);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("particles: grow record pool") });
         encoder.copy_buffer_to_buffer(&self.records, 0, &buffer, 0, self.cap as u64 * RECORD_SIZE);
@@ -1551,7 +1561,17 @@ impl Particles {
     /// How hard the emitters are to thin ([`Thin`]), from how full the
     /// pool is.
     pub fn pressure(&self) -> f32 {
-        pressure(self.cap - self.pool.room, MAX_PARTICLES)
+        pressure(self.cap - self.pool.room, self.max)
+    }
+
+    /// The Particle Limit option (`eng_MaxParticles`): the records the pool
+    /// may hold at most, within what one of the device's storage buffers
+    /// can. A pool already grown past a lower limit keeps its buffer and
+    /// drains to it.
+    pub fn set_max(&mut self, max: u32) {
+        let limits = self.gpu.0.limits();
+        let fits = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) / RECORD_SIZE;
+        self.max = max.clamp(MAX_PARTICLES_RANGE.0, MAX_PARTICLES_RANGE.1).min(fits as u32).max(POOL_START);
     }
 
     /// This frame's ribbon geometry (beams, trails) into the vertex buffer.
@@ -2585,6 +2605,13 @@ impl Particles {
         assert_eq!(p.live(), 7);
         assert_eq!(names(&drawn[a]), [1, 3, 5, 8, 9, 10]);
         assert_eq!(p.batches[a].runs[1..], [Run { first: 3, len: 2, end: 7.0 }, Run { first: 6, len: 1, end: 7.0 }], "the two freed slots, then the next free one");
+        // The limit is the option's, within its range and what a buffer
+        // of the device's can hold.
+        assert_eq!(p.max, DEFAULT_MAX_PARTICLES);
+        p.set_max(1);
+        assert_eq!(p.max, MAX_PARTICLES_RANGE.0);
+        p.set_max(u32::MAX);
+        assert!(p.max >= DEFAULT_MAX_PARTICLES && p.max <= MAX_PARTICLES_RANGE.1);
         // Everything dead: the pool is empty, in one piece, and nothing
         // draws.
         frame(&mut p, 20.0);
@@ -2847,14 +2874,16 @@ mod tests {
         assert_eq!(free_at(100.5, 8.0), 104.0);
     }
 
-    /// Pressure starts at half the cap (where records used to be dropped)
-    /// and is full before the pool is.
+    /// Pressure starts at half the limit and is full before the pool is.
     #[test]
-    fn pressure_starts_at_half_the_cap() {
-        assert_eq!(pressure(0, MAX_PARTICLES), 0.0);
-        assert_eq!(pressure(262_144, MAX_PARTICLES), 0.0);
-        assert!(pressure(300_000, MAX_PARTICLES) > 0.0);
-        assert_eq!(pressure(MAX_PARTICLES * 9 / 10 + 1, MAX_PARTICLES), 1.0);
+    fn pressure_starts_at_half_the_limit() {
+        for max in [262_144, DEFAULT_MAX_PARTICLES] {
+            assert_eq!(pressure(0, max), 0.0);
+            assert_eq!(pressure(max / 2, max), 0.0);
+            assert!(pressure(max / 2 + max / 20, max) > 0.0);
+            assert_eq!(pressure(max / 100 * 91, max), 1.0);
+            assert_eq!(pressure(max * 2, max), 1.0, "a limit lowered under a full pool");
+        }
     }
 
     /// Past the cap with the emitters' thinning behind: every batch keeps

@@ -1852,6 +1852,7 @@ impl Scene {
         // The Fidelity option picks which emitters show (their blueprints'
         // `LowFidelity` / `MedFidelity` / `HighFidelity`).
         self.stage.particles.fidelity = super::particles::Fidelity::of(self.input.settings.fidelity);
+        self.stage.particles.set_max(self.input.settings.max_particles);
         self.sync_meshes(device, queue);
         self.prepare_compute(device, queue);
         self.author_instances(device, queue);

@@ -153,12 +153,17 @@ pub mod world;
 ///   shadows, horizon), above the default 16;
 /// - storage buffers: the entity table's passes bind 14 in a stage
 ///   (`frame_compute.rs`), above the default 8. Metal offers 31 buffers of
-///   all kinds, desktop Vulkan drivers far more.
+///   all kinds, desktop Vulkan drivers far more;
+/// - a storage buffer's size: up to 512 MB when offered (the default lets
+///   one bind 128 MB), for the particle pool at the Particle Limit
+///   option's higher settings (`particles.rs`: 96 bytes a record).
 pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     let offered = adapter.limits();
     wgpu::Limits {
         max_sampled_textures_per_shader_stage: offered.max_sampled_textures_per_shader_stage.min(64),
         max_storage_buffers_per_shader_stage: offered.max_storage_buffers_per_shader_stage.min(16),
+        max_storage_buffer_binding_size: offered.max_storage_buffer_binding_size.min(512 << 20),
+        max_buffer_size: offered.max_buffer_size.min(512 << 20),
         ..wgpu::Limits::default()
     }
 }
