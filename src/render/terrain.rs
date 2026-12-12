@@ -449,6 +449,12 @@ pub struct Splat {
 /// Splats each texture keeps; the oldest is overwritten first.
 const SPLAT_RING: u32 = 16384;
 
+/// Game seconds a timed splat fades out over once its lifetime is up
+/// (`terrain.wesl`'s `SPLAT_FADE`): moho takes 0.05 off its alpha a beat
+/// from the beat after its remove beat (`CWldSession::DoBeat`,
+/// MohoEngine.dll 0x1043cc46) and drops it at 0.
+pub const SPLAT_FADE: f32 = 2.0;
+
 /// One texture's splats: a ring of instances, all drawn every frame
 /// (the shader hides those not born yet or faded).
 struct SplatRing {
@@ -1185,7 +1191,7 @@ impl TerrainRenderer {
         // few textures, each sharing its texture's `Arc`).
         let mut batches: Vec<(Arc<str>, Option<usize>, f32, Vec<SplatInstance>)> = Vec::new();
         for m in waiting.iter().chain(marks) {
-            if m.born + m.lifetime <= now {
+            if m.born + m.lifetime + SPLAT_FADE <= now {
                 continue;
             }
             let b = match batches.iter().position(|(t, ..)| Arc::ptr_eq(t, &m.texture)).or_else(|| batches.iter().position(|(t, ..)| *t == m.texture)) {

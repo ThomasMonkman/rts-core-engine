@@ -115,10 +115,13 @@ lifetime, LOD distance), written where its head is (nothing rebuilt per frame), 
 albedo decals and lit like them (FA's `TSplats`). Like a decal, `vs_splat` lays each mark on the
 terrain's own cells under it from the height buffer (every instance draws the grid the ring's
 largest mark needs at this frame's step; the rest collapse), so marks follow the ground exactly
-It fades a mark as moho does (opaque, eased
-out over the last quarter of its life in game seconds `g.params.z`; faded over the last quarter
-of its LOD camera depth, `GetLODAlpha`) and collapses marks not born yet, expired or out of
-range. No
+It fades a mark as moho does (opaque for its `duration`, then
+linearly out over 2 more game seconds, `SPLAT_FADE`: moho's `CWldSession::DoBeat` takes 0.05 off a
+timed splat's alpha every beat after its remove beat, so a T1 tank's 1 s tread mark shows for 3 s;
+faded over the last quarter of its LOD camera depth, `GetLODAlpha`) and collapses marks not born
+yet, faded out or out of range. It samples its texture's top level only, as moho draws splats from
+a 1024 x 1024 atlas without mips (`CD3DTextureBatcher`), which keeps tread marks' chevrons dark and
+sharp from afar. No
 marks under water. Splat sizes are full extents (moho's `CreateSplat` places the corner at the
 centre minus half the size), so small units' tracks (engineers: 0.55 x 0.4 of a two-strip
 texture) are faint by design.

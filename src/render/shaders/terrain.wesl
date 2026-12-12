@@ -855,9 +855,15 @@ struct DecalGlowOut {
     return DecalGlowOut(vec4<f32>(0.0), vec4<f32>(glow, 0.0, 0.0, 0.0));
 }
 
+// Seconds a splat takes to fade out once its life is over: moho's
+// `CWldSession::DoBeat` takes 0.05 off a timed splat's alpha every beat
+// after its remove beat (MohoEngine.dll 0x1043cc46), removing it at 0, so
+// 20 beats (`terrain::SPLAT_FADE`).
+const SPLAT_FADE: f32 = 2.0;
+
 // Splats (timed: tread marks, footprints, CreateSplat): lit like albedo decals. Moho
-// keeps a splat opaque and eases it out (`CWldTerrainDecal::AdjustAlpha`;
-// here the last quarter of its life, in game seconds `g.params.z`), and
+// keeps a splat opaque for its `duration` and then fades it out linearly
+// over `SPLAT_FADE` (game seconds `g.params.z`), and
 // fades it out over the last quarter of its LOD distance
 // (`GetLODAlpha`, `ren_DecalFadeFraction`); marks not born yet, expired or
 // beyond their LOD collapse. Each lies on the terrain's own cells under it,
@@ -881,7 +887,7 @@ struct SplatOut {
     let life = max(heading_time.z, 1e-3);
     let lod = heading_time.w;
     let age = g.params.z - born;
-    let age_fade = clamp((life - age) / (0.25 * life), 0.0, 1.0);
+    let age_fade = clamp(1.0 - (age - life) / SPLAT_FADE, 0.0, 1.0);
     let centre = centre_half.xy;
     let half = max(centre_half.zw, vec2<f32>(1e-3));
     let depth = dot(vec3<f32>(centre.x, g.camera.y, centre.y) - g.camera.xyz, g.forward.xyz) * g.forward.w;
@@ -922,8 +928,12 @@ fn splat_uv(xz: vec2<f32>, centre: vec2<f32>, half: vec2<f32>, s: f32, c: f32) -
     return l / (2.0 * half) + 0.5;
 }
 
+// The texture's top level only: moho draws splats from one atlas
+// (`CD3DTextureBatcher`, 1024 x 1024, made without mips: MohoEngine.dll
+// 0x10045310, from 0x103c161f), so a tread mark keeps its texture's sharp
+// dark chevrons at any zoom where mips would blur them into a faint smear.
 @fragment fn fs_splat(i: SplatOut) -> @location(0) vec4<f32> {
-    let albedo = textureSample(decal_tex, clamp_smp, i.uv);
+    let albedo = textureSampleLevel(decal_tex, clamp_smp, i.uv, 0.0);
     let n = normalize(textureLoad(decal_normal_buffer, vec2<i32>(i.clip.xy), 0).xyz * 2.0 - 1.0);
     let c = shade(i.world, n, vec4<f32>(albedo.rgb, spec_alpha(vec4<f32>(0.0))), 0.5, textureLoad(decal_light_buffer, vec2<i32>(i.clip.xy), 0));
     return vec4<f32>(to_target(overlay(i.world.xz, c)), albedo.a * clamp(i.fade, 0.0, 1.0) * inside(i.uv));
