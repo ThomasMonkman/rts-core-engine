@@ -1618,6 +1618,38 @@ fn unit_command_data_unions_the_selection() {
     assert!(ok, "{why}");
 }
 
+/// `GetUnitCommandData` over another army's units, as a player: an enemy
+/// factory clicked to inspect it offers no orders and nothing to build, so
+/// the interface opens no build menu for it (#253); with the player's own
+/// factory, only that one's. An observer sees the enemy's.
+#[test]
+fn unit_command_data_leaves_out_other_armies() {
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    let info = |id, army| UnitInfo { id, blueprint: "ueb0101".into(), army, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, detail: None };
+    vm.update_units(&[info(1, 1), info(2, 2)]).unwrap();
+    let check = || -> (bool, String) {
+        vm.lua()
+            .load(
+                r#"
+                local o, t, enemy = GetUnitCommandData({ __engine_unit(2) })
+                local _, _, both = GetUnitCommandData({ __engine_unit(1), __engine_unit(2) })
+                return table.getn(o) == 0 and table.getn(t) == 0 and not EntityCategoryContains(enemy, 'uel0105'),
+                    EntityCategoryContains(both, 'uel0105')
+                "#,
+            )
+            .eval::<(bool, bool)>()
+            .map(|(none, own)| (none && own, format!("enemy empty {none}, own builds {own}")))
+            .unwrap()
+    };
+    vm.lua().set_named_registry_value("user.focus_army", 1).unwrap();
+    let (ok, why) = check();
+    assert!(ok, "as army 1: {why}");
+    vm.lua().set_named_registry_value("user.focus_army", -1).unwrap();
+    let enemy: bool = vm.lua().load("local _, _, b = GetUnitCommandData({ __engine_unit(2) }) return EntityCategoryContains(b, 'uel0105')").eval().unwrap();
+    assert!(enemy, "an observer sees the enemy factory's builds");
+}
+
 /// `GetUnitCommandData` for a structure with upgrades queued offers what
 /// the last upgrade's structure builds, less that structure itself, not
 /// its own buildables: a T2 extractor upgrading to T3 offers nothing (the

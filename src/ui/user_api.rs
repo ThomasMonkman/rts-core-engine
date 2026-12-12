@@ -701,9 +701,18 @@ fn unit_command_data(lua: &Lua, units: &[Obj<moho::UserUnit>]) -> LuaResult<(Vec
     let (mut order_bits, mut toggle_bits) = (0u32, 0u32);
     // Units with an upgrade queued or a restriction: their own sets.
     let mut own_sets: Vec<CategorySet> = Vec::new();
+    // A player commands only its own army's units: another army's (an
+    // enemy's or an ally's, clicked to inspect) give no orders and build
+    // nothing, so FAF opens no construction or orders panel for them
+    // (#253). An observer (focus -1) sees any army's.
+    let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
+    let army_key = key("army")?;
     for u in units {
         // A dead unit (its data gone) has no blueprint.
         let Some(d) = data.raw_get::<Option<LuaTable>>(u.raw_get::<LuaValue>(&id_key)?)? else { continue };
+        if focus >= 1 && d.raw_get::<Option<i64>>(&army_key)? != Some(focus) {
+            continue;
+        }
         let Some(bp) = d.raw_get::<Option<LuaString>>(&bp_key)? else { continue };
         let bp = bp.to_str()?;
         part(&mut used, &bp)?;
