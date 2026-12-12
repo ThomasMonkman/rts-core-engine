@@ -80,8 +80,8 @@ pub struct Row {
     /// `[0..2]`: this tick's tread scroll (two `f32`s as bits). `[2]`: the
     /// entity's block of the pose ops ([`NO_BLOCK`]: it has none): its
     /// header, then its records. `[3]`: the collision box's half width (low
-    /// 16 bits) and half depth (high), as `f16`s: the lifebar's fallback
-    /// size. A projectile launched this tick ([`flags::LAUNCHED`]) holds
+    /// 16 bits) and half depth (high), as `f16`s: how far the mesh cull
+    /// lets it reach (`mesh_compute.wesl`). A projectile launched this tick ([`flags::LAUNCHED`]) holds
     /// its launch point in `[0..3]` instead (a projectile doesn't scroll;
     /// one with pose ops keeps them and starts where it is).
     pub extra: [u32; 4],
@@ -121,7 +121,21 @@ pub mod flags {
     pub const FAKE: u32 = 1 << 21;
     /// `Row::extra[0..3]` is where it was launched from this tick.
     pub const LAUNCHED: u32 = 1 << 22;
-    // Bits 23..32 are free.
+    /// Its fuel ratio (the lifebars' second bar), 9 bits: 0..=[`FUEL_FULL`]
+    /// in [`FUEL_FULL`]ths, [`FUEL_NONE`]: it uses no fuel.
+    pub const FUEL_SHIFT: u32 = 23;
+    pub const FUEL_FULL: u32 = 510;
+    pub const FUEL_NONE: u32 = 511;
+}
+
+/// `fuel` ([`EntityView::fuel`]) as [`flags::FUEL_SHIFT`]'s 9 bits: a
+/// ratio above 0 stays above 0 (moho draws the bar for any fuel left).
+fn fuel_bits(fuel: f32) -> u32 {
+    if fuel < 0.0 {
+        return flags::FUEL_NONE;
+    }
+    let n = (fuel.min(1.0) * flags::FUEL_FULL as f32).round() as u32;
+    if n == 0 && fuel > 0.0 { 1 } else { n }
 }
 
 fn kind_bits(k: ViewKind) -> u32 {
@@ -144,8 +158,8 @@ fn sighting_bits(s: Sighting) -> u32 {
     }
 }
 
-/// `v` as an IEEE half float's bits (round to nearest; the lifebar sizes
-/// are small positive numbers).
+/// `v` as an IEEE half float's bits (round to nearest; the collision
+/// box's half sizes are small positive numbers).
 fn f16_bits(v: f32) -> u32 {
     let b = v.to_bits();
     let (sign, exp, man) = ((b >> 16) & 0x8000, ((b >> 23) & 0xff) as i32 - 127, b & 0x7f_ffff);
@@ -192,6 +206,7 @@ fn pack(e: &EntityView, named: bool) -> Row {
     set(&mut f, e.attached, flags::ATTACHED);
     set(&mut f, e.in_builder, flags::IN_BUILDER);
     set(&mut f, unit && e.build < 1.0, flags::BUILDING);
+    f |= fuel_bits(e.fuel) << flags::FUEL_SHIFT;
     Row {
         position: e.position,
         flags: f,
@@ -1358,8 +1373,23 @@ impl Table {
 mod tests {
     use super::*;
 
+    /// The lifebars' fuel ratio: none apart from empty, any fuel left
+    /// above 0 (moho draws the bar for it), full at the top.
     #[test]
-    fn half_floats_round_trip_the_sizes_lifebars_use() {
+    fn fuel_bits_keep_none_empty_and_any_fuel_left_apart() {
+        assert_eq!(fuel_bits(-1.0), flags::FUEL_NONE, "uses no fuel");
+        assert_eq!(fuel_bits(0.0), 0, "out of fuel");
+        assert_eq!(fuel_bits(0.0017), 1, "a landed aircraft's first refuel tick");
+        assert_eq!(fuel_bits(0.5), flags::FUEL_FULL / 2);
+        assert_eq!(fuel_bits(1.0), flags::FUEL_FULL);
+        assert_eq!(fuel_bits(1.5), flags::FUEL_FULL);
+        let unit = EntityView { id: 1, kind: ViewKind::Unit, army: 1, position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        assert_eq!(pack(&EntityView { fuel: 0.5, ..unit }, false).flags >> flags::FUEL_SHIFT, flags::FUEL_FULL / 2, "the top 9 bits");
+        assert_eq!(pack(&unit, false).flags >> flags::FUEL_SHIFT, flags::FUEL_NONE);
+    }
+
+    #[test]
+    fn half_floats_round_trip_the_box_sizes() {
         assert_eq!(f16_bits(0.0), 0);
         assert_eq!(f16_bits(1.0), 0x3c00);
         assert_eq!(f16_bits(0.5), 0x3800);

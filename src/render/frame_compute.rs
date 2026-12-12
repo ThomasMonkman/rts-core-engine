@@ -93,11 +93,13 @@ impl CullView {
     }
 
     /// A world view: `rect` in window pixels, icons clipped to it and
-    /// listed up to `margin` pixels outside it; `cascades`: its sun shadow
-    /// cascades (none: no shadows drawn).
-    pub fn world(view_proj: glam::Mat4, rect: [f32; 4], lod: &super::camera::LodPlane, zoom: f32, margin: f32, cascades: Option<&super::shadows::Cascades>) -> Self {
+    /// listed up to `margin` pixels outside it; `lod_scale`: the camera's
+    /// LOD scale (`SC_CameraScaleLOD`), which `lod` includes and the
+    /// lifebars' size leaves out; `cascades`: its sun shadow cascades
+    /// (none: no shadows drawn).
+    pub fn world(view_proj: glam::Mat4, rect: [f32; 4], lod: &super::camera::LodPlane, lod_scale: f32, zoom: f32, margin: f32, cascades: Option<&super::shadows::Cascades>) -> Self {
         let n = lod.forward * lod.scale;
-        let mut v = Self { view_proj: view_proj.to_cols_array_2d(), rect, clip: rect, lod: [n.x, n.y, n.z, -n.dot(lod.eye)], params: [zoom, margin, 0.0, 0.0], kind: [VIEW_WORLD, 0, 0, 0], planes: super::scene::frustum_planes(view_proj).map(|p| p.to_array()), ..Self::zeroed() };
+        let mut v = Self { view_proj: view_proj.to_cols_array_2d(), rect, clip: rect, lod: [n.x, n.y, n.z, -n.dot(lod.eye)], params: [zoom, margin, lod_scale, 0.0], kind: [VIEW_WORLD, 0, 0, 0], planes: super::scene::frustum_planes(view_proj).map(|p| p.to_array()), ..Self::zeroed() };
         if let Some(c) = cascades {
             v.shadow[0] = c.count as u32;
             for i in 0..c.count {

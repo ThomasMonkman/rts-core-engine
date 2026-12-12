@@ -19,7 +19,7 @@
 //      fragments behind a later icon's opaque texel, which never reach the
 //      picture (an opaque texel replaces what is under it).
 // The picture is the same, pixel for pixel.
-import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, IconEntry, NONE, ARMY_SHIFT, KIND_PROJECTILE, BUILDING, icon_shown, bar_shown, instance_position, view_pixel, row_kind};
+import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, IconEntry, NONE, ARMY_SHIFT, KIND_PROJECTILE, FUEL_SHIFT, FUEL_FULL, FUEL_NONE, icon_shown, bar_shown, instance_position, view_pixel, row_kind};
 
 // The interface's group 0 (`ui.wesl`): the target's size.
 struct Screen { size: vec2<f32>, linear_target: f32, pad: f32 };
@@ -183,32 +183,43 @@ fn icon_vertex(k: u32, index: u32, nearer: u32) -> VOut {
 // bars, each a black backing and a fill. Drawn under the view's icons.
 //
 // The pixels are moho's (MohoEngine.dll 0x104213f0, its `DrawQuad`s at
-// 0x104218fa..0x10421bb3):
+// 0x104218fa..0x10421bb3), measured in FAF (`probe_gfx_lifebars`):
 // - the bar is `LifeBarSize` by `LifeBarHeight` world units, in pixels at
 //   the unit's place by the camera's LOD metric over the view's width (the
-//   plane at camera +0x2a4, `SetLODScale` 0x1006e030: world units a pixel);
-// - it is centred on the whole pixel (`floor`) the unit's position
-//   projects to once moved `LifeBarOffset` + 0.1 down the view's up axis;
+//   plane at camera +0x2a4: world units a pixel), less the LOD scale
+//   (`SC_CameraScaleLOD` 1, 2 and 3 draw the same pixels);
+// - it is centred half a pixel up and left of the whole pixel (`floor`)
+//   the unit's position projects to once moved `LifeBarOffset` + 0.1 down
+//   the view's up axis (D3D9's pixel centres are on whole coordinates), so
+//   a bar's width and height in pixels come out even (twice the half
+//   size, rounded);
 // - a bar under another is its height + 2 pixels lower;
 // - the backing is the whole rectangle, black; the fill starts a pixel in
 //   from its left and top, ends at the fraction of (the width - 1) from
 //   the left edge, and is (the height - 1) or 2 pixels deep, the larger;
+//   a fill shorter than its pixel in (a fraction under 1 / (width - 1)) is
+//   drawn back to front, as D3D9 draws it: the one column at the left;
 // - neither is anti-aliased: an edge is on the first whole pixel at or
 //   past it.
 // The 1 and 2 pixels are interface pixels here (a HiDPI display's bars
 // keep their borders).
 //
-// Which bars, as ever: a unit being built shows its progress (moho's
-// `ui_ProgressBarColor`, 0xFFFF9900) in place of its health; else its
-// health (moho's `ui_LifeBarGoodColor` above `ui_LifeBarGoodCutoff`,
+// Which bars (0x10421727..0x1042181c, the unit's +0x1a4 fuel, +0x1a8
+// shield, +0x1bc work progress): its health, whatever its build fraction
+// (moho's `ui_LifeBarGoodColor` above `ui_LifeBarGoodCutoff`,
 // `ui_LifeBarMedColor` above `ui_LifeBarBadCutoff`, else
 // `ui_LifeBarBadColor`: green, yellow, red, 0.75 and 0.25, .data
-// 0x10898e04-0x10898e14), its shield under it if it has one (the blue of
-// the interface's shield bar, 0x00C2F7), then its job (the progress
-// colour). A blueprint without a `LifeBarSize` takes its collision box's
-// width, and its depth as the offset.
+// 0x10898e04-0x10898e14); then, with its shield above 0, the shield
+// (FAF's 0x00C3F7) and under it its work progress (FAF's 0xFF9900);
+// without, its fuel (FAF's 0xF4EC4D) when that is above its work
+// progress, else the work progress. A bar after the health's shows only
+// above 0. (Moho's out-of-fuel blink, a full red bar every other half
+// second at a fuel of 0, was never seen in FAF and isn't drawn.) A
+// blueprint the table has no row for takes moho's defaults (size 1,
+// height 0.1, offset 0: `snapshot::lifebar`).
 const BAR_PROGRESS: vec3<f32> = vec3<f32>(1.0, 0.6, 0.0);
-const BAR_SHIELD: vec3<f32> = vec3<f32>(0.0, 0.7607843, 0.9686275);
+const BAR_SHIELD: vec3<f32> = vec3<f32>(0.0, 0.7647059, 0.9686275);
+const BAR_FUEL: vec3<f32> = vec3<f32>(0.95686275, 0.9254902, 0.3019608);
 
 @vertex fn vs_bar(@builtin(vertex_index) k: u32, @builtin(instance_index) instance: u32) -> VOut {
     var o: VOut;
@@ -236,13 +247,12 @@ const BAR_SHIELD: vec3<f32> = vec3<f32>(0.0, 0.7607843, 0.9686275);
         return o;
     }
     var size = life.x;
-    var height = max(life.y, 0.05);
+    var height = life.y;
     var offset = life.z;
     if (life.x == 0.0) {
-        let half = unpack2x16float(row.extra.w);
-        size = half.x * 2.0;
-        height = 0.075;
-        offset = half.y;
+        size = 1.0;
+        height = 0.1;
+        offset = 0.0;
     }
     // Which bar this vertex is of, and what it shows.
     let bar = k / 12u;
@@ -250,15 +260,12 @@ const BAR_SHIELD: vec3<f32> = vec3<f32>(0.0, 0.7607843, 0.9686275);
     let corner = k % 6u;
     let work = f32(row.work_shield & 0xffffu) / 65535.0;
     let shield_bits = row.work_shield >> 16u;
-    let shielded = shield_bits != 0xffffu;
-    var fraction = -1.0;
-    var colour = vec3<f32>(0.0);
-    if ((row.flags & BUILDING) != 0u) {
-        if (bar == 0u) {
-            fraction = entity.color.a;
-            colour = BAR_PROGRESS;
-        }
-    } else if (bar == 0u) {
+    let shield = select(f32(shield_bits) / 65535.0, 0.0, shield_bits == 0xffffu);
+    let fuel_bits = (row.flags >> FUEL_SHIFT) & 0x1ffu;
+    let fuel = select(f32(fuel_bits) / f32(FUEL_FULL), -1.0, fuel_bits == FUEL_NONE);
+    var fraction = 0.0;
+    var colour = BAR_PROGRESS;
+    if (bar == 0u) {
         fraction = entity.misc.z;
         colour = vec3<f32>(1.0, 0.0, 0.0);
         if (fraction > 0.75) {
@@ -266,14 +273,17 @@ const BAR_SHIELD: vec3<f32> = vec3<f32>(0.0, 0.7607843, 0.9686275);
         } else if (fraction > 0.25) {
             colour = vec3<f32>(1.0, 1.0, 0.0);
         }
-    } else if (bar == 1u && shielded) {
-        fraction = f32(shield_bits) / 65535.0;
-        colour = BAR_SHIELD;
-    } else if (work > 0.0 && (bar == 1u || shielded)) {
+    } else if (shield > 0.0) {
+        fraction = select(work, shield, bar == 1u);
+        colour = select(BAR_PROGRESS, BAR_SHIELD, bar == 1u);
+    } else if (bar == 1u) {
         fraction = work;
-        colour = BAR_PROGRESS;
+        if (fuel > work) {
+            fraction = fuel;
+            colour = BAR_FUEL;
+        }
     }
-    if (fraction < 0.0) {
+    if (bar != 0u && fraction <= 0.0) {
         return o;
     }
     fraction = clamp(fraction, 0.0, 1.0);
@@ -281,20 +291,21 @@ const BAR_SHIELD: vec3<f32> = vec3<f32>(0.0, 0.7607843, 0.9686275);
     // which the projection only scales.
     let up = normalize(vec3<f32>(view.view_proj[0].y, view.view_proj[1].y, view.view_proj[2].y));
     let at = view_pixel(view, p - up * (offset + 0.1));
-    let per_pixel = (dot(view.lod.xyz, p) + view.lod.w) / max(view.rect.z - view.rect.x, 1.0);
+    let per_pixel = (dot(view.lod.xyz, p) + view.lod.w) / max(view.params.z, 1e-6) / max(view.rect.z - view.rect.x, 1.0);
     if (at.z == 0.0 || per_pixel <= 0.0) {
         return o;
     }
     let px = max(rnd(frame.blend.z), 1.0);
     let w = size / per_pixel;
     let h = height / per_pixel;
-    let left = floor(at.x) - w / 2.0;
-    let top = floor(at.y) - h / 2.0 + f32(bar) * (h + 2.0 * px);
+    let left = floor(at.x) - 0.5 - w / 2.0;
+    let top = floor(at.y) - 0.5 - h / 2.0 + f32(bar) * (h + 2.0 * px);
     var lt = vec2<f32>(left, top);
     var rb = vec2<f32>(left + w, top + h);
     if (fill) {
-        lt = vec2<f32>(left + px, top + px);
-        rb = vec2<f32>(left + fraction * (w - px), top + max(h - px, 2.0 * px));
+        let end = left + fraction * (w - px);
+        lt = vec2<f32>(min(left + px, end), top + px);
+        rb = vec2<f32>(max(left + px, end), top + max(h - px, 2.0 * px));
     }
     // Whole pixels, clipped to the view.
     let a = max(ceil(lt), view.clip.xy);

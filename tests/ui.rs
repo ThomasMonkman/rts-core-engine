@@ -1007,7 +1007,7 @@ fn dying_units_are_dead_to_the_interface() {
     use rts_core_engine::engine::snapshot::{EntityView, Sighting, ViewKind};
     use rts_core_engine::ui::UnitInfo;
     let Some(vm) = vm() else { return };
-    let view = |id, kind| EntityView { id, kind, army: 1, position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+    let view = |id, kind| EntityView { id, kind, army: 1, position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
     let info = |e: &EntityView| UnitInfo { id: e.id, blueprint: "uea0102".into(), army: e.army, health: e.health, max_health: e.max_health, build_rate: e.build_rate, build: e.build, position: e.position, work: 0.0, shield: 0.0, detail: None };
     let dead = |id: u32| vm.lua().load(format!("return __engine_unit({id}):IsDead()")).eval::<bool>().unwrap();
     let frame = [view(7, ViewKind::Unit), view(8, ViewKind::Unit)];

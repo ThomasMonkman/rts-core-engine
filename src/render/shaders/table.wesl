@@ -36,6 +36,10 @@ const ARMY_SHIFT: u32 = 12u;
 const NAMED: u32 = 0x100000u;
 const FAKE: u32 = 0x200000u;
 const LAUNCHED: u32 = 0x400000u;
+// The fuel ratio, 9 bits from FUEL_SHIFT: 0..FUEL_FULL, FUEL_NONE: none.
+const FUEL_SHIFT: u32 = 23u;
+const FUEL_FULL: u32 = 510u;
+const FUEL_NONE: u32 = 511u;
 
 const KIND_UNIT: u32 = 0u;
 const KIND_STRUCTURE: u32 = 1u;
@@ -167,7 +171,9 @@ struct CullView {
     // The LOD plane: the metric of point p is dot(xyz, p) + w
     // (`camera::LodPlane`).
     lod: vec4<f32>,
-    // x = zoom, y = pixels past the clip rectangle an icon's centre may be.
+    // x = zoom, y = pixels past the clip rectangle an icon's centre may be,
+    // z = the camera's LOD scale (`SC_CameraScaleLOD`: `lod` includes it;
+    // the lifebars' size doesn't).
     params: vec4<f32>,
     // x = VIEW_*, y = its index.
     kind: vec4<u32>,
