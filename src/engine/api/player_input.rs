@@ -89,7 +89,8 @@ fn take_networked_input(lua: &Lua, now: u64) -> bool {
     if lua.app_data_ref::<crate::net::lockstep::Lockstep>().is_none() {
         return false;
     }
-    let mut local = lua.app_data_mut::<InputLink>().map(|mut l| l.drain()).unwrap_or_default();
+    let limit = crate::engine::snapshot::consumer_commands(lua);
+    let mut local = lua.app_data_mut::<InputLink>().map(|mut l| l.drain(limit)).unwrap_or_default();
     if let Some(mut bot) = lua.app_data_mut::<crate::net::bot::Bot>() {
         local.extend(bot.commands(lua, now));
     }
@@ -118,7 +119,8 @@ fn take_due(lua: &Lua, now: u64, networked: bool) -> Option<Vec<Scheduled>> {
         // game speed changes still apply (as moho's replay speed keys).
         let replay = lua.app_data_ref::<crate::engine::api::army::Replay>().is_some_and(|r| r.0);
         let keep = |c: &PlayerCommand| !replay || matches!(c.toggle, Some(crate::engine::sim::input::Toggle::GameSpeed(_)));
-        link.drain_into(&mut stream, now, crate::engine::api::command_source::local_source(lua), keep);
+        let limit = crate::engine::snapshot::consumer_commands(lua);
+        link.drain_into(&mut stream, now, crate::engine::api::command_source::local_source(lua), limit, keep);
     }
     (!stream.is_empty()).then(|| stream.take_due(now))
 }

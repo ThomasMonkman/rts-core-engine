@@ -142,6 +142,9 @@ pub fn apply(cli: &mut Cli, case: BenchCase) -> Result<(String, u64, u64), Strin
     let measured = cli.ticks.unwrap_or(preset.ticks);
     if !cli.bench_window {
         cli.headless = true;
+        // As a player's game: the interface on its own thread, fed a
+        // snapshot every tick.
+        cli.headless_with_ui = true;
     }
     // A session from the command line, not the front end (which, headless,
     // would wait for a lobby forever).

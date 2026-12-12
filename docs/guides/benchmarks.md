@@ -32,7 +32,7 @@ Add or extend a bench whenever you add or change per-tick, per-unit or startup c
 
 ## Whole-game benchmark (`--bench`)
 
-`--bench <case>` runs one of the stress tests headless as a benchmark: a fixed map, script, seed and length, then a summary on stdout:
+`--bench <case>` runs one of the stress tests headless as a benchmark, with FAF's interface running as in a player's game: a fixed map, script, seed and length, then a summary on stdout:
 
 ```sh
 cargo run --release -- --bench land                 # one case
@@ -81,7 +81,14 @@ bench ai: 36000 ticks after 0 warmup, 17348 entities at most
 
   A frame is measured as the status bar measures it: the time since the head's last frame (what FPS and the percentiles count), and the main thread's, render thread's and GPU's time on it, the slowest of which is the time to make it (`made in`). What limited it is `cpu` or `gpu` when that work filled the frame, else `wait` (the bar's `vsync`: vsync, the Frametime cap, or waiting on something else). Only frames that drew a measured tick count. `graphics` is what's in effect at the end: FAF's Video options as the engine has them (anti-aliasing is SMAA or off: there's no MSAA), and the frame cap. Each head has its size in physical pixels, scale, mode (`windowed`, `borderless`, `fullscreen`, `offscreen`), refresh rate and present mode. In the JSON they're `window` (`speed`, `adapter`, `graphics`, `heads`); each head has the summary and every frame from tick 1 on as series (`frame_tick`, the tick it drew; `frame_at_ms`, since the first tick; `frame_ms`, `main_ms`, `render_ms`, `gpu_ms`; `bound`, a letter a frame: `c`, `g`, `w`, or `h` when the window was hidden). The graph puts each frame on the tick it drew: frames a second for every head, and each head's frame time. `--bench all --bench-window` runs each case in a window in turn, and its table gets an `fps` column. The sim's checksum is the same as headless. `src/engine/bench_frames.rs` and `src/render/bench.rs`.
 
-  A window runs FAF's interface Lua, and a headless bench doesn't. The stress cases get nothing from it, so their checksums match headless. In the `ai` game it sends the sim `SimCallback`s (`SpawnSpecialPing` when a nuke launches, `ModeratorEvent`), the first at about tick 28,100, and from then on the checksum differs from headless. Compare a windowed `ai` run only with another windowed one, and use its frame and memory figures rather than its sim figures.
+  A window paces its interface by frames, not ticks, so in the `ai` game its `SimCallback`s (`SpawnSpecialPing` when a nuke launches, `ModeratorEvent`) can land on other ticks than a headless bench's, and from the first (about tick 28,000) the checksum can differ. The stress cases get no callbacks, so their checksums match headless. Compare a windowed `ai` run only with another windowed one, and use its frame and memory figures rather than its sim figures.
+- **The interface** (headless, as `--headless-with-ui`): the case runs FAF's interface Lua on its own thread, a tick behind the sim (see [running.md](running.md#headless)), so the `ai` game gets the interface's `SimCallback`s as a player's game does, and its checksum still repeats. The tick's time includes any wait for the interface (the `Interface` stage: none unless the interface is the slower), and the summary adds a line with the interface's own time:
+
+  ```
+    interface mean 0.33  p95 0.35 ms/tick on its own thread, the sim waited 0.03 ms/tick for it
+  ```
+
+  `--bench-out` has it per tick as `interface_ms`, and the graph adds an Interface chart: its own time against the sim's wait. The tick also builds a snapshot for it (the `Snapshot` stage, about 9% of the tick in every case), and the other stages run a few percent slower beside the interface's thread. So results recorded before the interface was part of every run compare only with each other: the stress cases' checksums are the same either way, the `ai` game's aren't.
 - The stress tests are found in a download's `stress-tests/` folder or the repo's `dev/scenes/stress` (with `dev/vault`), in the working folder or beside the program. The cases' lengths are in `src/bench.rs`; the engine side is `src/engine/bench.rs`.
 
 Compare builds as with criterion: the same case on the same quiet machine, before and after, ideally alternating.

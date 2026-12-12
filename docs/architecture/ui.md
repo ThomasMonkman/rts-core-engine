@@ -41,7 +41,7 @@ Restarting or leaving a session: [replays.md](replays.md#recordings). Saving and
 (`InternalSaveGame`, `LoadSavedGame`): [replays.md](replays.md#save-games).
 
 **Without a window** (`--headless-with-ui`), `render::headless_ui` boots it the same way and runs it in
-lockstep with the sim: one beat and one frame per tick
+lockstep with the sim, a tick behind it: one beat and one frame per tick
 ([running.md](../guides/running.md#headless)).
 
 ## Controls, layout and drawing

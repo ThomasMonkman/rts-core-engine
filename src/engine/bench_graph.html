@@ -396,6 +396,16 @@ function renderCase(r) {
     { label: "resident (the whole process)", color: "var(--s2)", value: b => b.rss },
     { label: "Lua heap", color: "var(--s3)", value: b => b.lua },
   ], 170, 1, v => int(v)) : null;
+  // `--headless-with-ui`: the interface's own time (its thread, a tick
+  // behind the sim) against the sim's wait for it (the Interface stage).
+  const ui = (r.interface_ms || []).length === n ? r.interface_ms : null;
+  const uiWait = ui && (r.stage_ms || []).find(([name]) => name === "Interface");
+  const meanOf = (series, b) => { let t = 0; for (let i = b.first - 1; i < b.last; i++) t += series[i] || 0; return t / (b.last - b.first + 1); };
+  const uiSeries = ui ? [
+    { label: "interface's own time", color: "var(--series-1)", value: b => meanOf(ui, b) },
+    ...(uiWait ? [{ label: "sim waiting for it", color: "var(--s2)", value: b => meanOf(uiWait[1], b) }] : []),
+  ] : [];
+  const c7 = ui ? lineChart("Interface (ms per tick)", uiSeries, 170, 0.1, v => `${+v.toFixed(2)}`) : null;
   // `--bench-window`: frames a second, every head on one chart; then each
   // head's time between frames and to make one.
   const HEAD_COLORS = ["var(--series-1)", "var(--s2)"];
@@ -445,7 +455,7 @@ function renderCase(r) {
   sec.append(caption);
 
   // The crosshair: one hairline through both charts, one readout.
-  const charts = [c1, c3, c4, c2, c5, c6, ...headCharts].filter(Boolean);
+  const charts = [c1, c3, c4, c2, c5, c6, c7, ...headCharts].filter(Boolean);
   const plots = [...sec.querySelectorAll(".plot")];
   const lines = charts.map(c => { const l = el("svg:line", { class: "cross", y1: PAD.t, y2: PAD.t + c.ih, visibility: "hidden" }); c.svg.append(l); return l; });
   const dots = [c1, c2].filter(Boolean).map(c => { const d = el("svg:circle", { r: 4, fill: "var(--series-1)", stroke: "var(--surface-1)", "stroke-width": 2, visibility: "hidden" }); c.svg.append(d); return d; });
@@ -490,6 +500,10 @@ function renderCase(r) {
       const most = b.first === b.last ? "" : " (most)";
       tip.append(row(`${int(b.rss)} MiB`, `resident${most}`, true, "var(--s2)"));
       tip.append(row(`${int(b.lua)} MiB`, `Lua heap${most}`, true, "var(--s3)"));
+    }
+    if (c7) {
+      tip.append(el("div", { class: "h" }, `interface${each}`));
+      for (const s of uiSeries) tip.append(row(`${fmt(s.value(b))} ms`, s.label, true, s.color));
     }
     heads.forEach((h, hi) => {
       const f = fb[hi][i];

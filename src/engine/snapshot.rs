@@ -1183,8 +1183,34 @@ pub struct SnapshotSink {
     sent_game_over: bool,
     /// Lockstep with the consumer (`--headless-with-ui`): every snapshot is
     /// delivered (none dropped), and after each tick the sim waits for the
-    /// consumer to say it has handled it ([`await_consumer`]).
-    consumer: Option<Receiver<u64>>,
+    /// consumer to have handled all but the latest ([`await_consumer`]).
+    consumer: Option<Consumer>,
+}
+
+/// A consumer in lockstep with the sim ([`SnapshotSink::lockstep`]) has
+/// handled a snapshot.
+pub struct Handled {
+    /// The player commands it has sent so far (those in reply to this
+    /// snapshot last).
+    pub commands: u64,
+    /// How long it took (wall time, for `--bench`).
+    pub took: std::time::Duration,
+}
+
+/// A consumer in lockstep with the sim ([`SnapshotSink::lockstep`]).
+struct Consumer {
+    /// One message per snapshot handled.
+    rx: Receiver<Handled>,
+    /// Snapshots delivered to it.
+    sent: u64,
+    /// Snapshots it has said it handled.
+    handled: u64,
+    /// The commands it had sent by the last of those: what the sim may take
+    /// from it ([`consumer_commands`]).
+    commands: u64,
+    /// Its time on the snapshots it has handled since the last
+    /// [`take_consumer_time`].
+    took: std::time::Duration,
 }
 
 /// A connected sink/receiver pair (capacity: a few snapshots) and the
@@ -1220,37 +1246,68 @@ impl SnapshotSink {
         Self { consumer: self.consumer, ..Self::new(self.tx, self.in_flight, self.request) }
     }
 
-    /// Runs the sim in lockstep with the consumer: it sends the tick of
-    /// each snapshot it has handled (and anything it does in reply, such as
-    /// player commands, before that) on the returned sender, and the sim
-    /// waits for it after each tick. A consumer that goes away ends the
-    /// lockstep.
-    pub fn lockstep(&mut self) -> std::sync::mpsc::Sender<u64> {
+    /// Runs the sim in lockstep with the consumer: once it has handled a
+    /// snapshot (and sent its player commands in reply) it says so on the
+    /// returned sender. A consumer that goes away ends the lockstep.
+    pub fn lockstep(&mut self) -> std::sync::mpsc::Sender<Handled> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.consumer = Some(rx);
+        self.consumer = Some(Consumer { rx, sent: 0, handled: 0, commands: 0, took: std::time::Duration::ZERO });
         tx
+    }
+
+    /// A snapshot went out: one more for a consumer in lockstep to handle.
+    fn delivered(&mut self) {
+        if let Some(consumer) = self.consumer.as_mut() {
+            consumer.sent += 1;
+        }
     }
 }
 
 /// Between ticks, in lockstep with the consumer ([`SnapshotSink::lockstep`]):
-/// waits until it has handled the latest tick's snapshot, so what it sends
-/// back in reply lands on the next tick whatever the wall clock does.
+/// waits until it has handled every snapshot but the latest. It handles the
+/// latest while the sim runs the next tick, and the sim takes only the
+/// commands sent in reply to the ones it waited for
+/// ([`consumer_commands`]), so a reply to tick N's snapshot runs on tick
+/// N + 2 whatever the wall clock does.
 /// `waiting` runs every second of the wait (the stall watchdog's beat).
+/// The wait is timed as the `Interface` stage.
 pub fn await_consumer(lua: &mlua::Lua, waiting: impl Fn()) {
-    let Some(mut sink) = lua.app_data_mut::<SnapshotSink>() else { return };
-    let tick = sink.tick;
-    let Some(rx) = &sink.consumer else { return };
-    loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(handled) if handled >= tick => return,
-            Ok(_) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => waiting(),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                sink.consumer = None;
-                return;
+    let started = std::time::Instant::now();
+    {
+        let Some(mut sink) = lua.app_data_mut::<SnapshotSink>() else { return };
+        let Some(consumer) = sink.consumer.as_mut() else { return };
+        while consumer.handled + 1 < consumer.sent {
+            match consumer.rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(h) => {
+                    consumer.handled += 1;
+                    consumer.commands = h.commands;
+                    consumer.took += h.took;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => waiting(),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    sink.consumer = None;
+                    break;
+                }
             }
         }
     }
+    if let Some(mut t) = lua.app_data_mut::<crate::engine::watchdog::StageTimes>() {
+        t.add(crate::engine::watchdog::Phase::Interface, started.elapsed());
+    }
+}
+
+/// In lockstep with a consumer: its time on the snapshots it has handled
+/// since the last call (`--bench`'s interface series).
+pub fn take_consumer_time(lua: &mlua::Lua) -> Option<std::time::Duration> {
+    let mut sink = lua.app_data_mut::<SnapshotSink>()?;
+    Some(std::mem::take(&mut sink.consumer.as_mut()?.took))
+}
+
+/// In lockstep with a consumer: how many of its player commands the sim may
+/// take (those sent in reply to snapshots [`await_consumer`] waited for; the
+/// rest wait for a later tick). `None`: no lockstep, take what has come.
+pub fn consumer_commands(lua: &mlua::Lua) -> Option<u64> {
+    lua.app_data_ref::<SnapshotSink>()?.consumer.as_ref().map(|c| c.commands)
 }
 
 fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::engine::sim::category::CategorySet>) -> EntityView {
@@ -1937,6 +1994,7 @@ impl SnapshotSink {
         self.in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let snap = Snapshot { ticket: Some(Ticket(self.in_flight.clone())), ..snap };
         if self.tx.try_send(snap).is_ok() {
+            self.delivered();
             self.sent_vfs = true;
         }
     }
@@ -1960,6 +2018,7 @@ impl SnapshotSink {
         self.in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let snap = Snapshot { ticket: Some(Ticket(self.in_flight.clone())), ..snap };
         if self.tx.try_send(snap).is_ok() {
+            self.delivered();
             self.terrain_version = Some(t.version);
         }
     }
@@ -3291,6 +3350,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     };
     match sent {
         Ok(()) => {
+            sink.delivered();
             // Only mark one-off data as delivered once it actually went out.
             if terrain_version.is_some() {
                 sink.terrain_version = terrain_version;

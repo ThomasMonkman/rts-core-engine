@@ -53,10 +53,13 @@ pub enum Phase {
     LuaGc,
     /// The destroy queue at the end of the beat (`OnDestroy`).
     Destroy,
+    /// Between ticks, waiting for the interface to handle the last tick's
+    /// snapshot (`--headless-with-ui`: `snapshot::await_consumer`).
+    Interface,
 }
 
 impl Phase {
-    const ALL: [Phase; 17] = [
+    const ALL: [Phase; 18] = [
         Phase::Idle,
         Phase::Economy,
         Phase::Threat,
@@ -74,6 +77,7 @@ impl Phase {
         Phase::Input,
         Phase::LuaGc,
         Phase::Destroy,
+        Phase::Interface,
     ];
 
     pub const COUNT: usize = Phase::ALL.len();
@@ -125,6 +129,13 @@ impl StageTimes {
             }
             self.this_tick = Default::default();
         }
+    }
+
+    /// `took` more of `phase`, timed outside a tick (no stage is running).
+    pub fn add(&mut self, phase: Phase, took: Duration) {
+        self.totals[phase as usize] += took;
+        self.this_tick[phase as usize] += took;
+        self.run_totals[phase as usize] += took;
     }
 
     /// Every stage's time since the engine started.
