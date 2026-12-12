@@ -65,8 +65,10 @@ struct Preset {
 /// within 100 of it), every one attack-moving on the middle. A 320-tick
 /// loop: the whole battle for 12 s (the armies spawning, one a tick), in
 /// close on the middle, along the brawl, out to a mid zoom and across to
-/// the west, out to the whole battle's icons, and back. Air's close-ups
-/// stay higher (the fighters fly).
+/// the west, out to the whole battle's icons, and back. Air starts further
+/// out (every army in view: 2600) for 6 s, then goes straight in on the
+/// middle for the first contact, close enough (90) that the fighters draw
+/// as models rather than strategic icons (at 150 they are still icons).
 const STRESS_63_LAND: &[Key] = &[
     key(0, 2048.0, 2048.0, 1200.0),
     key(120, 2048.0, 2048.0, 1200.0),
@@ -78,27 +80,30 @@ const STRESS_63_LAND: &[Key] = &[
     key(320, 2048.0, 2048.0, 1200.0),
 ];
 const STRESS_63_AIR: &[Key] = &[
-    key(0, 2048.0, 2048.0, 1200.0),
-    key(120, 2048.0, 2048.0, 1200.0),
-    key(160, 2056.0, 2056.0, 150.0),
-    key(210, 2160.0, 1960.0, 150.0),
+    key(0, 2048.0, 2048.0, 2600.0),
+    key(60, 2048.0, 2048.0, 2600.0),
+    key(110, 2052.0, 2052.0, 90.0),
+    key(170, 2052.0, 2052.0, 90.0),
+    key(210, 2160.0, 1960.0, 90.0),
     key(240, 2048.0, 2048.0, 600.0),
     key(270, 1720.0, 2048.0, 700.0),
-    key(295, 2048.0, 2048.0, 2400.0),
-    key(320, 2048.0, 2048.0, 1200.0),
+    key(295, 2048.0, 2048.0, 2600.0),
+    key(320, 2048.0, 2048.0, 2600.0),
 ];
-/// Seton's Clutch (20 km): army 2's fighters (from 357, 673) fly at army
-/// 1's start (672, 346). A 370-tick loop: the whole map for 12 s, in on
-/// army 2's fleet, with it across the middle, in close where they meet
-/// army 1's, a look at army 1's start, and out.
+/// Seton's Clutch (20 km): the two fleets (from 357, 673 and 672, 346)
+/// fly at each other's start and meet in the middle from about tick 120.
+/// A 370-tick loop: the whole map for 4 s, straight in on the middle for
+/// the first contact, close enough (110) that the fighters draw as models,
+/// across the brawl, out to a mid zoom, back in, and out.
 const AIR_DUEL_PATH: &[Key] = &[
     key(0, 512.0, 512.0, 1400.0),
-    key(120, 512.0, 512.0, 1400.0),
-    key(160, 357.0, 673.0, 300.0),
-    key(220, 520.0, 520.0, 400.0),
-    key(260, 650.0, 370.0, 200.0),
-    key(300, 640.0, 380.0, 120.0),
-    key(340, 660.0, 350.0, 350.0),
+    key(40, 512.0, 512.0, 1400.0),
+    key(100, 512.0, 512.0, 110.0),
+    key(170, 540.0, 490.0, 110.0),
+    key(230, 480.0, 540.0, 140.0),
+    key(270, 512.0, 512.0, 450.0),
+    key(310, 512.0, 512.0, 110.0),
+    key(340, 512.0, 512.0, 110.0),
     key(370, 512.0, 512.0, 1400.0),
 ];
 /// Emerald Crater (20 km): the two sides meet on a front across the middle
