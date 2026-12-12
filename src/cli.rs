@@ -180,6 +180,14 @@ pub struct Cli {
     #[arg(long, alias = "no-fxaa")]
     pub no_aa: bool,
 
+    /// Vsync on or off, whatever the profile (or a `--bench-window` run
+    /// without --prefs, which turns it off) says: `--vsync on` holds the
+    /// frames to the display's refresh rate, leaving the CPU and GPU to the
+    /// sim (on a Mac, frames drawn flat out slow it). The Video options and
+    /// `SC_VerticalSync` can still change it later.
+    #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+    pub vsync: Option<bool>,
+
     /// Time every render pass and the debug groups inside them on the GPU
     /// and log the mean ms of each every 120 frames (target `gpu_passes`;
     /// exact on NVIDIA and AMD, only the frame total is sound on Apple GPUs).
@@ -747,6 +755,15 @@ fn parse_audit_key(s: &str) -> Result<String, String> {
     }
 }
 
+/// `on` / `off` (also `true` / `false`, `1` / `0`).
+fn parse_on_off(v: &str) -> Result<bool, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        _ => Err(format!("{v}: on or off")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -907,5 +924,14 @@ mod tests {
     fn license_is_built_in() {
         assert!(LICENSE.contains("GNU GENERAL PUBLIC LICENSE") && LICENSE.contains("Version 3"));
         assert!(Cli::try_parse_args(["rts", "--license"]).unwrap().license);
+    }
+
+    #[test]
+    fn vsync_takes_on_or_off() {
+        assert_eq!(parse_on_off("on"), Ok(true));
+        assert_eq!(parse_on_off("OFF"), Ok(false));
+        assert!(parse_on_off("maybe").is_err());
+        let cli = Cli::try_parse_from(["rts-core-engine", "--vsync", "on"]).unwrap();
+        assert_eq!(cli.vsync, Some(true));
     }
 }

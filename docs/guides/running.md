@@ -316,6 +316,7 @@ switches through `GetCommandLineArg` ([networking.md](../architecture/networking
 | `--second-head <windowed\|offscreen\|w,h,hz>` | FAF's second head: a second window, drawn offscreen, or borderless on another monitor |
 | `--bench-window` | with `--bench`: run the case in this window and record each head's FPS and frame time, resolution and the graphics settings ([benchmarks.md](benchmarks.md#whole-game-benchmark---bench)) |
 | `--no-aa` | start with anti-aliasing off |
+| `--vsync on\|off` | vsync on or off, whatever the profile (or a `--bench-window` run, which turns it off) says; the Video options can still change it |
 | `--gpu-passes` | log each render pass's GPU time every 120 frames ([rendering.md](../architecture/rendering.md#gpu-time-per-pass---gpu-passes)) |
 | `--no-audio` | no sound output (use it for test runs); headless runs never open a device |
 | `--audio-dump <wav>` | write the first 20 s of the mix to a WAV ([audio.md](../architecture/audio.md)) |

@@ -367,9 +367,14 @@ pub fn apply_profile(s: &mut RenderState) {
     // `--bench-window`: the frame rate the machine makes, not its
     // display's or the Frametime option's (FAF's default is 8 ms a frame:
     // 125 a second at most, and every frame under it reads as waiting).
-    if s.bench_vsync_off {
-        lines.push("SC_VerticalSync 0".into());
+    if s.bench_uncapped {
         lines.push("sc_FrameTimeClamp 0".into());
+    }
+    // `--vsync on|off` wins; a bench window without --prefs is vsync off.
+    match s.force_vsync {
+        Some(on) => lines.push(format!("SC_VerticalSync {}", on as u8)),
+        None if s.bench_uncapped => lines.push("SC_VerticalSync 0".into()),
+        None => {}
     }
     for line in lines {
         run(s, &line);
