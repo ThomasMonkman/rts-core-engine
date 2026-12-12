@@ -1649,10 +1649,10 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         if let Some(d) = &s.world.deposits {
             vm.set_deposits(d.clone());
         }
-        let _ = world_span;
+        drop(world_span);
         let known_span = rts_core_engine::prof_span!("beat: held units refresh");
         let _ = vm.refresh_held_units(&s.ui_selection, |others| s.world.interface_units(others));
-        let _ = known_span;
+        drop(known_span);
         {
             let _s = rts_core_engine::prof_span!("beat: selection refresh");
             // Their command data changed: OnSelectionChanged again, paced
@@ -1737,7 +1737,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         }
         s.world.set_head_views(1, views);
         if let Some(h) = s.second.as_mut() {
-            h.ui_items = items;
+            h.ui_items = std::sync::Arc::new(items);
         }
     }
     // The range overlays the interface has on, and each kind's own style.
@@ -1761,7 +1761,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     if let Some(vm) = &s.ui {
         s.ui_cursor = vm.cursor();
     }
-    let _ = draw_list_span;
+    drop(draw_list_span);
     s.ui_items = items;
 }
 
@@ -2282,7 +2282,7 @@ pub fn second_frame(s: &mut RenderState) {
     frame.cursor = input.cursor.filter(|_| here).map(|(x, y)| [x as f32, y as f32]);
     frame.overlays.cursor = input.cursor.filter(|_| here);
     (frame.overlays.left_press, frame.overlays.right_press) = if here { (player.left_press, player.right_press) } else { (None, None) };
-    h.presenter.early(crate::render::present::Early { deltas: std::mem::take(&mut h.deltas), input: frame.clone() });
+    h.presenter.early(crate::render::present::Early { deltas: std::mem::take(&mut h.deltas), input: frame });
     // `--screenshot`: this head's frame first (the main window's exits).
     let capture = match &h.capture {
         Some(path) if h.capture_requested && !h.capture_sent => {
@@ -2292,11 +2292,12 @@ pub fn second_frame(s: &mut RenderState) {
         _ => None,
     };
     let (egui, egui_textures) = fps_readout(h, *show_status);
+    // (Its input is the first half's: the interface's part was in it.)
     h.presenter.late(crate::render::present::Late {
-        input: frame,
+        input: None,
         ui_items: h.ui_items.clone(),
         ui_scale: h.scale_factor.max(0.25),
-        egui,
+        egui: std::sync::Arc::new(egui),
         egui_textures,
         pixels_per_point: h.scale_factor.max(0.25),
         capture,
@@ -2746,7 +2747,7 @@ pub fn render_frame(s: &mut RenderState) {
         }
     });
     drop(debug);
-    let _ = egui_span;
+    drop(egui_span);
 
     // egui-winit sets the window's cursor (and shows it) whenever its icon
     // changes or the pointer comes back into the window: FAF's cursor is
@@ -2763,12 +2764,12 @@ pub fn render_frame(s: &mut RenderState) {
     let primitives = s
         .egui_ctx
         .tessellate(full_output.shapes, full_output.pixels_per_point);
-    let _ = tessellate_span;
+    drop(tessellate_span);
 
     s.settings.smaa = smaa;
     s.show_status = show_status;
     s.bar = bar;
-    let _ = ui_span;
+    drop(ui_span);
     // `--screenshot`: save this frame once the sim is far enough along (the
     // main menu: at --screenshot-tick in interface time, once its opening
     // animations are done).
@@ -2798,10 +2799,10 @@ pub fn render_frame(s: &mut RenderState) {
     let capture = capture.map(|path| Capture::Run { path, exit: true }).or_else(|| s.screenshot_request.take());
     // The second half: the interface's draw list, egui's output.
     let late = crate::render::present::Late {
-        input: s.frame_input.clone(),
-        ui_items: std::mem::take(&mut s.ui_items),
+        input: Some(s.frame_input.clone()),
+        ui_items: std::sync::Arc::new(std::mem::take(&mut s.ui_items)),
         ui_scale: s.ui_scale(),
-        egui: primitives,
+        egui: std::sync::Arc::new(primitives),
         egui_textures: full_output.textures_delta,
         pixels_per_point: full_output.pixels_per_point,
         capture,

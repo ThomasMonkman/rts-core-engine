@@ -1053,7 +1053,7 @@ impl Stage {
                 entry.2 = generation;
             }
         }
-        let _ = pose_span;
+        drop(pose_span);
         self.effect_ages.retain(|_, a| a.2 == generation);
         self.models.upload_palette(device, queue, &self.palette);
     }
@@ -1783,7 +1783,7 @@ impl Scene {
         }
         queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&instances));
         self.instance_count = instances.len() as u32;
-        let _ = upload_span;
+        drop(upload_span);
         {
             let _s = rts_core_engine::prof_span!("map prepare");
             self.map.prepare(device, queue);

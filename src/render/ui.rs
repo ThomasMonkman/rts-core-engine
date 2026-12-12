@@ -71,6 +71,21 @@ pub struct Icons<'a> {
     pub at: usize,
 }
 
+/// A frame's draw list in parts, drawn one after another (the frame's own
+/// items, then the interface's shared list, without copying it).
+#[derive(Clone, Copy)]
+struct Items<'a>(&'a [&'a [DrawItem]]);
+
+impl<'a> Items<'a> {
+    fn len(self) -> usize {
+        self.0.iter().map(|l| l.len()).sum()
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a DrawItem> {
+        self.0.iter().flat_map(|l| l.iter())
+    }
+}
+
 /// Where an image sits in the atlas (texels) and, for glyphs, how to place it.
 #[derive(Clone, Copy, Debug)]
 struct Slot {
@@ -625,10 +640,11 @@ impl UiRenderer {
         self.fonts.as_mut().map_or(0.0, |f| f.measure(family, size, text).advance)
     }
 
-    /// Builds this frame's vertices from the draw list and its instances
-    /// from the strategic icons, drawn under `items[icons.at..]` (`screen`
-    /// in pixels).
-    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[DrawItem], icons: Icons, screen: [f32; 2]) {
+    /// Builds this frame's vertices from the draw list (`lists`, one after
+    /// another) and its instances from the strategic icons, drawn under
+    /// the list's items from `icons.at` (`screen` in pixels).
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lists: &[&[DrawItem]], icons: Icons, screen: [f32; 2]) {
+        let items = Items(lists);
         self.reload_changed();
         queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&[screen[0], screen[1], if self.gamma_view { 0.0 } else { 1.0 }, 0.0]));
         let mut verts = Vec::with_capacity(items.len() * 6);
@@ -687,7 +703,7 @@ impl UiRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[DrawItem], icons: Icons, out: &mut Vec<Vertex>, instances: &mut Vec<IconInstance>, full: &mut bool) {
+    fn build(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: Items, icons: Icons, out: &mut Vec<Vertex>, instances: &mut Vec<IconInstance>, full: &mut bool) {
         let a = ATLAS as f32;
         // Vertices so far go to the current draw call; a quad from another
         // texture (or after icons) starts the next.
