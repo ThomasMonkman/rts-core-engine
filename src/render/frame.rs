@@ -2549,6 +2549,7 @@ pub fn render_frame(s: &mut RenderState) {
         entity_counts: s.world.frame().entity_counts,
         effects: s.world.effect_count(),
         particles: s.world.frame().particles,
+        particle_pressure: s.world.frame().particle_pressure,
         log_lines: s.collector.len(),
         frame_history: s.frame_times.samples().collect(),
         // The last 10 game seconds, about the span of the frame graph (all 300

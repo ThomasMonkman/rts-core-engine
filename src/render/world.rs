@@ -234,6 +234,8 @@ pub struct FrameResults {
     pub model_draws: usize,
     pub particle_draws: usize,
     pub particles: usize,
+    /// How hard the particles' emitters are thinning (`particles::Thin`).
+    pub particle_pressure: f32,
     /// Units, structures, projectiles and props in the tick drawn
     /// (`Tick::counts`).
     pub entity_counts: [usize; 4],
