@@ -1,8 +1,10 @@
 -- Air duel: PER_ARMY fighters each for two armies (their factions' T1
 -- interceptors, T2 fighter-bombers and T3 air superiority fighters). The
--- player's army (StressPlayerArmy, default 1: pass the same --player) is
--- left to you; the other attack-moves on your start. Each side spawns BATCH
--- a tick, and both see the whole map (StressFullVision = false: normal intel).
+-- player's army (StressPlayerArmy, default 1: pass the same --player)
+-- attack-moves on the other's start and the other on yours, so they meet
+-- in the middle (your orders take over the moment you give one). Each side
+-- spawns BATCH a tick, and both see the whole map (StressFullVision = false:
+-- normal intel).
 -- Run (windowed, you fly army 1):
 --   cargo run --release -- --no-audio --no-ai --armies 2 --player 1 \
 --     --map /maps/SCMP_009/SCMP_009_scenario.lua --script dev/scenes/stress/air_duel.lua
@@ -58,13 +60,16 @@ ForkThread(function()
         LOG('air duel: ', a.name, (a.human and ' (you)' or ''), ' has ', table.getn(a.units), ' aircraft')
     end
     WaitSeconds(2)
-    local player
-    for _, a in armies do if a.human then player = a end end
+    local player, enemy
     for _, a in armies do
-        if not a.human then
-            local target = player and player.start or {cx, 0, cz}  -- no player army: meet in the middle
-            IssueAggressiveMove(a.units, {target[1], GetTerrainHeight(target[1], target[3]), target[3]})
-        end
+        if a.human then player = a elseif not enemy then enemy = a end
+    end
+    for _, a in armies do
+        -- The others fly at the player's start, the player's at the first
+        -- enemy's (no player army: everyone meets in the middle).
+        local target = {cx, 0, cz}
+        if a.human and enemy then target = enemy.start elseif not a.human and player then target = player.start end
+        IssueAggressiveMove(a.units, {target[1], GetTerrainHeight(target[1], target[3]), target[3]})
     end
     LOG('air duel: attack ordered at tick ', GetGameTick())
     while true do
