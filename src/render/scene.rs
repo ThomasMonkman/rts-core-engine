@@ -1813,7 +1813,7 @@ impl Scene {
         let mut views = [CullView::off(); VIEWS];
         for (i, (out, v)) in views.iter_mut().zip(input.views.iter().take(MAX_VIEWS)).enumerate() {
             if let Some(c) = input.cameras.get(&v.camera) {
-                *out = CullView::world(c.view_proj(), v.rect, &CamView::of(c).lod_plane(), c.zoom, margin, self.cascades[i].as_ref().filter(|_| shadows));
+                *out = CullView::world(c.view_proj(), v.rect, &CamView::of(c).lod_plane(), c.lod_scale, c.zoom, margin, self.cascades[i].as_ref().filter(|_| shadows));
             }
         }
         if let Some(m) = &input.minimap {

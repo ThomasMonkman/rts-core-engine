@@ -66,6 +66,9 @@ pub struct EntityView {
     pub work: f32,
     /// Its shield's strength, 0..1 (`SetShieldRatio`); -1 = no shield.
     pub shield: f32,
+    /// Its fuel, 0..1 (`GetFuelRatio`); -1 = it uses none (no
+    /// `FuelUseTime`). Render-side: the lifebars' second bar.
+    pub fuel: f32,
     /// Index into [`Snapshot::blueprints`] (`u32::MAX` = unknown); for a
     /// projectile, its strategic icon (`Snapshot::new_projectile_icons`).
     pub blueprint: u32,
@@ -950,8 +953,8 @@ pub struct Snapshot {
     /// 0x10100840).
     pub blueprint_pick: Option<Arc<Vec<[f32; 5]>>>,
     /// Each blueprint's lifebar: `LifeBarSize` (width), `LifeBarHeight`,
-    /// `LifeBarOffset` (towards the bottom of the screen), in world units
-    /// (same index; zeros without them, width -1 for `LifeBarRender =
+    /// `LifeBarOffset` (towards the bottom of the screen), in world units,
+    /// moho's defaults filled in (same index; width -1 for `LifeBarRender =
     /// false`).
     pub blueprint_lifebars: Option<Arc<Vec<[f32; 3]>>>,
     /// Each blueprint's build skirt about its position (`x0, z0, x1, z1`,
@@ -1370,6 +1373,7 @@ fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::eng
         build: f(e.fraction_complete),
         work: e.unit.as_deref().map_or(0.0, |u| f(u.work_progress)),
         shield: e.unit.as_deref().filter(|u| u.has_shield).map_or(-1.0, |u| f(u.shield_ratio)),
+        fuel: e.unit.as_deref().filter(|u| u.fuel_use_time > crate::engine::sim::math::Fx::ZERO).map_or(-1.0, |u| f(u.fuel_ratio)),
         blueprint: if e.kind == EntityKind::Projectile { e.cold.strategic_icon } else { e.category_index }.unwrap_or(u32::MAX),
         mesh: e.cold.render_mesh.unwrap_or(u32::MAX),
         scale: [f(e.cold.draw_scale.x), f(e.cold.draw_scale.y), f(e.cold.draw_scale.z)],
@@ -2199,18 +2203,31 @@ fn blueprint_pick(lua: &mlua::Lua, ids: &[String]) -> Vec<[f32; 5]> {
         .collect()
 }
 
+/// A blueprint's lifebar from its `LifeBarSize`, `LifeBarHeight` and
+/// `LifeBarOffset` (`None`: not given), with moho's defaults: one not
+/// given is the `REntityBlueprint` constructor's (MohoEngine.dll
+/// 0x10100840: size 1 at +0x100, height 0.1 at +0x104, offset 0 at
+/// +0xfc); a size or height of 0 or less is the lifebar's own fallback
+/// (0x104213f0 reads 1.5 and 0.125 from .data 0x10898ddc / 0x10898dd8). A
+/// probe of FAF (`probe_gfx_lifebars`) measured the size: a blueprint
+/// without `LifeBarSize` draws 1 world unit wide whatever its `SizeX`, and
+/// without `LifeBarOffset` sits at its position.
+fn lifebar([size, height, offset]: [Option<f32>; 3]) -> [f32; 3] {
+    let or = |v: Option<f32>, unset: f32, zero: f32| v.map_or(unset, |v| if v > 0.0 { v } else { zero });
+    [or(size, 1.0, 1.5), or(height, 0.1, 0.125), offset.unwrap_or(0.0)]
+}
+
 /// Each blueprint's lifebar (see [`Snapshot::blueprint_lifebars`]).
 fn blueprint_lifebars(lua: &mlua::Lua, ids: &[String]) -> Vec<[f32; 3]> {
     use mlua::prelude::*;
     let bps: Option<LuaTable> = lua.globals().raw_get("__blueprints").ok().flatten();
     ids.iter()
         .map(|id| {
-            let Some(bp) = bps.as_ref().and_then(|b| b.raw_get::<Option<LuaTable>>(id.as_str()).ok().flatten()) else { return [0.0; 3] };
+            let Some(bp) = bps.as_ref().and_then(|b| b.raw_get::<Option<LuaTable>>(id.as_str()).ok().flatten()) else { return lifebar([None; 3]) };
             if bp.raw_get::<Option<bool>>("LifeBarRender").ok().flatten() == Some(false) {
                 return [-1.0, 0.0, 0.0];
             }
-            let get = |k: &str| bp.raw_get::<Option<f64>>(k).ok().flatten().unwrap_or(0.0) as f32;
-            [get("LifeBarSize"), get("LifeBarHeight"), get("LifeBarOffset")]
+            lifebar(["LifeBarSize", "LifeBarHeight", "LifeBarOffset"].map(|k| bp.raw_get::<Option<f64>>(k).ok().flatten().map(|v| v as f32)))
         })
         .collect()
 }
@@ -3809,11 +3826,24 @@ mod parallel_build_tests {
 }
 
 #[cfg(test)]
+mod lifebar_tests {
+    /// Moho's lifebar defaults: a field not given is the blueprint
+    /// constructor's (size 1, height 0.1, offset 0), one of 0 or less the
+    /// lifebar's own fallback (1.5, 0.125); a given one as it is.
+    #[test]
+    fn lifebar_defaults_are_mohos() {
+        assert_eq!(super::lifebar([None; 3]), [1.0, 0.1, 0.0], "none given (FAF's OPC1001: SizeX 5, still 1 wide)");
+        assert_eq!(super::lifebar([Some(0.65), Some(0.075), Some(0.35)]), [0.65, 0.075, 0.35]);
+        assert_eq!(super::lifebar([Some(0.0), Some(0.0), Some(0.0)]), [1.5, 0.125, 0.0], "zeros");
+    }
+}
+
+#[cfg(test)]
 mod prop_list_tests {
     use super::*;
 
     fn view(id: u32, kind: ViewKind, x: f32) -> EntityView {
-        EntityView { id, kind, army: 0, position: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 1.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 }
+        EntityView { id, kind, army: 0, position: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 1.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 }
     }
 
     fn ids(v: &[EntityView]) -> Vec<u32> {

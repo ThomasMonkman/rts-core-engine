@@ -55,6 +55,7 @@ impl UiWorld {
                 build: u.build,
                 work: u.work,
                 shield: u.shield,
+                fuel: -1.0,
                 blueprint,
                 mesh: u32::MAX,
                 scale: [1.0; 3],

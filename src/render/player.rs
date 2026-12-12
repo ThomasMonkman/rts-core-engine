@@ -1082,7 +1082,7 @@ mod tests {
     #[test]
     fn dock_goes_to_the_nearest_platform() {
         use crate::engine::snapshot::{order_categories as oc, Sighting};
-        let view = |id, army, x: f32, bp, build| EntityView { id, kind: ViewKind::Unit, army, position: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build, work: 0.0, shield: -1.0, blueprint: bp, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let view = |id, army, x: f32, bp, build| EntityView { id, kind: ViewKind::Unit, army, position: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: bp, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
         // Blueprints: 0 a plane, 1 a tank, 2 a platform.
         let mut w = World::new(64, 64);
         w.blueprint_caps = Some(std::sync::Arc::new(vec![caps::MOVE | caps::DOCK, caps::MOVE, caps::STOP]));
@@ -1110,7 +1110,7 @@ mod tests {
     #[test]
     fn attack_mode_on_a_prop_attack_moves_factories_too() {
         use crate::engine::snapshot::{order_categories as oc, Sighting};
-        let view = |id, kind, x: f32, bp| EntityView { id, kind, army: 1, position: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: bp, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let view = |id, kind, x: f32, bp| EntityView { id, kind, army: 1, position: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: bp, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
         // Blueprints: 0 a tank, 1 a factory, 2 a tree.
         let mut w = World::new(64, 64);
         w.blueprint_caps = Some(std::sync::Arc::new(vec![caps::MOVE | caps::ATTACK, caps::STOP, 0]));
@@ -1135,7 +1135,7 @@ mod tests {
     #[test]
     fn a_right_click_on_the_minimap_orders_at_the_ground_it_shows() {
         use crate::engine::snapshot::Sighting;
-        let tank = EntityView { id: 1, kind: ViewKind::Unit, army: 1, position: [10.0, 0.0, 10.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let tank = EntityView { id: 1, kind: ViewKind::Unit, army: 1, position: [10.0, 0.0, 10.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
         let mut w = World::new(640, 480);
         let map = (1024.0, 1024.0);
         w.map_size = Some(map);

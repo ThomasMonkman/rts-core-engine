@@ -466,7 +466,7 @@ mod icon_tests {
     fn icons_show_by_zoom_lod_and_sighting() {
         use super::{icon_shown, IconShown, IconView, SELECTED_LAYER};
         use crate::engine::snapshot::{EntityView, Sighting, ViewKind};
-        let unit = EntityView { id: 7, kind: ViewKind::Unit, army: 1, position: [0.0, 0.0, -100.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let unit = EntityView { id: 7, kind: ViewKind::Unit, army: 1, position: [0.0, 0.0, -100.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
         // A camera looking down -z from the origin: the unit is 100 along it.
         let lod = crate::render::camera::LodPlane::new(glam::Vec3::ZERO, glam::Vec3::NEG_Z, 1.0);
         let view = |zoom: f32| IconView { zoom, lod: Some(lod), always: false };
@@ -502,7 +502,7 @@ mod bar_tests {
     use crate::engine::snapshot::{EntityView, Sighting, ViewKind};
 
     fn unit(health: f32, build: f32) -> EntityView {
-        EntityView { id: 7, kind: ViewKind::Unit, army: 1, position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health, max_health: 100.0, build_rate: 0.0, build, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 }
+        EntityView { id: 7, kind: ViewKind::Unit, army: 1, position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health, max_health: 100.0, build_rate: 0.0, build, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 }
     }
 
     use crate::render::scene::shows_bar;
