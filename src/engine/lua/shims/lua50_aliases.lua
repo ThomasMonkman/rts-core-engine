@@ -61,3 +61,59 @@ function unpack(t, i, j)
     end
     return tunpack(t, i or 1, j)
 end
+
+-- Moho's bitwise operators (see lua_translation/bitwise.rs, which rewrites
+-- `a | b` to `__bit_or(a, b)` and so on). Like moho's arithmetic opcodes,
+-- numbers (and numeric strings) go to `bit32`; anything else calls the first
+-- operand's metamethod, else the second's, else errors. The event names are
+-- LuaPlus_1081.dll's metamethod table: `__band`, `__bor`, `__bshl`, `__bshr`,
+-- and `__pow` for `^` (moho's XOR, which has no opcode of its own). Moho has
+-- no unary `~` opcode, so `__bnot` is Lua 5.3's name. 4z0t's UMT pipes query
+-- tables with `__bor` (`Fun.enumerate(t) | Fun.where(f)`).
+do
+    local band, bor, bxor, lshift, rshift, bnot = bit32.band, bit32.bor, bit32.bxor, bit32.lshift, bit32.rshift, bit32.bnot
+    local type, tonumber, getmetatable, error = type, tonumber, getmetatable, error
+
+    local function metamethod(v, event)
+        local mt = getmetatable(v)
+        return type(mt) == "table" and mt[event] or nil
+    end
+
+    local function slow(a, b, event, op)
+        if tonumber(a) ~= nil and tonumber(b) ~= nil then
+            return op(a, b)
+        end
+        local h = metamethod(a, event) or metamethod(b, event)
+        if h ~= nil then
+            return (h(a, b))
+        end
+        -- Lua 5.0's `luaG_aritherror` wording, naming the non-number operand.
+        local bad = tonumber(a) == nil and a or b
+        error("attempt to perform arithmetic on a " .. type(bad) .. " value", 3)
+    end
+
+    function __bit_and(a, b)
+        if type(a) == "number" and type(b) == "number" then return band(a, b) end
+        return slow(a, b, "__band", band)
+    end
+    function __bit_or(a, b)
+        if type(a) == "number" and type(b) == "number" then return bor(a, b) end
+        return slow(a, b, "__bor", bor)
+    end
+    function __bit_xor(a, b)
+        if type(a) == "number" and type(b) == "number" then return bxor(a, b) end
+        return slow(a, b, "__pow", bxor)
+    end
+    function __bit_shl(a, b)
+        if type(a) == "number" and type(b) == "number" then return lshift(a, b) end
+        return slow(a, b, "__bshl", lshift)
+    end
+    function __bit_shr(a, b)
+        if type(a) == "number" and type(b) == "number" then return rshift(a, b) end
+        return slow(a, b, "__bshr", rshift)
+    end
+    function __bit_not(a)
+        if type(a) == "number" then return bnot(a) end
+        return slow(a, a, "__bnot", function(x) return bnot(x) end)
+    end
+end

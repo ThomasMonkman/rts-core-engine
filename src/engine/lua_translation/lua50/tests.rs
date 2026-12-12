@@ -16,8 +16,8 @@ const GOLDEN: &[(&str, &str, &[u8])] = &[
 /// Runs translated `source` and returns its `run()`'s result.
 fn run(source: &str) -> String {
     let lua = mlua::Lua::new();
-    // forin.rs's helper, as the engine's shims define it.
-    lua.load("function __forin(t) if type(t) == 'table' then return next, t end return t end").exec().unwrap();
+    // The translation's helpers (`__forin`, `__bit_*`), as the engine's shims define them.
+    lua.load(include_str!("../../lua/shims/lua50_aliases.lua")).exec().unwrap();
     lua.load(translate(source)).exec().unwrap_or_else(|e| panic!("{e}\n{source}"));
     lua.globals().get::<mlua::Function>("run").unwrap().call::<String>(()).unwrap_or_else(|e| panic!("{e}\n{source}"))
 }
@@ -89,6 +89,7 @@ fn bitwise_operators_translate() {
     let mut p = Printer::new();
     p.block(&[Stmt { line: 1, kind: StmtKind::Return(vec![e]) }]);
     let lua = mlua::Lua::new();
+    lua.load(include_str!("../../lua/shims/lua50_aliases.lua")).exec().unwrap();
     let v: i64 = lua.load(translate(&p.out)).eval().unwrap();
     assert_eq!(v, (1 << 4) | (7 & 2));
 }

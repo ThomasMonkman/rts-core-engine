@@ -242,6 +242,12 @@ sim  WaitFor luau
 sim  Warp native
 sim  _ALERT native
 sim  _TRACEBACK luau
+sim  __bit_and luau
+sim  __bit_not luau
+sim  __bit_or luau
+sim  __bit_shl luau
+sim  __bit_shr luau
+sim  __bit_xor luau
 sim  __engine_IssueTransportReverseLoad native
 sim  __forin luau
 sim  __pow luau
@@ -1236,6 +1242,12 @@ user WorldIsLoading native
 user WorldIsPlaying native
 user _ALERT native
 user _TRACEBACK luau
+user __bit_and luau
+user __bit_not luau
+user __bit_or luau
+user __bit_shl luau
+user __bit_shr luau
+user __bit_xor luau
 user __disc_close native
 user __disc_count native
 user __disc_open native

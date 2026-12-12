@@ -23,7 +23,7 @@ mod actual_fa_files_tests;
 /// | `# comment`        | ✓      | shebang line 1   | ✗ (rewritten to `--`)         |
 /// | `continue`         | ✓      | ✗                | ✓ (native)                    |
 /// | `{&N &M}`          | ✓      | ✗                | ✗ (stripped to `{}`)          |
-/// | `&` `\|` `<<` `>>` | ✓      | ✓ (5.3+)         | ✗ (rewritten to `bit32.*`)    |
+/// | `&` `\|` `<<` `>>` | ✓      | ✓ (5.3+)         | ✗ (rewritten to `__bit_*`)    |
 /// | `for k,v in t` (table) | ✓ (5.0)| ✗           | ✗ (`__forin(t)` → `next, t`) |
 /// | implicit `arg`     | ✓ (5.0)| ✗                | ✗ (`local arg = table.pack(...)`) |
 /// | nested `[[ [[ ]] ]]` | ✓ (5.0)| ✗              | ✗ (levelled `[=[ ]=]`)        |
@@ -163,11 +163,13 @@ mod tests {
     }
 
     /// End-to-end: a translated bitwise expression must actually run under the
-    /// Luau VM (i.e. `bit32.*` exists and the rewrite is semantically correct).
+    /// Luau VM with the shims (the `__bit_*` helpers exist and the rewrite is
+    /// semantically correct).
     #[test]
     fn translated_bitwise_executes_under_luau() {
         let src = translate("function f(op, b) return (op & 0x1f) | (b << 5) end");
         let lua = mlua::Lua::new();
+        lua.load(include_str!("../lua/shims/lua50_aliases.lua")).exec().unwrap();
         lua.load(&src).exec().expect("translated chunk should load and run");
         let f: mlua::Function = lua.globals().get("f").unwrap();
         let result: i64 = f.call((5i64, 2i64)).unwrap();
@@ -188,6 +190,7 @@ mod tests {
              end",
         );
         let lua = mlua::Lua::new();
+        lua.load(include_str!("../lua/shims/lua50_aliases.lua")).exec().unwrap();
         lua.load(&src).exec().expect("translated chunk should load and run");
         let f: mlua::Function = lua.globals().get("sum_odd").unwrap();
         let result: i64 = f.call(6i64).unwrap();
