@@ -29,3 +29,36 @@ fn compiled_shaders_are_valid() {
         assert!(checked.iter().any(|c| c == root), "no compiled {root}.wgsl in {}", dir.display());
     }
 }
+
+/// No function takes by value a struct with a member in a `vec3`'s last
+/// four bytes (`table.wesl` `Row`: `flags` after `position`, `mesh` after
+/// `scale`). Qualcomm's Vulkan drivers (Adreno X1 on Windows, Adreno 6xx on
+/// Android) read the members after the `vec3` four bytes late in the
+/// callee when the struct was loaded whole from a buffer (gfx-rs/wgpu
+/// #10621), which no other driver shows: helpers take the fields.
+#[test]
+fn no_function_takes_a_struct_with_a_packed_vec3() {
+    let dir = std::path::Path::new(env!("OUT_DIR"));
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("OUT_DIR") {
+        let path = entry.expect("OUT_DIR entry").path();
+        if path.extension().is_none_or(|e| e != "wgsl") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("shader source");
+        let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}: {}", path.display(), e.emit_to_string(&source)));
+        let packed = |ty: naga::Handle<naga::Type>| {
+            let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner else { return false };
+            members.windows(2).any(|m| matches!(module.types[m[0].ty].inner, naga::TypeInner::Vector { size: naga::VectorSize::Tri, .. }) && m[1].offset == m[0].offset + 12)
+        };
+        for (_, function) in module.functions.iter() {
+            for argument in &function.arguments {
+                if packed(argument.ty) {
+                    let name = |n: &Option<String>| n.clone().unwrap_or_else(|| "?".into());
+                    found.push(format!("{}: fn {}({}: {})", path.display(), name(&function.name), name(&argument.name), name(&module.types[argument.ty].name)));
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "pass the fields instead:\n{}", found.join("\n"));
+}
