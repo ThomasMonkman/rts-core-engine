@@ -469,8 +469,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
                     .collect()
             };
             found.sort_unstable();
-            let can_attack_only = can_attack_only.unwrap_or(false);
-            match found.into_iter().map(|(_, u)| u).find(|&u| !can_attack_only || can_attack(lua, &members, u)) {
+            let layers = can_attack_only.unwrap_or(false).then(|| fire_layers(lua, &members));
+            match found.into_iter().map(|(_, u)| u).find(|&u| layers.is_none_or(|l| can_attack_with(lua, l, u))) {
                 Some(id) => crate::engine::api::entity::object_as::<moho::Unit>(lua, id),
                 None => Ok(None),
             }
@@ -503,6 +503,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             };
             let members = if can_attack_only.unwrap_or(false) { live_members(lua, &this, |s| s.eq_ignore_ascii_case(&squad))? } else { Vec::new() };
             let (cx, cz) = (from_lua(position.raw_get::<Option<f64>>(1)?.unwrap_or(0.0)), from_lua(position.raw_get::<Option<f64>>(3)?.unwrap_or(0.0)));
+            let layers = fire_layers(lua, &members);
             let near = crate::engine::api::entity::world(lua).units_in_circle(cx, cz, from_lua(radius));
             for cat in &priorities {
                 // Candidates under the world borrow, the attack check after
@@ -523,7 +524,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
                         .collect()
                 };
                 found.sort_unstable();
-                let best = found.into_iter().map(|(_, u)| u).find(|&u| members.is_empty() || can_attack(lua, &members, u));
+                let best = found.into_iter().map(|(_, u)| u).find(|&u| members.is_empty() || can_attack_with(lua, layers, u));
                 if let Some(u) = best {
                     return crate::engine::api::entity::object_as::<moho::Unit>(lua, u);
                 }
@@ -830,11 +831,22 @@ fn known_to(lua: &Lua, army: u32) -> impl Fn(&crate::engine::sim::entity::Entity
     }
 }
 
+/// The layers any of `units`' enabled weapons may fire at: each unit's own
+/// weapons (`Weapons::of`), not a scan of every weapon in the world, which a
+/// finder repeated per candidate (an AI commander's `FindClosestUnit` over
+/// thousands of unattackable aircraft took 50 ms a call).
+fn fire_layers(lua: &Lua, units: &[EntityId]) -> crate::engine::sim::layer::LayerMask {
+    use crate::engine::sim::layer::LayerMask;
+    let Some(weapons) = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>() else { return LayerMask::empty() };
+    units.iter().flat_map(|&u| weapons.of(u)).filter(|w| w.enabled).fold(LayerMask::empty(), |m, w| m | w.fire_target_layers)
+}
+
+/// `target`'s layer is one of `layers` (from [`fire_layers`]).
+fn can_attack_with(lua: &Lua, layers: crate::engine::sim::layer::LayerMask, target: EntityId) -> bool {
+    crate::engine::api::entity::world(lua).get(target).and_then(|e| e.unit.as_deref()).is_some_and(|u| layers.intersects(u.layer.mask()))
+}
+
 /// Any of `units` has an enabled weapon allowed to fire at `target`'s layer.
 fn can_attack(lua: &Lua, units: &[EntityId], target: EntityId) -> bool {
-    let Some(layer) = crate::engine::api::entity::world(lua).get(target).and_then(|e| e.unit.as_deref()).map(|u| u.layer.mask()) else {
-        return false;
-    };
-    let Some(weapons) = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>() else { return false };
-    weapons.iter().any(|w| w.enabled && units.contains(&w.unit) && w.fire_target_layers.intersects(layer))
+    can_attack_with(lua, fire_layers(lua, units), target)
 }
