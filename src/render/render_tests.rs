@@ -2578,14 +2578,25 @@ fn trees_sway_with_game_time() {
     let motion = crate::engine::api::mesh::VertexMotion::Undulating as u32;
     assert!(h.scene.drawn_vertex_motions(&h.device, &h.queue).contains(&motion), "the pine draws with the undulating motion");
     let (w, ht) = (320, 240);
-    let changed = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p, q)| (0..3).any(|i| (p[i] as i32 - q[i] as i32).abs() > 16)).count();
+    let differs = |p: &[u8], q: &[u8]| (0..3).any(|i| (p[i] as i32 - q[i] as i32).abs() > 16);
+    let changed = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p, q)| differs(p, q)).count();
     render_rgba(&mut h, w, ht);
     let first = render_rgba(&mut h, w, ht);
     std::thread::sleep(Duration::from_millis(50));
     let again = render_rgba(&mut h, w, ht);
-    // (A stray pixel or two can differ between identical frames.)
+    // A few stray pixels can differ between identical frames: up to 8 of
+    // the 76,800 under a loaded full test run. A sway moves 100+ (below).
     let still = changed(&first, &again);
-    assert!(still <= 4, "no game time passed: the tree stands still ({still} pixels changed)");
+    if still > 16 {
+        // Where they are tells GPU noise (scattered) from a wall-clock leak
+        // in the tree's motion (clustered on the tree, mid-frame).
+        let (mut x0, mut y0, mut x1, mut y1) = (w, ht, 0, 0);
+        for (n, _) in first.chunks_exact(4).zip(again.chunks_exact(4)).enumerate().filter(|(_, (p, q))| differs(p, q)) {
+            let (x, y) = (n as u32 % w, n as u32 / w);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        panic!("no game time passed: the tree stands still ({still} pixels changed, within x {x0}..={x1}, y {y0}..={y1} of {w}x{ht})");
+    }
     // sin^2 at 0.05 a tick: a sway every 63 ticks; 16 and 32 ticks on, at
     // least one of the two is well away from the first pose.
     let mut moved = 0;
