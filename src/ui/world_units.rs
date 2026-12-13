@@ -67,9 +67,13 @@ impl UiWorld {
                 scroll: [0.0; 4],
                 order_flags: 0,
             });
+            if u.econ != [0.0; 6] {
+                snap.debug.econ.push((u.id, u.econ));
+            }
             snap.debug.units.extend(u.detail);
         }
         snap.entities.sort_unstable_by_key(|e| e.id);
+        snap.debug.econ.sort_unstable_by_key(|&(id, _)| id);
         Self { latest: Some(Arc::new(snap)), previous: None, alpha: 1.0, names: Some(Arc::new(names)), unselectable: None }
     }
 
@@ -121,7 +125,14 @@ impl UiWorld {
     }
 
     fn info(&self, e: &EntityView) -> UnitInfo {
-        UnitInfo { position: self.position(e), ..UnitInfo::from_view(e, self.name(e.blueprint)) }
+        UnitInfo { position: self.position(e), econ: self.econ(e.id), ..UnitInfo::from_view(e, self.name(e.blueprint)) }
+    }
+
+    /// Unit `id`'s economy a second (`GetEconData`): zeros for none, or one
+    /// the player doesn't see.
+    fn econ(&self, id: u32) -> [f32; 6] {
+        let econ = self.latest.as_ref().map_or(&[][..], |s| s.debug.econ.as_slice());
+        econ.binary_search_by_key(&id, |&(u, _)| u).map_or([0.0; 6], |i| econ[i].1)
     }
 
     /// Unit `id`'s data (no details), if the interface can look it up

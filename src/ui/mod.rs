@@ -107,6 +107,10 @@ pub struct UnitInfo {
     pub work: f32,
     /// Its shield's health, 0..1 (0: none): `GetShieldRatio`.
     pub shield: f32,
+    /// Its economy a second (`GetEconData`, the snapshot's
+    /// `DebugData::econ`): zeros for none, or for a unit whose economy the
+    /// player doesn't see.
+    pub econ: [f32; 6],
     /// Selected units' details (`None`: not known).
     pub detail: Option<crate::engine::snapshot::UnitDetail>,
 }
@@ -126,6 +130,7 @@ impl UnitInfo {
             work: e.work,
             // (The view's -1 for none: the getter's 0.)
             shield: e.shield.max(0.0),
+            econ: [0.0; 6],
             detail: None,
         }
     }
@@ -303,7 +308,41 @@ fn write_unit_basics(lua: &Lua, data: &LuaTable, u: &UnitInfo) -> LuaResult<(Lua
     };
     let [x, y, z] = u.position;
     UnitBasics { stamp, bp: &u.blueprint, army: u.army, health: u.health, max_health: u.max_health, build_rate: u.build_rate, build: u.build, x, y, z, work: u.work, shield: u.shield }.write_into(lua, &t)?;
+    write_unit_econ(lua, &t, u.econ)?;
     Ok((t, fresh))
+}
+
+/// `GetEconData`'s names, in [`UnitInfo::econ`]'s order.
+const ECON_KEYS: [&str; 6] = ["massConsumed", "energyConsumed", "massProduced", "energyProduced", "massRequested", "energyRequested"];
+
+/// A unit's economy into its data table's `econ` (units.lua's
+/// `GetEconData`): none for zeros (the getter's default), a new table only
+/// when it changed (Lua may hold the old one), so most units cost one read.
+fn write_unit_econ(lua: &Lua, t: &LuaTable, econ: [f32; 6]) -> LuaResult<()> {
+    let old = t.raw_get::<Option<LuaTable>>("econ")?;
+    if econ == [0.0; 6] {
+        if old.is_some() {
+            t.raw_set("econ", LuaNil)?;
+        }
+        return Ok(());
+    }
+    if let Some(old) = old {
+        let mut same = true;
+        for (k, v) in ECON_KEYS.iter().zip(econ) {
+            if old.raw_get::<Option<f32>>(*k)? != Some(v) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return Ok(());
+        }
+    }
+    let e = lua.create_table_with_capacity(0, 6)?;
+    for (k, v) in ECON_KEYS.iter().zip(econ) {
+        e.raw_set(*k, v)?;
+    }
+    t.raw_set("econ", e)
 }
 
 /// The details last written into each unit's data table
@@ -1050,13 +1089,6 @@ impl UserVm {
                     t.raw_set("factoryQueue", q)?;
                 }
                 t.raw_set(&k_focus, d.focus)?;
-                if changed(&|p| p.econ == d.econ) {
-                    let e = self.lua.create_table_with_capacity(0, 6)?;
-                    for (k, v) in ["massConsumed", "energyConsumed", "massProduced", "energyProduced", "massRequested", "energyRequested"].iter().zip(d.econ) {
-                        e.raw_set(*k, v)?;
-                    }
-                    t.raw_set("econ", e)?;
-                }
                 t.raw_set(&k_fuel, d.fuel)?;
                 t.raw_set(&k_fire_state, d.fire_state)?;
                 t.raw_set(&k_script_bits, d.script_bits)?;
