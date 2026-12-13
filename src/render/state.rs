@@ -410,24 +410,31 @@ impl RenderState {
         let scale_factor = options.ui_scale.unwrap_or(window.scale_factor() as f32);
         let size = window.inner_size();
 
-        // wgpu's environment variables apply (`WGPU_BACKEND`, `WGPU_DEBUG=1`:
-        // pass labels and debug groups go to the driver as markers, so a GPU
-        // profiler like Nsight times each one); unset, its defaults.
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-
-        let surface = instance
-            .create_surface(window.clone())
-            .expect("failed to create surface");
-
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
-            .await
-            .expect("no suitable GPU adapter found");
+        // The first backend with an adapter for the window, in
+        // `hardware::instance_descriptors`' order (`--gpu-backend`, wgpu's
+        // environment variables, the build's default).
+        let mut found = None;
+        let mut tried = Vec::new();
+        for descriptor in rts_core_engine::hardware::instance_descriptors() {
+            let backends = descriptor.backends;
+            let instance = wgpu::Instance::new(descriptor);
+            let surface = match instance.create_surface(window.clone()) {
+                Ok(surface) => surface,
+                Err(e) => {
+                    tried.push(format!("{backends:?}: {e}"));
+                    continue;
+                }
+            };
+            let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), force_fallback_adapter: false };
+            match instance.request_adapter(&options).await {
+                Ok(adapter) => {
+                    found = Some((instance, surface, adapter));
+                    break;
+                }
+                Err(e) => tried.push(format!("{backends:?}: {e}")),
+            }
+        }
+        let Some((instance, surface, adapter)) = found else { panic!("{}", rts_core_engine::hardware::no_adapter(&tried)) };
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -459,6 +466,7 @@ impl RenderState {
             gpu = %info.name,
             kind = ?info.device_type,
             backend = ?info.backend,
+            asked = %rts_core_engine::hardware::gpu_backend_asked(),
             driver = %info.driver,
             driver_info = %info.driver_info,
             vendor = format!("{:04x}", info.vendor),

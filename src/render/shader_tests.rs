@@ -62,3 +62,42 @@ fn no_function_takes_a_struct_with_a_packed_vec3() {
     }
     assert!(found.is_empty(), "pass the fields instead:\n{}", found.join("\n"));
 }
+
+/// Every compiled shader translates to HLSL, as wgpu's DX12 backend does
+/// when it makes a pipeline (Windows, `--gpu-backend dx12`), for both of
+/// its compilers' shader models (FXC: 5.1; DXC: 6.0 up). What the HLSL
+/// compiler then makes of it only a Windows machine can say.
+#[test]
+fn compiled_shaders_translate_to_hlsl() {
+    use ::naga::back::hlsl;
+    let dir = std::path::Path::new(env!("OUT_DIR"));
+    let mut failed = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("OUT_DIR") {
+        let path = entry.expect("OUT_DIR entry").path();
+        if path.extension().is_none_or(|e| e != "wgsl") {
+            continue;
+        }
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let source = std::fs::read_to_string(&path).expect("shader source");
+        let module = ::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));
+        let info = ::naga::valid::Validator::new(::naga::valid::ValidationFlags::all(), ::naga::valid::Capabilities::all()).validate(&module).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));
+        // (Overrides at their defaults, as a pipeline made without constants has them.)
+        let (module, info) = ::naga::back::pipeline_constants::process_overrides(&module, &info, None, &Default::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for shader_model in [hlsl::ShaderModel::V5_1, hlsl::ShaderModel::V6_0] {
+            let options = hlsl::Options { shader_model, fake_missing_bindings: true, special_constants_binding: Some(hlsl::BindTarget { space: 0, register: 0, binding_array_size: None, dynamic_storage_buffer_offsets_index: None, restrict_indexing: true }), ..Default::default() };
+            let pipeline = hlsl::PipelineOptions::default();
+            let mut out = String::new();
+            match hlsl::Writer::new(&mut out, &options, &pipeline).write(&module, &info, None) {
+                Ok(reflection) => {
+                    for (entry, written) in module.entry_points.iter().zip(&reflection.entry_point_names) {
+                        if let Err(e) = written {
+                            failed.push(format!("{name} {} ({shader_model:?}): {e}", entry.name));
+                        }
+                    }
+                }
+                Err(e) => failed.push(format!("{name} ({shader_model:?}): {e}")),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

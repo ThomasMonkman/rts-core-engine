@@ -317,6 +317,7 @@ switches through `GetCommandLineArg` ([networking.md](../architecture/networking
 | `--bench-window` | with `--bench`: run the case in this window and record each head's FPS and frame time, resolution and the graphics settings ([benchmarks.md](benchmarks.md#whole-game-benchmark---bench)) |
 | `--no-aa` | start with anti-aliasing off |
 | `--vsync on\|off` | vsync on or off, whatever the profile (or a `--bench-window` run, which turns it off) says; the Video options can still change it |
+| `--gpu-backend auto\|vulkan\|dx12\|metal` | the graphics API to draw through, of the ones the build has (Windows: Vulkan and DX12); over `WGPU_BACKEND`. See "The graphics backend" below |
 | `--gpu-passes` | log each render pass's GPU time every 120 frames ([rendering.md](../architecture/rendering.md#gpu-time-per-pass---gpu-passes)) |
 | `--no-audio` | no sound output (use it for test runs); headless runs never open a device |
 | `--audio-dump <wav>` | write the first 20 s of the mix to a WAV ([audio.md](../architecture/audio.md)) |
@@ -609,6 +610,30 @@ frame's compute") out of a frame; the log's `graphics debug switches` line names
 - `RTS_GFX_DEBUG=no-cull`: every mesh is listed at its first level of detail wherever it is (no
   frustum, LOD cutoff or cell grid). Both: `RTS_GFX_DEBUG=rest-pose,no-cull`.
 - `WGPU_VALIDATION_INDIRECT_CALL=0` (wgpu's own): indirect draws without wgpu's validation pass
-  over their arguments.
+  over their arguments (Vulkan and Metal; DX12 always validates, it needs the pass).
 
-Windows builds have wgpu's Vulkan backend only, so `WGPU_BACKEND=dx12` finds no adapter.
+- `--gpu-backend dx12` (Windows): another graphics API and another driver altogether (below).
+
+### The graphics backend (`--gpu-backend`)
+
+`--gpu-backend auto|vulkan|dx12|metal` picks the graphics API the renderer draws through
+(`src/hardware.rs`); a backend the build doesn't have is an error that lists the ones it has.
+
+| Platform | Backends in the build | `auto` |
+|---|---|---|
+| Windows | `vulkan`, `dx12` | Vulkan; DX12 on a machine with no Vulkan adapter |
+| Linux | `vulkan` | Vulkan |
+| macOS | `metal` | Metal |
+
+The flag wins over wgpu's `WGPU_BACKEND` environment variable, which wins over `auto`. The log's
+`graphics gpu=... backend=... asked=...` line says what was picked and why. The choice is a start-up
+one: it isn't in `Game.prefs` or the Video options (the device is made before the profile is read).
+
+```sh
+rts-core-engine.exe --gpu-backend dx12
+```
+
+DX12 compiles shaders with `dxcompiler.dll` when one is beside the exe or on the `PATH` (v1.8.2502
+or later, from Microsoft's DirectXShaderCompiler releases), else with the system's old FXC, which is
+slower and may reject a shader DXC takes; `WGPU_DX12_COMPILER=fxc|dxc` forces one. See
+`docs/architecture/rendering.md`, "Device requirements", for what DX12 needs of the renderer.

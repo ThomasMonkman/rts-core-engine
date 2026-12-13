@@ -23,13 +23,7 @@ pub struct Ram {
 /// The name of the GPU the game would use (the high-performance one), or
 /// `None` without a usable graphics adapter.
 pub fn gpu() -> Option<String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .ok()?;
+    let (_, adapter) = pollster::block_on(windowless_adapter()).ok()?;
     let name = adapter.get_info().name.trim().to_string();
     (!name.is_empty()).then_some(name)
 }
@@ -157,6 +151,136 @@ fn ram_from_profiler(json: &serde_json::Value) -> Ram {
     ram
 }
 
+/// A graphics API the renderer can draw through (`--gpu-backend`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuBackend {
+    Vulkan,
+    Dx12,
+    Metal,
+}
+
+impl GpuBackend {
+    /// The backends this build has, the default first (`Cargo.toml`'s wgpu
+    /// features per platform).
+    pub const AVAILABLE: &'static [GpuBackend] = if cfg!(target_os = "macos") {
+        &[GpuBackend::Metal]
+    } else if cfg!(windows) {
+        &[GpuBackend::Vulkan, GpuBackend::Dx12]
+    } else {
+        &[GpuBackend::Vulkan]
+    };
+
+    pub fn name(self) -> &'static str {
+        match self {
+            GpuBackend::Vulkan => "vulkan",
+            GpuBackend::Dx12 => "dx12",
+            GpuBackend::Metal => "metal",
+        }
+    }
+
+    /// `auto` (`None`: the default order) or one of this build's backends.
+    pub fn parse(s: &str) -> Result<Option<Self>, String> {
+        let wanted = s.trim().to_ascii_lowercase();
+        if wanted == "auto" {
+            return Ok(None);
+        }
+        let known = match wanted.as_str() {
+            "vulkan" | "vk" => GpuBackend::Vulkan,
+            "dx12" | "d3d12" => GpuBackend::Dx12,
+            "metal" | "mtl" => GpuBackend::Metal,
+            _ => return Err(format!("{s}: not a graphics backend (this build has: auto, {})", Self::available_names())),
+        };
+        if !Self::AVAILABLE.contains(&known) {
+            return Err(format!("{s}: not in this build (it has: auto, {})", Self::available_names()));
+        }
+        Ok(Some(known))
+    }
+
+    /// This build's backends, as `--gpu-backend` takes them.
+    pub fn available_names() -> String {
+        Self::AVAILABLE.iter().map(|b| b.name()).collect::<Vec<_>>().join(", ")
+    }
+
+    fn backends(self) -> wgpu::Backends {
+        match self {
+            GpuBackend::Vulkan => wgpu::Backends::VULKAN,
+            GpuBackend::Dx12 => wgpu::Backends::DX12,
+            GpuBackend::Metal => wgpu::Backends::METAL,
+        }
+    }
+}
+
+static GPU_BACKEND: std::sync::OnceLock<Option<GpuBackend>> = std::sync::OnceLock::new();
+
+/// `--gpu-backend`'s choice (`None`: auto), once, before anything asks for
+/// a graphics instance.
+pub fn choose_gpu_backend(choice: Option<GpuBackend>) {
+    let _ = GPU_BACKEND.set(choice);
+}
+
+/// Where the backend choice came from, for the log: `--gpu-backend dx12`,
+/// `WGPU_BACKEND=vulkan`, or `auto`.
+pub fn gpu_backend_asked() -> String {
+    match (GPU_BACKEND.get().copied().flatten(), std::env::var("WGPU_BACKEND")) {
+        (Some(chosen), _) => format!("--gpu-backend {}", chosen.name()),
+        (None, Ok(env)) => format!("WGPU_BACKEND={env}"),
+        (None, Err(_)) => "auto".into(),
+    }
+}
+
+/// The graphics instances to look for an adapter with, in order: the first
+/// that has one is the game's.
+///
+/// - `--gpu-backend` names one backend; else `WGPU_BACKEND` names wgpu's
+///   set; else this build's default, then its others (Windows: Vulkan, and
+///   DX12 only on a machine with no Vulkan adapter).
+/// - wgpu's other environment variables apply (`WGPU_DEBUG=1`: pass labels
+///   and debug groups go to the driver as markers, so a GPU profiler like
+///   Nsight times each one).
+/// - With DX12, wgpu's indirect call validation is always on: its pass
+///   over a draw's indirect arguments is also what hands the shader their
+///   first instance there (HLSL's `SV_InstanceID` starts at 0 whatever the
+///   arguments say), and the meshes' lists are read by instance index
+///   (`render/frame_compute.rs`).
+pub fn instance_descriptors() -> Vec<wgpu::InstanceDescriptor> {
+    let sets: Vec<wgpu::Backends> = match (GPU_BACKEND.get().copied().flatten(), wgpu::Backends::from_env()) {
+        (Some(chosen), _) => vec![chosen.backends()],
+        (None, Some(env)) => vec![env],
+        (None, None) => GpuBackend::AVAILABLE.iter().map(|b| b.backends()).collect(),
+    };
+    sets.into_iter()
+        .map(|backends| {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+            descriptor.backends = backends;
+            if backends.contains(wgpu::Backends::DX12) {
+                descriptor.flags |= wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+            }
+            descriptor
+        })
+        .collect()
+}
+
+/// The first of [`instance_descriptors`] with an adapter, without a window
+/// (the high-performance GPU); `Err`: what was tried.
+pub async fn windowless_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), String> {
+    let mut tried = Vec::new();
+    for descriptor in instance_descriptors() {
+        let backends = descriptor.backends;
+        let instance = wgpu::Instance::new(descriptor);
+        let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: None, force_fallback_adapter: false };
+        match instance.request_adapter(&options).await {
+            Ok(adapter) => return Ok((instance, adapter)),
+            Err(e) => tried.push(format!("{backends:?}: {e}")),
+        }
+    }
+    Err(no_adapter(&tried))
+}
+
+/// What to say when no backend had an adapter.
+pub fn no_adapter(tried: &[String]) -> String {
+    format!("no usable graphics adapter (this build has: {}; tried {})", GpuBackend::available_names(), tried.join("; "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +340,29 @@ mod tests {
             { "_name": "BANK 2/ChannelA-DIMM1", "dimm_size": "16 GB", "dimm_speed": "2400 MHz", "dimm_type": "DDR4" },
         ] }] });
         assert_eq!(ram_from_profiler(&intel), Ram { kind: Some("DDR4".into()), mhz: Some(2400) });
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::GpuBackend;
+
+    #[test]
+    fn a_backend_parses_only_when_the_build_has_it() {
+        assert_eq!(GpuBackend::parse("auto"), Ok(None));
+        for &b in GpuBackend::AVAILABLE {
+            assert_eq!(GpuBackend::parse(&b.name().to_uppercase()), Ok(Some(b)));
+        }
+        let missing = if cfg!(target_os = "macos") { "dx12" } else { "metal" };
+        let e = GpuBackend::parse(missing).unwrap_err();
+        assert!(e.contains("not in this build") && e.contains(GpuBackend::AVAILABLE[0].name()), "{e}");
+        assert!(GpuBackend::parse("gl").unwrap_err().contains("not a graphics backend"));
+    }
+
+    #[test]
+    fn dx12_always_validates_indirect_calls() {
+        for d in super::instance_descriptors() {
+            assert!(!d.backends.contains(wgpu::Backends::DX12) || d.flags.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
+        }
     }
 }

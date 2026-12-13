@@ -188,6 +188,14 @@ pub struct Cli {
     #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
     pub vsync: Option<bool>,
 
+    /// The graphics API to draw through: `auto` (the default: Vulkan, or
+    /// Metal on a Mac; on Windows DX12 when the machine has no Vulkan
+    /// adapter) or one this build has (Windows: `vulkan`, `dx12`; Linux:
+    /// `vulkan`; macOS: `metal`). Over the `WGPU_BACKEND` environment
+    /// variable. For a GPU whose driver draws wrongly through one of them.
+    #[arg(long, value_name = "auto|vulkan|dx12|metal", value_parser = parse_gpu_backend)]
+    pub gpu_backend: Option<GpuBackendChoice>,
+
     /// Time every render pass and the debug groups inside them on the GPU
     /// and log the mean ms of each every 120 frames (target `gpu_passes`;
     /// exact on NVIDIA and AMD, only the frame total is sound on Apple GPUs).
@@ -755,6 +763,14 @@ fn parse_audit_key(s: &str) -> Result<String, String> {
     }
 }
 
+/// `--gpu-backend`'s value: `None` is `auto`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuBackendChoice(pub Option<rts_core_engine::hardware::GpuBackend>);
+
+fn parse_gpu_backend(v: &str) -> Result<GpuBackendChoice, String> {
+    rts_core_engine::hardware::GpuBackend::parse(v).map(GpuBackendChoice)
+}
+
 /// `on` / `off` (also `true` / `false`, `1` / `0`).
 fn parse_on_off(v: &str) -> Result<bool, String> {
     match v.to_ascii_lowercase().as_str() {
@@ -924,6 +940,18 @@ mod tests {
     fn license_is_built_in() {
         assert!(LICENSE.contains("GNU GENERAL PUBLIC LICENSE") && LICENSE.contains("Version 3"));
         assert!(Cli::try_parse_args(["rts", "--license"]).unwrap().license);
+    }
+
+    #[test]
+    fn gpu_backend_takes_only_what_the_build_has() {
+        use rts_core_engine::hardware::GpuBackend;
+        assert_eq!(Cli::try_parse_from(["rts", "--gpu-backend", "auto"]).unwrap().gpu_backend, Some(GpuBackendChoice(None)));
+        let first = GpuBackend::AVAILABLE[0];
+        assert_eq!(Cli::try_parse_from(["rts", "--gpu-backend", first.name()]).unwrap().gpu_backend, Some(GpuBackendChoice(Some(first))));
+        let missing = if cfg!(target_os = "macos") { "dx12" } else { "metal" };
+        let err = Cli::try_parse_from(["rts", "--gpu-backend", missing]).unwrap_err().to_string();
+        assert!(err.contains("not in this build") && err.contains(first.name()), "{err}");
+        assert!(Cli::try_parse_from(["rts", "--gpu-backend", "gl"]).is_err());
     }
 
     #[test]

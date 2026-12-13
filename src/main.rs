@@ -122,6 +122,8 @@ fn main() -> std::process::ExitCode {
         print!("{}", cli::LICENSE);
         return std::process::ExitCode::SUCCESS;
     }
+    // Before anything asks for a graphics adapter.
+    rts_core_engine::hardware::choose_gpu_backend(cli.gpu_backend.and_then(|c| c.0));
     // Before any Lua VM: level 2's zones are chosen as functions register.
     rts_core_engine::engine::tracy::set_level(cli.tracy_level);
     if cli.enable_disk_watch {

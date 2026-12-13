@@ -215,7 +215,9 @@ libc = "0.2"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # `counters`: wgpu's buffer / texture byte counts (GPU memory in the status bar).
-wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "wgsl", "parking_lot", "counters"] }
+# `dx12`: Windows only (nothing on Linux), for `--gpu-backend dx12` and for
+# machines with no Vulkan driver (src/hardware.rs).
+wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "dx12", "wgsl", "parking_lot", "counters"] }
 # The adapter's device-local heap size, the GPU tests' memory budget
 # (src/render/gpu_budget.rs); the version wgpu-hal already uses.
 ash = { version = "0.38", default-features = false }
@@ -234,6 +236,10 @@ luau0-src = { path = "vendor/luau0-src" }
 
 [dev-dependencies]
 criterion = "0.5"
+# The HLSL writer on every platform, so the shader tests check on any machine
+# what the DX12 backend needs of the shaders (src/render/shader_tests.rs);
+# the version wgpu uses.
+naga = { version = "29", features = ["wgsl-in", "hlsl-out"] }
 
 [[bench]]
 name = "engine"
