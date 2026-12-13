@@ -635,7 +635,10 @@ one: it isn't in `Game.prefs` or the Video options (the device is made before th
 rts-core-engine.exe --gpu-backend dx12
 ```
 
-DX12 compiles shaders with `dxcompiler.dll` when one is beside the exe or on the `PATH` (v1.8.2502
-or later, from Microsoft's DirectXShaderCompiler releases), else with the system's old FXC, which is
-slower and may reject a shader DXC takes; `WGPU_DX12_COMPILER=fxc|dxc` forces one. See
-`docs/architecture/rendering.md`, "Device requirements", for what DX12 needs of the renderer.
+DX12 compiles shaders with the `dxcompiler.dll` beside the exe (the Windows packages ship DXC
+v1.8.2505.1; v1.8.2502 or later, from Microsoft's DirectXShaderCompiler releases), else with the
+system's FXC, which takes about 20 s more to start; `WGPU_DX12_COMPILER=fxc|dxc` forces one (`dxc`:
+the DLL search, `PATH` included). The `graphics` line's `dx12_compiler=` says which. A `cargo run`
+build has none beside it: copy the DLL into `target/<profile>/`. See
+`docs/architecture/rendering.md`, "Device requirements" and "DX12's shader compiler", for what DX12
+needs of the renderer.

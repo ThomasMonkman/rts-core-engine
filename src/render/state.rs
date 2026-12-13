@@ -418,6 +418,7 @@ impl RenderState {
             .await
             .unwrap_or_else(|e| panic!("{e}"));
         let indirect_validation = found.indirect_validation;
+        let dx12_compiler = found.dx12_compiler.clone();
         let (instance, surface, adapter) = (found.instance, found.surface.expect("asked for above"), found.adapter);
 
         let (device, queue) = adapter
@@ -455,6 +456,7 @@ impl RenderState {
             backend = ?info.backend,
             asked = %rts_core_engine::hardware::gpu_backend_asked(),
             indirect_validation = indirect_validation.1,
+            dx12_compiler = dx12_compiler.as_deref().unwrap_or("-"),
             driver = %info.driver,
             driver_info = %info.driver_info,
             vendor = format!("{:04x}", info.vendor),
