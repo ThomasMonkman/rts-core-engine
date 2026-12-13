@@ -1496,14 +1496,52 @@ fn a_silo_building_a_missile_shows_its_drain() {
         while let Ok(mut s) = rx.try_recv() {
             drop(s.ticket.take());
             if let Some(d) = s.debug.units.iter().find(|d| d.id == silo) {
-                last = Some(d.clone());
+                last = Some((d.clone(), s.debug.econ.iter().find(|&&(id, _)| id == silo).map_or([0.0; 6], |&(_, e)| e)));
             }
         }
     }
-    let d = last.expect("its details");
+    let (d, econ) = last.expect("its details");
     assert_eq!(d.missiles[3], 1.0, "one tactical missile in progress");
-    assert!((d.econ[4] - 8.33).abs() < 0.01 && (d.econ[5] - 120.0).abs() < 0.01, "the missile's drain: {:?}", d.econ);
-    assert_eq!(d.econ[0], d.econ[4], "fully served");
+    assert!((econ[4] - 8.33).abs() < 0.01 && (econ[5] - 120.0).abs() < 0.01, "the missile's drain: {:?}", econ);
+    assert_eq!(econ[0], econ[4], "fully served");
+}
+
+/// Every own unit's economy reaches the interface, selected or not
+/// (`GetEconData`: FAF's assist-to-upgrade reads an unselected T2 mass
+/// extractor's production to see its adjacency, #254); an enemy's doesn't.
+#[test]
+fn unselected_own_units_carry_their_economy() {
+    if !have_data() {
+        return;
+    }
+    let (mut engine, _tanks, _) = setup(None);
+    let (own, enemy): (u32, u32) = engine
+        .sim_lua()
+        .load(
+            r#"
+            local a = CreateUnitHPR('ueb1101', 'ARMY_1', 426, GetTerrainHeight(426, 620), 620, 0, 0, 0)
+            local b = CreateUnitHPR('ueb1101', 'ARMY_2', 446, GetTerrainHeight(446, 620), 620, 0, 0, 0)
+            return tonumber(a:GetEntityId()), tonumber(b:GetEntityId())
+            "#,
+        )
+        .eval()
+        .unwrap();
+    let (sink, rx, request) = engine::snapshot::channel();
+    engine.set_snapshot_sink(sink);
+    request.lock().unwrap().view_army = Some(1);
+    let mut last = None;
+    for _ in 0..5 {
+        engine.tick().unwrap();
+        while let Ok(mut s) = rx.try_recv() {
+            drop(s.ticket.take());
+            last = Some(s.debug.econ.clone());
+        }
+    }
+    let econ = last.expect("a snapshot");
+    assert!(econ.windows(2).all(|w| w[0].0 < w[1].0), "in id order");
+    let mine = econ.iter().find(|&&(id, _)| id == own).map(|&(_, e)| e).expect("the unselected generator's economy");
+    assert!(mine[3] > 0.0, "it produces energy: {mine:?}");
+    assert!(!econ.iter().any(|&(id, _)| id == enemy), "an enemy's economy isn't sent");
 }
 
 /// A Kennel's drone assists and repairs by itself: it repairs a

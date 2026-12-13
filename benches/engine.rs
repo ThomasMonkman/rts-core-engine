@@ -2297,6 +2297,7 @@ fn lua_api(c: &mut Criterion) {
             position: [i as f32, 0.0, 0.0],
             work: 0.0,
             shield: 0.0,
+            econ: [0.0; 6],
             detail: (i < 20).then(Default::default),
         })
         .collect();
@@ -2310,11 +2311,11 @@ fn lua_api(c: &mut Criterion) {
             detail: Some(rts_core_engine::engine::snapshot::UnitDetail {
                 id: u.id,
                 commands: vec![(1, None, 1, [10.0, 0.0, 20.0])],
-                econ: [0.0, 1.5, 0.0, 0.0, 0.0, 1.5],
                 stats: vec![("VetLevel".into(), 1.0)],
                 fuel: 0.75,
                 ..Default::default()
             }),
+            econ: [0.0, 1.5, 0.0, 0.0, 0.0, 1.5],
             ..u.clone()
         })
         .collect();
@@ -2325,7 +2326,7 @@ fn lua_api(c: &mut Criterion) {
     let vm = rts_core_engine::ui::UserVm::new(empty_vfs()).unwrap();
     vm.lua().set_app_data(Arc::new(domain(1700)));
     let units: Vec<rts_core_engine::ui::UnitInfo> = (0..2000u32)
-        .map(|i| rts_core_engine::ui::UnitInfo { id: i + 1, blueprint: Arc::from(format!("u{:04}", i % 1700)), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, detail: None })
+        .map(|i| rts_core_engine::ui::UnitInfo { id: i + 1, blueprint: Arc::from(format!("u{:04}", i % 1700)), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None })
         .collect();
     vm.update_units(&units).unwrap();
     let filter: mlua::Function = vm
@@ -2340,7 +2341,7 @@ fn lua_api(c: &mut Criterion) {
     let vm = rts_core_engine::ui::UserVm::new(empty_vfs()).unwrap();
     vm.lua().set_app_data(Arc::new(domain(1700)));
     let units: Vec<rts_core_engine::ui::UnitInfo> = (0..2000u32)
-        .map(|i| rts_core_engine::ui::UnitInfo { id: i + 1, blueprint: Arc::from(format!("u{:04}", i % 9)), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, detail: None })
+        .map(|i| rts_core_engine::ui::UnitInfo { id: i + 1, blueprint: Arc::from(format!("u{:04}", i % 9)), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None })
         .collect();
     vm.update_units(&units).unwrap();
     let command_data: mlua::Function = vm

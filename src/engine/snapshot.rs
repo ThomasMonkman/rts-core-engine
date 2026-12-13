@@ -786,9 +786,6 @@ pub struct UnitDetail {
     /// (`CommandKind` number, where).
     pub factory_commands: Vec<(u8, [f32; 3])>,
     pub focus: Option<u32>,
-    /// Per second: mass consumed, energy consumed, mass produced, energy
-    /// produced, mass requested, energy requested.
-    pub econ: [f32; 6],
     pub fuel: f32,
     pub fire_state: i32,
     pub script_bits: u16,
@@ -881,6 +878,10 @@ pub struct DebugData {
     /// economy overlay shows them), produced less consumed; units with
     /// neither left out.
     pub unit_econ: Vec<(u32, [f32; 2])>,
+    /// (unit, its economy a second: [`unit_econ`]) of every unit whose
+    /// orders the player sees, and of the selected ones, in id order; units
+    /// with none left out. The interface's `GetEconData`.
+    pub econ: Vec<(u32, [f32; 6])>,
     /// (unit, remaining waypoints from its position).
     pub paths: Vec<(u32, Vec<[f32; 3]>)>,
     /// (unit, max range) per weapon.
@@ -2612,6 +2613,29 @@ fn f3(v: crate::engine::sim::math::FxVec3) -> [f32; 3] {
     [x as f32, y as f32, z as f32]
 }
 
+/// A unit's economy a second as the interface reads it (`GetEconData`):
+/// mass consumed, energy consumed, mass produced, energy produced, mass
+/// requested, energy requested. Consumption is as served. A missile in
+/// progress (its fractional economy event) shows as the unit's drain, as
+/// moho's silo build sets the unit's maintenance cost (`probe_ui_units` A: a
+/// tactical launcher reads 120 energy, 8.33 mass a second). `silo` is the
+/// `SiloBuildingAmmo` state's index.
+fn unit_econ(id: u32, u: &crate::engine::sim::entity::UnitData, silo: u32, events: Option<&crate::engine::sim::economy::EconomyEvents>) -> [f32; 6] {
+    let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
+    let served = f(u.resource_consumed);
+    let (mut cm, mut ce) = if u.consumption_active { (f(u.consumption_mass), f(u.consumption_energy)) } else { (0.0, 0.0) };
+    if u.states.contains(silo)
+        && let Some(ev) = events
+    {
+        for e in ev.map.values().filter(|e| e.unit == id && !e.whole_steps && !e.held && !e.done()) {
+            cm += f(e.mass) * 10.0;
+            ce += f(e.energy) * 10.0;
+        }
+    }
+    let (pm, pe) = if u.production_active { (f(u.production_mass), f(u.production_energy)) } else { (0.0, 0.0) };
+    [cm * served, ce * served, pm, pe, cm, ce]
+}
+
 /// Debug extras the renderer asked for (read-only over the sim).
 fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> DebugData {
     use crate::engine::sim::command::{CommandTarget, Commands};
@@ -2738,21 +2762,28 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
                 }
             }
         }
-        if req.econ_overlay {
-            let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
-            out.unit_econ = world
-                .units()
-                .filter(|e| !e.destroyed && !e.cold.killed && orders_visible(e.army))
-                .filter_map(|e| {
-                    let u = e.unit.as_deref()?;
-                    // As the interface's `GetEconData`: consumption as served.
-                    let served = f(u.resource_consumed);
-                    let (cm, ce) = if u.consumption_active { (f(u.consumption_mass) * served, f(u.consumption_energy) * served) } else { (0.0, 0.0) };
-                    let (pm, pe) = if u.production_active { (f(u.production_mass), f(u.production_energy)) } else { (0.0, 0.0) };
-                    let net = [pm - cm, pe - ce];
-                    (net != [0.0, 0.0]).then_some((e.id, net))
-                })
-                .collect();
+        // Every unit's economy the interface may read (`GetEconData`): its
+        // own side's (moho's FAF reads it for unselected units, e.g. the
+        // assist-to-upgrade check of a mass extractor's adjacency) and the
+        // selected ones'. Units with none are left out (the getter's zeros).
+        {
+            let silo = crate::engine::sim::unit_state::UnitStates::index("SiloBuildingAmmo").expect("unit state");
+            let events = lua.app_data_ref::<crate::engine::sim::economy::EconomyEvents>();
+            for e in world.units().filter(|e| !e.destroyed && !e.cold.killed) {
+                let visible = orders_visible(e.army);
+                let Some(u) = e.unit.as_deref().filter(|_| visible || req.selection.binary_search(&e.id).is_ok()) else { continue };
+                let econ = unit_econ(e.id, u, silo, events.as_deref());
+                if econ == [0.0; 6] {
+                    continue;
+                }
+                out.econ.push((e.id, econ));
+                if req.econ_overlay && visible {
+                    let net = [econ[2] - econ[0], econ[3] - econ[1]];
+                    if net != [0.0, 0.0] {
+                        out.unit_econ.push((e.id, net));
+                    }
+                }
+            }
         }
         let queue_factory = req.queue_factory.filter(|f| req.selection.binary_search(f).is_err());
         out.units = req
@@ -2788,25 +2819,11 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
                     })
                     .collect();
                 let building_silo = u.states.contains(crate::engine::sim::unit_state::UnitStates::index("SiloBuildingAmmo").expect("unit state"));
-                let served = f(u.resource_consumed);
-                let (mut cm, mut ce) = if u.consumption_active { (f(u.consumption_mass), f(u.consumption_energy)) } else { (0.0, 0.0) };
-                // A missile in progress (its fractional economy event) shows
-                // as the unit's drain, as moho's silo build sets the unit's
-                // maintenance cost (`probe_ui_units` A: a tactical launcher
-                // reads 120 energy, 8.33 mass a second).
-                if building_silo && let Some(ev) = lua.app_data_ref::<crate::engine::sim::economy::EconomyEvents>() {
-                    for e in ev.map.values().filter(|e| e.unit == id && !e.whole_steps && !e.held && !e.done()) {
-                        cm += f(e.mass) * 10.0;
-                        ce += f(e.energy) * 10.0;
-                    }
-                }
-                let (pm, pe) = if u.production_active { (f(u.production_mass), f(u.production_energy)) } else { (0.0, 0.0) };
                 Some(UnitDetail {
                     id,
                     commands,
                     factory_commands,
                     focus: u.focus,
-                    econ: [cm * served, ce * served, pm, pe, cm, ce],
                     fuel: if u.fuel_use_time > crate::engine::sim::math::Fx::ZERO { f(u.fuel_ratio) } else { -1.0 },
                     fire_state: u.fire_state,
                     script_bits: u.script_bits,
