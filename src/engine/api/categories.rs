@@ -356,6 +356,11 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             Ok(index_of(lua, &|| domain(lua), &v)?.is_some_and(|i| cat.0.contains(i)))
         })?;
     lua_fn!(lua, global,
+        /// Whether the category matches no blueprints (moho's `Core.lua`
+        /// global, in both VMs; probed: false for LAND, true for an empty
+        /// product).
+        EntityCategoryEmpty = |_, cat: LuaUserDataRef<EntityCategory>| Ok(cat.0.is_empty()))?;
+    lua_fn!(lua, global,
         /// How many entries of `list` (units, blueprints or ids) are in `cat`.
         /// Moho's (SupremeCommander.exe; FAF's annotations: sim); ours in both VMs.
         EntityCategoryCount = |lua, (cat, list): (LuaUserDataRef<EntityCategory>, Option<List<LuaValue>>)| {
@@ -422,6 +427,16 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(r, (1, true, true));
+    }
+
+    #[test]
+    fn empty() {
+        let lua = lua_with_blueprints();
+        let r: (bool, bool, bool) = lua
+            .load("return EntityCategoryEmpty(categories.LAND), EntityCategoryEmpty(categories.LAND * categories.MISSILE), EntityCategoryEmpty(categories.ALLUNITS - categories.LAND)")
+            .eval()
+            .unwrap();
+        assert_eq!(r, (false, true, true));
     }
 
     #[test]
