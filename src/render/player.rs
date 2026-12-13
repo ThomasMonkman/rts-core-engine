@@ -1024,9 +1024,15 @@ impl PlayerControl {
     /// snapped), the first queued as `queue` says, the rest after it.
     pub fn issue_builds(&mut self, scene: &World, builds: &[(String, glam::Vec3)], queue: bool) {
         let ids = self.selection.clone();
+        self.issue_builds_for(scene, &ids, builds, queue);
+    }
+
+    /// [`Self::issue_builds`] by `ids` rather than the selection (the player
+    /// bot's build clicks, `__engine_build_click`).
+    pub fn issue_builds_for(&mut self, scene: &World, ids: &[u32], builds: &[(String, glam::Vec3)], queue: bool) {
         for (i, (bp, at)) in builds.iter().enumerate() {
             let target = CommandTarget::Ground(FxVec3::from_f64(at.x as f64, at.y as f64, at.z as f64));
-            self.send_split(scene, &ids, CommandKind::BuildMobile, target, queue || i > 0, None, None, Some(bp), 1);
+            self.send_split(scene, ids, CommandKind::BuildMobile, target, queue || i > 0, None, None, Some(bp), 1);
             self.markers.push(Marker { at: *at, kind: CommandKind::BuildMobile, when: Instant::now() });
         }
     }

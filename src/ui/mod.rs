@@ -159,6 +159,11 @@ pub struct UiOrder {
     pub position: Option<[f32; 3]>,
 }
 
+/// [`UiOrder::command`] of a build mode click at a ground point
+/// (`__engine_build_click`, the player bot's): its `blueprint` at
+/// `position`, snapped as build mode's ghost is, for `units`.
+pub const BUILD_CLICK: &str = "BuildClick";
+
 /// A unit the `CreateUnit` console command asks the sim to make (with
 /// cheats on).
 #[derive(Clone, Debug, PartialEq)]

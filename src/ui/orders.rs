@@ -160,6 +160,23 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             Ok(())
         })?;
     lua_fn!(lua, global,
+        /// Build mode's left click on the ground at `position` (engine
+        /// extension for the player bot, `ui/player_bot.lua`; moho's
+        /// interface only builds a structure from a click): `blueprintid`
+        /// for `units` (nil: the selection), snapped as the build ghost is
+        /// (onto the nearest deposit for an extractor: off every deposit,
+        /// no order), queued unless `clear`.
+        #[lua(internal)]
+        __engine_build_click = |lua, (units, blueprintid, position, clear): (Units, String, LuaValue, Option<bool>)| {
+            let units = match listed(&units) {
+                Some(u) => u,
+                None => selection(lua)?,
+            };
+            let Some(position) = point(&position) else { return Err(LuaError::runtime("__engine_build_click: expected a position {x, y, z}")) };
+            push(lua, UiOrder { command: crate::ui::BUILD_CLICK.into(), units: Some(units), blueprint: Some(blueprintid), count: 1, clear: clear.unwrap_or(false), position: Some(position), ..Default::default() });
+            Ok(())
+        })?;
+    lua_fn!(lua, global,
         /// Sends the selection to dock.
         IssueDockCommand = |lua, clear: Option<bool>| {
             let units = selection(lua)?;

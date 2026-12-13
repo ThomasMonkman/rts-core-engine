@@ -301,6 +301,14 @@ impl Driver {
                 self.player.issue_dock(w, o.units.as_deref(), !o.clear);
                 continue;
             }
+            if o.command == rts_core_engine::ui::BUILD_CLICK {
+                if let (Some(bp), Some(at)) = (o.blueprint.as_deref(), o.position)
+                    && let Some(spot) = super::frame::build_click_spot(w, vm, bp, glam::Vec3::from_array(at))
+                {
+                    self.player.issue_builds_for(w, o.units.as_deref().unwrap_or(&[]), &[(bp.to_lowercase(), spot)], !o.clear);
+                }
+                continue;
+            }
             match rts_core_engine::ui::command_kind(&o.command) {
                 Some(kind) => {
                     use rts_core_engine::engine::sim::command::CommandKind as K;
