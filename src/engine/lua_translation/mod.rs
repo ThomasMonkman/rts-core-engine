@@ -3,6 +3,7 @@ mod forin;
 mod hash_comment;
 mod lexscan;
 mod long_bracket;
+mod lua50;
 mod neq;
 mod numeral;
 mod prealloc;
@@ -47,21 +48,32 @@ pub fn translate(source: &str) -> String {
     forin::rewrite(&s)
 }
 
-/// The start of a precompiled Lua chunk (`luac` output). Moho loads these
-/// as well as source, and some vault mods ship them (ReUI's releases do).
-const PRECOMPILED: &[u8] = b"\x1bLua";
-
 /// The VFS transform for `.lua` and `.bp` files: the file's bytes,
 /// translated to Luau by [`translate`].
 ///
-/// A precompiled chunk is moho's Lua 5.0 bytecode, which Luau can't run
-/// and which would be garbage to the translation. It becomes a script that
-/// raises a Lua error naming the problem, so only the code that loads it fails
-/// (as a broken script would), not the game.
+/// A precompiled chunk (moho's Lua 5.0 bytecode, as some vault mods ship:
+/// ReUI's releases do) is decompiled to source first ([`lua50`]). A chunk
+/// that can't be read becomes a script that raises a Lua error naming the
+/// problem, so only the code that loads it fails (as a broken script would),
+/// not the game.
 pub fn translate_bytes(bytes: &[u8]) -> Vec<u8> {
-    if bytes.starts_with(PRECOMPILED) {
-        tracing::warn!("lua_translation: precompiled Lua bytecode isn't supported yet; the script will raise an error when run");
-        return b"error(\"precompiled Lua bytecode isn't supported yet: this file must be Lua source\", 0)".to_vec();
+    if lua50::is_chunk(bytes) {
+        let result = crate::diagnostics::catch_panic(|| lua50::decompile(bytes)).unwrap_or_else(|panic| Err(format!("decompiler panicked: {panic}")));
+        return match result {
+            Ok(d) => {
+                for w in &d.warnings {
+                    tracing::warn!("lua_translation: precompiled chunk: {w}");
+                }
+                translate(&d.source).into_bytes()
+            }
+            Err(e) => {
+                tracing::warn!("lua_translation: precompiled Lua chunk can't be decompiled ({e}); the script will raise an error when run");
+                let mut script = String::from("error(");
+                lua50::quote_str(&format!("precompiled Lua chunk can't be decompiled: {e}"), &mut script);
+                script.push_str(", 0)");
+                script.into_bytes()
+            }
+        };
     }
     translate(&String::from_utf8_lossy(bytes)).into_bytes()
 }
@@ -113,17 +125,21 @@ mod tests {
         assert_eq!(bitwise::rewrite("x = a | b @ $"), "x = a | b @ $");
     }
 
-    /// A precompiled chunk (the header of ReUI's shipped `loader.lua`:
-    /// moho's Lua 5.0, 4-byte float numbers) isn't translated; it becomes a
+    /// A precompiled chunk is decompiled; one that can't be read (here
+    /// cut short after the start of ReUI's shipped `loader.lua`) becomes a
     /// script that raises an error saying why.
     #[test]
-    fn precompiled_chunk_raises_an_error_when_run() {
+    fn precompiled_chunks_decompile_or_raise_an_error() {
         let mut chunk = b"\x1bLua\x05\x01\x01\x04\x04\x04\x06\x08\x09\x09\x04\x3b\xaf\xef\x4b".to_vec();
         chunk.extend_from_slice(b"\x36\0\0\0@D:/x/loader.lua\0\0\0\0\0\0\0 \xac\0\0");
         let script = translate_bytes(&chunk);
         let lua = mlua::Lua::new();
         let err = lua.load(&script[..]).exec().unwrap_err().to_string();
-        assert!(err.contains("precompiled Lua bytecode isn't supported yet"), "{err}");
+        assert!(err.contains("precompiled Lua chunk can't be decompiled"), "{err}");
+        // A whole chunk runs.
+        let script = translate_bytes(include_bytes!("lua50/testdata/values.luac"));
+        lua.load(&script[..]).exec().unwrap();
+        assert!(lua.globals().get::<mlua::Function>("run").is_ok());
         // Source is still translated as before.
         assert_eq!(translate_bytes(b"if a != b then end"), b"if a ~= b then end");
     }
