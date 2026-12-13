@@ -91,6 +91,9 @@ struct ModDownloadData {
     /// Downloaded, but its files differ from the host's copy (done): the
     /// host's launch check still names it.
     differs: Option<bool>,
+    /// Where older copies in its way were moved, from the vault
+    /// (`mods/.replaced/<folder>.<uid>`, comma separated; done).
+    replaced: Option<String>,
 }
 
 /// A connected peer (`__net_peers`).
@@ -413,8 +416,9 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// don't have it, unless that has started already
         /// (`net::mod_download`), and says how it is going; nil when there's
         /// nothing to download (we have the host's copy, we're the host, or
-        /// the host hasn't it either). A different copy of ours is never
-        /// replaced: that fails, with the reason.
+        /// the host hasn't it either). An older or different copy of ours in
+        /// the vault's `mods` folder is moved to `mods/.replaced`, never
+        /// deleted; one from elsewhere fails it, with the reason.
         #[lua(internal)]
         __mod_download = |lua, uid: String| {
             use crate::net::mod_download::{self, Status};
@@ -431,18 +435,17 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             out.set("name", if entry.name.is_empty() { entry.uid.clone() } else { entry.name.clone() })?;
             let status = match mod_download::status(&uid) {
                 Some(status) => status,
-                None => match ours.get(&uid) {
-                    Some(m) if m.hash == entry.hash => return Ok(None),
-                    Some(m) => {
-                        let reason = format!("you have a different copy of it (mods/{}): replace it with the host's, or ask the host to use yours", m.folder);
-                        mod_download::refuse(&uid, reason.clone());
-                        Status::Failed(reason)
-                    }
-                    None => {
-                        let Some(vfs) = lua.app_data_ref::<Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>().map(|v| v.clone()) else { return Ok(None) };
-                        mod_download::start(&entry, vfs).unwrap_or_else(|| Status::Failed("there's no vault folder to put it in".to_owned()))
-                    }
-                },
+                None => {
+                    // Our own copy with other files (edited, or another
+                    // build) is replaced too: lockstep needs the host's.
+                    let ours = match ours.get(&uid) {
+                        Some(m) if m.hash == entry.hash => return Ok(None),
+                        Some(m) => Some(m.folder.clone()),
+                        None => None,
+                    };
+                    let Some(vfs) = lua.app_data_ref::<Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>().map(|v| v.clone()) else { return Ok(None) };
+                    mod_download::start(&entry, ours, vfs).unwrap_or_else(|| Status::Failed("there's no vault folder to put it in".to_owned()))
+                }
             };
             match status {
                 Status::Downloading { received, total } => {
@@ -454,6 +457,10 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
                     out.set("state", "done")?;
                     let now = crate::engine::mods::installed_now();
                     out.set("differs", now.and_then(|i| i.get(&uid).map(|m| m.hash)) != Some(entry.hash))?;
+                    let replaced = mod_download::replaced(&uid);
+                    if !replaced.is_empty() {
+                        out.set("replaced", replaced.join(", "))?;
+                    }
                 }
                 Status::Failed(reason) => {
                     out.set("state", "failed")?;

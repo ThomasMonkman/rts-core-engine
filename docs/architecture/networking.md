@@ -250,12 +250,22 @@ the host's launch check clears once the copy matches. FAF's `mods.lua` cache is 
 sees the mod, and the held events go on. The chat says when each starts, finishes or fails, with
 progress for a slow one as for maps.
 
-A different local copy is never overwritten or shadowed. A mod with the same uid but other files
-(maybe edited), or another mod already in the folder (often an older version: FAF mods take a new
-uid per version but keep their folder), fails the download with a reason, and the player sorts it
-out. Renaming the folder would break the mod's own imports, and two copies of one uid would leave
-which one runs to path order. A downloaded copy whose hash still differs from the host's (the host
-edited theirs) leaves the launch blocked with the usual message. A failed mod is left out of the
+An older copy in the way is replaced as the FAF client does (it deletes the folder named in the
+zip), but kept: the folder of that name in the vault's `mods` folder (often an older version: FAF
+mods take a new uid per version but keep their folder), and the player's own copy of the same uid
+with other files (edited: lockstep needs the host's), are moved to
+`mods/.replaced/<folder>.<uid>` (`.2`, `.3`... if taken), and the chat says so ("Moved your older
+copy of X to mods/.replaced/..."). The zip is unpacked into the hidden folder first, then the old
+copies are moved out, then the new one in; a move that fails (a file still open, on Windows) puts
+everything back and fails the download with the reason. The running VFS drops the old files
+(`Vfs::remove_folder`) and every script cache their translated and compiled scripts
+(`ScriptCache::forget_folder`; the startup prewarm compiled every mod) before mounting the new copy.
+`.replaced` isn't loaded as a mod: FAF's init file skips a folder without a `mod_info.lua` directly in
+it, `--vault` skips hidden folders, and `mods::discover` ignores mod_info files in hidden folders
+(the base game's init file mounts every folder in `mods`). A copy from anywhere else (another
+mount, an archive) isn't touched: the download fails with a reason. The folder is never renamed,
+since mods import their own files by `/mods/<folder>`. A downloaded copy whose hash still differs
+from the host's (the host edited theirs) leaves the launch blocked with the usual message. A failed mod is left out of the
 joiner's selection (FAF's `SetSelectedMods` can't take a mod that isn't installed), and the host's
 check names it. None of this touches the sim: the session's `ModsHash` is hashed from the files as
 for any mod.

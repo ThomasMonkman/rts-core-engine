@@ -58,7 +58,10 @@ pub type Mods = BTreeMap<String, Arc<ModInfo>>;
 /// runs in its own throwaway VM, in parallel.
 pub fn discover(vfs: &Vfs) -> Mods {
     let files: Vec<&str> = match vfs.find_files("/mods", "*mod_info.lua") {
-        Ok(f) => f.collect(),
+        // Not in a hidden folder: the lobby's older copies it replaced
+        // (`mods/.replaced`, `net::mod_download`) and half-unpacked
+        // downloads (`.<folder>.download`) aren't mods.
+        Ok(f) => f.filter(|p| !p.contains("/.")).collect(),
         Err(_) => return Mods::new(),
     };
     let read: Vec<Option<ModInfo>> = files
@@ -410,12 +413,16 @@ pub fn installed_now() -> Option<Arc<BTreeMap<String, Installed>>> {
 }
 
 /// Adds (or replaces) an installed sim mod: one the lobby downloaded
-/// (`net::mod_download`), hashed from its files. Waits for the startup
+/// (`net::mod_download`), hashed from its files, and forgets the mods in
+/// `removed` (older copies it moved out of the way). Waits for the startup
 /// hashing, which it adds to.
-pub fn add_installed(uid: &str, mod_: Installed) {
+pub fn add_installed(uid: &str, mod_: Installed, removed: &[String]) {
     let base = installed();
     let mut updated = UPDATED.write().unwrap();
     let mut all = (*updated.clone().unwrap_or(base)).clone();
+    for old in removed {
+        all.remove(old);
+    }
     all.insert(uid.to_owned(), mod_);
     *updated = Some(Arc::new(all));
 }

@@ -198,17 +198,37 @@ pub fn top_folder(zip: &[u8]) -> io::Result<String> {
 /// broken download never leaves half a map or mod that FAF's init file
 /// would mount next time.
 pub fn unpack(zip: &[u8], dir: &Path, folder: &str) -> io::Result<PathBuf> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(zip)).map_err(io::Error::other)?;
-    let partial = dir.join(format!(".{folder}.download"));
-    if partial.exists() {
-        std::fs::remove_dir_all(&partial)?;
+    let partial = unpack_partial(zip, dir, folder)?;
+    let dest = dir.join(folder);
+    if let Err(e) = std::fs::rename(&partial, &dest) {
+        let _ = std::fs::remove_dir_all(&partial);
+        return Err(e);
     }
-    std::fs::create_dir_all(&partial)?;
+    Ok(dest)
+}
+
+/// [`unpack`]'s first half: unpacks into the hidden `dir/.<folder>.download`
+/// and returns it, for the caller to move into place (after moving an older
+/// copy out of the way: `net::mod_download`). Nothing is left on failure.
+pub fn unpack_partial(zip: &[u8], dir: &Path, folder: &str) -> io::Result<PathBuf> {
+    let partial = dir.join(format!(".{folder}.download"));
+    fill(zip, &partial, folder).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&partial);
+    })?;
+    Ok(partial)
+}
+
+/// Unpacks `zip` into the folder `partial` (made afresh).
+fn fill(zip: &[u8], partial: &Path, folder: &str) -> io::Result<()> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip)).map_err(io::Error::other)?;
+    if partial.exists() {
+        std::fs::remove_dir_all(partial)?;
+    }
+    std::fs::create_dir_all(partial)?;
     let mut unpacked = 0u64;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(io::Error::other)?;
         let Some(path) = entry.enclosed_name() else {
-            let _ = std::fs::remove_dir_all(&partial);
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unsafe path in the zip: {}", String::from_utf8_lossy(entry.name_raw()))));
         };
         // The zip's own folder is `dest` itself.
@@ -232,14 +252,10 @@ pub fn unpack(zip: &[u8], dir: &Path, folder: &str) -> io::Result<PathBuf> {
         let copied = io::copy(&mut (&mut entry).take(MAX_UNPACKED - unpacked + 1), &mut file)?;
         unpacked += copied;
         if unpacked > MAX_UNPACKED {
-            drop(file);
-            let _ = std::fs::remove_dir_all(&partial);
             return Err(io::Error::new(io::ErrorKind::InvalidData, "it unpacks to more than 4 GB"));
         }
     }
-    let dest = dir.join(folder);
-    std::fs::rename(&partial, &dest)?;
-    Ok(dest)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -267,6 +267,9 @@ local function reportModDownloads(s)
                 current.over = true
                 if download and download.state == 'done' then
                     chat('Downloaded the mod ' .. name .. '.')
+                    if download.replaced then
+                        chat('Moved your older copy of ' .. name .. ' to ' .. download.replaced .. '.')
+                    end
                     if download.differs then
                         chat("The vault's copy of " .. name .. " differs from the host's: the host can't launch until you have the host's copy.")
                     end
