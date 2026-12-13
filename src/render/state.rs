@@ -242,6 +242,10 @@ pub struct RenderState {
     pub gpu: Option<Gpu>,
     /// What a device made again goes back to (the instance, the backend).
     pub kept: Option<rts_core_engine::hardware::Kept>,
+    /// How far the memory the graphics use has been stepped down after
+    /// running out (`recovery::LowMemory`): over the player's settings,
+    /// for this run only.
+    pub low_memory: super::recovery::LowMemory,
     /// `--gpu-passes` (a device made again is asked for its features too).
     pub gpu_passes: bool,
     /// What is being done about a lost graphics device (`recovery.rs`).
@@ -692,6 +696,7 @@ impl RenderState {
             displays_saved: false,
             gpu: Some(gpu),
             kept: Some(kept),
+            low_memory: Default::default(),
             gpu_passes: options.gpu_passes,
             recovery: Default::default(),
             egui_resend: false,

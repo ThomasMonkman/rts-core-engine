@@ -44,6 +44,10 @@
 //! and so is one that keeps being lost as soon as it is made
 //! ([`QUICK_LOSSES`]); then nothing more is drawn and the game runs on, as
 //! it did before any of this.
+//!
+//! **Out of memory.** A device lost for want of memory, or given up after
+//! an allocation failed (`render::use_device`), is made again to use less
+//! ([`LowMemory`]): a step down each time, for this run only.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +72,52 @@ const BUILD_WAIT: Duration = Duration::from_secs(120);
 /// many in a row and no more are made (a driver that resets every time).
 const QUICK_LOSS: Duration = Duration::from_secs(60);
 const QUICK_LOSSES: u32 = 5;
+
+/// How far the graphics' memory use is stepped down after running out of
+/// it: one level for each loss that points to memory (and each try at a
+/// new device that fails for it), kept for the run. It goes over the
+/// player's settings as they are sent to the scene (`frame::fill_input`);
+/// the settings themselves and the saved options are not changed.
+///
+/// A level skips one more of every texture's largest mip levels (FAF's
+/// Texture Detail one step lower: about a quarter of the texture memory
+/// each) and halves the sun shadow map's side (a quarter of its memory).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LowMemory(pub u8);
+
+impl LowMemory {
+    pub const MAX: u8 = 4;
+    /// `ren_MipSkipLevels`' most, and the smallest shadow map stepped to.
+    const MIP_SKIP_MAX: u32 = 4;
+    const SHADOW_MIN: u32 = 256;
+
+    /// The settings the scene gets.
+    pub fn apply(self, mut settings: super::world::RenderSettings) -> super::world::RenderSettings {
+        if self.0 > 0 {
+            settings.mip_skip = (settings.mip_skip + u32::from(self.0)).min(Self::MIP_SKIP_MAX.max(settings.mip_skip));
+            settings.shadow_size = (settings.shadow_size >> self.0).max(Self::SHADOW_MIN).min(settings.shadow_size);
+        }
+        settings
+    }
+
+    /// A level down, said in the log (`why`: what pointed to memory).
+    fn step(s: &mut RenderState, why: &str) {
+        if s.low_memory.0 >= Self::MAX {
+            tracing::warn!(target: "graphics", level = s.low_memory.0, "out of video memory ({why}), and the graphics already use the least they can");
+            return;
+        }
+        s.low_memory.0 += 1;
+        let now = s.low_memory.apply(s.settings);
+        tracing::warn!(
+            target: "graphics",
+            level = s.low_memory.0,
+            of = Self::MAX,
+            mip_skip = now.mip_skip,
+            shadow_size = now.shadow_size,
+            "out of video memory ({why}): the graphics are made again to use less (texture detail and shadow map a step lower), for this run only: the saved options are not changed"
+        );
+    }
+}
 
 /// What the thread that makes the scene hands back.
 type Built = Result<(Gpu, PresentThread), String>;
@@ -161,7 +211,16 @@ fn end_heads(s: &mut RenderState, quick: u32) {
         return give_up(s, &format!("lost {quick} times, each as soon as it was made again"));
     }
     tracing::error!(target: "graphics", quick_losses = quick, "the graphics device is lost: it is made again (the game runs on)");
+    let number = super::device_number();
     let gpu = s.gpu.take();
+    // Out of memory: said by the device, or (memory shared with the
+    // system: an integrated GPU's is the machine's) by how little is free.
+    let short = gpu.as_ref().and_then(|gpu| ram_short(&gpu.adapter.get_info()));
+    if super::out_of_memory(number) {
+        LowMemory::step(s, "the device said so");
+    } else if let Some(free_mb) = short {
+        LowMemory::step(s, &format!("an integrated GPU, and {free_mb} MB of the machine's memory free"));
+    }
     // A device given up but not lost (`render::retire_device`) is destroyed
     // as the dev trigger's is, before its heads end: its queue then lets go
     // of what it holds as they poll it.
@@ -185,6 +244,18 @@ fn end_heads(s: &mut RenderState, quick: u32) {
     super::guarded(move || drop(gpu));
     s.present_out = Default::default();
     s.recovery = Recovery::Ending { lost: Instant::now(), threads, quick };
+}
+
+/// The machine's free memory (MB) when `adapter` shares it (an integrated
+/// GPU) and little is left: under a sixteenth of it, or half a gigabyte.
+fn ram_short(adapter: &wgpu::AdapterInfo) -> Option<u64> {
+    if adapter.device_type != wgpu::DeviceType::IntegratedGpu {
+        return None;
+    }
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let (free, total) = (sys.available_memory(), sys.total_memory());
+    (total > 0 && free < (total / 16).max(512 << 20)).then_some(free >> 20)
 }
 
 /// Try `n` at a new device: the adapter, the device and the window's
@@ -230,8 +301,12 @@ fn holds(s: &RenderState) -> bool {
     s.world.tick > 0
 }
 
-/// Try `n` failed (`e`): the next after a pause, or none.
+/// Try `n` failed (`e`): the next after a pause, or none. One that failed
+/// for want of memory has the next use less.
 fn failed(s: &mut RenderState, lost: Instant, n: u32, quick: u32, e: &str) {
+    if e.to_ascii_lowercase().contains("memory") {
+        LowMemory::step(s, "making the device again failed for it");
+    }
     if n >= ATTEMPTS {
         return give_up(s, e);
     }
@@ -294,33 +369,66 @@ fn resume(s: &mut RenderState, lost: Instant, started: Instant, n: u32, quick: u
     }
     s.world.scene_started_over();
     let main = new.main + here.elapsed();
-    tracing::info!(target: "graphics", attempt = n, ms = started.elapsed().as_millis() as u64, main_thread_ms = main.as_millis() as u64, since_lost_ms = lost.elapsed().as_millis() as u64, gpu = %info.name, backend = ?info.backend, "graphics rebuild: done (the scene loads again)");
+    tracing::info!(target: "graphics", attempt = n, ms = started.elapsed().as_millis() as u64, main_thread_ms = main.as_millis() as u64, since_lost_ms = lost.elapsed().as_millis() as u64, gpu = %info.name, backend = ?info.backend, low_memory = s.low_memory.0, "graphics rebuild: done (the scene loads again)");
     s.recovery = Recovery::Resuming { lost, rebuilt: Instant::now(), quick };
 }
 
-/// `RTS_DEV_LOSE_DEVICE=<tick>[,<tick>...]`: the device is lost as the
-/// world reaches each of those ticks (`dev_lose_device` in the console
-/// loses it now): for testing this file without a driver reset.
+/// `RTS_DEV_LOSE_DEVICE=<tick>[:oom][,<tick>...]`: the device is lost as
+/// the world reaches each of those ticks (`:oom`: as one out of memory is;
+/// `dev_lose_device [oom]` in the console loses it now): for testing this
+/// file without a driver reset.
 fn dev_trigger(s: &mut RenderState) {
-    static TICKS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    static TICKS: std::sync::OnceLock<Vec<(u64, bool)>> = std::sync::OnceLock::new();
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let ticks = TICKS.get_or_init(|| std::env::var("RTS_DEV_LOSE_DEVICE").map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect()).unwrap_or_default());
+    let ticks = TICKS.get_or_init(|| {
+        let parse = |t: &str| {
+            let (tick, oom) = t.trim().strip_suffix(":oom").map_or((t.trim(), false), |tick| (tick, true));
+            tick.parse().ok().map(|tick| (tick, oom))
+        };
+        std::env::var("RTS_DEV_LOSE_DEVICE").map(|v| v.split(',').filter_map(parse).collect()).unwrap_or_default()
+    });
     let next = NEXT.load(Ordering::Relaxed);
-    let Some(&tick) = ticks.get(next) else { return };
+    let Some(&(tick, oom)) = ticks.get(next) else { return };
     if s.world.tick >= tick && matches!(s.recovery, Recovery::Fine | Recovery::Recovered { .. }) {
         NEXT.store(next + 1, Ordering::Relaxed);
         if let Some(gpu) = &s.gpu {
-            super::lose_device(&gpu.device);
+            super::lose_device(&gpu.device, oom);
         }
     }
 }
 
-/// `RTS_DEV_REBUILD_FAILS=<n>`: the first `n` tries at a new device (over
-/// the whole run) fail before anything is asked of the driver, for testing
-/// the pauses between tries.
+/// `RTS_DEV_REBUILD_FAILS=<n>[:oom]`: the first `n` tries at a new device
+/// (over the whole run) fail before anything is asked of the driver
+/// (`:oom`: as out of memory), for testing the pauses between tries and
+/// the step down in memory use.
 fn dev_failure(attempt: u32) -> Option<String> {
-    static FAILS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    static FAILS: std::sync::OnceLock<(u32, bool)> = std::sync::OnceLock::new();
     static FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let fails = *FAILS.get_or_init(|| std::env::var("RTS_DEV_REBUILD_FAILS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-    (FAILED.fetch_add(1, Ordering::Relaxed) < fails).then(|| format!("dev: try {attempt} made to fail"))
+    let (fails, oom) = *FAILS.get_or_init(|| {
+        let v = std::env::var("RTS_DEV_REBUILD_FAILS").unwrap_or_default();
+        let (n, oom) = v.trim().strip_suffix(":oom").map_or((v.trim(), false), |n| (n, true));
+        (n.parse().unwrap_or(0), oom)
+    });
+    (FAILED.fetch_add(1, Ordering::Relaxed) < fails).then(|| format!("dev: try {attempt} made to fail{}", if oom { " (Out of memory)" } else { "" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_memory_steps_texture_detail_and_shadows_down() {
+        let player = super::super::world::RenderSettings { mip_skip: 1, shadow_size: 2048, ..Default::default() };
+        assert_eq!(LowMemory(0).apply(player), player, "nothing until memory ran out");
+        let one = LowMemory(1).apply(player);
+        assert_eq!((one.mip_skip, one.shadow_size), (2, 1024));
+        let most = LowMemory(LowMemory::MAX).apply(player);
+        assert_eq!((most.mip_skip, most.shadow_size), (4, 256), "held at the console's limits");
+        // A player's own lower settings are never raised.
+        let low = super::super::world::RenderSettings { mip_skip: 4, shadow_size: 128, ..Default::default() };
+        let stepped = LowMemory(2).apply(low);
+        assert_eq!((stepped.mip_skip, stepped.shadow_size), (4, 128));
+        // (Shadows off stay off.)
+        assert_eq!(LowMemory(1).apply(super::super::world::RenderSettings { shadow_size: 0, ..Default::default() }).shadow_size, 0);
+    }
 }

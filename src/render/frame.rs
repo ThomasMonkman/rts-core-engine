@@ -2097,7 +2097,8 @@ fn fill_input(s: &mut RenderState) {
     input.ui_scale = s.scale_factor.max(0.25);
     input.selection.clone_from(&s.player.selection);
     input.show_orders = show_orders;
-    input.settings = s.settings;
+    // (Less memory after the graphics ran out: over the player's own.)
+    input.settings = s.low_memory.apply(s.settings);
     let o = &mut input.overlays;
     o.rules = crate::render::overlays::BarRules { render: s.settings.render_bars, force_enemy: s.settings.force_enemy_bars, show_attached: s.profile.show_attached_bars, viewer: s.player.player, hovered: s.rollover };
     o.display_eta = s.profile.display_eta;

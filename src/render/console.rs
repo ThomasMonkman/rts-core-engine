@@ -212,9 +212,10 @@ pub fn run(s: &mut RenderState, line: &str) {
         "dev_close_second_head" => s.close_second_head(),
         // The graphics device lost, as a driver reset loses it
         // (`render::recovery` makes it again).
+        // (`dev_lose_device oom`: as one that ran out of memory.)
         "dev_lose_device" => {
             if let Some(gpu) = &s.gpu {
-                crate::render::lose_device(&gpu.device);
+                crate::render::lose_device(&gpu.device, rest.trim() == "oom");
             }
         }
         // Lifebars: the `Render_Unit_Bars` key action (bare: a toggle), and

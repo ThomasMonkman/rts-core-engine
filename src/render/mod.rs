@@ -294,6 +294,13 @@ pub fn use_device(device: &wgpu::Device) {
     let errors = std::sync::atomic::AtomicU64::new(0);
     let quiet = std::sync::atomic::AtomicBool::new(false);
     device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+        // Out of memory: what was being made isn't there, and stays
+        // missing from every frame after. The device is given up for one
+        // that uses less (`recovery::LowMemory`).
+        if matches!(e, wgpu::Error::OutOfMemory { .. }) {
+            ran_out_of_memory(number, &e.to_string());
+            return;
+        }
         // A lost device's errors are expected (every call on it is one:
         // the frame being drawn, the loads under way), and say nothing
         // the loss didn't: one line for all of them.
@@ -311,9 +318,28 @@ pub fn use_device(device: &wgpu::Device) {
     device.set_device_lost_callback(move |reason, message| note_device_lost(number, reason, &message));
 }
 
-/// Device `number` isn't lost but can't be drawn with any more (a window's
-/// surface it can't configure): from here on it counts as lost, and
-/// [`recovery`] makes another.
+/// The latest device that ran out of memory (an allocation wgpu reported
+/// as failed, or a loss whose message says so): the one made after it uses
+/// less (`recovery::LowMemory`).
+static DEVICE_OOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Device `number` ran out of memory.
+pub fn out_of_memory(number: u64) -> bool {
+    number != 0 && DEVICE_OOM.load(std::sync::atomic::Ordering::Acquire) == number
+}
+
+/// Device `number` failed to allocate (`what`: wgpu's error): noted, and
+/// the device given up for another ([`retire_device`]), once.
+fn ran_out_of_memory(number: u64, what: &str) {
+    if DEVICE_OOM.fetch_max(number, std::sync::atomic::Ordering::AcqRel) < number {
+        tracing::error!(target: "graphics", device = number, "the graphics device ran out of memory: {}", what.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(": "));
+        retire_device(number, "out of video memory");
+    }
+}
+
+/// Device `number` isn't lost but can't be drawn with any more (out of
+/// memory, a window's surface it can't configure): from here on it counts
+/// as lost, and [`recovery`] makes another.
 pub fn retire_device(number: u64, why: &str) {
     if !lost_since(number) {
         tracing::error!(target: "graphics", device = number, "the graphics device is given up ({why}): another is made");
@@ -335,12 +361,16 @@ pub fn exit_now(code: i32) -> ! {
 
 /// The dev trigger (`dev_lose_device`, `RTS_DEV_LOSE_DEVICE`): the device
 /// in use is destroyed, which leaves it as a driver reset does (every
-/// call on it an error, its buffers gone once its queue is empty).
-pub fn lose_device(device: &wgpu::Device) {
+/// call on it an error, its buffers gone once its queue is empty). `oom`:
+/// as a device that ran out of memory is lost.
+pub fn lose_device(device: &wgpu::Device, oom: bool) {
     if device_lost() {
         return;
     }
-    tracing::warn!(target: "graphics", "dev: destroying the graphics device");
+    tracing::warn!(target: "graphics", oom, "dev: destroying the graphics device");
+    if oom {
+        DEVICE_OOM.fetch_max(device_number(), std::sync::atomic::Ordering::AcqRel);
+    }
     device.destroy();
     DEVICE_LOST.fetch_max(device_number(), std::sync::atomic::Ordering::AcqRel);
 }
@@ -359,6 +389,10 @@ fn note_device_lost(number: u64, reason: wgpu::DeviceLostReason, message: &str) 
         return;
     }
     DEVICE_LOST.fetch_max(number, std::sync::atomic::Ordering::AcqRel);
+    // (wgpu loses a device whose driver says it is out of memory.)
+    if message.to_ascii_lowercase().contains("memory") {
+        DEVICE_OOM.fetch_max(number, std::sync::atomic::Ordering::AcqRel);
+    }
     // wgpu gives no more than this (`Unknown` and the backend's text): on
     // Windows the cause (a driver reset, a hang the system timed out, the
     // adapter removed) is in the system's event log.

@@ -227,9 +227,12 @@ A driver reset loses the graphics device mid-game; the renderer then makes every
 triggers destroy the device instead, which leaves it as a reset does, on any platform:
 
 - `RTS_DEV_LOSE_DEVICE=<tick>[,<tick>...]`: the device is lost as the world reaches each tick.
-- `ConExecute('dev_lose_device')` (from `--ui-lua`, or the interface's console): lost now.
-- `RTS_DEV_REBUILD_FAILS=<n>`: the first `n` tries at a new device fail, to see the pauses
-  between tries.
+  A tick with `:oom` (`200:oom`) loses it as a device out of video memory is lost: the next one
+  uses less (texture detail and the shadow map a step lower, for the run).
+- `ConExecute('dev_lose_device')` (from `--ui-lua`, or the interface's console): lost now
+  (`dev_lose_device oom`: as out of memory).
+- `RTS_DEV_REBUILD_FAILS=<n>[:oom]`: the first `n` tries at a new device fail, to see the pauses
+  between tries (`:oom`: each fails as out of memory, and steps the memory use down too).
 
 On Windows a real reset can be forced: `dxcap -forcetdr` from an elevated prompt (`dxcap` comes
 with the Graphics Tools optional feature) resets the driver under every running game.
