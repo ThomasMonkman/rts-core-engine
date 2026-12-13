@@ -958,7 +958,15 @@ impl EntityWorld {
                     d2 <= r2 && (!inner || d2 > min2)
                 }
                 shape => {
-                    use crate::engine::sim::collision::sphere_touches;
+                    use crate::engine::sim::collision::{reach as shape_reach, sphere_touches};
+                    // Then by its own shape's reach (the box above is the
+                    // largest one's, so in a crowd most candidates get here):
+                    // a shape that can't reach the sphere on some axis can't
+                    // touch it, without the full shape test.
+                    let own = r.saturating_add(shape_reach(&shape));
+                    if dx.abs() > own || dz.abs() > own || (e.position.y - center.y).abs() > own {
+                        return false;
+                    }
                     !(inner && sphere_touches(center, min_r, e.position, e.orientation, &shape))
                         && sphere_touches(center, r, e.position, e.orientation, &shape)
                 }
@@ -1742,6 +1750,44 @@ mod tests {
         // No inner radius: the area gather.
         let area = w.touching_sphere(Indexed::Units, FxVec3::default(), Fx::from_num(10));
         assert_eq!(area, vec![straddles_inner, straddles_outer, inside, bare_inside]);
+    }
+
+    /// With one big unit about, the gather box is wide; each candidate's
+    /// own reach then passes over the small shapes out of reach. The result
+    /// is every shape the sphere touches, as the full test over all.
+    #[test]
+    fn crowd_gather_matches_the_full_shape_test() {
+        use crate::engine::sim::collision::sphere_touches;
+        let mut w = EntityWorld::default();
+        let big = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), None, FxVec3::from_f64(60.0, 0.0, 60.0), FxQuat::IDENTITY);
+        w.set_base_collision(big, CollisionShape::Box { center: FxVec3::from_f64(0.0, 8.0, 0.0), half: FxVec3::from_f64(10.0, 8.0, 10.0) });
+        let mut ids = vec![big];
+        for i in 0..400 {
+            let (x, z) = ((i % 20) as f64 * 1.3 - 12.0, (i / 20) as f64 * 1.3 - 12.0);
+            let turn = FxQuat::from_hpr(Fx::from_num(i as f64 * 0.37), Fx::from_num((i % 5) as f64 * 0.2), Fx::from_num((i % 7) as f64 * 0.15));
+            let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), None, FxVec3::from_f64(x, (i % 3) as f64 * 0.5, z), turn);
+            let shape = if i % 2 == 0 {
+                CollisionShape::Box { center: FxVec3::from_f64(0.2, 0.4, -0.3), half: FxVec3::from_f64(0.5, 0.4, 0.9) }
+            } else {
+                CollisionShape::Sphere { center: FxVec3::from_f64(0.0, 0.5, 0.4), radius: Fx::from_num(0.6) }
+            };
+            w.set_base_collision(id, shape);
+            ids.push(id);
+        }
+        for (c, r) in [((0.0, 0.0, 0.0), 0.5), ((2.1, 0.3, -1.7), 1.0), ((-5.0, 1.0, 4.0), 4.0), ((50.0, 0.0, 50.0), 1.0)] {
+            let center = FxVec3::from_f64(c.0, c.1, c.2);
+            let r = Fx::from_num(r);
+            let mut want: Vec<EntityId> = ids
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let e = w.get(id).unwrap();
+                    sphere_touches(center, r, e.position, e.orientation, &e.collision_shape())
+                })
+                .collect();
+            want.sort_unstable();
+            assert_eq!(w.touching_sphere(Indexed::Units, center, r), want);
+        }
     }
 
     /// Destroying a parent detaches its current children only: one detached
