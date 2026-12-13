@@ -886,7 +886,7 @@ impl FrameCompute {
         let hovered = p.hovered.and_then(|id| self.slot_of(id)).unwrap_or(u32::MAX);
         let frame = FrameUniform {
             blend: [p.alpha, p.icon_scale, p.ui_scale, self.atlas],
-            counts: [self.slots, self.icons, hovered, p.always_icons as u32 | (p.no_cull as u32) << 1],
+            counts: [self.slots, self.icons, hovered, p.always_icons as u32 | (p.no_cull as u32) << 1 | (super::gfx_debug("rest-pose") as u32) << 2],
             lists: [self.words(), self.visible_per_view(), self.land_contact, self.projectile_base],
             meshes: [self.meshes, self.mesh_words(), p.world_views as u32, self.asset_count],
             time: [p.time, 0.0, 0.0, 0.0],

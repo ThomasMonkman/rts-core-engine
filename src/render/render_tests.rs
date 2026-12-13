@@ -30,11 +30,9 @@ static HAD_DEVICE: AtomicBool = AtomicBool::new(false);
 /// (skip, saying why) without a GPU.
 fn device() -> Option<(wgpu::Device, wgpu::Queue, GpuErrors)> {
     let got = pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: None, force_fallback_adapter: false })
+        let adapter = rts_core_engine::hardware::windowless_adapter()
             .await
-            .map_err(|e| format!("no GPU adapter: {e}"))?;
+            .map(|(_, adapter)| adapter)?;
         adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("render tests"),

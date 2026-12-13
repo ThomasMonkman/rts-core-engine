@@ -22,7 +22,7 @@
 // scheduling. Here B to D are the strategic icons'; the meshes' are the same
 // passes over the mesh order (`mesh_compute.wesl`), and the bones of what
 // they list are posed after them (`pose.wesl`).
-import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, OpRecord, VIEWS, ICON_LISTS, PROJECTILE_LIST, BAR_LIST, BAR_REACH, ALIVE, NEW, LAUNCHED, BUILDING, KIND_PROJECTILE, ARMY_SHIFT, NONE, icon_shown, bar_shown, in_frustum, instance_position, view_pixel, row_kind};
+import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, OpRecord, VIEWS, ICON_LISTS, PROJECTILE_LIST, BAR_LIST, BAR_REACH, ALIVE, NEW, LAUNCHED, BUILDING, KIND_PROJECTILE, ARMY_SHIFT, NONE, OPTION_REST_POSE, icon_shown, bar_shown, in_frustum, instance_position, view_pixel, row_kind};
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> views: array<CullView, VIEWS>;
@@ -131,7 +131,7 @@ fn slerp(a: vec4<f32>, b_in: vec4<f32>, t: f32) -> vec4<f32> {
     // The build-in techniques read the fraction complete (projectiles, the
     // UEF cube: none, 0); shields the health.
     let build = f32(row.health_build >> 16u) / 65535.0;
-    o.color = vec4<f32>(team, select(build, 0.0, row_kind(row) == KIND_PROJECTILE));
+    o.color = vec4<f32>(team, select(build, 0.0, row_kind(row.flags) == KIND_PROJECTILE));
     let health = f32(row.health_build & 0xffffu) / 65535.0;
     // The mesh's age in ticks (moho's `time - material.x`), from the tick
     // the entity took it, drawn or not.
@@ -140,7 +140,7 @@ fn slerp(a: vec4<f32>, b_in: vec4<f32>, t: f32) -> vec4<f32> {
     // Its run of the bone palette: its family's, by its place among the
     // family's posed entities.
     var palette = NONE;
-    if (!launched && row.extra.z != NONE && row.mesh < frame.tables.x) {
+    if (!launched && row.extra.z != NONE && row.mesh < frame.tables.x && (frame.counts.w & OPTION_REST_POSE) == 0u) {
         let fam = families[row.mesh];
         let base = family_ticks[row.mesh].z;
         if (fam.info.z > 0u && base != NONE) {
@@ -176,7 +176,7 @@ fn is_selected(slot: u32) -> bool {
             continue;
         }
         // (A projectile's blueprint is its icon's index.)
-        let bp = blueprints[row.blueprint + select(0u, frame.lists.w, row_kind(row) == KIND_PROJECTILE)];
+        let bp = blueprints[row.blueprint + select(0u, frame.lists.w, row_kind(row.flags) == KIND_PROJECTILE)];
         var cutoff = 3.0e38;
         if (row.mesh < frame.tables.x) {
             cutoff = families[row.mesh].past.x;
@@ -186,10 +186,10 @@ fn is_selected(slot: u32) -> bool {
         for (var v = 0u; v < VIEWS; v++) {
             let view = views[v];
             // Its lifebar, where the view can show it.
-            if (bar_shown(frame, view, row, slot, at, cutoff) && in_frustum(view, at, BAR_REACH)) {
+            if (bar_shown(frame, view, row.flags, row.mesh, slot, at, cutoff) && in_frustum(view, at, BAR_REACH)) {
                 out[v * ICON_LISTS + BAR_LIST] |= 1u << j;
             }
-            let show = icon_shown(frame, view, row, bp, cutoff, selected, slot == frame.counts.z);
+            let show = icon_shown(frame, view, row.flags, row.position, row.mesh, bp, cutoff, selected, slot == frame.counts.z);
             if (!show.shown) {
                 continue;
             }

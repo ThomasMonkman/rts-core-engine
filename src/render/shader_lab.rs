@@ -35,8 +35,7 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// without one, unless `RTS_REQUIRE_GPU` is set.
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let found = pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: None, force_fallback_adapter: false }).await.ok()?;
+        let (_, adapter) = rts_core_engine::hardware::windowless_adapter().await.ok()?;
         let info = adapter.get_info();
         eprintln!("shader lab: {} ({:?})", info.name, info.backend);
         adapter.request_device(&wgpu::DeviceDescriptor { label: Some("shader lab"), ..Default::default() }).await.ok()
