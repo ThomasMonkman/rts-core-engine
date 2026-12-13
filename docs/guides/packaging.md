@@ -165,10 +165,10 @@ has 64 armies, one over the limit).
   Beside the exe goes `dxcompiler.dll`, DXC, the shader compiler DirectX 12 then uses
   ([rendering.md](../architecture/rendering.md): without it DX12 falls back to Windows' FXC, about
   10 s slower to start on an RTX 2080 Ti). The script downloads Microsoft's
-  [DXC v1.8.2505.1](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.8.2505.1)
-  zip (`dxc_2025_07_14.zip`, pinned by its SHA-256; a mismatch stops the build), keeps it in
+  [DXC v1.10.2611](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611)
+  zip (`dxc_2026_11_26.zip`, pinned by its SHA-256; a mismatch stops the build), keeps it in
   `target/package/dxc/` so a rebuild doesn't fetch it again, and takes the package's architecture's
-  `bin/<x64|arm64>/dxcompiler.dll` (x64 17.8 MB, 7.8 MB more in the zip; arm64 22.6 MB). Since 1.8.2505
+  `bin/<x64|arm64>/dxcompiler.dll` (x64 22.5 MB, 9.8 MB more in the zip; arm64 23.8 MB). Since 1.8.2505
   DXC validates and signs with its own validator, so `dxil.dll` isn't needed. Its licence, the
   release's `LICENSE-LLVM.txt` (University of Illinois/NCSA), is appended to the package's
   `THIRD-PARTY-LICENSES.txt` under "Shipped beside the program": only the Windows packages ship it,

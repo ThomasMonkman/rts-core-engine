@@ -636,7 +636,7 @@ rts-core-engine.exe --gpu-backend dx12
 ```
 
 DX12 compiles shaders with the `dxcompiler.dll` beside the exe (the Windows packages ship DXC
-v1.8.2505.1; v1.8.2502 or later, from Microsoft's DirectXShaderCompiler releases), else with the
+v1.10.2611; v1.8.2502 or later, from Microsoft's DirectXShaderCompiler releases), else with the
 system's FXC, which takes about 10 s more to start; `WGPU_DX12_COMPILER=fxc|dxc` forces one (`dxc`:
 the DLL search, `PATH` included). The `graphics` line's `dx12_compiler=` says which. A `cargo run`
 build has none beside it: copy the DLL into `target/<profile>/`. See

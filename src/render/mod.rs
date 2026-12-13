@@ -110,8 +110,8 @@ pub(crate) fn shader_module(device: &wgpu::Device, label: &str, wgsl: &str) -> w
 ///
 /// wgpu's DX12 backend gives DXC a module's label as the source's file
 /// name (wgpu-hal `dx12/shader_compilation.rs` `compile_dxc`: its first
-/// argument, the main file of an in-memory source). DXC (1.7.2308 and
-/// 1.8.2502) can fail to read that source back when the name has a colon
+/// argument, the main file of an in-memory source). DXC (1.7.2308,
+/// 1.8.2502 and 1.10.2611) can fail to read that source back when the name has a colon
 /// followed by white space (`error: error reading 'scene: shader'`; not
 /// every time: after other compiles it often passes). On Windows with an
 /// RTX 2080 Ti about 750 such errors a run left most of the fragment and

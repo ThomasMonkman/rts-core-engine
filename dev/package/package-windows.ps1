@@ -41,9 +41,9 @@ $exe = "$env:CARGO_TARGET_DIR\$dir\rts-core-engine.exe"
 # (src/hardware.rs `dx12_compiler_for`; without it, Windows' FXC: ~10 s more to
 # start): dxcompiler.dll from Microsoft's release, pinned by its SHA-256. The
 # zip is kept in target\package\dxc, so a rebuild doesn't fetch it again.
-$dxcRelease = "v1.8.2505.1"
-$dxcUrl = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$dxcRelease/dxc_2025_07_14.zip"
-$dxcSha256 = "9AD895A6B039E3A8F8C22A1009F866800B840A74B50DB9218D13319E215EA8A4"
+$dxcRelease = "v1.10.2611"
+$dxcUrl = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$dxcRelease/dxc_2026_11_26.zip"
+$dxcSha256 = "C3A3A2AE487B80907671EB2B141749A875FE316F50DE228D1BF20EB96374F113"
 $dxcDir = "$env:CARGO_TARGET_DIR\dxc"
 $dxcZip = "$dxcDir\dxc-$dxcRelease.zip"
 New-Item -ItemType Directory -Force $dxcDir | Out-Null
@@ -60,9 +60,11 @@ if (-not (Test-Path $dxcZip) -or (Get-FileHash -Algorithm SHA256 $dxcZip).Hash -
 $dxcFiles = "$dxcDir\$dxcRelease"
 Remove-Item -Recurse -Force $dxcFiles -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $dxcFiles | Out-Null
-# (The release's notes: LICENSE-LLVM.txt covers every file but d3d12shader.h.)
-tar.exe -x -f $dxcZip -C $dxcFiles "bin/$arch/dxcompiler.dll" LICENSE-LLVM.txt
-if ($LASTEXITCODE -ne 0) { throw "extracting dxcompiler.dll ($arch) from $dxcZip failed" }
+# The whole zip: its paths use `\` (v1.10) or `/` (v1.8), and a member pattern
+# matches only one. LICENSE-LLVM.txt covers every file but d3d12shader.h (MIT).
+tar.exe -x -f $dxcZip -C $dxcFiles
+if ($LASTEXITCODE -ne 0) { throw "extracting $dxcZip failed" }
+if (-not (Test-Path "$dxcFiles\bin\$arch\dxcompiler.dll")) { throw "no bin\$arch\dxcompiler.dll in $dxcZip" }
 
 $out = "$repo\dist\$name"
 Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
@@ -81,7 +83,7 @@ $dxcNotice = @(
     "------------------------------------------------------------------------------",
     "dxcompiler.dll: the DirectX Shader Compiler (DXC) $dxcRelease, DirectX 12's shader compiler.",
     "Microsoft's release build, unmodified, from https://github.com/microsoft/DirectXShaderCompiler",
-    "(the release's LICENSE-LLVM.txt, which its notes apply to every file but d3d12shader.h).",
+    "(the release's LICENSE-LLVM.txt, which covers every file of it but d3d12shader.h).",
     "",
     ""
 ) -join "`n"
