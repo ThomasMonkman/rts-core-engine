@@ -479,7 +479,7 @@ impl Programs {
         let icon_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("strategic icons: entity table"), entries: &icon_entries });
         let mesh_layout = mesh_layout(device);
         let pipelines = |label: &str, source: &str, table: &wgpu::BindGroupLayout, out: &wgpu::BindGroupLayout, entries: &[&'static str]| -> Vec<wgpu::ComputePipeline> {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
+            let shader = crate::render::shader_module(device, label, source);
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&shared_layout), Some(table), Some(out)], immediate_size: 0 });
             entries.iter().map(|entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: Some(&layout), module: &shader, entry_point: Some(entry), compilation_options: Default::default(), cache: None })).collect()
         };

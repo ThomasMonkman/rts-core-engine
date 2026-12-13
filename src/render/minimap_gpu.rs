@@ -85,7 +85,7 @@ impl MinimapGpu {
         entries.extend([2, 3, 4, 5, 12, 13, 14].map(|b| buffer(b, fragment, read, false)));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("minimap: layout"), entries: &entries });
         let group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("minimap: ring group layout"), entries: &[buffer(0, fragment, wgpu::BufferBindingType::Uniform, true)] });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("minimap: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let shader = crate::render::shader_module(device, "minimap: shader", SHADER);
         let pipeline = |label: &str, vs: &str, fs: &str, groups: &[Option<&wgpu::BindGroupLayout>]| {
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: groups, immediate_size: 0 });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

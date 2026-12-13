@@ -107,7 +107,7 @@ impl VisionCircles {
             label: Some("vision: blend"),
             entries: &[entry(0, wgpu::BufferBindingType::Uniform), entry(1, wgpu::BufferBindingType::Storage { read_only: true }), entry(2, wgpu::BufferBindingType::Storage { read_only: false })],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("vision: blend"), source: wgpu::ShaderSource::Wgsl(BLEND_SHADER.into()) });
+        let shader = crate::render::shader_module(device, "vision: blend", BLEND_SHADER);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("vision: blend"), bind_group_layouts: &[Some(&blend_layout)], immediate_size: 0 });
         let blend = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("vision: blend circles"), layout: Some(&layout), module: &shader, entry_point: Some("cs_blend"), compilation_options: Default::default(), cache: None });
         let sweep = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("vision: circles' sweeps"), layout: Some(&layout), module: &shader, entry_point: Some("cs_sweep"), compilation_options: Default::default(), cache: None });

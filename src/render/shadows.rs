@@ -47,7 +47,7 @@ impl Shadows {
                 count: None,
             }],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shadows: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let shader = crate::render::shader_module(device, "shadows: shader", SHADER);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadows: pipeline layout"), bind_group_layouts: &[Some(&light_layout), Some(model_textures), Some(palette)], immediate_size: 0 });
         let pipeline = |label: &str, fs: Option<&str>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

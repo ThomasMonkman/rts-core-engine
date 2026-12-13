@@ -309,7 +309,7 @@ impl UiRenderer {
                 plane(5),
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("interface: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let shader = crate::render::shader_module(device, "interface: shader", SHADER);
         let quads = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -377,8 +377,8 @@ impl UiRenderer {
     /// the table's icon passes can draw in this renderer's pass.
     pub fn set_table_layout(&mut self, device: &wgpu::Device, table: &wgpu::BindGroupLayout) {
         let label = "interface: strategic icons";
-        let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/icons.wgsl")).into()) });
-        let fragment = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("interface: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let vertex = crate::render::shader_module(device, label, include_str!(concat!(env!("OUT_DIR"), "/icons.wgsl")));
+        let fragment = crate::render::shader_module(device, "interface: shader", SHADER);
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&self.layout), Some(table)], immediate_size: 0 });
         // The occluders write depth and no colour; the icons test it.
         let pipeline = |label: &str, (vs, fs): (&str, &str), occluder: bool| {

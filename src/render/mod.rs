@@ -97,6 +97,35 @@ pub(crate) fn view(texture: &wgpu::Texture, label: &str) -> wgpu::TextureView {
     texture.create_view(&wgpu::TextureViewDescriptor { label: Some(label), ..Default::default() })
 }
 
+/// A WGSL shader module, labelled `label` as [`shader_label`] writes it.
+/// Every module goes through here (`shader_tests::every_shader_module_is_made_by_shader_module`).
+pub(crate) fn shader_module(device: &wgpu::Device, label: &str, wgsl: &str) -> wgpu::ShaderModule {
+    let label = shader_label(label);
+    device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(&label), source: wgpu::ShaderSource::Wgsl(wgsl.into()) })
+}
+
+/// `label` as a plain file name: `scene: shader` is `scene.shader`,
+/// `frame compute: meshes` `frame_compute.meshes` (`: ` and `:` become `.`;
+/// anything else outside `A-Z a-z 0-9 _ . -` becomes `_`).
+///
+/// wgpu's DX12 backend gives DXC a module's label as the source's file
+/// name (wgpu-hal `dx12/shader_compilation.rs` `compile_dxc`: its first
+/// argument, the main file of an in-memory source). DXC (1.7.2308 and
+/// 1.8.2502) can fail to read that source back when the name has a colon
+/// followed by white space (`error: error reading 'scene: shader'`; not
+/// every time: after other compiles it often passes). On Windows with an
+/// RTX 2080 Ti about 750 such errors a run left most of the fragment and
+/// compute pipelines invalid. Names of `A-Z a-z 0-9 _ . -` never failed;
+/// FXC takes any name. The same names on every backend keep logs and
+/// captures alike.
+pub(crate) fn shader_label(label: &str) -> String {
+    label.replace(": ", ".").chars().map(|c| match c {
+        ':' => '.',
+        c if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') => c,
+        _ => '_',
+    }).collect()
+}
+
 pub mod bench;
 pub mod bloom;
 pub mod camera;
