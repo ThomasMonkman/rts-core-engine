@@ -1192,7 +1192,7 @@ impl Particles {
         let Some(vfs) = self.vfs.clone() else { return };
         self.textures.insert(path.to_owned(), Slot::Loading);
         let (tx, path, gpu) = (self.done_tx.clone(), path.to_owned(), self.gpu.clone());
-        rayon::spawn(move || {
+        super::spawn_load(move || {
             let view = super::texture_load::load(&gpu.0, &gpu.1, &vfs, &path, false, false, "particle");
             let _ = tx.send((path, view));
         });

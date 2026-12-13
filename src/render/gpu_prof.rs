@@ -418,7 +418,13 @@ impl GpuProfiler {
                 continue;
             }
             let (times, passes): (Vec<u64>, Vec<u64>) = {
-                let data = slot.readback.slice(..).get_mapped_range();
+                // (A lost device's readback is gone: its frame isn't timed.)
+                let Some(data) = super::mapped(&slot.readback) else {
+                    slot.in_flight = false;
+                    #[cfg(feature = "tracy")]
+                    slot.spans.clear();
+                    continue;
+                };
                 let all = bytemuck::cast_slice::<u8, u64>(&data);
                 let zones = slot.zones as usize * 2;
                 let first = MAX_ZONES as usize * 2;

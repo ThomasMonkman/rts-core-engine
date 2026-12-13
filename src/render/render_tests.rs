@@ -4824,3 +4824,79 @@ fn particles_are_pooled_in_runs_freed_together() {
     let Some((device, queue, _errors)) = device() else { return };
     super::particles::Particles::check_pool(&device, &queue);
 }
+
+/// A device of the test's own to lose: its errors are counted, not a
+/// failure (every call on a lost device is one).
+fn device_to_lose() -> Option<(wgpu::Device, wgpu::Queue, Arc<std::sync::atomic::AtomicU32>)> {
+    let (_, adapter) = pollster::block_on(rts_core_engine::hardware::windowless_adapter()).ok()?;
+    let descriptor = wgpu::DeviceDescriptor {
+        label: Some("render tests: a device to lose"),
+        required_features: super::required_features(&adapter) | super::gpu_prof::features(&adapter, false),
+        required_limits: super::required_limits(&adapter),
+        ..Default::default()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).ok()?;
+    let errors = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = errors.clone();
+    device.on_uncaptured_error(Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+    }));
+    Some((device, queue, errors))
+}
+
+/// Loses `device` as a driver reset does, for this test's thread: wgpu
+/// destroys its buffers once its queue is empty.
+fn lose(device: &wgpu::Device) {
+    device.destroy();
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    super::LOST_HERE.set(true);
+}
+
+/// The crash of the report (a Windows driver reset mid-game): the GPU
+/// timing's readback was mapped when the device went, and reading it
+/// panicked ("Buffer with 'GPU timing: readback' label has been
+/// destroyed"). A lost device's readbacks are skipped.
+#[test]
+fn a_lost_devices_readbacks_are_skipped() {
+    let Some((device, queue, _errors)) = device_to_lose() else { return };
+    // A timed frame, its readback mapped.
+    let mut prof = super::gpu_prof::GpuProfiler::new(&device, &queue, false);
+    if let Some(prof) = prof.as_mut() {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        prof.begin_frame();
+        prof.start_bracket(&mut encoder);
+        prof.end_bracket(&mut encoder);
+        prof.resolve(&mut encoder);
+        queue.submit([encoder.finish()]);
+        prof.after_submit();
+    }
+    // And a plain readback, as a saved frame's.
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("test: readback"), size: 256, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("mapped"));
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    assert!(super::mapped(&buffer).is_some(), "a live device's readback is read");
+    lose(&device);
+    // wgpu's own call panics now; ours reads nothing.
+    assert!(super::guarded(|| drop(buffer.slice(..).get_mapped_range())).is_none(), "wgpu no longer panics on a lost device's mapped range: `render::mapped` may be simpler now");
+    assert!(super::mapped(&buffer).is_none());
+    if let Some(prof) = prof.as_mut() {
+        prof.collect(&device);
+        // (And the frames after it.)
+        prof.begin_frame();
+        prof.collect(&device);
+    }
+    // A background load on it gives up instead of ending the process.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let lost_device = device.clone();
+    rayon::spawn(move || {
+        super::LOST_HERE.set(true);
+        let made = super::guarded(|| {
+            use wgpu::util::DeviceExt;
+            lost_device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("test: made on a lost device"), contents: &[0; 64], usage: wgpu::BufferUsages::VERTEX })
+        });
+        super::LOST_HERE.set(false);
+        let _ = tx.send(made.is_some());
+    });
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the load came back");
+    super::LOST_HERE.set(false);
+}

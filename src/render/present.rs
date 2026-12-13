@@ -106,7 +106,7 @@ impl Readback {
             return Err(format!("couldn't read the frame back: {e}"));
         }
         let pixels = {
-            let data = self.buffer.get_mapped_range(..);
+            let Some(data) = super::mapped(&self.buffer) else { return Err("couldn't read the frame back: the graphics device is lost".into()) };
             let bgra = matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
             let mut pixels = Vec::with_capacity((self.w * self.h * 4) as usize);
             for y in 0..self.h {
@@ -393,7 +393,17 @@ impl Presenter {
     }
 
     pub fn command(&mut self, c: Command) {
+        // (Nothing of a lost device's is configured or resized: every call
+        // on it is an error in the log.)
+        let lost = super::device_lost();
         match c {
+            Command::Resize(w, h) if lost => {
+                if w > 0 && h > 0 {
+                    (self.config.width, self.config.height) = (w, h);
+                }
+            }
+            Command::PresentMode { mode, vsync } if lost => (self.vsync, self.config.present_mode) = (vsync, mode),
+            Command::Image { .. } if lost => {}
             Command::Resize(w, h) => {
                 if w == 0 || h == 0 {
                     return;
@@ -1258,6 +1268,11 @@ impl PresentThread {
 impl Drop for Presenter {
     /// The head's part of the scene goes with it.
     fn drop(&mut self) {
+        // (A lost device's scene goes whole: nothing is made on it for the
+        // head that stays.)
+        if super::device_lost() {
+            return;
+        }
         self.scene.scene.lock().remove_head(&self.device, self.head);
     }
 }
@@ -1360,11 +1375,7 @@ fn run<P: Head>(mut p: P, rx: Receiver<Message>, out: std::sync::Arc<std::sync::
         // (a staging buffer that is no longer there): the frame is
         // dropped, and the frames after it draw nothing
         // (`Presenter::lost`). Any other panic is a crash, as before.
-        let (o, delay) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.frame(frame, &mut prepared))) {
-            Ok(drawn) => drawn,
-            Err(_) if super::device_lost() => (PresentOut::default(), LOST_FRAME),
-            Err(panic) => std::panic::resume_unwind(panic),
-        };
+        let (o, delay) = super::guarded(|| p.frame(frame, &mut prepared)).unwrap_or_else(|| (PresentOut::default(), LOST_FRAME));
         if let Ok(mut slot) = out.lock() {
             // (Results not yet taken are kept if this frame prepared none.)
             let kept = slot.take();

@@ -263,7 +263,18 @@ pub struct Options {
 static DEVICE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn device_lost() -> bool {
+    #[cfg(test)]
+    if LOST_HERE.get() {
+        return true;
+    }
     DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test lost its own device: lost for that test's thread only (the
+    /// other tests' devices, running beside it, are not).
+    pub(crate) static LOST_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What the device calls when it is lost. (Not when it is dropped: a
@@ -274,6 +285,39 @@ pub fn note_device_lost(reason: wgpu::DeviceLostReason, message: &str) {
     }
     DEVICE_LOST.store(true, std::sync::atomic::Ordering::Relaxed);
     tracing::error!(target: "graphics", ?reason, "graphics device lost: {message}");
+}
+
+/// Why a panic is dropped while the device is lost ([`guarded`]).
+const LOST_WHY: &str = "the graphics device is lost";
+
+/// Runs `f`, work on the graphics device: a panic in it once the device is
+/// lost is dropped (`None`). wgpu panics on a lost device's mapped buffers
+/// (a staging buffer made mapped, a readback's range) where its other
+/// calls only report an error.
+pub fn guarded<R>(f: impl FnOnce() -> R) -> Option<R> {
+    rts_core_engine::diagnostics::catch_expected(LOST_WHY, device_lost, f)
+}
+
+/// A background load that makes things on the graphics device (a model's
+/// buffers, a texture's staging buffer), on rayon's pool: [`guarded`],
+/// since a panic on a spawned task has nowhere to go and ends the game.
+pub fn spawn_load(f: impl FnOnce() + Send + 'static) {
+    rayon::spawn(move || {
+        if !device_lost() {
+            guarded(f);
+        }
+    });
+}
+
+/// The bytes of a buffer whose map finished, or `None` once they can't be
+/// read: a lost device's buffers are destroyed under their owners, and
+/// wgpu panics on a destroyed buffer's range (the GPU timing's readback
+/// did, the frame the device went).
+pub fn mapped(buffer: &wgpu::Buffer) -> Option<wgpu::BufferView> {
+    if device_lost() {
+        return None;
+    }
+    guarded(|| buffer.slice(..).get_mapped_range())
 }
 
 pub fn run(
