@@ -134,6 +134,9 @@ const OPTION_ALWAYS_ICONS: u32 = 1u;
 // Meshes are never culled and always at their first level (tests that read
 // every entity's bones).
 const OPTION_NO_CULL: u32 = 2u;
+// No instance reads the bone palette: every mesh in its rest pose
+// (`RTS_GFX_DEBUG=rest-pose`, `render::gfx_debug`).
+const OPTION_REST_POSE: u32 = 4u;
 
 // The cull views of a frame: the world views, then the minimap.
 const VIEWS: u32 = 5u;

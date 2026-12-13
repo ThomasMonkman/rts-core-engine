@@ -179,6 +179,22 @@ pub fn required_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     (adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC) | wgpu::Features::INDIRECT_FIRST_INSTANCE
 }
 
+/// Whether `RTS_GFX_DEBUG` (a comma separated list) names `switch`: ways to
+/// take one part of the entity passes out of a frame, for narrowing down a
+/// graphics driver's fault on a machine we can't reach (the log names the
+/// ones set):
+/// - `rest-pose`: no instance reads the bone palette, so every mesh draws
+///   in its rest pose whatever the pose pass wrote (`frame_compute.wesl`
+///   `cs_blend`);
+/// - `no-cull`: every mesh is listed at its first level of detail,
+///   wherever it is (the tests' `OPTION_NO_CULL`): no frustum, no LOD
+///   cutoffs, no cell grid.
+pub(crate) fn gfx_debug(switch: &str) -> bool {
+    static SET: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| std::env::var("RTS_GFX_DEBUG").map(|v| v.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()).unwrap_or_default());
+    set.iter().any(|s| s == switch)
+}
+
 use crate::debug_ui::DebugUiState;
 use std::sync::{Arc, Mutex};
 use winit::event_loop::{ControlFlow, EventLoop};

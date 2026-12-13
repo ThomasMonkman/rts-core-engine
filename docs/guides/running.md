@@ -597,3 +597,18 @@ with `dev_click`, for scripted screenshots. A viewer session isn't recorded.
 [verifying-against-the-binary.md](../research/verifying-against-the-binary.md).
 
 The weapon audit and the other audits: [audits.md](audits.md).
+
+### Narrowing down a graphics driver's fault
+
+For a picture that is wrong on a machine we can't reach (meshes missing on one GPU's driver), these
+take one part of the entity passes (`docs/architecture/rendering.md`, "The entity table and the
+frame's compute") out of a frame; the log's `graphics debug switches` line names the ones set.
+
+- `RTS_GFX_DEBUG=rest-pose`: no instance reads the bone palette, so every mesh draws in its rest
+  pose. Units that appear with it: the pose pass (`pose.wesl`) or the palette read is at fault.
+- `RTS_GFX_DEBUG=no-cull`: every mesh is listed at its first level of detail wherever it is (no
+  frustum, LOD cutoff or cell grid). Both: `RTS_GFX_DEBUG=rest-pose,no-cull`.
+- `WGPU_VALIDATION_INDIRECT_CALL=0` (wgpu's own): indirect draws without wgpu's validation pass
+  over their arguments.
+
+Windows builds have wgpu's Vulkan backend only, so `WGPU_BACKEND=dx12` finds no adapter.

@@ -452,6 +452,9 @@ impl RenderState {
             indirect_first_instance = adapter.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
             "graphics limits"
         );
+        if let Ok(switches) = std::env::var("RTS_GFX_DEBUG") {
+            tracing::warn!(%switches, rest_pose = super::gfx_debug("rest-pose"), no_cull = super::gfx_debug("no-cull"), "graphics debug switches (RTS_GFX_DEBUG)");
+        }
         tracing::info!(
             gpu = %info.name,
             kind = ?info.device_type,

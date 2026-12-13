@@ -22,7 +22,7 @@
 // scheduling. Here B to D are the strategic icons'; the meshes' are the same
 // passes over the mesh order (`mesh_compute.wesl`), and the bones of what
 // they list are posed after them (`pose.wesl`).
-import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, OpRecord, VIEWS, ICON_LISTS, PROJECTILE_LIST, BAR_LIST, BAR_REACH, ALIVE, NEW, LAUNCHED, BUILDING, KIND_PROJECTILE, ARMY_SHIFT, NONE, icon_shown, bar_shown, in_frustum, instance_position, view_pixel, row_kind};
+import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, OpRecord, VIEWS, ICON_LISTS, PROJECTILE_LIST, BAR_LIST, BAR_REACH, ALIVE, NEW, LAUNCHED, BUILDING, KIND_PROJECTILE, ARMY_SHIFT, NONE, OPTION_REST_POSE, icon_shown, bar_shown, in_frustum, instance_position, view_pixel, row_kind};
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> views: array<CullView, VIEWS>;
@@ -140,7 +140,7 @@ fn slerp(a: vec4<f32>, b_in: vec4<f32>, t: f32) -> vec4<f32> {
     // Its run of the bone palette: its family's, by its place among the
     // family's posed entities.
     var palette = NONE;
-    if (!launched && row.extra.z != NONE && row.mesh < frame.tables.x) {
+    if (!launched && row.extra.z != NONE && row.mesh < frame.tables.x && (frame.counts.w & OPTION_REST_POSE) == 0u) {
         let fam = families[row.mesh];
         let base = family_ticks[row.mesh].z;
         if (fam.info.z > 0u && base != NONE) {
