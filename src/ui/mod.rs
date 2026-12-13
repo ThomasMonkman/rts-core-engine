@@ -1484,6 +1484,13 @@ impl UserVm {
         Ok((skirt("SkirtSizeX").max(fx), skirt("SkirtSizeZ").max(fz)))
     }
 
+    /// The units FAF's construction panel picked from a transport's cargo
+    /// (`AddToSessionExtraSelectList`), id order: an unload given now lets
+    /// off just those.
+    pub fn session_extra_selection(&self) -> Vec<u32> {
+        selection::session_extra_selection(&self.lua)
+    }
+
     /// The deposit a blueprint must sit on (`Physics.BuildRestriction`): 1
     /// mass, 2 hydrocarbon (the snapshot's deposit types).
     pub fn deposit_restriction(&self, bp: &str) -> LuaResult<Option<u8>> {

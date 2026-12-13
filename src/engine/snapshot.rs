@@ -993,6 +993,10 @@ pub struct Snapshot {
     /// Units with orders, ascending (the rest are idle: the interface's
     /// `+idle` selections).
     pub busy: Vec<u32>,
+    /// Units carried by a transport or held by a carrier / air staging
+    /// (moho's `GetTransportedBy`), with what carries them, by unit id: the
+    /// interface selects the carrier instead (`SelectUnits`).
+    pub carriers: Vec<(u32, u32)>,
     /// Upgrades completed since the last snapshot (old structure, new one):
     /// the interface moves its selection and control groups to the new one.
     pub upgrades: Vec<(u32, u32)>,
@@ -3225,6 +3229,9 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
                 snap.busy.sort_unstable();
                 snap.busy.dedup();
             }
+            let mut attached = Vec::new();
+            world.attached_into(&mut attached);
+            snap.carriers.extend(attached.into_iter().filter_map(|id| crate::engine::api::transport::transported_by(world, id).map(|t| (id, t))));
             if !sink.sent_props {
                 let mut props = Vec::new();
                 build_where(world, structure, &mut props, |e| e.kind == EntityKind::Prop);

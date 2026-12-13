@@ -95,6 +95,13 @@ impl UiWorld {
         self.latest.as_ref().map_or(&[], |s| s.busy.as_slice())
     }
 
+    /// What carries unit `id` now (a transport, carrier or air staging
+    /// platform), if anything.
+    pub fn carrier(&self, id: u32) -> Option<u32> {
+        let c = self.latest.as_ref().map_or(&[][..], |s| s.carriers.as_slice());
+        c.binary_search_by_key(&id, |&(u, _)| u).ok().map(|i| c[i].1)
+    }
+
     fn find(&self, id: u32) -> Option<&EntityView> {
         let e = self.entities();
         e.binary_search_by_key(&id, |e| e.id).ok().map(|i| &e[i])

@@ -747,6 +747,53 @@ fn unselectable_build_bots_are_not_picked() {
     assert_eq!(p.selection, vec![tank], "a box over both takes the tank");
 }
 
+/// Units riding a transport aren't picked, for a click, the rollover or a
+/// drag (#251): moho's interface picks the transport. A box over both
+/// takes the transport alone.
+#[test]
+fn transport_cargo_is_not_picked() {
+    use super::player::{Event, Mods, PlayerControl};
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let ids: mlua::Table = h
+        .engine
+        .sim_lua()
+        .load(
+            r#"
+            local tr = CreateUnitHPR('uea0107', 'ARMY_1', 300, GetTerrainHeight(300, 600) + 10, 600, 0, 0, 0)
+            local tank = CreateUnitHPR('uel0201', 'ARMY_1', 304, GetTerrainHeight(304, 600), 600, 0, 0, 0)
+            IssueTransportLoad({ tank }, tr)
+            return { tonumber(tr:GetEntityId()), tonumber(tank:GetEntityId()) }
+            "#,
+        )
+        .eval()
+        .expect("spawn");
+    let (transport, tank): (u32, u32) = (ids.get(1).unwrap(), ids.get(2).unwrap());
+    for _ in 0..300 {
+        h.ticks(1);
+        if h.engine.sim_lua().app_data_ref::<crate::engine::sim::entity::EntityWorld>().unwrap().get(tank).is_some_and(|e| e.attachment.is_some()) {
+            break;
+        }
+    }
+    h.ticks(3);
+    let at = h.world.entity(transport).expect("on the map").position;
+    {
+        let cam = h.world.camera_mut().expect("camera");
+        cam.target = Vec3::from_array(at);
+        cam.zoom = 40.0;
+    }
+    h.settle();
+    h.frame();
+    assert!(h.world.entity(tank).expect("drawn").attached, "the tank is aboard");
+    let screen = [640.0, 480.0];
+    let e = h.world.entity(tank).expect("on the map");
+    let [x, y] = h.world.camera().unwrap().project(Vec3::from_array(e.position), screen).expect("on screen");
+    assert_ne!(h.world.pick(x, y), Some(tank), "the cargo isn't picked");
+    let mut p = PlayerControl::new(None, Vec::new(), None);
+    p.handle(&mut h.world, Event::LeftDown(1.0, 1.0), Mods::default(), None);
+    p.handle(&mut h.world, Event::LeftUp(639.0, 479.0), Mods::default(), None);
+    assert_eq!(p.selection, vec![transport], "a box over both takes the transport");
+}
+
 /// Selection and right-click orders on a real scene: a box selects the six
 /// tanks (the observer gets the army with most units in the box), a
 /// double-click selects every tank of that type on screen, a right drag sends

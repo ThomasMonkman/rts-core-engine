@@ -1226,10 +1226,12 @@ impl World {
         self.icons_at(px, py).first().copied()
     }
 
-    /// Is `e` a unit of an `UNSELECTABLE` blueprint (never picked or
-    /// drag-selected)?
+    /// Is `e` a unit never picked or drag-selected: one of an
+    /// `UNSELECTABLE` blueprint, or one riding a transport (in a carrier, on
+    /// air staging), which moho won't pick either (#251; the interface's
+    /// `UiWorld::unselectable` agrees).
     pub fn unselectable(&self, e: &EntityView) -> bool {
-        e.kind != ViewKind::Prop && self.blueprint_unselectable.as_ref().and_then(|u| u.get(e.blueprint as usize)).copied().unwrap_or(false)
+        e.kind != ViewKind::Prop && (e.attached || self.blueprint_unselectable.as_ref().and_then(|u| u.get(e.blueprint as usize)).copied().unwrap_or(false))
     }
 
     /// Moho's click pick (`render::selection_box`): of the units whose

@@ -990,6 +990,21 @@ impl PlayerControl {
         self.markers.push(Marker { at: ground, kind, when: Instant::now() });
     }
 
+    /// The Unload mode's click while FAF's construction panel has picked
+    /// cargo (`listed`, the session extra select list), as the real game
+    /// gives it (issue #251's probe): one `TransportUnloadSpecificUnits` at
+    /// the ground there, shared by the selection and the picked units. The
+    /// transport lets off just the picked units still aboard that hold it
+    /// (`api::transport`); the cargo keeps the order until it is let off.
+    /// Nothing selected: it still goes to the picked units alone.
+    pub fn issue_unload_specific(&mut self, scene: &World, at: (f64, f64), listed: &[u32], queue: bool) {
+        let Some(ground) = scene.ground_at(at.0 as f32, at.1 as f32) else { return };
+        let target = CommandTarget::Ground(FxVec3::from_f64(ground.x as f64, ground.y as f64, ground.z as f64));
+        let ids = sorted([self.selection.clone(), listed.to_vec()].concat());
+        self.send_split(scene, &ids, CommandKind::TransportUnloadSpecificUnits, target, queue, None, None, None, 0);
+        self.markers.push(Marker { at: ground, kind: CommandKind::TransportUnloadSpecificUnits, when: Instant::now() });
+    }
+
     /// Moves turned into patrols: each group's route reissued as patrol
     /// waypoints, replacing its queue.
     pub fn convert_to_patrol(&mut self, scene: &World, routes: &[(Vec<u32>, Vec<Vec3>)]) {
