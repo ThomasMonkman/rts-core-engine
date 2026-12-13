@@ -649,10 +649,11 @@ impl UserVm {
                 crate::engine::api::deposits::around(lua, &all, x, z, radius, kind.unwrap_or(0))
             })?;
         lua_fn!(&lua, global_raw,
-            /// Whether unit `id` has orders in the latest snapshot
-            /// (`UserUnit:IsIdle`, units.lua: any unit, selected or not).
+            /// Whether unit `id` has orders in the latest snapshot, nil before
+            /// the first (`UserUnit:IsIdle`, units.lua: any unit, selected or
+            /// not).
             #[lua(internal)]
-            __engine_unit_busy = |lua, id: u32| Ok(lua.app_data_ref::<UiWorld>().is_some_and(|w| w.busy().binary_search(&id).is_ok())))?;
+            __engine_unit_busy = |lua, id: u32| Ok(lua.app_data_ref::<UiWorld>().and_then(|w| w.latest.is_some().then(|| w.busy().binary_search(&id).is_ok()))))?;
         lua_fn!(&lua, global_raw,
             /// The focus army's idle, finished units (no orders) whose blueprint
             /// is in `category` (`GetIdleEngineers` / `GetIdleFactories`, user_api.rs).

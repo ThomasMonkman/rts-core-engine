@@ -45,7 +45,19 @@ methods.IsDead = function(self) return d(self) == nil end
 -- the selected units', and is kept after they are deselected).
 methods.IsIdle = function(self)
     local u = d(self)
-    return u == nil or not __engine_unit_busy(self._id)
+    if u == nil then return true end
+    local busy = __engine_unit_busy(self._id)
+    if busy then return false end
+    -- The details' queue holds orders the sim hasn't shown yet (predicted at
+    -- issue): current only while the unit is selected (or before any
+    -- snapshot).
+    if u.queue and u.queue[1] then
+        if busy == nil then return false end
+        for _, s in __engine_selection or {} do
+            if s._id == self._id then return false end
+        end
+    end
+    return true
 end
 methods.IsInCategory = function(self, category)
     local u = d(self)
