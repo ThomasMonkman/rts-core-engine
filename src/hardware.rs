@@ -23,13 +23,7 @@ pub struct Ram {
 /// The name of the GPU the game would use (the high-performance one), or
 /// `None` without a usable graphics adapter.
 pub fn gpu() -> Option<String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .ok()?;
+    let (_, adapter) = pollster::block_on(windowless_adapter()).ok()?;
     let name = adapter.get_info().name.trim().to_string();
     (!name.is_empty()).then_some(name)
 }
@@ -157,6 +151,207 @@ fn ram_from_profiler(json: &serde_json::Value) -> Ram {
     ram
 }
 
+/// A graphics API the renderer can draw through (`--gpu-backend`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuBackend {
+    Vulkan,
+    Dx12,
+    Metal,
+}
+
+impl GpuBackend {
+    /// The backends this build has, the default first (`Cargo.toml`'s wgpu
+    /// features per platform).
+    pub const AVAILABLE: &'static [GpuBackend] = if cfg!(target_os = "macos") {
+        &[GpuBackend::Metal]
+    } else if cfg!(windows) {
+        &[GpuBackend::Vulkan, GpuBackend::Dx12]
+    } else {
+        &[GpuBackend::Vulkan]
+    };
+
+    pub fn name(self) -> &'static str {
+        match self {
+            GpuBackend::Vulkan => "vulkan",
+            GpuBackend::Dx12 => "dx12",
+            GpuBackend::Metal => "metal",
+        }
+    }
+
+    /// `auto` (`None`: the default order) or one of this build's backends.
+    pub fn parse(s: &str) -> Result<Option<Self>, String> {
+        let wanted = s.trim().to_ascii_lowercase();
+        if wanted == "auto" {
+            return Ok(None);
+        }
+        let known = match wanted.as_str() {
+            "vulkan" | "vk" => GpuBackend::Vulkan,
+            "dx12" | "d3d12" => GpuBackend::Dx12,
+            "metal" | "mtl" => GpuBackend::Metal,
+            _ => return Err(format!("{s}: not a graphics backend (this build has: auto, {})", Self::available_names())),
+        };
+        if !Self::AVAILABLE.contains(&known) {
+            return Err(format!("{s}: not in this build (it has: auto, {})", Self::available_names()));
+        }
+        Ok(Some(known))
+    }
+
+    /// This build's backends, as `--gpu-backend` takes them.
+    pub fn available_names() -> String {
+        Self::AVAILABLE.iter().map(|b| b.name()).collect::<Vec<_>>().join(", ")
+    }
+
+    fn backends(self) -> wgpu::Backends {
+        match self {
+            GpuBackend::Vulkan => wgpu::Backends::VULKAN,
+            GpuBackend::Dx12 => wgpu::Backends::DX12,
+            GpuBackend::Metal => wgpu::Backends::METAL,
+        }
+    }
+}
+
+static GPU_BACKEND: std::sync::OnceLock<Option<GpuBackend>> = std::sync::OnceLock::new();
+
+/// `--gpu-backend`'s choice (`None`: auto), once, before anything asks for
+/// a graphics instance.
+pub fn choose_gpu_backend(choice: Option<GpuBackend>) {
+    let _ = GPU_BACKEND.set(choice);
+}
+
+/// Where the backend choice came from, for the log: `--gpu-backend dx12`,
+/// `WGPU_BACKEND=vulkan`, or `auto`.
+pub fn gpu_backend_asked() -> String {
+    match (GPU_BACKEND.get().copied().flatten(), std::env::var("WGPU_BACKEND")) {
+        (Some(chosen), _) => format!("--gpu-backend {}", chosen.name()),
+        (None, Ok(env)) => format!("WGPU_BACKEND={env}"),
+        (None, Err(_)) => "auto".into(),
+    }
+}
+
+/// The backend sets to look for an adapter in, in order: the first that
+/// has one is the game's. `--gpu-backend` names one backend; else
+/// `WGPU_BACKEND` names wgpu's set; else this build's default, then its
+/// others (Windows: Vulkan, and DX12 only on a machine with no Vulkan
+/// adapter).
+fn backend_sets() -> Vec<wgpu::Backends> {
+    match (GPU_BACKEND.get().copied().flatten(), wgpu::Backends::from_env()) {
+        (Some(chosen), _) => vec![chosen.backends()],
+        (None, Some(env)) => vec![env],
+        (None, None) => GpuBackend::AVAILABLE.iter().map(|b| b.backends()).collect(),
+    }
+}
+
+/// An instance over `backends` with wgpu's environment variables applied
+/// (`WGPU_DEBUG=1`: pass labels and debug groups go to the driver as
+/// markers, so a GPU profiler like Nsight times each one), and its indirect
+/// call validation as `validate` says (`None`: wgpu's own choice).
+fn instance(backends: wgpu::Backends, validate: Option<bool>) -> wgpu::Instance {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = backends;
+    if let Some(on) = validate {
+        descriptor.flags.set(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL, on);
+    }
+    wgpu::Instance::new(descriptor)
+}
+
+/// Qualcomm's PCI vendor id (Adreno).
+pub const VENDOR_QUALCOMM: u32 = 0x5143;
+
+/// Whether wgpu validates indirect calls on an adapter
+/// (`InstanceFlags::VALIDATION_INDIRECT_CALL`: a compute pass of wgpu's own
+/// copies each indirect draw's arguments, checked, into a buffer the draw
+/// then reads), and why. `env`: `WGPU_VALIDATION_INDIRECT_CALL`, when set.
+///
+/// - **DX12: on, whatever `env` says.** That pass is also what hands the
+///   shader an indirect draw's first instance there (HLSL's `SV_InstanceID`
+///   starts at 0 whatever the arguments say), and the meshes' and icons'
+///   lists are read by instance index (`render/frame_compute.rs`).
+/// - **Qualcomm on Vulkan: off**, unless `env` turns it on. Indirect draws
+///   that go through the pass draw nothing on Adreno's Vulkan drivers
+///   (Adreno X1-45 on Windows: every unit invisible in 0.5.0, drawn with
+///   the variable at 0; gfx-rs/wgpu #11388, #8801 on Adreno 740 / 650).
+///   The arguments are our own compute passes' (`mesh_compute.wesl`
+///   `cs_mesh_args`), so the validation checks nothing a user supplies.
+/// - Anything else: on (wgpu's default), unless `env` says otherwise.
+pub fn indirect_validation(backend: wgpu::Backend, vendor: u32, env: Option<bool>) -> (bool, &'static str) {
+    match (backend, env) {
+        (wgpu::Backend::Dx12, Some(false)) => (true, "on: DX12 needs it for first_instance (WGPU_VALIDATION_INDIRECT_CALL=0 ignored)"),
+        (wgpu::Backend::Dx12, _) => (true, "on: DX12 needs it for first_instance"),
+        (_, Some(true)) => (true, "on: WGPU_VALIDATION_INDIRECT_CALL"),
+        (_, Some(false)) => (false, "off: WGPU_VALIDATION_INDIRECT_CALL"),
+        (wgpu::Backend::Vulkan, None) if vendor == VENDOR_QUALCOMM => (false, "off: Qualcomm's Vulkan driver draws nothing through it"),
+        (_, None) => (true, "on: the default"),
+    }
+}
+
+/// `WGPU_VALIDATION_INDIRECT_CALL` as wgpu reads it (`0`: off, anything
+/// else: on).
+fn indirect_validation_env() -> Option<bool> {
+    std::env::var("WGPU_VALIDATION_INDIRECT_CALL").ok().map(|v| v != "0")
+}
+
+/// The adapter the game draws with, and the instance it came from.
+pub struct Graphics {
+    pub instance: wgpu::Instance,
+    /// The window's surface, when one was asked for.
+    pub surface: Option<wgpu::Surface<'static>>,
+    pub adapter: wgpu::Adapter,
+    /// [`indirect_validation`]'s answer for the adapter: what the instance
+    /// was made with.
+    pub indirect_validation: (bool, &'static str),
+}
+
+/// The first of the backend sets ([`backend_sets`]) with an adapter (the
+/// high-performance GPU; one that can draw to `surface`'s surface when it
+/// makes one); `Err`: what was tried.
+///
+/// Indirect call validation is an instance's setting but depends on the
+/// adapter ([`indirect_validation`]), so the adapter is found first, and
+/// when its answer isn't the instance's, looked for again in an instance
+/// made with it.
+pub async fn graphics(surface: impl Fn(&wgpu::Instance) -> Result<Option<wgpu::Surface<'static>>, String>) -> Result<Graphics, String> {
+    async fn attempt(instance: wgpu::Instance, surface: &impl Fn(&wgpu::Instance) -> Result<Option<wgpu::Surface<'static>>, String>) -> Result<(wgpu::Instance, Option<wgpu::Surface<'static>>, wgpu::Adapter), String> {
+        let made = surface(&instance)?;
+        let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: made.as_ref(), force_fallback_adapter: false };
+        let adapter = instance.request_adapter(&options).await.map_err(|e| e.to_string())?;
+        Ok((instance, made, adapter))
+    }
+    let env = indirect_validation_env();
+    let mut tried = Vec::new();
+    for backends in backend_sets() {
+        // (A first guess that is right for all but Qualcomm's Vulkan.)
+        let guess = backends.contains(wgpu::Backends::DX12) || env.unwrap_or(true);
+        let mut found = match attempt(instance(backends, Some(guess)), &surface).await {
+            Ok(found) => found,
+            Err(e) => {
+                tried.push(format!("{backends:?}: {e}"));
+                continue;
+            }
+        };
+        let info = found.2.get_info();
+        let decided = indirect_validation(info.backend, info.vendor, env);
+        if decided.0 != guess {
+            // The same adapter again: only its own backend.
+            drop(found);
+            found = match attempt(instance(wgpu::Backends::from(info.backend), Some(decided.0)), &surface).await {
+                Ok(found) => found,
+                Err(e) => {
+                    tried.push(format!("{:?} again: {e}", info.backend));
+                    continue;
+                }
+            };
+        }
+        let (instance, surface, adapter) = found;
+        return Ok(Graphics { instance, surface, adapter, indirect_validation: decided });
+    }
+    Err(format!("no usable graphics adapter (this build has: {}; tried {})", GpuBackend::available_names(), tried.join("; ")))
+}
+
+/// [`graphics`] without a window.
+pub async fn windowless_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), String> {
+    graphics(|_| Ok(None)).await.map(|g| (g.instance, g.adapter))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +411,47 @@ mod tests {
             { "_name": "BANK 2/ChannelA-DIMM1", "dimm_size": "16 GB", "dimm_speed": "2400 MHz", "dimm_type": "DDR4" },
         ] }] });
         assert_eq!(ram_from_profiler(&intel), Ram { kind: Some("DDR4".into()), mhz: Some(2400) });
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::GpuBackend;
+
+    #[test]
+    fn a_backend_parses_only_when_the_build_has_it() {
+        assert_eq!(GpuBackend::parse("auto"), Ok(None));
+        for &b in GpuBackend::AVAILABLE {
+            assert_eq!(GpuBackend::parse(&b.name().to_uppercase()), Ok(Some(b)));
+        }
+        let missing = if cfg!(target_os = "macos") { "dx12" } else { "metal" };
+        let e = GpuBackend::parse(missing).unwrap_err();
+        assert!(e.contains("not in this build") && e.contains(GpuBackend::AVAILABLE[0].name()), "{e}");
+        assert!(GpuBackend::parse("gl").unwrap_err().contains("not a graphics backend"));
+    }
+
+    #[test]
+    fn indirect_validation_follows_the_adapter() {
+        use super::{indirect_validation as decide, VENDOR_QUALCOMM as QUALCOMM};
+        use wgpu::Backend::{Dx12, Metal, Vulkan};
+        const NVIDIA: u32 = 0x10de;
+        // DX12 needs the pass, whatever the vendor or the variable.
+        for vendor in [NVIDIA, QUALCOMM] {
+            for env in [None, Some(true), Some(false)] {
+                assert!(decide(Dx12, vendor, env).0, "dx12 {vendor:04x} {env:?}");
+            }
+        }
+        assert!(decide(Dx12, QUALCOMM, Some(false)).1.contains("ignored"));
+        // Qualcomm's Vulkan driver: off unless asked for.
+        assert!(!decide(Vulkan, QUALCOMM, None).0);
+        assert!(decide(Vulkan, QUALCOMM, Some(true)).0);
+        assert!(!decide(Vulkan, QUALCOMM, Some(false)).0);
+        // Everything else: wgpu's default, or the variable.
+        for backend in [Vulkan, Metal] {
+            assert!(decide(backend, NVIDIA, None).0);
+            assert!(decide(backend, NVIDIA, Some(true)).0);
+            assert!(!decide(backend, NVIDIA, Some(false)).0);
+        }
+        assert!(decide(Metal, QUALCOMM, None).0, "only its Vulkan driver");
     }
 }

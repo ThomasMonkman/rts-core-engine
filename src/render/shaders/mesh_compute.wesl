@@ -87,7 +87,7 @@ fn half_from_bits(h: u32) -> f32 {
             if (view.kind.x != VIEW_WORLD) {
                 continue;
             }
-            var level = mesh_level(frame, view, row, fam);
+            var level = mesh_level(frame, view, row.flags, row.position, fam);
             if (level == NONE) {
                 continue;
             }

@@ -50,9 +50,15 @@ const SIGHTING_IDENTIFIED: u32 = 3u;
 
 const NONE: u32 = 0xffffffffu;
 
-fn row_kind(r: Row) -> u32 { return (r.flags >> KIND_SHIFT) & 7u; }
-fn row_sighting(r: Row) -> u32 { return (r.flags >> SIGHTING_SHIFT) & 3u; }
-fn row_army(r: Row) -> u32 { return (r.flags >> ARMY_SHIFT) & 0xffu; }
+// The helpers below take a row's fields, never a `Row`: a struct loaded
+// whole from a buffer and passed by value reads the members after a `vec3`
+// four bytes late on Qualcomm's Vulkan drivers (Adreno X1 on Windows,
+// Adreno 6xx on Android; gfx-rs/wgpu#10621), and `Row` has two (`flags`,
+// `mesh`). `no_function_takes_a_struct_with_a_packed_vec3` holds the
+// shaders to it.
+fn row_kind(flags: u32) -> u32 { return (flags >> KIND_SHIFT) & 7u; }
+fn row_sighting(flags: u32) -> u32 { return (flags >> SIGHTING_SHIFT) & 3u; }
+fn row_army(flags: u32) -> u32 { return (flags >> ARMY_SHIFT) & 0xffu; }
 
 // An entity as the frame draws it, blended between the two ticks (the
 // blend pass writes one per slot, 96 bytes; the few the CPU authors, ghosts
@@ -128,6 +134,9 @@ const OPTION_ALWAYS_ICONS: u32 = 1u;
 // Meshes are never culled and always at their first level (tests that read
 // every entity's bones).
 const OPTION_NO_CULL: u32 = 2u;
+// No instance reads the bone palette: every mesh in its rest pose
+// (`RTS_GFX_DEBUG=rest-pose`, `render::gfx_debug`).
+const OPTION_REST_POSE: u32 = 4u;
 
 // The cull views of a frame: the world views, then the minimap.
 const VIEWS: u32 = 5u;
@@ -220,22 +229,22 @@ fn in_frustum(v: CullView, centre: vec3<f32>, radius: f32) -> bool {
 // allied units
 // (every unit when observing), or an enemy in sight that is forced or
 // under the cursor; one attached to another only with the option on.
-fn bar_shown(f: Frame, v: CullView, row: Row, slot: u32, at: vec3<f32>, cutoff: f32) -> bool {
-    if ((row.flags & (ALIVE | BAR)) != (ALIVE | BAR) || v.kind.x != VIEW_WORLD || (f.bars.x & BARS_ON) == 0u) {
+fn bar_shown(f: Frame, v: CullView, flags: u32, mesh: u32, slot: u32, at: vec3<f32>, cutoff: f32) -> bool {
+    if ((flags & (ALIVE | BAR)) != (ALIVE | BAR) || v.kind.x != VIEW_WORLD || (f.bars.x & BARS_ON) == 0u) {
         return false;
     }
-    if ((row.flags & ATTACHED) != 0u && (f.bars.x & BARS_ATTACHED) == 0u) {
+    if ((flags & ATTACHED) != 0u && (f.bars.x & BARS_ATTACHED) == 0u) {
         return false;
     }
-    let army = row_army(row);
+    let army = row_army(flags);
     let word = select(f.allies_low, f.allies_high, army >= 128u)[(army >> 5u) & 3u];
     let allied = (word & (1u << (army & 31u))) != 0u;
-    let enemy_shown = row_sighting(row) == SIGHTING_SEEN && ((f.bars.x & BARS_FORCE_ENEMY) != 0u || slot == f.bars.y);
+    let enemy_shown = row_sighting(flags) == SIGHTING_SEEN && ((f.bars.x & BARS_FORCE_ENEMY) != 0u || slot == f.bars.y);
     if ((f.bars.x & BARS_OBSERVER) == 0u && !allied && !enemy_shown) {
         return false;
     }
     let metric = dot(v.lod.xyz, at) + v.lod.w;
-    if (row.mesh != NONE && metric > cutoff && (f.counts.w & OPTION_NO_CULL) == 0u) {
+    if (mesh != NONE && metric > cutoff && (f.counts.w & OPTION_NO_CULL) == 0u) {
         return false;
     }
     return metric / max(length(v.lod.xyz), 1e-6) < LIFEBAR_LOD;
@@ -329,15 +338,15 @@ struct OpRecord {
 //   first level whose cutoff is beyond it.
 // `scene::mesh_level` is the CPU's twin (effects follow the bones of what
 // is drawn).
-fn mesh_level(f: Frame, v: CullView, row: Row, fam: Family) -> u32 {
-    let sighting = row_sighting(row);
-    if (sighting == SIGHTING_BLIP || (sighting == SIGHTING_IDENTIFIED && row_kind(row) != KIND_STRUCTURE)) {
+fn mesh_level(f: Frame, v: CullView, flags: u32, position: vec3<f32>, fam: Family) -> u32 {
+    let sighting = row_sighting(flags);
+    if (sighting == SIGHTING_BLIP || (sighting == SIGHTING_IDENTIFIED && row_kind(flags) != KIND_STRUCTURE)) {
         return NONE;
     }
     if ((f.counts.w & OPTION_NO_CULL) != 0u) {
         return select(NONE, 0u, fam.info.x > 0u);
     }
-    let metric = dot(v.lod.xyz, row.position) + v.lod.w;
+    let metric = dot(v.lod.xyz, position) + v.lod.w;
     for (var l = 0u; l < fam.info.x; l++) {
         if (metric <= fam.cutoffs[l]) {
             return l;
@@ -378,7 +387,7 @@ struct IconShow {
 //   MohoEngine.dll 0x104272f0).
 // The minimap shows every army's units and structures at any zoom, with no
 // `_over` state.
-fn icon_shown(f: Frame, v: CullView, row: Row, bp: Blueprint, cutoff: f32, selected: bool, hovered: bool) -> IconShow {
+fn icon_shown(f: Frame, v: CullView, flags: u32, position: vec3<f32>, mesh: u32, bp: Blueprint, cutoff: f32, selected: bool, hovered: bool) -> IconShow {
     var o: IconShow;
     o.entry = NONE;
     o.shown = false;
@@ -387,12 +396,12 @@ fn icon_shown(f: Frame, v: CullView, row: Row, bp: Blueprint, cutoff: f32, selec
     o.state = 0u;
     o.grey = false;
     o.projectile = false;
-    if ((row.flags & ALIVE) == 0u || v.kind.x == VIEW_OFF) {
+    if ((flags & ALIVE) == 0u || v.kind.x == VIEW_OFF) {
         return o;
     }
     let minimap = v.kind.x == VIEW_MINIMAP;
-    let named = (row.flags & NAMED) != 0u;
-    let kind = row_kind(row);
+    let named = (flags & NAMED) != 0u;
+    let kind = row_kind(flags);
     if (kind == KIND_PROJECTILE) {
         if (named && v.params.x >= PROJECTILE_ICON_ZOOM && bp.fade_zoom > 0.0) {
             o.entry = bp.full;
@@ -402,7 +411,7 @@ fn icon_shown(f: Frame, v: CullView, row: Row, bp: Blueprint, cutoff: f32, selec
         }
         return o;
     }
-    if ((row.flags & FAKE) != 0u) {
+    if ((flags & FAKE) != 0u) {
         if (!minimap) {
             o.entry = select(f.lists.z, bp.contact, named);
             o.grey = true;
@@ -413,9 +422,9 @@ fn icon_shown(f: Frame, v: CullView, row: Row, bp: Blueprint, cutoff: f32, selec
     if (!named) {
         return o;
     }
-    let sighting = row_sighting(row);
+    let sighting = row_sighting(flags);
     if (minimap) {
-        if (kind > KIND_STRUCTURE || row_army(row) == 0u) {
+        if (kind > KIND_STRUCTURE || row_army(flags) == 0u) {
             return o;
         }
         if (sighting == SIGHTING_BLIP) {
@@ -436,8 +445,8 @@ fn icon_shown(f: Frame, v: CullView, row: Row, bp: Blueprint, cutoff: f32, selec
     } else if (sighting == SIGHTING_IDENTIFIED && kind != KIND_STRUCTURE) {
         o.entry = bp.full;
         o.list = bp.layer;
-    } else if ((row.flags & ICONIC) != 0u) {
-        let past = row.mesh != NONE && dot(v.lod.xyz, row.position) + v.lod.w > cutoff;
+    } else if ((flags & ICONIC) != 0u) {
+        let past = mesh != NONE && dot(v.lod.xyz, position) + v.lod.w > cutoff;
         if (!past && (f.counts.w & OPTION_ALWAYS_ICONS) == 0u) {
             if (bp.fade_zoom < 0.0 || v.params.x < bp.fade_zoom) {
                 return o;

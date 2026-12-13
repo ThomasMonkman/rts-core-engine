@@ -1087,7 +1087,7 @@ impl Scene {
             queued_ghost_models: Vec::new(),
             template_ghost_draws: Vec::new(),
             fixed_alpha: None,
-            record_all_bones: false,
+            record_all_bones: super::gfx_debug("no-cull"),
             bind_generation: 0,
             layout,
             sampler,

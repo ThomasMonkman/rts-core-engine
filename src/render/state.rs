@@ -410,24 +410,15 @@ impl RenderState {
         let scale_factor = options.ui_scale.unwrap_or(window.scale_factor() as f32);
         let size = window.inner_size();
 
-        // wgpu's environment variables apply (`WGPU_BACKEND`, `WGPU_DEBUG=1`:
-        // pass labels and debug groups go to the driver as markers, so a GPU
-        // profiler like Nsight times each one); unset, its defaults.
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-
-        let surface = instance
-            .create_surface(window.clone())
-            .expect("failed to create surface");
-
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
+        // The first backend with an adapter for the window
+        // (`hardware::graphics`: `--gpu-backend`, wgpu's environment
+        // variables, the build's default), in an instance made as the
+        // adapter needs it.
+        let found = rts_core_engine::hardware::graphics(|instance| instance.create_surface(window.clone()).map(Some).map_err(|e| format!("no surface for the window: {e}")))
             .await
-            .expect("no suitable GPU adapter found");
+            .unwrap_or_else(|e| panic!("{e}"));
+        let indirect_validation = found.indirect_validation;
+        let (instance, surface, adapter) = (found.instance, found.surface.expect("asked for above"), found.adapter);
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -452,10 +443,18 @@ impl RenderState {
             indirect_first_instance = adapter.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
             "graphics limits"
         );
+        if let Ok(switches) = std::env::var("RTS_GFX_DEBUG") {
+            tracing::warn!(%switches, rest_pose = super::gfx_debug("rest-pose"), no_cull = super::gfx_debug("no-cull"), "graphics debug switches (RTS_GFX_DEBUG)");
+        }
+        if indirect_validation.1.contains("ignored") {
+            tracing::warn!("WGPU_VALIDATION_INDIRECT_CALL=0 ignored: the DX12 backend needs wgpu's indirect call validation (a draw's first instance reaches the shader through it)");
+        }
         tracing::info!(
             gpu = %info.name,
             kind = ?info.device_type,
             backend = ?info.backend,
+            asked = %rts_core_engine::hardware::gpu_backend_asked(),
+            indirect_validation = indirect_validation.1,
             driver = %info.driver,
             driver_info = %info.driver_info,
             vendor = format!("{:04x}", info.vendor),

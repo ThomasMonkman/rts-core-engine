@@ -99,13 +99,13 @@ fn icon_vertex(k: u32, index: u32, nearer: u32) -> VOut {
     let depth = order_depth(index, nearer);
     let slot = visible[view.kind.y * frame.lists.y + index];
     let row = rows[slot];
-    let bp = blueprints[row.blueprint + select(0u, frame.lists.w, row_kind(row) == KIND_PROJECTILE)];
+    let bp = blueprints[row.blueprint + select(0u, frame.lists.w, row_kind(row.flags) == KIND_PROJECTILE)];
     var cutoff = 3.0e38;
     if (row.mesh < frame.tables.x) {
         cutoff = families[row.mesh].past.x;
     }
     let selected = (selection[slot >> 5u] & (1u << (slot & 31u))) != 0u;
-    let show = icon_shown(frame, view, row, bp, cutoff, selected, slot == frame.counts.z);
+    let show = icon_shown(frame, view, row.flags, row.position, row.mesh, bp, cutoff, selected, slot == frame.counts.z);
     if (!show.shown) {
         return o;
     }
@@ -236,7 +236,7 @@ const BAR_FUEL: vec3<f32> = vec3<f32>(0.95686275, 0.9254902, 0.3019608);
     if (row.mesh < frame.tables.x) {
         cutoff = families[row.mesh].past.x;
     }
-    if (!bar_shown(frame, view, row, slot, p, cutoff)) {
+    if (!bar_shown(frame, view, row.flags, row.mesh, slot, p, cutoff)) {
         return o;
     }
     var life = vec4<f32>(0.0);

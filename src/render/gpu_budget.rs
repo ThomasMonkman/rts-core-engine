@@ -135,13 +135,13 @@ fn adapter_memory() -> Option<(u64, String)> {
     (bytes > 0).then(|| (bytes, "Metal recommendedMaxWorkingSetSize".to_owned()))
 }
 
-/// The largest device-local heap of the adapter the tests pick (wgpu here is
-/// Vulkan only, so no DX12 path); half of it on a CPU adapter, whose heap is
+/// The largest device-local heap of the adapter the tests pick (`None` on a
+/// DX12 adapter: the tests run through it only when asked to, or on a
+/// machine without Vulkan); half of it on a CPU adapter, whose heap is
 /// the system RAM the rest of the test run needs too.
 #[cfg(not(target_os = "macos"))]
 fn adapter_memory() -> Option<(u64, String)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: None, force_fallback_adapter: false })).ok()?;
+    let (_, adapter) = pollster::block_on(rts_core_engine::hardware::windowless_adapter()).ok()?;
     let info = adapter.get_info();
     // SAFETY: only queries the physical device's memory properties; nothing
     // from the hal adapter is kept past this call.
