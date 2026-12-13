@@ -347,6 +347,55 @@ pub async fn graphics(surface: impl Fn(&wgpu::Instance) -> Result<Option<wgpu::S
     Err(format!("no usable graphics adapter (this build has: {}; tried {})", GpuBackend::available_names(), tried.join("; ")))
 }
 
+/// What a device made again goes back to ([`graphics_again`]): the
+/// instance the lost one came from, its backend and its indirect call
+/// validation.
+pub struct Kept {
+    pub instance: wgpu::Instance,
+    pub backend: wgpu::Backend,
+    pub indirect_validation: (bool, &'static str),
+}
+
+/// The adapter for a device made again after a loss, and how it was found
+/// (for the log). The lost device's own instance first: the same backends
+/// and flags, and nothing new asked of a driver that has just been reset
+/// (after a real reset on Windows, a second Vulkan instance in the process
+/// came up with no backend at all, so no surface could be made). If that
+/// instance gives no adapter for the window, or one that needs the other
+/// indirect call validation, a new instance over the same backend with the
+/// same validation; and last the choice from the start ([`graphics`]).
+/// `Err`: what each try said.
+pub async fn graphics_again(kept: &Kept, surface: impl Fn(&wgpu::Instance) -> Result<Option<wgpu::Surface<'static>>, String>) -> Result<(Graphics, &'static str), String> {
+    let env = indirect_validation_env();
+    let mut tried = Vec::new();
+    let fresh = || instance(wgpu::Backends::from(kept.backend), Some(kept.indirect_validation.0));
+    for how in ["the same instance", "a new instance"] {
+        let instance = if how == "the same instance" { kept.instance.clone() } else { fresh() };
+        let found = match surface(&instance) {
+            Ok(made) => {
+                let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: made.as_ref(), force_fallback_adapter: false };
+                instance.request_adapter(&options).await.map(|adapter| (made, adapter)).map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e),
+        };
+        match found {
+            Ok((surface, adapter)) => {
+                let info = adapter.get_info();
+                let decided = indirect_validation(info.backend, info.vendor, env);
+                if decided.0 == kept.indirect_validation.0 {
+                    return Ok((Graphics { instance, surface, adapter, indirect_validation: decided }, how));
+                }
+                tried.push(format!("{how}: {} ({:?}) needs the other indirect call validation", info.name, info.backend));
+            }
+            Err(e) => tried.push(format!("{how}: {e}")),
+        }
+    }
+    match graphics(surface).await {
+        Ok(found) => Ok((found, "chosen afresh")),
+        Err(e) => Err(format!("{}; {e}", tried.join("; "))),
+    }
+}
+
 /// [`graphics`] without a window.
 pub async fn windowless_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), String> {
     graphics(|_| Ok(None)).await.map(|g| (g.instance, g.adapter))

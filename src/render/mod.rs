@@ -292,13 +292,45 @@ pub fn lost_since(number: u64) -> bool {
 pub fn use_device(device: &wgpu::Device) {
     let number = DEVICE_IN_USE.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let errors = std::sync::atomic::AtomicU64::new(0);
+    let quiet = std::sync::atomic::AtomicBool::new(false);
     device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+        // A lost device's errors are expected (every call on it is one:
+        // the frame being drawn, the loads under way), and say nothing
+        // the loss didn't: one line for all of them.
+        if lost_since(number) {
+            if !quiet.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(target: "graphics", device = number, "errors from the lost graphics device are expected and not logged from here on (the first: {})", e.to_string().lines().next().unwrap_or_default());
+            }
+            return;
+        }
         let n = errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 10 || n % 100 == 0 {
             tracing::error!(target: "graphics", count = n + 1, "graphics error: {e}");
         }
     }));
     device.set_device_lost_callback(move |reason, message| note_device_lost(number, reason, &message));
+}
+
+/// Device `number` isn't lost but can't be drawn with any more (a window's
+/// surface it can't configure): from here on it counts as lost, and
+/// [`recovery`] makes another.
+pub fn retire_device(number: u64, why: &str) {
+    if !lost_since(number) {
+        tracing::error!(target: "graphics", device = number, "the graphics device is given up ({why}): another is made");
+        DEVICE_LOST.fetch_max(number, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Ends the process now, whatever its threads are doing: `exit` runs the
+/// libraries' own shutdown, which can wait on a graphics driver that never
+/// answers (a device being reset), so it is given a few seconds and then
+/// the process is aborted.
+pub fn exit_now(code: i32) -> ! {
+    let _ = std::thread::Builder::new().name("exit".into()).spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::process::abort();
+    });
+    std::process::exit(code)
 }
 
 /// The dev trigger (`dev_lose_device`, `RTS_DEV_LOSE_DEVICE`): the device

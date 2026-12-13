@@ -2217,8 +2217,8 @@ pub fn render_frame(s: &mut RenderState) {
     };
     // To the scene every head draws: the next frame of any takes them in.
     // (Not to a lost device's scene: nothing takes them in.)
-    if !deltas.is_empty() && s.recovery.drawing() {
-        s.gpu.scene.snapshots.lock().extend(deltas);
+    if let Some(gpu) = s.gpu.as_ref().filter(|_| !deltas.is_empty() && s.recovery.drawing()) {
+        gpu.scene.snapshots.lock().extend(deltas);
     }
     // (When the world's blend was taken: the scene draws as of then.)
     let received = std::time::Instant::now();
@@ -2546,7 +2546,9 @@ pub fn render_frame(s: &mut RenderState) {
     let raw_input = s.egui_state.take_egui_input(&s.window);
     let collector = s.collector.clone();
     let debug = s.debug_ui.lock().unwrap();
-    s.memory.refresh(&s.device);
+    if let Some(gpu) = &s.gpu {
+        s.memory.refresh(&gpu.device);
+    }
     s.bar.net.refresh();
     let bar_stats = super::status_bar::Stats {
         frame_interval: s.frame_interval,

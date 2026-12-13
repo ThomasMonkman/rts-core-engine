@@ -223,11 +223,16 @@ same path as a real click (the interface first, then the world).
 ## Losing the graphics device
 
 A driver reset loses the graphics device mid-game; the renderer then makes everything on it again
-([rendering.md](../architecture/rendering.md#a-lost-graphics-device-renderrecoveryrs)). A real reset
-can't be asked for, so two dev triggers destroy the device instead, which leaves it as a reset does:
+([rendering.md](../architecture/rendering.md#a-lost-graphics-device-renderrecoveryrs)). Dev
+triggers destroy the device instead, which leaves it as a reset does, on any platform:
 
 - `RTS_DEV_LOSE_DEVICE=<tick>[,<tick>...]`: the device is lost as the world reaches each tick.
 - `ConExecute('dev_lose_device')` (from `--ui-lua`, or the interface's console): lost now.
+- `RTS_DEV_REBUILD_FAILS=<n>`: the first `n` tries at a new device fail, to see the pauses
+  between tries.
+
+On Windows a real reset can be forced: `dxcap -forcetdr` from an elevated prompt (`dxcap` comes
+with the Graphics Tools optional feature) resets the driver under every running game.
 
 To check a change to the renderer's start-up or to what a scene keeps, save the same tick with and
 without losses and compare the two pictures (they differ only where the scene is animated: shields,
@@ -241,8 +246,9 @@ RTS_DEV_LOSE_DEVICE=200,350 cargo run -- --no-audio --no-ai --script dev/scenes/
 grep -n "graphics rebuild\|device is lost" game.log
 ```
 
-The log's `graphics rebuild: done ms=` is the time making the device and the empty scene took, and
-`drawing again since_lost_ms=` how long the picture stood still. Add `--second-head windowed` to
+The log's `graphics rebuild: done ms=` is the time making the device and the empty scene took
+(`main_thread_ms=`: the part the main thread was held for), and `drawing again since_lost_ms=` how
+long the picture stood still. Add `--second-head windowed` to
 take the second head through it too.
 
 ## Replays

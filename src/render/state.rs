@@ -5,9 +5,6 @@ use rts_core_engine::engine::sim::command::CommandTarget;
 
 pub struct RenderState {
     pub window: Arc<Window>,
-    /// The device (its memory use for the status bar); the GPU work is the
-    /// presenter's.
-    pub device: wgpu::Device,
     /// The surface's configuration as the main thread last set it (its
     /// size, present mode); the presenter holds the surface.
     pub surface_config: wgpu::SurfaceConfiguration,
@@ -239,9 +236,12 @@ pub struct RenderState {
     /// The interface saved its preferences this frame: the display options
     /// are read again after it.
     pub displays_saved: bool,
-    /// What a second head is made with (its surface from the same instance,
-    /// on the same device).
-    pub gpu: Gpu,
+    /// The graphics device in use, and what a second head is made with (its
+    /// surface from the same instance, on the same device). `None`: lost,
+    /// and not made again yet.
+    pub gpu: Option<Gpu>,
+    /// What a device made again goes back to (the instance, the backend).
+    pub kept: Option<rts_core_engine::hardware::Kept>,
     /// `--gpu-passes` (a device made again is asked for its features too).
     pub gpu_passes: bool,
     /// What is being done about a lost graphics device (`recovery.rs`).
@@ -293,6 +293,8 @@ pub struct Stack {
     pub queue: wgpu::Queue,
     pub surface: wgpu::Surface<'static>,
     pub caps: wgpu::SurfaceCapabilities,
+    /// `hardware::indirect_validation`'s answer the instance was made with.
+    pub indirect_validation: (bool, &'static str),
 }
 
 impl Stack {
@@ -300,11 +302,17 @@ impl Stack {
     /// (`hardware::graphics`: `--gpu-backend`, wgpu's environment
     /// variables, the build's default), in an instance made as the adapter
     /// needs it, the window's surface, and a device. The same choice each
-    /// time it's asked: a device made again is on the backend and with the
-    /// indirect call validation of the one lost, unless that backend has
-    /// no adapter any more (said in the log's `graphics` line).
-    pub async fn new(window: &Arc<Window>, gpu_passes: bool) -> Result<Self, String> {
-        let found = rts_core_engine::hardware::graphics(|instance| instance.create_surface(window.clone()).map(Some).map_err(|e| format!("no surface for the window: {e}"))).await?;
+    /// time it's asked. A device made again (`again`: what the lost one
+    /// was made from) comes from the lost one's own instance where that
+    /// still gives an adapter (`hardware::graphics_again`), so on its
+    /// backend and with its indirect call validation; the log's `graphics`
+    /// line says which (`instance`).
+    pub async fn new(window: &Arc<Window>, gpu_passes: bool, again: Option<&rts_core_engine::hardware::Kept>) -> Result<Self, String> {
+        let surface = |instance: &wgpu::Instance| instance.create_surface(window.clone()).map(Some).map_err(|e| format!("no surface for the window: {e}"));
+        let (found, how) = match again {
+            Some(kept) => rts_core_engine::hardware::graphics_again(kept, surface).await?,
+            None => (rts_core_engine::hardware::graphics(surface).await?, "new"),
+        };
         let indirect_validation = found.indirect_validation;
         let (instance, adapter) = (found.instance, found.adapter);
         let surface = found.surface.ok_or("no surface for the window")?;
@@ -349,6 +357,7 @@ impl Stack {
             vendor = format!("{:04x}", info.vendor),
             device = format!("{:04x}", info.device),
             number = super::device_number(),
+            instance = how,
             "graphics"
         );
         let caps = surface.get_capabilities(&adapter);
@@ -356,7 +365,12 @@ impl Stack {
         if caps.formats.is_empty() || caps.alpha_modes.is_empty() {
             return Err(format!("{} ({:?}) can't draw to the window", info.name, info.backend));
         }
-        Ok(Self { instance, adapter, device, queue, surface, caps })
+        Ok(Self { instance, adapter, device, queue, surface, caps, indirect_validation })
+    }
+
+    /// What a device made again after this one's loss goes back to.
+    pub fn kept(&self) -> rts_core_engine::hardware::Kept {
+        rts_core_engine::hardware::Kept { instance: self.instance.clone(), backend: self.adapter.get_info().backend, indirect_validation: self.indirect_validation }
     }
 
     /// The surface's configuration for a `w` x `h` window: `mode`, if the
@@ -384,26 +398,40 @@ impl Stack {
     /// thread: the surface configured, a scene with nothing in it yet, the
     /// interface's renderer. The window draws on that thread, paced by its
     /// swapchain; each frame it starts asks the main thread for the next.
-    /// On the calling (main) thread, which may use the device until the
+    /// On the calling thread (the main one at start-up; a thread of its
+    /// own for a device made again, `render::recovery`: the scene's
+    /// pipelines take seconds on DX12), which may use the device until the
     /// present thread has it (`make_second_head`).
-    pub fn start(self, config: &wgpu::SurfaceConfiguration, screenshot_run: bool, gpu_passes: bool, proxy: winit::event_loop::EventLoopProxy<super::app::UserEvent>) -> (wgpu::Device, Gpu, super::present::PresentThread) {
+    ///
+    /// `Err`: the surface couldn't be configured (after a device loss on
+    /// DX12 the window's old swapchain may not be gone yet: "Access is
+    /// denied"); nothing is kept. `hold`: the window isn't drawn to until
+    /// a frame has the world in it ([`super::present::Presenter::hold_window`]).
+    pub fn start(self, config: &wgpu::SurfaceConfiguration, screenshot_run: bool, gpu_passes: bool, hold: bool, proxy: winit::event_loop::EventLoopProxy<super::app::UserEvent>) -> Result<(Gpu, super::present::PresentThread), String> {
         let Self { instance, adapter, device, queue, surface, .. } = self;
-        surface.configure(&device, config);
+        super::present::configure_surface(&surface, &device, config).map_err(|e| format!("the window's surface couldn't be configured: {e}"))?;
         let scene = super::scene::Scene::new(&device, &queue, config.format, config.width, config.height);
         let ui_renderer = super::ui::UiRenderer::new(&device, config.format, &config.view_formats);
         let scene = super::present::Shared::new(scene);
-        let presenter = super::present::Presenter::new(device.clone(), queue.clone(), Some(surface), config.clone(), scene.clone(), 0, ui_renderer, screenshot_run, gpu_passes);
+        let mut presenter = super::present::Presenter::new(device.clone(), queue.clone(), Some(surface), config.clone(), scene.clone(), 0, ui_renderer, screenshot_run, gpu_passes);
+        if hold {
+            presenter.hold_window();
+        }
         let presenter = super::present::PresentThread::spawn(move || presenter, "present", move || {
             let _ = proxy.send_event(super::app::UserEvent::PresentReady(0));
         });
-        (device, Gpu { instance, adapter, queue, scene }, presenter)
+        Ok((Gpu { instance, adapter, device, queue, scene }, presenter))
     }
 }
 
-/// What the main window's GPU setup leaves for a second head.
+/// The graphics device in use and what else of it the main thread keeps
+/// (for a second head, the snapshots' way to the scene). Let go whole when
+/// the device is lost (`render::recovery`): `RenderState::gpu` is `None`
+/// until another is made.
 pub struct Gpu {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     /// The scene, which every head draws.
     pub scene: super::present::SharedScene,
@@ -536,7 +564,8 @@ impl RenderState {
         let scale_factor = options.ui_scale.unwrap_or(window.scale_factor() as f32);
         let size = window.inner_size();
 
-        let stack = Stack::new(&window, options.gpu_passes).await.unwrap_or_else(|e| panic!("{e}"));
+        let stack = Stack::new(&window, options.gpu_passes, None).await.unwrap_or_else(|e| panic!("{e}"));
+        let kept = stack.kept();
         if let Some(m) = window.current_monitor() {
             let s = m.size();
             tracing::info!(monitor = m.name().unwrap_or_default(), width = s.width, height = s.height, refresh_hz = m.refresh_rate_millihertz().map_or(0, |r| r / 1000), scale = window.scale_factor(), "screen");
@@ -556,11 +585,10 @@ impl RenderState {
         );
         let world = super::world::World::new(surface_config.width, surface_config.height);
         let settings = super::world::RenderSettings { smaa: options.aa, ..Default::default() };
-        let (device, gpu, presenter) = stack.start(&surface_config, options.screenshot.is_some(), options.gpu_passes, proxy.clone());
+        let (gpu, presenter) = stack.start(&surface_config, options.screenshot.is_some(), options.gpu_passes, false, proxy.clone()).unwrap_or_else(|e| panic!("{e}"));
         let (screenshot_tx, screenshot_rx) = std::sync::mpsc::channel();
         Self {
             window,
-            device,
             surface_config,
             egui_ctx,
             egui_state,
@@ -662,7 +690,8 @@ impl RenderState {
             primary_display: String::new(),
             secondary_display: String::new(),
             displays_saved: false,
-            gpu,
+            gpu: Some(gpu),
+            kept: Some(kept),
             gpu_passes: options.gpu_passes,
             recovery: Default::default(),
             egui_resend: false,
@@ -890,7 +919,7 @@ impl RenderState {
             Some(win) => (win.inner_size().width.max(1), win.inner_size().height.max(1), win.scale_factor() as f32),
             None => (w, h, scale),
         };
-        let (presenter, mode) = match self.start_second_presenter(window.as_ref(), w, h) {
+        let (presenter, mode) = match self.start_second_presenter(window.as_ref(), w, h, false) {
             Ok(started) => started,
             Err(e) => {
                 tracing::error!("second head: {e}");
@@ -935,11 +964,12 @@ impl RenderState {
     /// interface's textures come from); and its present mode. The thread
     /// configures the surface and makes the head's part of the scene and
     /// its interface renderer ([`Self::make_second_head`] says why).
-    pub fn start_second_presenter(&self, window: Option<&Arc<Window>>, w: u32, h: u32) -> Result<(super::present::PresentThread, wgpu::PresentMode), String> {
-        let surface = window.map(|win| self.gpu.instance.create_surface(win.clone())).transpose().map_err(|e| format!("no surface: {e}"))?;
+    pub fn start_second_presenter(&self, window: Option<&Arc<Window>>, w: u32, h: u32, hold: bool) -> Result<(super::present::PresentThread, wgpu::PresentMode), String> {
+        let gpu = self.gpu.as_ref().ok_or("the graphics device is lost")?;
+        let surface = window.map(|win| gpu.instance.create_surface(win.clone())).transpose().map_err(|e| format!("no surface: {e}"))?;
         let mut config = wgpu::SurfaceConfiguration { width: w, height: h, ..self.surface_config.clone() };
         if let Some(surface) = &surface {
-            let caps = surface.get_capabilities(&self.gpu.adapter);
+            let caps = surface.get_capabilities(&gpu.adapter);
             if caps.formats.is_empty() || caps.alpha_modes.is_empty() {
                 return Err("the adapter can't draw to its window".into());
             }
@@ -958,15 +988,22 @@ impl RenderState {
             }
         }
         let mode = config.present_mode;
-        let (device, queue, scene, screenshot_run) = (self.device.clone(), self.gpu.queue.clone(), self.gpu.scene.clone(), self.screenshot.is_some());
+        let (device, queue, scene, screenshot_run) = (gpu.device.clone(), gpu.queue.clone(), gpu.scene.clone(), self.screenshot.is_some());
         let make = move || {
-            if let Some(surface) = &surface {
-                surface.configure(&device, &config);
-            }
+            // (One that fails is tried again by the presenter, and never
+            // asked for a texture meanwhile.)
+            let configured = surface.as_ref().is_none_or(|surface| super::present::configure_surface(surface, &device, &config).inspect_err(|e| tracing::warn!(target: "graphics", "the second head's surface couldn't be configured: {e}")).is_ok());
             let head = scene.scene.lock().add_head(&device, &queue, config.format, w, h);
             let ui_renderer = super::ui::UiRenderer::new(&device, config.format, &config.view_formats);
             // (Pass timing is the main head's: the heads would share its queries.)
-            super::present::Presenter::new(device, queue, surface, config, scene, head, ui_renderer, screenshot_run, false)
+            let mut presenter = super::present::Presenter::new(device, queue, surface, config, scene, head, ui_renderer, screenshot_run, false);
+            if !configured {
+                presenter.surface_unconfigured();
+            }
+            if hold {
+                presenter.hold_window();
+            }
+            presenter
         };
         let proxy = self.proxy.clone();
         let presenter = super::present::PresentThread::spawn(make, "present (head 2)", move || {

@@ -212,7 +212,11 @@ pub fn run(s: &mut RenderState, line: &str) {
         "dev_close_second_head" => s.close_second_head(),
         // The graphics device lost, as a driver reset loses it
         // (`render::recovery` makes it again).
-        "dev_lose_device" => crate::render::lose_device(&s.device),
+        "dev_lose_device" => {
+            if let Some(gpu) = &s.gpu {
+                crate::render::lose_device(&gpu.device);
+            }
+        }
         // Lifebars: the `Render_Unit_Bars` key action (bare: a toggle), and
         // Interface > Always Show Enemy Lifebars (`0` / `1`; FAF also sends
         // it at game start, `launchconsolecommands.lua`).
