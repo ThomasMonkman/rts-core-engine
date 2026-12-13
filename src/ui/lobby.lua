@@ -202,13 +202,107 @@ local function reportMapDownload(s)
     return false
 end
 
+-- The uids of the game's sim mods a host's message names: its `GameMods`
+-- (`ModsChanged`), or the whole game's (`GameInfo` on joining). A set of
+-- uids, or a list of `ModInfo`s.
+local function gameModsOf(data)
+    local mods = data.GameMods
+    if type(data.GameInfo) == 'table' then mods = data.GameInfo.GameMods end
+    local uids = {}
+    if type(mods) ~= 'table' then return uids end
+    for k, v in mods do
+        if v == true and type(k) == 'string' then
+            table.insert(uids, k)
+        elseif type(v) == 'table' and type(v.uid) == 'string' then
+            table.insert(uids, v.uid)
+        end
+    end
+    return uids
+end
+
+-- Seconds a message waits for the host's mod list (sent on joining) before
+-- it goes on without it.
+local ModListWait = 30
+
+-- A host's message naming game sim mods we don't have (or have another
+-- copy of): their downloads from FAF's vault start (`net::mod_download`;
+-- what the FAF client does before joining). True while the message must
+-- wait for them: FAF's lobby can't take a game mod that isn't installed.
+local function waitsForMods(s, e)
+    if e.kind ~= 'data' or type(e.data) ~= 'table' then return false end
+    local waits = false
+    for _, uid in gameModsOf(e.data) do
+        local download = __mod_download(uid)
+        local reported = s.modDownloads[uid]
+        if download and download.state == 'waiting' then
+            if not s.modListWaitStarted then s.modListWaitStarted = CurrentTime() end
+            if CurrentTime() - s.modListWaitStarted < ModListWait then waits = true end
+        elseif download and (download.state == 'downloading' or not reported) then
+            if not reported then
+                s.modDownloads[uid] = { started = CurrentTime() }
+            end
+            waits = waits or download.state == 'downloading'
+        end
+    end
+    return waits
+end
+
+-- The chat's lines for the mod downloads, as for a map's. Each is over once
+-- it is reported done or failed; true once none is still going.
+local function reportModDownloads(s)
+    local going = false
+    for uid, current in s.modDownloads do
+        if not current.over then
+            local download = __mod_download(uid)
+            local name = download and download.name or uid
+            local elapsed = CurrentTime() - current.started
+            local downloading = download and download.state == 'downloading'
+            if not current.announced and downloading and (download.total or elapsed >= 1) then
+                current.announced = true
+                local size = download.total and (' (' .. megabytes(download.total) .. ')') or ''
+                chat('Downloading the mod ' .. name .. size .. " from FAF's vault...")
+                current.nextProgress = current.started + ProgressAfter
+            end
+            if not downloading then
+                current.over = true
+                if download and download.state == 'done' then
+                    chat('Downloaded the mod ' .. name .. '.')
+                    if download.differs then
+                        chat("The vault's copy of " .. name .. " differs from the host's: the host can't launch until you have the host's copy.")
+                    end
+                    -- FAF's `mods.lua` lists the installed mods once: again,
+                    -- with this one.
+                    local ok, Mods = pcall(import, '/lua/mods.lua')
+                    if ok and Mods.ClearCache then Mods.ClearCache() end
+                else
+                    chat("Couldn't get the mod " .. name .. ': ' .. tostring(download and download.reason or 'unknown'))
+                end
+            else
+                going = true
+                if current.announced and CurrentTime() >= current.nextProgress then
+                    current.nextProgress = CurrentTime() + ProgressEvery
+                    local received = download.received or 0
+                    if download.total and download.total > 0 then
+                        chat(string.format('Downloading the mod %s: %s of %s (%d%%)', name, megabytes(received), megabytes(download.total), math.floor(100 * received / download.total)))
+                    else
+                        chat(string.format('Downloading the mod %s: %s', name, megabytes(received)))
+                    end
+                end
+            end
+        end
+    end
+    return not going
+end
+
 -- Networked lobbies: turn the engine's events into FAF's callbacks. A
--- message naming a map we don't have waits, with every event after it, until
--- the map is downloaded (or that fails, and FAF's lobby says it's missing).
+-- message naming a map or game mod we don't have waits, with every event
+-- after it, until it is downloaded (or that fails, and FAF's lobby, or the
+-- host's launch check, says it's missing).
 local function pump(self)
     local s = state(self)
     local nextBeacon = 0
     s.held = {}
+    s.modDownloads = {}
     while not s.destroyed do
         for _, e in __net_poll() do
             table.insert(s.held, e)
@@ -216,9 +310,13 @@ local function pump(self)
         if s.mapDownload and reportMapDownload(s) then
             s.mapDownload = nil
         end
-        while not s.mapDownload and not s.destroyed and table.getn(s.held) > 0 do
+        local modsGoing = not reportModDownloads(s)
+        while not s.mapDownload and not modsGoing and not s.destroyed and table.getn(s.held) > 0 do
             local e = table.remove(s.held, 1)
-            if waitsForMap(s, e) then
+            if waitsForMods(s, e) then
+                table.insert(s.held, 1, e)
+                modsGoing = true
+            elseif waitsForMap(s, e) then
                 table.insert(s.held, 1, e)
             else
                 dispatch(self, s, e)

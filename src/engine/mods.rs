@@ -78,7 +78,9 @@ pub fn discover(vfs: &Vfs) -> Mods {
     mods
 }
 
-fn read_mod_info(vfs: &Vfs, path: &str) -> LuaResult<Option<ModInfo>> {
+/// Reads one `mod_info.lua` (`None` for a disabled mod), as [`discover`]
+/// reads each.
+pub fn read_mod_info(vfs: &Vfs, path: &str) -> LuaResult<Option<ModInfo>> {
     let source = vfs.read_processed(path).map_err(LuaError::external)?;
     let location = path.rsplit_once('/').map_or("", |(d, _)| d).to_string();
     let lua = Lua::new();
@@ -240,8 +242,17 @@ pub fn hash(vfs: &Vfs, mods: &[Arc<ModInfo>]) -> u64 {
 pub struct Installed {
     pub name: String,
     pub version: String,
+    /// Its folder under `/mods` (lowercase, as the VFS has it).
+    pub folder: String,
     /// [`hash`] of this mod alone.
     pub hash: u64,
+}
+
+impl Installed {
+    pub fn of(m: &ModInfo, hash: u64) -> Self {
+        let folder = m.location.strip_prefix("/mods/").unwrap_or(&m.location).to_owned();
+        Self { name: m.name.clone(), version: m.version.clone(), folder, hash }
+    }
 }
 
 /// Every installed sim mod (UI-only ones are each player's own), by uid,
@@ -268,7 +279,7 @@ pub fn hash_installed(vfs: &Vfs, cache: Option<&std::path::Path>) -> (BTreeMap<S
             write_hash_cache(path, &new);
         }
     }
-    let installed = sim.into_iter().zip(hashes).map(|(m, (_, hash, _))| (m.uid.clone(), Installed { name: m.name.clone(), version: m.version.clone(), hash })).collect();
+    let installed = sim.into_iter().zip(hashes).map(|(m, (_, hash, _))| (m.uid.clone(), Installed::of(&m, hash))).collect();
     (installed, reused)
 }
 
@@ -347,7 +358,10 @@ fn write_hash_cache(path: &std::path::Path, entries: &HashMap<String, (u64, u64)
     }
 }
 
-static INSTALLED: std::sync::OnceLock<BTreeMap<String, Installed>> = std::sync::OnceLock::new();
+/// The installed sim mods, by uid, as hashed at startup.
+static INSTALLED: std::sync::OnceLock<Arc<BTreeMap<String, Installed>>> = std::sync::OnceLock::new();
+/// [`INSTALLED`] with the mods downloaded since ([`add_installed`]).
+static UPDATED: std::sync::RwLock<Option<Arc<BTreeMap<String, Installed>>>> = std::sync::RwLock::new(None);
 static HASHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Hashes the installed sim mods on their own thread at startup (as the
@@ -366,24 +380,44 @@ pub fn hash_installed_in_background(vfs: Arc<std::sync::RwLock<Vfs>>) {
         let start = std::time::Instant::now();
         let (installed, reused) = vfs.read().map(|v| hash_installed(&v, hash_cache_path().as_deref())).unwrap_or_default();
         info!(mods = installed.len(), reused, ms = start.elapsed().as_millis() as u64, "installed sim mods hashed");
-        let _ = INSTALLED.set(installed);
+        let _ = INSTALLED.set(Arc::new(installed));
     });
     if spawned.is_err() {
-        let _ = INSTALLED.set(BTreeMap::new());
+        let _ = INSTALLED.set(Arc::default());
     }
 }
 
-/// The installed sim mods ([`hash_installed_in_background`]), waiting
-/// for the hashing; empty if it never started.
-pub fn installed() -> &'static BTreeMap<String, Installed> {
-    static NONE: BTreeMap<String, Installed> = BTreeMap::new();
-    if HASHING.load(std::sync::atomic::Ordering::SeqCst) { INSTALLED.wait() } else { INSTALLED.get().unwrap_or(&NONE) }
+/// The installed sim mods ([`hash_installed_in_background`], and any the
+/// lobby downloaded since), waiting for the hashing; empty if it never
+/// started.
+pub fn installed() -> Arc<BTreeMap<String, Installed>> {
+    if HASHING.load(std::sync::atomic::Ordering::SeqCst) {
+        INSTALLED.wait();
+    }
+    installed_now().unwrap_or_default()
 }
 
 /// [`installed`] without waiting: `None` while the hashing runs.
-pub fn installed_now() -> Option<&'static BTreeMap<String, Installed>> {
-    static NONE: BTreeMap<String, Installed> = BTreeMap::new();
-    if HASHING.load(std::sync::atomic::Ordering::SeqCst) { INSTALLED.get() } else { Some(INSTALLED.get().unwrap_or(&NONE)) }
+pub fn installed_now() -> Option<Arc<BTreeMap<String, Installed>>> {
+    if let Some(updated) = UPDATED.read().unwrap().clone() {
+        return Some(updated);
+    }
+    match INSTALLED.get() {
+        Some(i) => Some(i.clone()),
+        None if HASHING.load(std::sync::atomic::Ordering::SeqCst) => None,
+        None => Some(Arc::default()),
+    }
+}
+
+/// Adds (or replaces) an installed sim mod: one the lobby downloaded
+/// (`net::mod_download`), hashed from its files. Waits for the startup
+/// hashing, which it adds to.
+pub fn add_installed(uid: &str, mod_: Installed) {
+    let base = installed();
+    let mut updated = UPDATED.write().unwrap();
+    let mut all = (*updated.clone().unwrap_or(base)).clone();
+    all.insert(uid.to_owned(), mod_);
+    *updated = Some(Arc::new(all));
 }
 
 /// Sim app data: [`hash`] of the session's sim mods (absent without any).

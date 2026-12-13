@@ -108,7 +108,9 @@ impl Engine {
             init_output(init_path, fa_path)?
         };
         let mut mount_points = init_script_output.mount_points.clone();
-        crate::net::map_download::set_maps_dir(vault.unwrap_or(&init_script_output.vault).join("maps"));
+        let vault_dir = vault.unwrap_or(&init_script_output.vault);
+        crate::net::map_download::set_maps_dir(vault_dir.join("maps"));
+        crate::net::mod_download::set_mods_dir(vault_dir.join("mods"));
         if let Some(vault) = vault {
             let mut banks = mount_points.iter().filter(|m| m.mountpoint.eq_ignore_ascii_case("/sounds")).flat_map(|m| wave_banks(&m.source)).collect();
             mount_points.extend(vault_maps(vault, &mut banks).map_err(LuaError::external)?);

@@ -349,8 +349,9 @@ impl Vfs {
     }
 
     /// Mounts one more folder behind the others (files already mounted keep
-    /// their place): a map the lobby downloaded (`net::map_download`). Every
-    /// holder of this `Vfs` sees it; clones made before it don't.
+    /// their place): a map or mod the lobby downloaded (`net::map_download`,
+    /// `net::mod_download`). Every holder of this `Vfs` sees it; clones made
+    /// before it don't.
     pub fn mount_folder(&mut self, mount_point: MountPoint) -> io::Result<()> {
         let folder = get_folder_index(&mount_point)?;
         let index = Arc::make_mut(&mut self.index);
