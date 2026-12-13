@@ -54,6 +54,7 @@ The interface is told every frame, the sim before each tick (but not in a networ
 | `a ^ b` is XOR (moho's patch; power is `math.pow`). FAF's `x ^ 0` truncates | power | `__bit_xor(a, b)` (`bitwise.rs`), keeping `^`'s precedence (above unary minus) |
 | implicit `arg` table in `function(...)` | no such local | `local arg = table.pack(...)`, only where `arg` is used (`vararg.rs`) |
 | `for k, v in t do` over a table (5.0) | calls the table if it has `__call` (FAF classes do) | `for k, v in __forin(t)`, which iterates tables with `next` (`forin.rs`) |
+| `ipairs` as a value (`for _, v in ipairs, t do`, `local f = ipairs`): 5.0's `ipairs` is its own generator, and `ipairs(t, i)` steps | ignores the index, so the loop never ends | value uses of the global → `__ipairs50`, the 5.0 function (`ipairs50.rs`, shim in `lua50_aliases.lua`). Calls, fields and aliases (`local ipairs = ipairs`) keep the builtin and its fast loops; a file that declares its own `ipairs` is left alone. None in FAF |
 | `continue` | native | unchanged |
 
 `lexscan.rs` holds the byte-level scanners the passes share, so none of them rewrites text inside strings or comments.

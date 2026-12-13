@@ -94,6 +94,25 @@ fn bitwise_operators_translate() {
     assert_eq!(v, (1 << 4) | (7 & 2));
 }
 
+/// The decompiler's output (precompiled mods) goes through the ipairs pass:
+/// `ipairs` as a loop's generator steps like Lua 5.0.
+#[test]
+fn decompiled_source_is_rewritten() {
+    use ast::{Expr, Printer, Stmt, StmtKind};
+    let mut p = Printer::new();
+    let body = vec![Stmt { line: 2, kind: StmtKind::Raw("n = n + v".into()) }];
+    p.block(&[
+        Stmt { line: 1, kind: StmtKind::Local(vec!["n".into()], vec![Expr::Num(0.0)]) },
+        Stmt { line: 2, kind: StmtKind::GenFor(vec!["_".into(), "v".into()], vec![Expr::Global(b"ipairs".to_vec()), Expr::Raw("{ 1, 2, 3 }".into())], body) },
+        Stmt { line: 3, kind: StmtKind::Return(vec![Expr::Raw("tostring(n)".into())]) },
+    ]);
+    assert!(p.out.contains("ipairs, "), "{}", p.out);
+    let lua = mlua::Lua::new();
+    lua.load(include_str!("../../lua/shims/lua50_aliases.lua")).exec().unwrap();
+    let n: String = lua.load(translate(&p.out)).eval().unwrap();
+    assert_eq!(n, "6");
+}
+
 #[test]
 fn bad_chunks_are_errors() {
     assert!(decompile(b"\x1bLua\x50\x01\x04\x04\x04\x06\x08\x09\x09\x08").is_err());

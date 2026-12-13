@@ -250,6 +250,7 @@ sim  __bit_shr luau
 sim  __bit_xor luau
 sim  __engine_IssueTransportReverseLoad native
 sim  __forin luau
+sim  __ipairs50 luau
 sim  __pow luau
 sim  _c_CreateEntity native
 sim  _c_CreateShield native
@@ -1270,6 +1271,7 @@ user __engine_units_beat luau
 user __engine_wld_provider native
 user __forin luau
 user __gpgnet_poll native
+user __ipairs50 luau
 user __map_download native
 user __net_beacon native
 user __net_broadcast native

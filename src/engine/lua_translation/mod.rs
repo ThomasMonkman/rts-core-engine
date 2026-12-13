@@ -1,6 +1,7 @@
 mod bitwise;
 mod forin;
 mod hash_comment;
+mod ipairs50;
 mod lexscan;
 mod long_bracket;
 mod lua50;
@@ -25,6 +26,7 @@ mod actual_fa_files_tests;
 /// | `{&N &M}`          | ✓      | ✗                | ✗ (stripped to `{}`)          |
 /// | `&` `\|` `<<` `>>` | ✓      | ✓ (5.3+)         | ✗ (rewritten to `__bit_*`)    |
 /// | `for k,v in t` (table) | ✓ (5.0)| ✗           | ✗ (`__forin(t)` → `next, t`) |
+/// | `in ipairs, t` (stepping `ipairs`) | ✓ (5.0)| ✗ | ✗ (value uses → `__ipairs50`) |
 /// | implicit `arg`     | ✓ (5.0)| ✗                | ✗ (`local arg = table.pack(...)`) |
 /// | nested `[[ [[ ]] ]]` | ✓ (5.0)| ✗              | ✗ (levelled `[=[ ]=]`)        |
 /// | `1then` (numeral + name) | ✓ (5.0)| ✗          | ✗ (split to `1 then`)         |
@@ -45,6 +47,7 @@ pub fn translate(source: &str) -> String {
     let s = prealloc::strip(&s);
     let s = bitwise::rewrite(&s);
     let s = vararg::rewrite(&s);
+    let s = ipairs50::rewrite(&s);
     forin::rewrite(&s)
 }
 

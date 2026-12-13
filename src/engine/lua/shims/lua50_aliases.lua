@@ -47,6 +47,31 @@ function __forin(t)
     return t
 end
 
+-- Lua 5.0's `ipairs` is its own generator (`luaB_ipairs`): with no second
+-- argument it returns itself, the table and 0; with one it steps, returning
+-- `i + 1, t[i + 1]` (raw), or nothing at a nil. The global stays Luau's
+-- builtin (fast `ipairs(t)` loops); lua_translation/ipairs50.rs points the
+-- places that use `ipairs` as a value (`for _, v in ipairs, t do`, `local f =
+-- ipairs`) here instead.
+do
+    local select, tonumber, type, rawget, error, floor, ceil = select, tonumber, type, rawget, error, math.floor, math.ceil
+    function __ipairs50(...)
+        local t, i = ...
+        if select("#", ...) < 2 then
+            return __ipairs50, t, 0
+        end
+        local n = (tonumber(i) or 0) + 1
+        if type(t) ~= "table" then
+            error("bad argument #1 to `ipairs' (table expected, got " .. type(t) .. ")", 2)
+        end
+        local v = rawget(t, n >= 0 and floor(n) or ceil(n))
+        if v == nil then
+            return
+        end
+        return n, v
+    end
+end
+
 -- Lua 5.0 `unpack` takes its length from `table.getn`, which honours an `n`
 -- field: `unpack(arg)` passes every vararg, nils included. Luau's stops at
 -- `#t`, which a nil hole can cut short (FAF's UIFactory passes `nil, nil,
