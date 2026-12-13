@@ -609,8 +609,10 @@ frame's compute") out of a frame; the log's `graphics debug switches` line names
   pose. Units that appear with it: the pose pass (`pose.wesl`) or the palette read is at fault.
 - `RTS_GFX_DEBUG=no-cull`: every mesh is listed at its first level of detail wherever it is (no
   frustum, LOD cutoff or cell grid). Both: `RTS_GFX_DEBUG=rest-pose,no-cull`.
-- `WGPU_VALIDATION_INDIRECT_CALL=0` (wgpu's own): indirect draws without wgpu's validation pass
-  over their arguments (Vulkan and Metal; DX12 always validates, it needs the pass).
+- `WGPU_VALIDATION_INDIRECT_CALL=0` or `=1` (wgpu's own): indirect draws without or with wgpu's
+  validation pass over their arguments. Unset, it is on except on Qualcomm's Vulkan driver (which
+  draws nothing through it); DX12 always validates, it needs the pass. The log's `graphics` line
+  says which (`indirect_validation=`).
 
 - `--gpu-backend dx12` (Windows): another graphics API and another driver altogether (below).
 

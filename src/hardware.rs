@@ -228,57 +228,128 @@ pub fn gpu_backend_asked() -> String {
     }
 }
 
-/// The graphics instances to look for an adapter with, in order: the first
-/// that has one is the game's.
-///
-/// - `--gpu-backend` names one backend; else `WGPU_BACKEND` names wgpu's
-///   set; else this build's default, then its others (Windows: Vulkan, and
-///   DX12 only on a machine with no Vulkan adapter).
-/// - wgpu's other environment variables apply (`WGPU_DEBUG=1`: pass labels
-///   and debug groups go to the driver as markers, so a GPU profiler like
-///   Nsight times each one).
-/// - With DX12, wgpu's indirect call validation is always on: its pass
-///   over a draw's indirect arguments is also what hands the shader their
-///   first instance there (HLSL's `SV_InstanceID` starts at 0 whatever the
-///   arguments say), and the meshes' lists are read by instance index
-///   (`render/frame_compute.rs`).
-pub fn instance_descriptors() -> Vec<wgpu::InstanceDescriptor> {
-    let sets: Vec<wgpu::Backends> = match (GPU_BACKEND.get().copied().flatten(), wgpu::Backends::from_env()) {
+/// The backend sets to look for an adapter in, in order: the first that
+/// has one is the game's. `--gpu-backend` names one backend; else
+/// `WGPU_BACKEND` names wgpu's set; else this build's default, then its
+/// others (Windows: Vulkan, and DX12 only on a machine with no Vulkan
+/// adapter).
+fn backend_sets() -> Vec<wgpu::Backends> {
+    match (GPU_BACKEND.get().copied().flatten(), wgpu::Backends::from_env()) {
         (Some(chosen), _) => vec![chosen.backends()],
         (None, Some(env)) => vec![env],
         (None, None) => GpuBackend::AVAILABLE.iter().map(|b| b.backends()).collect(),
-    };
-    sets.into_iter()
-        .map(|backends| {
-            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-            descriptor.backends = backends;
-            if backends.contains(wgpu::Backends::DX12) {
-                descriptor.flags |= wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
-            }
-            descriptor
-        })
-        .collect()
-}
-
-/// The first of [`instance_descriptors`] with an adapter, without a window
-/// (the high-performance GPU); `Err`: what was tried.
-pub async fn windowless_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), String> {
-    let mut tried = Vec::new();
-    for descriptor in instance_descriptors() {
-        let backends = descriptor.backends;
-        let instance = wgpu::Instance::new(descriptor);
-        let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: None, force_fallback_adapter: false };
-        match instance.request_adapter(&options).await {
-            Ok(adapter) => return Ok((instance, adapter)),
-            Err(e) => tried.push(format!("{backends:?}: {e}")),
-        }
     }
-    Err(no_adapter(&tried))
 }
 
-/// What to say when no backend had an adapter.
-pub fn no_adapter(tried: &[String]) -> String {
-    format!("no usable graphics adapter (this build has: {}; tried {})", GpuBackend::available_names(), tried.join("; "))
+/// An instance over `backends` with wgpu's environment variables applied
+/// (`WGPU_DEBUG=1`: pass labels and debug groups go to the driver as
+/// markers, so a GPU profiler like Nsight times each one), and its indirect
+/// call validation as `validate` says (`None`: wgpu's own choice).
+fn instance(backends: wgpu::Backends, validate: Option<bool>) -> wgpu::Instance {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = backends;
+    if let Some(on) = validate {
+        descriptor.flags.set(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL, on);
+    }
+    wgpu::Instance::new(descriptor)
+}
+
+/// Qualcomm's PCI vendor id (Adreno).
+pub const VENDOR_QUALCOMM: u32 = 0x5143;
+
+/// Whether wgpu validates indirect calls on an adapter
+/// (`InstanceFlags::VALIDATION_INDIRECT_CALL`: a compute pass of wgpu's own
+/// copies each indirect draw's arguments, checked, into a buffer the draw
+/// then reads), and why. `env`: `WGPU_VALIDATION_INDIRECT_CALL`, when set.
+///
+/// - **DX12: on, whatever `env` says.** That pass is also what hands the
+///   shader an indirect draw's first instance there (HLSL's `SV_InstanceID`
+///   starts at 0 whatever the arguments say), and the meshes' and icons'
+///   lists are read by instance index (`render/frame_compute.rs`).
+/// - **Qualcomm on Vulkan: off**, unless `env` turns it on. Indirect draws
+///   that go through the pass draw nothing on Adreno's Vulkan drivers
+///   (Adreno X1-45 on Windows: every unit invisible in 0.5.0, drawn with
+///   the variable at 0; gfx-rs/wgpu #11388, #8801 on Adreno 740 / 650).
+///   The arguments are our own compute passes' (`mesh_compute.wesl`
+///   `cs_mesh_args`), so the validation checks nothing a user supplies.
+/// - Anything else: on (wgpu's default), unless `env` says otherwise.
+pub fn indirect_validation(backend: wgpu::Backend, vendor: u32, env: Option<bool>) -> (bool, &'static str) {
+    match (backend, env) {
+        (wgpu::Backend::Dx12, Some(false)) => (true, "on: DX12 needs it for first_instance (WGPU_VALIDATION_INDIRECT_CALL=0 ignored)"),
+        (wgpu::Backend::Dx12, _) => (true, "on: DX12 needs it for first_instance"),
+        (_, Some(true)) => (true, "on: WGPU_VALIDATION_INDIRECT_CALL"),
+        (_, Some(false)) => (false, "off: WGPU_VALIDATION_INDIRECT_CALL"),
+        (wgpu::Backend::Vulkan, None) if vendor == VENDOR_QUALCOMM => (false, "off: Qualcomm's Vulkan driver draws nothing through it"),
+        (_, None) => (true, "on: the default"),
+    }
+}
+
+/// `WGPU_VALIDATION_INDIRECT_CALL` as wgpu reads it (`0`: off, anything
+/// else: on).
+fn indirect_validation_env() -> Option<bool> {
+    std::env::var("WGPU_VALIDATION_INDIRECT_CALL").ok().map(|v| v != "0")
+}
+
+/// The adapter the game draws with, and the instance it came from.
+pub struct Graphics {
+    pub instance: wgpu::Instance,
+    /// The window's surface, when one was asked for.
+    pub surface: Option<wgpu::Surface<'static>>,
+    pub adapter: wgpu::Adapter,
+    /// [`indirect_validation`]'s answer for the adapter: what the instance
+    /// was made with.
+    pub indirect_validation: (bool, &'static str),
+}
+
+/// The first of the backend sets ([`backend_sets`]) with an adapter (the
+/// high-performance GPU; one that can draw to `surface`'s surface when it
+/// makes one); `Err`: what was tried.
+///
+/// Indirect call validation is an instance's setting but depends on the
+/// adapter ([`indirect_validation`]), so the adapter is found first, and
+/// when its answer isn't the instance's, looked for again in an instance
+/// made with it.
+pub async fn graphics(surface: impl Fn(&wgpu::Instance) -> Result<Option<wgpu::Surface<'static>>, String>) -> Result<Graphics, String> {
+    async fn attempt(instance: wgpu::Instance, surface: &impl Fn(&wgpu::Instance) -> Result<Option<wgpu::Surface<'static>>, String>) -> Result<(wgpu::Instance, Option<wgpu::Surface<'static>>, wgpu::Adapter), String> {
+        let made = surface(&instance)?;
+        let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: made.as_ref(), force_fallback_adapter: false };
+        let adapter = instance.request_adapter(&options).await.map_err(|e| e.to_string())?;
+        Ok((instance, made, adapter))
+    }
+    let env = indirect_validation_env();
+    let mut tried = Vec::new();
+    for backends in backend_sets() {
+        // (A first guess that is right for all but Qualcomm's Vulkan.)
+        let guess = backends.contains(wgpu::Backends::DX12) || env.unwrap_or(true);
+        let mut found = match attempt(instance(backends, Some(guess)), &surface).await {
+            Ok(found) => found,
+            Err(e) => {
+                tried.push(format!("{backends:?}: {e}"));
+                continue;
+            }
+        };
+        let info = found.2.get_info();
+        let decided = indirect_validation(info.backend, info.vendor, env);
+        if decided.0 != guess {
+            // The same adapter again: only its own backend.
+            drop(found);
+            found = match attempt(instance(wgpu::Backends::from(info.backend), Some(decided.0)), &surface).await {
+                Ok(found) => found,
+                Err(e) => {
+                    tried.push(format!("{:?} again: {e}", info.backend));
+                    continue;
+                }
+            };
+        }
+        let (instance, surface, adapter) = found;
+        return Ok(Graphics { instance, surface, adapter, indirect_validation: decided });
+    }
+    Err(format!("no usable graphics adapter (this build has: {}; tried {})", GpuBackend::available_names(), tried.join("; ")))
+}
+
+/// [`graphics`] without a window.
+pub async fn windowless_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), String> {
+    graphics(|_| Ok(None)).await.map(|g| (g.instance, g.adapter))
 }
 
 #[cfg(test)]
@@ -360,9 +431,27 @@ mod backend_tests {
     }
 
     #[test]
-    fn dx12_always_validates_indirect_calls() {
-        for d in super::instance_descriptors() {
-            assert!(!d.backends.contains(wgpu::Backends::DX12) || d.flags.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
+    fn indirect_validation_follows_the_adapter() {
+        use super::{indirect_validation as decide, VENDOR_QUALCOMM as QUALCOMM};
+        use wgpu::Backend::{Dx12, Metal, Vulkan};
+        const NVIDIA: u32 = 0x10de;
+        // DX12 needs the pass, whatever the vendor or the variable.
+        for vendor in [NVIDIA, QUALCOMM] {
+            for env in [None, Some(true), Some(false)] {
+                assert!(decide(Dx12, vendor, env).0, "dx12 {vendor:04x} {env:?}");
+            }
         }
+        assert!(decide(Dx12, QUALCOMM, Some(false)).1.contains("ignored"));
+        // Qualcomm's Vulkan driver: off unless asked for.
+        assert!(!decide(Vulkan, QUALCOMM, None).0);
+        assert!(decide(Vulkan, QUALCOMM, Some(true)).0);
+        assert!(!decide(Vulkan, QUALCOMM, Some(false)).0);
+        // Everything else: wgpu's default, or the variable.
+        for backend in [Vulkan, Metal] {
+            assert!(decide(backend, NVIDIA, None).0);
+            assert!(decide(backend, NVIDIA, Some(true)).0);
+            assert!(!decide(backend, NVIDIA, Some(false)).0);
+        }
+        assert!(decide(Metal, QUALCOMM, None).0, "only its Vulkan driver");
     }
 }
