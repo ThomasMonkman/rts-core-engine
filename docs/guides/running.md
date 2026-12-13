@@ -184,6 +184,44 @@ also logs the Lua traceback and errors out of that script, and the sim carries o
 still stuck 10 s later exits with code 3, so a hung background run ends. `grep -E "sim stalled|progress" game.log`
 shows both.
 
+## Player bot
+
+`--player-bot` lets a bot play this client's army through the interface, as a person would: for
+soak tests of the interface APIs, and for networked play-tests with no one at the keyboard.
+
+```sh
+cargo run --release -- --player-bot --armies 2 --no-audio            # windowed, against FAF's AI
+cargo run --release -- --headless --player-bot --armies 2 --ticks 9000 --player-bot-seed 7
+cargo run --release -- --headless --player-bot my_bot.lua --ticks 3000  # your own script
+```
+
+The bot (`src/ui/player_bot.lua`, built in) runs in the interface's Lua, so a headless run gets the
+interface (`--headless` with `--player-bot` is `--headless-with-ui`). It reads only what the interface
+sees (`GetArmyAvatars`, `UISelectionByCategory` / `GetSelectedUnits`, `UserUnit` methods,
+`GetEconomyTotals`, `GetDepositsAroundPoint`, the map's start spots) and acts only through player
+commands: `IssueBlueprintCommandToUnits` (factory queues), `IssueBlueprintCommandToUnit` (upgrades),
+`IssueUnitCommand` (attack-moves), and build mode's click on the ground for structures
+(`__engine_build_click`, the one engine extension: the click's own snapping, onto a deposit for an
+extractor). Its orders are recorded and cross a networked game's lockstep like anyone's.
+
+What it does, a decision pass every second of game time with at most 6 orders: the commander and
+engineers build a land factory, extractors on the nearest free deposits, power generators as energy
+runs short, more factories (and an air factory) as mass piles up; factories make engineers, then
+tanks, artillery and anti-air (air units from the air factory); with mass to spare it upgrades a land
+factory to tech 2 and extractors to tech 2. Idle army units gather at home and attack-move an enemy
+start spot in waves (6 units, growing by 2); units idle away from home go on to the next target.
+Every 30 passes the log gets a `player bot: tick ...` summary (economy, units, builds, waves).
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `--player-bot [FILE]` | let the bot play; `FILE`: an interface Lua script to run instead of the built-in one | off |
+| `--player-bot-seed <n>` | the bot's own random seed (its choices only, never the sim's) | a new one each run, logged as `player bot starting seed=` |
+
+In a local game it plays army 1 unless given `--player`. In a networked game each client's bot plays
+that client's army ([networking.md](../architecture/networking.md#headless-test-games)). Not done:
+assisting and reclaiming (the interface gives those by a click on a unit), and checking the build
+ghost's green / red first (a build the sim refuses is noted and that spot left alone for 5 minutes).
+
 ## Screenshots
 
 **In game:** Ctrl-F (FAF's `cap_frame` key action, the console command `Dump_Frame [folder]`) saves

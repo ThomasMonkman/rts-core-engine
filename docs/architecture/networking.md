@@ -394,10 +394,21 @@ cargo run --release -- --headless --net-join 10.0.0.5:16010 --net-bot --speed 1 
 | `--net-join ADDR` | Join the game hosted at `ip:port` |
 | `--armies 8` | Total armies: the players take start spots 1 to `N`, and AI fills the rest (here spots 5-8) |
 | `--net-bot` | Each client gives random orders, so real input goes through the lockstep |
+| `--player-bot` | Each client's interface plays its army as a player would (below) |
 | `--speed 1` | Real time at normal speed (10 ticks a second). Without it a headless run goes as fast as it can; with it, turns, input delay and waits behave as they would for players |
 | `--ticks 1200` | Stop after 1200 ticks (2 minutes of game time) |
 | `--log h.log` | A log file per client, so the runs can be compared |
 | `--net-name NAME` | The player's name in the lobby (default `Player`) |
+
+`--net-bot` only moves units at random, from the sim's side. For a game that plays like people,
+give each client `--player-bot` instead ([running.md](../guides/running.md#player-bot)): a bot in
+that client's interface builds a base and attacks through player commands, so the lockstep carries
+build, factory and attack orders. Two on one machine:
+
+```sh
+cargo run --release -- --headless --net-host 2 --armies 2 --player-bot --ticks 6000 --log h.log &
+cargo run --release -- --headless --net-join 127.0.0.1:16010 --player-bot --ticks 6000 --log j.log
+```
 
 To check for desyncs, set `RTS_TRACE_TICKS=0-1200` on every client and diff the `trace tick=` lines across the logs. Each log ends with `lockstep: totals`: turns, waits and desyncs. `RTS_NET_LAG=<base>:<jitter>` adds latency and jitter to one client's packets (or the network panel, in a windowed client) (see [Lockstep](#lockstep) above).
 
