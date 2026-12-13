@@ -268,13 +268,12 @@ pub const DXC_DLL: &str = "dxcompiler.dll";
 /// program, when it's there.
 ///
 /// - `WGPU_DX12_COMPILER` (`fxc`, `dxc`, `auto`, ...) wins: wgpu reads it.
-/// - DXC beside the program, by its full path: making every pipeline
-///   takes about as long as on Vulkan (0.6 s to the first frame on an RTX
-///   2080 Ti). Not wgpu's `Auto`, which loads any `dxcompiler.dll` the
-///   DLL search finds (an older Windows SDK's on `PATH`).
-/// - Else FXC (Windows' own `d3dcompiler_47.dll`): every shader works, but
-///   compiling them takes about 12 s before the window is ready and 8 s
-///   more on the first frame (same GPU).
+/// - DXC beside the program, by its full path: on an RTX 2080 Ti, 4-8 s
+///   to the renderer being ready and a 2-3 s first frame (Vulkan: 1 s and
+///   none). Not wgpu's `Auto`, which loads any `dxcompiler.dll` the DLL
+///   search finds (an older Windows SDK's on `PATH`).
+/// - Else FXC (Windows' own `d3dcompiler_47.dll`): 12.4 s to ready and a
+///   7-8 s first frame (same GPU).
 fn dx12_compiler_for(env: Option<&str>, dxc_beside: Option<&std::path::Path>) -> (Option<wgpu::Dx12Compiler>, String) {
     match (env, dxc_beside) {
         (Some(env), _) => (None, format!("WGPU_DX12_COMPILER={env}")),

@@ -38,7 +38,7 @@ $dir = if ($Profile -eq "dev") { "debug" } else { $Profile }
 $exe = "$env:CARGO_TARGET_DIR\$dir\rts-core-engine.exe"
 
 # DXC, the shader compiler DirectX 12 uses when it's beside the program
-# (src/hardware.rs `dx12_compiler_for`; without it, Windows' FXC: ~20 s more to
+# (src/hardware.rs `dx12_compiler_for`; without it, Windows' FXC: ~10 s more to
 # start): dxcompiler.dll from Microsoft's release, pinned by its SHA-256. The
 # zip is kept in target\package\dxc, so a rebuild doesn't fetch it again.
 $dxcRelease = "v1.8.2505.1"
