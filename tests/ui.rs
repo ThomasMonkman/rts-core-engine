@@ -1850,6 +1850,22 @@ fn select_units_selects_cargo_s_transport() {
     assert_eq!(vm.session_extra_selection(), vec![12], "a selection change keeps it");
     vm.lua().load("ClearSessionExtraSelectList()").exec().unwrap();
     assert!(vm.session_extra_selection().is_empty());
+    // Script-issued unloads ignore the list (the real game's, #251 probe):
+    // only the Unload click adds the listed cargo. `IssueCommand` goes to
+    // the selection, `IssueUnitCommand` to the units it names.
+    vm.lua().load("SelectUnits({ GetUnitById('10') }) AddToSessionExtraSelectList(GetUnitById('11'))").exec().unwrap();
+    let _ = vm.take_orders().unwrap();
+    vm.lua()
+        .load("IssueCommand('UNITCOMMAND_TransportUnloadUnits', { 100, 20, 200 }, true) IssueUnitCommand({ GetUnitById('10') }, 'UNITCOMMAND_TransportUnloadSpecificUnits', { 100, 20, 200 }, true)")
+        .exec()
+        .unwrap();
+    let orders: Vec<(String, Option<Vec<u32>>)> = vm.take_orders().unwrap().into_iter().map(|o| (o.command, o.units)).collect();
+    assert_eq!(
+        orders,
+        vec![("UNITCOMMAND_TransportUnloadUnits".to_string(), Some(vec![10])), ("UNITCOMMAND_TransportUnloadSpecificUnits".to_string(), Some(vec![10]))],
+        "the transport alone: the listed cargo gets nothing"
+    );
+    assert_eq!(vm.session_extra_selection(), vec![11], "and the list stays");
 }
 
 /// `GetUnitById` answers for any unit of the frame, not just selected ones
