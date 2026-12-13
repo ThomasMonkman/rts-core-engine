@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use super::link::{Link, MTU, Packet};
 use super::transport::{self, Transport};
-use super::wire::{MAX_FRAME, Msg, PROTOCOL, PathKind, PeerAddr, PeerPing};
+use super::wire::{MAX_FRAME, ModEntry, Msg, PROTOCOL, PathKind, PeerAddr, PeerPing};
 
 /// FAF's `gamecreate.lua` default when the port is left to the engine.
 pub const DEFAULT_PORT: u16 = 16010;
@@ -150,9 +150,10 @@ struct Member {
     established: Vec<u32>,
     /// Its pings to the others, as it last reported them.
     pings: Vec<PeerPing>,
-    /// Its installed sim mods (uid, hash) once it has said (`Msg::Mods`).
-    mods: Option<Vec<(String, u64)>>,
-    /// We've sent it ours (they go once our hashing is done).
+    /// Its installed sim mods once it has said (`Msg::Mods`).
+    mods: Option<Vec<ModEntry>>,
+    /// We've sent it ours (they go once our hashing is done, and again
+    /// after a download: [`NetCore::mods_changed`]).
     sent_mods: bool,
 }
 
@@ -229,7 +230,7 @@ pub struct NetCore {
     session_started: Mutex<Option<Instant>>,
     /// Our installed sim mods as sent to members (tests set their own;
     /// else `mods::installed_now`).
-    local_mods: Mutex<Option<Vec<(String, u64)>>>,
+    local_mods: Mutex<Option<Vec<ModEntry>>>,
     /// Tests: our mods are still being hashed.
     local_mods_pending: AtomicBool,
 }
@@ -629,24 +630,49 @@ impl NetCore {
             .collect()
     }
 
-    /// Our installed sim mods, (uid, hash) by uid; `None` while they're
-    /// still being hashed (never waits: callers hold the state lock).
-    fn local_mods(&self) -> Option<Vec<(String, u64)>> {
+    /// Our installed sim mods by uid; `None` while they're still being
+    /// hashed (never waits: callers hold the state lock).
+    fn local_mods(&self) -> Option<Vec<ModEntry>> {
         if self.local_mods_pending.load(Ordering::SeqCst) {
             return None;
         }
         if let Some(m) = self.local_mods.lock().ok().and_then(|m| m.clone()) {
             return Some(m);
         }
-        crate::engine::mods::installed_now().map(|i| i.iter().map(|(uid, m)| (uid.clone(), m.hash)).collect())
+        crate::engine::mods::installed_now().map(|i| {
+            i.iter().map(|(uid, m)| ModEntry { uid: uid.clone(), hash: m.hash, name: m.name.clone(), version: m.version.clone(), folder: m.folder.clone() }).collect()
+        })
     }
 
-    /// Tests: the installed mods this client tells members it has.
-    pub fn set_local_mods(&self, mods: Vec<(String, u64)>) {
+    /// Tests: the installed mods this client tells members it has (sent
+    /// again to members that had others).
+    pub fn set_local_mods(&self, mods: Vec<ModEntry>) {
         if let Ok(mut m) = self.local_mods.lock() {
             *m = Some(mods);
         }
         self.local_mods_pending.store(false, Ordering::SeqCst);
+        self.mods_changed();
+    }
+
+    /// Our installed mods changed (one was downloaded): every member is
+    /// sent them again, so the host's launch check sees the new copy.
+    pub fn mods_changed(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            for m in s.members.values_mut() {
+                m.sent_mods = false;
+            }
+            self.send_mods(&mut s);
+        }
+    }
+
+    /// The host's installed sim mods, once it has said (`None` before, and
+    /// for the host itself).
+    pub fn host_mods(&self) -> Option<Vec<ModEntry>> {
+        let s = self.state.lock().ok()?;
+        if s.hosting {
+            return None;
+        }
+        s.members.get(&s.host_id?)?.mods.clone()
     }
 
     /// Tests: this client's mods are still being hashed.
@@ -682,14 +708,15 @@ impl NetCore {
     /// to compare theirs with.
     pub fn mod_problems(&self, uids: &[String]) -> Vec<String> {
         let Some(ours) = self.local_mods() else { return vec!["Your mods are still being checked.".to_owned()] };
-        let ours: BTreeMap<String, u64> = ours.into_iter().collect();
-        let installed = crate::engine::mods::installed_now();
-        let name = |uid: &str| installed.and_then(|i| i.get(uid)).map_or_else(|| uid.to_owned(), |m| m.name.clone());
+        let Ok(s) = self.state.lock() else { return Vec::new() };
+        // A mod's name as we or a member have it, else its uid.
+        let names: BTreeMap<&str, &str> = s.members.values().filter_map(|m| m.mods.as_ref()).flatten().chain(&ours).filter(|m| !m.name.is_empty()).map(|m| (m.uid.as_str(), m.name.as_str())).collect();
+        let name = |uid: &str| names.get(uid).map_or_else(|| uid.to_owned(), |n| (*n).to_owned());
+        let ours: BTreeMap<&str, u64> = ours.iter().map(|m| (m.uid.as_str(), m.hash)).collect();
         let mut uids: Vec<&String> = uids.iter().collect();
         uids.sort();
         uids.dedup();
         let mut problems: Vec<String> = uids.iter().filter(|uid| !ours.contains_key(uid.as_str())).map(|uid| format!("You don't have the mod {}.", name(uid))).collect();
-        let Ok(s) = self.state.lock() else { return Vec::new() };
         for m in s.members.values() {
             let Some(theirs) = &m.mods else {
                 problems.push(format!("{} hasn't said which mods they have yet.", m.name));
@@ -697,7 +724,7 @@ impl NetCore {
             };
             for uid in &uids {
                 let mine = ours.get(uid.as_str());
-                match (mine, theirs.iter().find(|(u, _)| u == *uid).map(|(_, h)| h)) {
+                match (mine, theirs.iter().find(|m| &m.uid == *uid).map(|m| &m.hash)) {
                     (_, None) => problems.push(format!("{} doesn't have the mod {}.", m.name, name(uid))),
                     (Some(a), Some(b)) if a != b => problems.push(format!("{} has a different version of the mod {}.", m.name, name(uid))),
                     _ => {}
@@ -1293,6 +1320,11 @@ mod tests {
         assert!(mismatch(a, "0.1.0+4d0b72e5, FAF 3839, Lua dbfe2813").contains("different FAF files"));
     }
 
+    /// Installed mods for [`NetCore::set_local_mods`]: (uid, hash), no names.
+    fn mods(list: &[(&str, u64)]) -> Vec<ModEntry> {
+        list.iter().map(|&(uid, hash)| ModEntry { uid: uid.into(), hash, name: String::new(), version: String::new(), folder: String::new() }).collect()
+    }
+
     fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
         let start = Instant::now();
         while !f() {
@@ -1547,14 +1579,14 @@ mod tests {
     #[test]
     fn launch_check_compares_everyones_mods() {
         let host = NetCore::open(0, "host", "u1").unwrap();
-        host.set_local_mods(vec![("rich".into(), 1), ("chess".into(), 2)]);
+        host.set_local_mods(mods(&[("rich", 1), ("chess", 2)]));
         host.host();
         let addr = format!("127.0.0.1:{}", host.port());
         let a = NetCore::open(0, "Ann", "u2").unwrap();
-        a.set_local_mods(vec![("rich".into(), 1)]);
+        a.set_local_mods(mods(&[("rich", 1)]));
         a.join(&addr);
         let b = NetCore::open(0, "Bob", "u3").unwrap();
-        b.set_local_mods(vec![("rich".into(), 9), ("chess".into(), 2)]);
+        b.set_local_mods(mods(&[("rich", 9), ("chess", 2)]));
         wait_until("a to join", || host.peers().len() == 1);
         b.join(&addr);
         // Until a player's mod list arrives, asking about any mod names them
@@ -1583,10 +1615,10 @@ mod tests {
         a.join(&format!("127.0.0.1:{}", host.port()));
         wait_until("a to join", || host.peers().len() == 1 && a.peers().len() == 1);
         assert_eq!(host.mod_problems(&[]), ["Your mods are still being checked."]);
-        host.set_local_mods(vec![("rich".into(), 1)]);
+        host.set_local_mods(mods(&[("rich", 1)]));
         assert_eq!(host.mod_problems(&["rich".into()]), ["Ann hasn't said which mods they have yet."]);
         assert_eq!(host.mod_problems(&["chess".into()]), ["You don't have the mod chess.", "Ann hasn't said which mods they have yet."]);
-        a.set_local_mods(vec![("rich".into(), 1)]);
+        a.set_local_mods(mods(&[("rich", 1)]));
         wait_until("Ann's mods", || host.mod_problems(&["rich".into()]).is_empty());
         wait_until("the host's mods", || a.mod_problems(&["rich".into()]).is_empty());
         for n in [&host, &a] {

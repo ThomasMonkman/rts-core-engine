@@ -17,6 +17,7 @@ and `src/ui/net_lobby.rs` + `src/ui/lobby.lua` (FAF's lobby natives).
 | Lockstep | `net/lockstep.rs` | Turns, input delay, speed, catch-up, desync detection, dropped players (below). |
 | Lobby natives | `ui/net_lobby.rs`, `ui/lobby.lua` | `InternalCreateLobby` for 'UDP'/'TCP' (FAF's LAN screen: Create via `gamecreate.lua`, Join / Direct Connect via `gameselect.lua`), `InternalCreateDiscoveryService`, `ValidateIPAddress`, in-game `SessionSendChatMessage` / `GetSessionClients`. 'None' (Skirmish) stays offline: there `SessionSendChatMessage` to the local client loops back to it (`LocalChat`; FAF's notify overlay, the ACU upgrade ETA). |
 | Harness | `net/harness.rs`, `net/bot.rs` | Headless test games (`--net-host`, `--net-join`, `--net-bot`, `--gpgnet`). |
+| Vault downloads | `net/vault.rs`, `net/map_download.rs`, `net/mod_download.rs` | A host's map or game sim mod the player lacks, from FAF's content server ([maps](#maps-from-fafs-vault), [mods](#mods-from-fafs-vault)). |
 | FAF client | `net/gpgnet.rs`, `net/replay_stream.rs` | Launched by the FAF client: its control connection (GPGNet) and the live replay ([below](#the-faf-client-gpgnet)). |
 
 No encryption or authentication over UDP (LAN between friends, like
@@ -195,8 +196,10 @@ and modified time), so only changed mods are read again; `RTS_NO_MOD_HASH_CACHE=
 cache only feeds this lobby check: the session's `ModsHash` (in the sim checksum) is always hashed
 from the files. The host can't launch (`TryLaunch`, engine hook) while a player lacks one of the game's sim
 mods, has a different copy, or hasn't sent its list; the lobby chat says who and which mod
-(`NetCore::mod_problems`). Mods aren't transferred: players install them themselves (FAF's client
-downloads them from its vault), as in the base game and FAF.
+(`NetCore::mod_problems`). Each entry also carries the mod's name, version and folder, so a joiner
+can download the host's game mods it lacks ([Mods from FAF's vault](#mods-from-fafs-vault)); FAF's
+own uid check (`IsModAvailable`, which drops a mod a player lacks and ejects a joiner without one) is
+turned off by the engine hook, since this check replaces it.
 
 ## Maps from FAF's vault
 
@@ -225,6 +228,47 @@ The lobby asks `__map_download` whether the map is there, not `DiskGetFileInfo`:
 caches that function's answers, a missing file included, so asking it first would hide the download.
 Nothing checks the downloaded copy against the host's beyond the version in its name; a different
 copy would show as a desync at the first checksum.
+
+## Mods from FAF's vault
+
+The FAF client downloads the game's mods before joining; here the joiner's lobby does
+(`net::mod_download`), as it does maps, sharing the fetch, size limits, safe unpacking and download
+table (`net::vault`). When a host's message (`GameInfo` on joining, `ModsChanged`) names a game sim
+mod the joiner lacks, `ui/lobby.lua` holds it, and every event after it, and calls `__mod_download`
+for each such mod: it waits for the host's `Msg::Mods` (at most 30 s), then fetches
+`https://content.faforever.com/mods/<name>.vNNNN.zip`, where `<name>` is mod_info's `name`
+lowercased with spaces as `_` and `NNNN` its integer `version` ("Instant Assist", 3:
+`instant_assist.v0003`). If that's not there it tries the host's folder name (`<folder>.vNNNN`, then
+`<folder>`); a mod in none of them fails with "install it yourself". Only sim mods are listed, so
+only they are downloaded. `RTS_MOD_VAULT_URL` replaces the address.
+
+The zip holds the mod's folder (`InstantAssist/...`), which is unpacked into the vault's `mods`
+folder (the same vault as maps) and mounted at `/mods/<folder>`: mods import their own files by
+that path, so the folder keeps its name. The mod is then hashed from its files, added to the
+installed mods, and the joiner's `Msg::Mods` goes to everyone again (`NetCore::mods_changed`), so
+the host's launch check clears once the copy matches. FAF's `mods.lua` cache is cleared so its lobby
+sees the mod, and the held events go on. The chat says when each starts, finishes or fails, with
+progress for a slow one as for maps.
+
+An older copy in the way is replaced as the FAF client does (it deletes the folder named in the
+zip), but kept: the folder of that name in the vault's `mods` folder (often an older version: FAF
+mods take a new uid per version but keep their folder), and the player's own copy of the same uid
+with other files (edited: lockstep needs the host's), are moved to
+`mods/.replaced/<folder>.<uid>` (`.2`, `.3`... if taken), and the chat says so ("Moved your older
+copy of X to mods/.replaced/..."). The zip is unpacked into the hidden folder first, then the old
+copies are moved out, then the new one in; a move that fails (a file still open, on Windows) puts
+everything back and fails the download with the reason. The running VFS drops the old files
+(`Vfs::remove_folder`) and every script cache their translated and compiled scripts
+(`ScriptCache::forget_folder`; the startup prewarm compiled every mod) before mounting the new copy.
+`.replaced` isn't loaded as a mod: FAF's init file skips a folder without a `mod_info.lua` directly in
+it, `--vault` skips hidden folders, and `mods::discover` ignores mod_info files in hidden folders
+(the base game's init file mounts every folder in `mods`). A copy from anywhere else (another
+mount, an archive) isn't touched: the download fails with a reason. The folder is never renamed,
+since mods import their own files by `/mods/<folder>`. A downloaded copy whose hash still differs
+from the host's (the host edited theirs) leaves the launch blocked with the usual message. A failed mod is left out of the
+joiner's selection (FAF's `SetSelectedMods` can't take a mod that isn't installed), and the host's
+check names it. None of this touches the sim: the session's `ModsHash` is hashed from the files as
+for any mod.
 
 ## Lockstep
 

@@ -144,3 +144,31 @@ do
         return TryLaunchWithoutModCheck(skipNoObserversCheck)
     end
 end
+
+-- Engine hook: FAF's host drops a game mod some player lacks, and ejects a
+-- joiner lacking one ("You were automatically removed..."), by uid. Here a
+-- joiner downloads the game's sim mods it lacks from FAF's vault
+-- (`net::mod_download`, `ui/lobby.lua`), and the launch check above
+-- compares everyone's files, which replaces FAF's uid check: no mod counts
+-- as missing to it.
+IsModAvailable = function(modId)
+    return true
+end
+
+-- Engine hook: a joiner whose download of a game mod failed still gets the
+-- host's game; FAF's `Mods.SetSelectedMods` can't take a mod that isn't
+-- installed, so it is left out here (the chat said why, and the host's
+-- launch check names it).
+do
+    local UpdateClientModStatusWithAnyMods = UpdateClientModStatus
+    UpdateClientModStatus = function(newHostSimMods)
+        local all = Mods.AllMods()
+        local installed = {}
+        for uid, on in newHostSimMods or {} do
+            if all[uid] then
+                installed[uid] = on
+            end
+        end
+        return UpdateClientModStatusWithAnyMods(installed)
+    end
+end

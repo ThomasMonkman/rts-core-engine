@@ -71,6 +71,31 @@ struct MapDownloadData {
     reason: Option<String>,
 }
 
+/// How the download of one of the host's game mods from FAF's vault is
+/// going (`__mod_download`).
+#[derive(crate::lua_api::LuaTable)]
+#[allow(dead_code)]
+#[lua(name = "EngineModDownload", write_only)]
+struct ModDownloadData {
+    /// `"waiting"` (for the host's mod list, or our own mods' hashing),
+    /// `"downloading"`, `"done"` or `"failed"`.
+    state: String,
+    /// The mod's name, as the host has it.
+    name: Option<String>,
+    /// Bytes so far (downloading).
+    received: Option<f64>,
+    /// The zip's size in bytes, when the vault said (downloading).
+    total: Option<f64>,
+    /// Why it failed (failed).
+    reason: Option<String>,
+    /// Downloaded, but its files differ from the host's copy (done): the
+    /// host's launch check still names it.
+    differs: Option<bool>,
+    /// Where older copies in its way were moved, from the vault
+    /// (`mods/.replaced/<folder>.<uid>`, comma separated; done).
+    replaced: Option<String>,
+}
+
 /// A connected peer (`__net_peers`).
 #[derive(crate::lua_api::LuaTable)]
 #[allow(dead_code)]
@@ -385,6 +410,64 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
                 }
             }
             Ok(Some(Shaped::<MapDownloadData>::new(out)))
+        })?;
+    lua_fn!(lua, global,
+        /// Downloads the host's game sim mod `uid` from FAF's vault when we
+        /// don't have it, unless that has started already
+        /// (`net::mod_download`), and says how it is going; nil when there's
+        /// nothing to download (we have the host's copy, we're the host, or
+        /// the host hasn't it either). An older or different copy of ours in
+        /// the vault's `mods` folder is moved to `mods/.replaced`, never
+        /// deleted; one from elsewhere fails it, with the reason.
+        #[lua(internal)]
+        __mod_download = |lua, uid: String| {
+            use crate::net::mod_download::{self, Status};
+            let Some(net) = crate::net::core::current() else { return Ok(None) };
+            if net.is_host() {
+                return Ok(None);
+            }
+            let out = lua.create_table_with_capacity(0, 4)?;
+            let (Some(ours), Some(host)) = (crate::engine::mods::installed_now(), net.host_mods()) else {
+                out.set("state", "waiting")?;
+                return Ok(Some(Shaped::<ModDownloadData>::new(out)));
+            };
+            let Some(entry) = host.into_iter().find(|m| m.uid == uid) else { return Ok(None) };
+            out.set("name", if entry.name.is_empty() { entry.uid.clone() } else { entry.name.clone() })?;
+            let status = match mod_download::status(&uid) {
+                Some(status) => status,
+                None => {
+                    // Our own copy with other files (edited, or another
+                    // build) is replaced too: lockstep needs the host's.
+                    let ours = match ours.get(&uid) {
+                        Some(m) if m.hash == entry.hash => return Ok(None),
+                        Some(m) => Some(m.folder.clone()),
+                        None => None,
+                    };
+                    let Some(vfs) = lua.app_data_ref::<Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>().map(|v| v.clone()) else { return Ok(None) };
+                    mod_download::start(&entry, ours, vfs).unwrap_or_else(|| Status::Failed("there's no vault folder to put it in".to_owned()))
+                }
+            };
+            match status {
+                Status::Downloading { received, total } => {
+                    out.set("state", "downloading")?;
+                    out.set("received", received as f64)?;
+                    out.set("total", total.map(|t| t as f64))?;
+                }
+                Status::Done => {
+                    out.set("state", "done")?;
+                    let now = crate::engine::mods::installed_now();
+                    out.set("differs", now.and_then(|i| i.get(&uid).map(|m| m.hash)) != Some(entry.hash))?;
+                    let replaced = mod_download::replaced(&uid);
+                    if !replaced.is_empty() {
+                        out.set("replaced", replaced.join(", "))?;
+                    }
+                }
+                Status::Failed(reason) => {
+                    out.set("state", "failed")?;
+                    out.set("reason", reason)?;
+                }
+            }
+            Ok(Some(Shaped::<ModDownloadData>::new(out)))
         })?;
     lua_fn!(lua, global,
         /// The port the lobby's connection listens on, nil outside a networked lobby.

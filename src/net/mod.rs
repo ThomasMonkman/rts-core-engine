@@ -10,8 +10,8 @@
 //!   screen.
 //! - [`lockstep`]: turns, input delay, desync detection, dropped players.
 //! - [`wire`]: the messages.
-//! - [`map_download`]: a host's map the player doesn't have, from FAF's
-//!   vault.
+//! - [`map_download`], [`mod_download`]: a host's map, or game sim mod,
+//!   the player doesn't have, from FAF's vault ([`vault`]).
 //! - [`gpgnet`]: the FAF client's control connection (`/gpgnet`), and
 //!   [`replay_stream`] its live replay (`/savereplay`).
 //!
@@ -27,8 +27,10 @@ pub mod harness;
 pub mod link;
 pub mod lockstep;
 pub mod map_download;
+pub mod mod_download;
 pub mod replay_stream;
 pub mod transport;
+pub mod vault;
 pub mod wire;
 
 /// Most other clients in one game (players and observers).

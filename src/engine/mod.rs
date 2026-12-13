@@ -108,7 +108,9 @@ impl Engine {
             init_output(init_path, fa_path)?
         };
         let mut mount_points = init_script_output.mount_points.clone();
-        crate::net::map_download::set_maps_dir(vault.unwrap_or(&init_script_output.vault).join("maps"));
+        let vault_dir = vault.unwrap_or(&init_script_output.vault);
+        crate::net::map_download::set_maps_dir(vault_dir.join("maps"));
+        crate::net::mod_download::set_mods_dir(vault_dir.join("mods"));
         if let Some(vault) = vault {
             let mut banks = mount_points.iter().filter(|m| m.mountpoint.eq_ignore_ascii_case("/sounds")).flat_map(|m| wave_banks(&m.source)).collect();
             mount_points.extend(vault_maps(vault, &mut banks).map_err(LuaError::external)?);
@@ -1261,6 +1263,9 @@ fn vault_folders(dir: &Path, kind: &str) -> std::io::Result<Vec<vfs::MountPoint>
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir())
+        // Hidden folders aren't maps or mods: the lobby's replaced mods
+        // (`mods/.replaced`) and half-unpacked downloads.
+        .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
         .collect();
     dirs.sort();
     Ok(dirs
@@ -1327,6 +1332,20 @@ mod tests {
     /// The exit key takes the locale's `_Exit`: on load and after a
     /// language change, and only when the locale has an `_Exit` to give it.
     #[cfg(not(windows))]
+    /// Hidden folders in a vault aren't mounted: the lobby's replaced mods
+    /// (`mods/.replaced`) and half-unpacked downloads.
+    #[test]
+    fn vault_hidden_folders_are_not_mounted() {
+        let vault = std::env::temp_dir().join(format!("vault_hidden_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault);
+        for d in ["mods/Real", "mods/.replaced/Real.old", "mods/.Real.download"] {
+            std::fs::create_dir_all(vault.join(d)).unwrap();
+        }
+        let mounts = vault_folders(&vault.join("mods"), "mods").unwrap();
+        assert_eq!(mounts.iter().map(|m| m.mountpoint.as_str()).collect::<Vec<_>>(), ["/mods/real"]);
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
     #[test]
     fn localization_hook_remaps_exit_to_windows() {
         let lua = Lua::new();
