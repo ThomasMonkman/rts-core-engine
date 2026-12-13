@@ -50,8 +50,14 @@ const GROUP_QUERIES: u32 = 256;
 /// `--gpu-passes`: timed frames per logged report.
 pub const REPORT_FRAMES: u32 = 120;
 
-/// The pass and group timestamps' query set (one device per process).
-static GROUP_SET: std::sync::OnceLock<wgpu::QuerySet> = std::sync::OnceLock::new();
+/// The pass and group timestamps' query set: the device's (one device at
+/// a time; a device made again after a loss, `render::recovery`, brings
+/// its own, and the lost one's handle is never freed: a few bytes a loss).
+static GROUP_SET: std::sync::RwLock<Option<&'static wgpu::QuerySet>> = std::sync::RwLock::new(None);
+
+fn group_set() -> Option<&'static wgpu::QuerySet> {
+    *GROUP_SET.read().ok()?
+}
 
 /// A timed pass or group this frame: its begin query (end = begin + 1).
 #[derive(Clone, Debug)]
@@ -96,14 +102,14 @@ fn allocate(name: &str, depth: Option<u8>) -> Option<u32> {
 /// `--gpu-passes`: the timestamps for a render pass labelled `label` (`None`
 /// when off: put it in the pass's `timestamp_writes`).
 pub fn pass_writes(label: &str) -> Option<wgpu::RenderPassTimestampWrites<'static>> {
-    let set = GROUP_SET.get()?;
+    let set = group_set()?;
     let begin = allocate(label, None)?;
     Some(wgpu::RenderPassTimestampWrites { query_set: set, beginning_of_pass_write_index: Some(begin), end_of_pass_write_index: Some(begin + 1) })
 }
 
 /// `--gpu-passes`: as [`pass_writes`], for a compute pass.
 pub fn compute_pass_writes(label: &str) -> Option<wgpu::ComputePassTimestampWrites<'static>> {
-    let set = GROUP_SET.get()?;
+    let set = group_set()?;
     let begin = allocate(label, None)?;
     Some(wgpu::ComputePassTimestampWrites { query_set: set, beginning_of_pass_write_index: Some(begin), end_of_pass_write_index: Some(begin + 1) })
 }
@@ -120,7 +126,7 @@ macro_rules! timed_pass {
         impl Timed for $pass {
             fn timed_push(&mut self, name: &str) {
                 self.push_debug_group(name);
-                let Some(set) = GROUP_SET.get() else { return };
+                let Some(set) = group_set() else { return };
                 let inside = RECORDER.with_borrow(|r| r.as_ref().is_some_and(|r| r.inside));
                 let depth = RECORDER.with_borrow(|r| r.as_ref().map(|r| r.stack.len() as u8 + 1));
                 let begin = if inside { allocate(name, depth) } else { None };
@@ -137,7 +143,7 @@ macro_rules! timed_pass {
 
             fn timed_pop(&mut self) {
                 let begin = RECORDER.with_borrow_mut(|r| r.as_mut().and_then(|r| r.stack.pop().flatten().map(|e| r.entries[e].begin)));
-                if let (Some(b), Some(set)) = (begin, GROUP_SET.get()) {
+                if let (Some(b), Some(set)) = (begin, group_set()) {
                     self.write_timestamp(set, b + 1);
                 }
                 self.pop_debug_group();
@@ -212,7 +218,10 @@ impl GpuProfiler {
             return None;
         }
         let groups = passes.then(|| {
-            let _ = GROUP_SET.set(device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("GPU timing: passes"), ty: wgpu::QueryType::Timestamp, count: GROUP_QUERIES * FRAMES as u32 }));
+            let set: &'static wgpu::QuerySet = Box::leak(Box::new(device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("GPU timing: passes"), ty: wgpu::QueryType::Timestamp, count: GROUP_QUERIES * FRAMES as u32 })));
+            if let Ok(mut current) = GROUP_SET.write() {
+                *current = Some(set);
+            }
             let resolve = device.create_buffer(&wgpu::BufferDescriptor { label: Some("GPU timing: passes resolve"), size: GROUP_QUERIES as u64 * 8 * FRAMES as u64, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
             let inside = device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
             tracing::info!(inside_passes = inside, "GPU timing per pass (--gpu-passes): a report every {REPORT_FRAMES} timed frames");
@@ -366,7 +375,7 @@ impl GpuProfiler {
     pub fn resolve(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let recorded = RECORDER.with_borrow_mut(|r| r.take());
         let Some(i) = self.current else { return };
-        if let (Some(r), Some((resolve, _)), Some(set)) = (recorded, &self.groups, GROUP_SET.get()) {
+        if let (Some(r), Some((resolve, _)), Some(set)) = (recorded, &self.groups, group_set()) {
             let slot = &mut self.slots[i];
             slot.used = r.used;
             slot.entries = r.entries;

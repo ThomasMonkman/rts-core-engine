@@ -254,13 +254,39 @@ const SURFACE_SLOW: Duration = Duration::from_millis(250);
 const CAPTURE_WAIT: Duration = Duration::from_secs(30);
 /// A frame that takes this long is logged with where the time went.
 const SLOW_FRAME: Duration = Duration::from_millis(500);
-/// How often a head whose device is lost looks again (it never comes back:
-/// the main thread still gets its frames asked for).
+/// How often a head without a device asks for a frame: the main thread
+/// goes on (the interface's Lua, the snapshots, the steps that make the
+/// device again), ten times a second.
 const LOST_FRAME: Duration = Duration::from_millis(100);
+
+/// A frame that can't be drawn (no device): what it hands back, its
+/// capture let go. A `Dump_Frame` is told; a `--screenshot` frame is asked
+/// for again by the main thread once there is a picture to save (or the
+/// run ends, if the device can't be made again).
+fn no_device(capture: Option<Capture>) -> PresentOut {
+    if let Some(Capture::Dump { done, .. }) = capture {
+        let _ = done.send(Err("the graphics device is lost".into()));
+    }
+    PresentOut::default()
+}
+
+/// A head's stand-in while there is no device to draw with (lost, being
+/// made again, or given up on): it draws nothing and keeps asking the
+/// main thread for frames, so the game's interface runs on.
+struct NoDevice;
+
+impl Head for NoDevice {
+    fn command(&mut self, _: Command) {}
+    fn frame(&mut self, f: Frame, _: &mut dyn FnMut()) -> (PresentOut, Duration) {
+        (no_device(f.capture), LOST_FRAME)
+    }
+}
 
 /// A window's GPU side: see the module docs.
 pub struct Presenter {
     device: wgpu::Device,
+    /// The device's number (`render::device_number` as it was made).
+    number: u64,
     queue: wgpu::Queue,
     /// `None`: a head with no window (`--second-head offscreen`), drawn
     /// offscreen.
@@ -324,10 +350,8 @@ pub struct Presenter {
     /// Frames given up on ([`Presenter::wait_for_gpu`] ran out): counted
     /// as finished.
     frames_written_off: u64,
-    /// Slow frames logged ([`SLOW_FRAME`]), and whether the lost device
-    /// was.
+    /// Slow frames logged ([`SLOW_FRAME`]).
     slow_frames: u64,
-    lost_logged: bool,
     /// macOS, vsync off: the window's drawables, taken off this thread
     /// (`drawables.rs`). Made when vsync first goes off.
     #[cfg(target_os = "macos")]
@@ -351,6 +375,7 @@ impl Presenter {
         tracing::info!(gpu_timing = gpu_prof.is_some(), "graphics timing");
         Self {
             device,
+            number: super::device_number(),
             queue,
             surface,
             config,
@@ -386,7 +411,6 @@ impl Presenter {
             surface_rest_from: Instant::now(),
             frames_written_off: 0,
             slow_frames: 0,
-            lost_logged: false,
             #[cfg(target_os = "macos")]
             drawables: None,
         }
@@ -395,7 +419,7 @@ impl Presenter {
     pub fn command(&mut self, c: Command) {
         // (Nothing of a lost device's is configured or resized: every call
         // on it is an error in the log.)
-        let lost = super::device_lost();
+        let lost = super::lost_since(self.number);
         match c {
             Command::Resize(w, h) if lost => {
                 if w > 0 && h > 0 {
@@ -554,7 +578,7 @@ impl Presenter {
             prepared();
         }
         let late = frame;
-        if super::device_lost() {
+        if super::lost_since(self.number) {
             return (self.lost(late.capture), LOST_FRAME);
         }
         let mut times = Times::default();
@@ -919,7 +943,7 @@ impl Presenter {
                     // finishes the frame (its device lost, its driver
                     // stuck) fails the run rather than hanging it.
                     let wait = Instant::now();
-                    while readback.mapped.get().is_none() && wait.elapsed() < CAPTURE_WAIT && !super::device_lost() {
+                    while readback.mapped.get().is_none() && wait.elapsed() < CAPTURE_WAIT && !super::lost_since(self.number) {
                         let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_millis(100)) });
                     }
                     let saved = match readback.mapped.get() {
@@ -1064,29 +1088,15 @@ impl Presenter {
 
     /// The device is lost (the driver reset it, the GPU was removed):
     /// nothing more can be drawn with it, and wgpu's calls on it from here
-    /// on are errors or panics (a mapped staging buffer). Said once; the
-    /// frame's capture, if any, fails (a `--screenshot` run ends).
+    /// on are errors or panics (a mapped staging buffer). The window keeps
+    /// its last frame until the main thread ends this head for one on a
+    /// device made again (`render::recovery`); the frame's capture, if
+    /// any, isn't taken ([`no_device`]).
     fn lost(&mut self, capture: Option<Capture>) -> PresentOut {
-        if !self.lost_logged {
-            self.lost_logged = true;
-            tracing::error!(target: "graphics", "the graphics device is lost: nothing more is drawn (the game runs on; start it again to see it)");
-        }
         self.presented_last = false;
         // (The snapshots left for the scene are never taken in: let go.)
         self.scene.snapshots.lock().clear();
-        match capture {
-            Some(Capture::Run { path, exit }) => {
-                tracing::error!(path = %path.display(), "screenshot not saved: the graphics device is lost");
-                if exit {
-                    std::process::exit(1);
-                }
-            }
-            Some(Capture::Dump { done, .. }) => {
-                let _ = done.send(Err("the graphics device is lost".into()));
-            }
-            None => {}
-        }
-        PresentOut::default()
+        no_device(capture)
     }
 
     /// A frame that took [`SLOW_FRAME`] or more, with where its time went
@@ -1154,7 +1164,7 @@ impl Presenter {
             if self.frames_in_flight() < MAX_FRAMES_IN_FLIGHT {
                 return start.elapsed();
             }
-            if start.elapsed() >= GPU_WAIT_LIMIT || super::device_lost() {
+            if start.elapsed() >= GPU_WAIT_LIMIT || super::lost_since(self.number) {
                 self.frames_written_off = self.frames_submitted;
                 self.rest_surface("frames the GPU didn't finish", start.elapsed());
                 return start.elapsed();
@@ -1226,6 +1236,8 @@ const MAIN_WAIT: Duration = Duration::from_millis(12);
 pub struct PresentThread {
     tx: std::sync::mpsc::Sender<Message>,
     out: std::sync::Arc<std::sync::Mutex<Option<PresentOut>>>,
+    /// Set as the thread ends, its presenter (and surface) dropped.
+    ended: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PresentThread {
@@ -1237,18 +1249,42 @@ impl PresentThread {
     /// `ready` tells the main thread to make the next frame (one asked for
     /// at a time: see [`run`]).
     pub fn spawn(make: impl FnOnce() -> Presenter + Send + 'static, name: &str, ready: impl Fn() + Send + 'static) -> Self {
+        Self::start(make, name, ready, true)
+    }
+
+    /// A head's thread with no device behind it ([`NoDevice`]): what the
+    /// main thread puts in a head's place while its device is lost.
+    pub fn stand_in(name: &str, ready: impl Fn() + Send + 'static) -> Self {
+        Self::start(|| NoDevice, name, ready, false)
+    }
+
+    fn start<P: Head>(make: impl FnOnce() -> P + Send + 'static, name: &str, ready: impl Fn() + Send + 'static, draws: bool) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let out = std::sync::Arc::new(std::sync::Mutex::new(None));
         let o = out.clone();
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let e = ended.clone();
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
                 rts_core_engine::engine::tracy::name_current();
-                super::prioritise_render_thread();
-                run(make(), rx, o, ready);
+                if draws {
+                    super::prioritise_render_thread();
+                }
+                // (A lost device's presenter can panic as it is made or
+                // let go too.)
+                super::guarded(|| run(make(), rx, o, ready));
+                e.store(true, Ordering::Release);
             })
             .expect("present thread");
-        Self { tx, out }
+        Self { tx, out, ended }
+    }
+
+    /// Ends the head: its thread stops after the frame it is drawing and
+    /// drops its presenter, the surface with it. The flag is set once it
+    /// has (a window's next surface can be made then).
+    pub fn end(self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.ended.clone()
     }
 
     pub fn command(&self, c: Command) {
@@ -1270,7 +1306,7 @@ impl Drop for Presenter {
     fn drop(&mut self) {
         // (A lost device's scene goes whole: nothing is made on it for the
         // head that stays.)
-        if super::device_lost() {
+        if super::lost_since(self.number) {
             return;
         }
         self.scene.scene.lock().remove_head(&self.device, self.head);
@@ -1319,12 +1355,19 @@ impl Last {
 
 /// What [`run`] drives: the [`Presenter`] (a stand-in in the tests).
 trait Head {
+    /// The number of the device it draws with (0: none).
+    fn device(&self) -> u64 {
+        0
+    }
     fn command(&mut self, c: Command);
     /// Draws the frame, calling `prepared` as it takes it.
     fn frame(&mut self, f: Frame, prepared: &mut dyn FnMut()) -> (PresentOut, Duration);
 }
 
 impl Head for Presenter {
+    fn device(&self) -> u64 {
+        self.number
+    }
     fn command(&mut self, c: Command) {
         Presenter::command(self, c);
     }
@@ -1349,6 +1392,7 @@ impl Head for Presenter {
 /// drawn.)
 fn run<P: Head>(mut p: P, rx: Receiver<Message>, out: std::sync::Arc<std::sync::Mutex<Option<PresentOut>>>, ready: impl Fn()) {
     let mut last = Last::default();
+    let number = p.device();
     // A frame is asked for and hasn't come.
     let mut asked = false;
     loop {
@@ -1375,7 +1419,7 @@ fn run<P: Head>(mut p: P, rx: Receiver<Message>, out: std::sync::Arc<std::sync::
         // (a staging buffer that is no longer there): the frame is
         // dropped, and the frames after it draw nothing
         // (`Presenter::lost`). Any other panic is a crash, as before.
-        let (o, delay) = super::guarded(|| p.frame(frame, &mut prepared)).unwrap_or_else(|| (PresentOut::default(), LOST_FRAME));
+        let (o, delay) = rts_core_engine::diagnostics::catch_expected("the graphics device is lost", move || super::lost_since(number), || p.frame(frame, &mut prepared)).unwrap_or_else(|| (PresentOut::default(), LOST_FRAME));
         if let Ok(mut slot) = out.lock() {
             // (Results not yet taken are kept if this frame prepared none.)
             let kept = slot.take();

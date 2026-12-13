@@ -67,6 +67,12 @@ impl FogSink {
         }
     }
 
+    /// The renderer's scene started over: the whole texture goes again.
+    pub(super) fn resend(&mut self) {
+        self.sent = None;
+        self.pending = None;
+    }
+
     /// It didn't: the next snapshot carries its changes again.
     pub(super) fn dropped(&mut self) {
         self.pending = None;

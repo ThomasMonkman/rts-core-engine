@@ -1496,18 +1496,19 @@ impl Scene {
             let job = super::table::TickJob { table: self.table.take().expect("checked"), input };
             let (device_, queue_) = (device.clone(), queue.clone());
             let (tx, rx) = std::sync::mpsc::channel();
+            let number = super::device_number();
             super::pool().spawn(move || {
                 // A lost device: nothing to write the tick to (and its
                 // staging buffers gone: wgpu panics on their mapped
                 // bytes). The job gives up; no frame asks for it again
                 // (`Presenter::lost`).
-                if super::device_lost() {
+                if super::lost_since(number) {
                     return;
                 }
                 // The table and the particles side by side (each splits
                 // its own work over the pool).
                 // (Lost while the job ran: nothing is sent.)
-                if let Some(((table, tick), (emitter, emitted))) = super::guarded(|| rayon::join(|| job.run(&device_, &queue_), || emit.run())) {
+                if let Some(((table, tick), (emitter, emitted))) = rts_core_engine::diagnostics::catch_expected("the graphics device is lost", move || super::lost_since(number), || rayon::join(|| job.run(&device_, &queue_), || emit.run())) {
                     let _ = tx.send((table, tick, emitter, emitted));
                 }
             });

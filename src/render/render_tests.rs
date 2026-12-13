@@ -4900,3 +4900,68 @@ fn a_lost_devices_readbacks_are_skipped() {
     let _ = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the load came back");
     super::LOST_HERE.set(false);
 }
+
+/// A lost device's scene is made again from nothing (`recovery.rs`): a
+/// device, an empty scene, and the sim asked to send again what it sends a
+/// scene once (`DebugRequest::resync`). The new scene draws what the lost
+/// one drew: the terrain and its textures, the props, the units.
+#[test]
+fn a_scene_made_again_draws_what_the_lost_one_drew() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local ids = {'uel0201', 'uel0202', 'uel0303', 'uel0105', 'uel0101'}
+            for i = 0, 9 do
+                local x, z = 660 + math.mod(i, 5) * 4, 360 + math.floor(i / 5) * 5
+                local u = CreateUnitHPR(ids[math.mod(i, 5) + 1], 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0.3 * i, 0)
+                u:SetFireState(1)
+            end
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(3);
+    h.settle();
+    h.ticks(1);
+    h.scene.record_all_bones = false;
+    h.scene.frozen_time = Some(0.0);
+    if let Some(c) = h.world.camera_mut() {
+        c.target = Vec3::new(668.0, 18.0, 366.0);
+        c.zoom = 55.0;
+    }
+    h.frame();
+    h.settle();
+    let (w, ht) = (480, 270);
+    let before = render_rgba(&mut h, w, ht);
+    // The device goes, and everything made on it: another, with a scene
+    // that has nothing in it.
+    let (device, queue, errors) = device().expect("a second device");
+    let mut scene = Scene::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm, 640, 480);
+    scene.fixed_alpha = Some(1.0);
+    scene.frozen_time = Some(0.0);
+    scene.set_mip_skip(TEST_MIP_SKIP);
+    drop(std::mem::replace(&mut h.scene, scene));
+    drop((std::mem::replace(&mut h.device, device), std::mem::replace(&mut h.queue, queue)));
+    drop(std::mem::replace(&mut h.gpu_errors, errors));
+    h.world.scene_started_over();
+    // A snapshot made before the sim hears of it brings only changes,
+    // which the new scene couldn't place: it isn't handed on.
+    h.ticks(1);
+    assert!(h.scene.vfs().is_none(), "the new scene was handed a snapshot of changes");
+    // The sim's next one brings everything again.
+    h.request.lock().expect("request").resync = true;
+    h.ticks(2);
+    assert!(h.scene.vfs().is_some(), "the snapshot after a resync request carries the file system");
+    assert!(!h.request.lock().expect("request").resync, "the request is taken once");
+    h.settle();
+    let after = render_rgba(&mut h, w, ht);
+    let tolerance = super::golden::Tolerance::SCENE;
+    let d = super::golden::difference(&after, &before, tolerance.off_by);
+    assert!(d.within(tolerance), "the scene made again draws another picture: {d:?}");
+    // (And it is a picture: not the empty scene's clear colour.)
+    let first = &after[..4];
+    let varied = after.chunks_exact(4).filter(|p| *p != first).count() as f64 / (after.len() / 4) as f64;
+    assert!(varied > 0.5, "the scene made again draws nothing ({varied:.2} of its pixels differ from the first)");
+}

@@ -242,6 +242,13 @@ pub struct RenderState {
     /// What a second head is made with (its surface from the same instance,
     /// on the same device).
     pub gpu: Gpu,
+    /// `--gpu-passes` (a device made again is asked for its features too).
+    pub gpu_passes: bool,
+    /// What is being done about a lost graphics device (`recovery.rs`).
+    pub recovery: super::recovery::Recovery,
+    /// egui's renderer started over: the next frame carries its whole font
+    /// texture again (egui sends that once, then what changed).
+    pub egui_resend: bool,
     /// FAF's second head, once made (`make_second_head`).
     pub second: Option<SecondHead>,
     /// The second head to make (the window needs the event loop: `app.rs`
@@ -272,6 +279,125 @@ pub struct RenderState {
     /// When `--bench-window`'s record of the heads' configuration was last
     /// refreshed (`render::bench`).
     pub bench_refreshed: Option<std::time::Instant>,
+}
+
+/// The main window's graphics from the adapter up. Everything made on the
+/// device comes from one of these ([`Stack::start`]: the scene, the
+/// interface's and egui's renderers, the GPU timing, all the present
+/// thread's), so a lost device's is let go whole and made again from
+/// another (`render::recovery`).
+pub struct Stack {
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub surface: wgpu::Surface<'static>,
+    pub caps: wgpu::SurfaceCapabilities,
+}
+
+impl Stack {
+    /// The first backend with an adapter for the window
+    /// (`hardware::graphics`: `--gpu-backend`, wgpu's environment
+    /// variables, the build's default), in an instance made as the adapter
+    /// needs it, the window's surface, and a device. The same choice each
+    /// time it's asked: a device made again is on the backend and with the
+    /// indirect call validation of the one lost, unless that backend has
+    /// no adapter any more (said in the log's `graphics` line).
+    pub async fn new(window: &Arc<Window>, gpu_passes: bool) -> Result<Self, String> {
+        let found = rts_core_engine::hardware::graphics(|instance| instance.create_surface(window.clone()).map(Some).map_err(|e| format!("no surface for the window: {e}"))).await?;
+        let indirect_validation = found.indirect_validation;
+        let (instance, adapter) = (found.instance, found.adapter);
+        let surface = found.surface.ok_or("no surface for the window")?;
+        // For bug reports: the GPU and driver.
+        let info = adapter.get_info();
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("rts-core-engine"),
+                required_features: super::required_features(&adapter) | super::gpu_prof::features(&adapter, gpu_passes),
+                required_limits: super::required_limits(&adapter),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("{} ({:?}) gave no device: {e}", info.name, info.backend))?;
+        // (And every graphics error, logged, not a crash; and its loss.)
+        super::use_device(&device);
+        // (And the limits the entity table's passes depend on: an adapter
+        // offering fewer storage buffers than they bind can't run them.)
+        let (limits, offered) = (device.limits(), adapter.limits());
+        tracing::info!(
+            storage_buffers_per_stage = limits.max_storage_buffers_per_shader_stage,
+            offered_storage_buffers_per_stage = offered.max_storage_buffers_per_shader_stage,
+            sampled_textures_per_stage = limits.max_sampled_textures_per_shader_stage,
+            storage_binding_mb = limits.max_storage_buffer_binding_size / (1 << 20),
+            indirect_first_instance = adapter.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
+            "graphics limits"
+        );
+        if let Ok(switches) = std::env::var("RTS_GFX_DEBUG") {
+            tracing::warn!(%switches, rest_pose = super::gfx_debug("rest-pose"), no_cull = super::gfx_debug("no-cull"), "graphics debug switches (RTS_GFX_DEBUG)");
+        }
+        if indirect_validation.1.contains("ignored") {
+            tracing::warn!("WGPU_VALIDATION_INDIRECT_CALL=0 ignored: the DX12 backend needs wgpu's indirect call validation (a draw's first instance reaches the shader through it)");
+        }
+        tracing::info!(
+            gpu = %info.name,
+            kind = ?info.device_type,
+            backend = ?info.backend,
+            asked = %rts_core_engine::hardware::gpu_backend_asked(),
+            indirect_validation = indirect_validation.1,
+            driver = %info.driver,
+            driver_info = %info.driver_info,
+            vendor = format!("{:04x}", info.vendor),
+            device = format!("{:04x}", info.device),
+            number = super::device_number(),
+            "graphics"
+        );
+        let caps = surface.get_capabilities(&adapter);
+        tracing::info!(target: "graphics", present_modes = ?caps.present_modes, usages = ?caps.usages, formats = caps.formats.len(), "the window's surface offers");
+        if caps.formats.is_empty() || caps.alpha_modes.is_empty() {
+            return Err(format!("{} ({:?}) can't draw to the window", info.name, info.backend));
+        }
+        Ok(Self { instance, adapter, device, queue, surface, caps })
+    }
+
+    /// The surface's configuration for a `w` x `h` window: `mode`, if the
+    /// surface offers it (the mode the window had), else the one for
+    /// `vsync`.
+    pub fn config(&self, w: u32, h: u32, vsync: bool, wayland: bool, mode: Option<wgpu::PresentMode>) -> wgpu::SurfaceConfiguration {
+        let format = surface_format(&self.caps.formats);
+        // COPY_SRC (when offered) lets a frame to save be read back from the
+        // window; without it, that frame is drawn offscreen.
+        let copy = self.caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
+        wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | if copy { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
+            format,
+            width: w.max(1),
+            height: h.max(1),
+            present_mode: mode.filter(|m| self.caps.present_modes.contains(m)).unwrap_or_else(|| present_mode(vsync, &self.caps.present_modes, wayland)),
+            alpha_mode: self.caps.alpha_modes[0],
+            // (The interface draws through the plain view: `UiRenderer::new`.)
+            view_formats: if self.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS) { super::ui::target_view_formats(format) } else { Vec::new() },
+            desired_maximum_frame_latency: 2,
+        }
+    }
+
+    /// Everything on the device for the main window, and its present
+    /// thread: the surface configured, a scene with nothing in it yet, the
+    /// interface's renderer. The window draws on that thread, paced by its
+    /// swapchain; each frame it starts asks the main thread for the next.
+    /// On the calling (main) thread, which may use the device until the
+    /// present thread has it (`make_second_head`).
+    pub fn start(self, config: &wgpu::SurfaceConfiguration, screenshot_run: bool, gpu_passes: bool, proxy: winit::event_loop::EventLoopProxy<super::app::UserEvent>) -> (wgpu::Device, Gpu, super::present::PresentThread) {
+        let Self { instance, adapter, device, queue, surface, .. } = self;
+        surface.configure(&device, config);
+        let scene = super::scene::Scene::new(&device, &queue, config.format, config.width, config.height);
+        let ui_renderer = super::ui::UiRenderer::new(&device, config.format, &config.view_formats);
+        let scene = super::present::Shared::new(scene);
+        let presenter = super::present::Presenter::new(device.clone(), queue.clone(), Some(surface), config.clone(), scene.clone(), 0, ui_renderer, screenshot_run, gpu_passes);
+        let presenter = super::present::PresentThread::spawn(move || presenter, "present", move || {
+            let _ = proxy.send_event(super::app::UserEvent::PresentReady(0));
+        });
+        (device, Gpu { instance, adapter, queue, scene }, presenter)
+    }
 }
 
 /// What the main window's GPU setup leaves for a second head.
@@ -410,92 +536,14 @@ impl RenderState {
         let scale_factor = options.ui_scale.unwrap_or(window.scale_factor() as f32);
         let size = window.inner_size();
 
-        // The first backend with an adapter for the window
-        // (`hardware::graphics`: `--gpu-backend`, wgpu's environment
-        // variables, the build's default), in an instance made as the
-        // adapter needs it.
-        let found = rts_core_engine::hardware::graphics(|instance| instance.create_surface(window.clone()).map(Some).map_err(|e| format!("no surface for the window: {e}")))
-            .await
-            .unwrap_or_else(|e| panic!("{e}"));
-        let indirect_validation = found.indirect_validation;
-        let (instance, surface, adapter) = (found.instance, found.surface.expect("asked for above"), found.adapter);
-
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("rts-core-engine"),
-                required_features: super::required_features(&adapter) | super::gpu_prof::features(&adapter, options.gpu_passes),
-                required_limits: super::required_limits(&adapter),
-                ..Default::default()
-            })
-            .await
-            .expect("failed to create device");
-        // For bug reports: the GPU and driver, and every graphics error
-        // (logged, not a crash: wgpu's default would abort the game).
-        let info = adapter.get_info();
-        // (And the limits the entity table's passes depend on: an adapter
-        // offering fewer storage buffers than they bind can't run them.)
-        let (limits, offered) = (device.limits(), adapter.limits());
-        tracing::info!(
-            storage_buffers_per_stage = limits.max_storage_buffers_per_shader_stage,
-            offered_storage_buffers_per_stage = offered.max_storage_buffers_per_shader_stage,
-            sampled_textures_per_stage = limits.max_sampled_textures_per_shader_stage,
-            storage_binding_mb = limits.max_storage_buffer_binding_size / (1 << 20),
-            indirect_first_instance = adapter.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
-            "graphics limits"
-        );
-        if let Ok(switches) = std::env::var("RTS_GFX_DEBUG") {
-            tracing::warn!(%switches, rest_pose = super::gfx_debug("rest-pose"), no_cull = super::gfx_debug("no-cull"), "graphics debug switches (RTS_GFX_DEBUG)");
-        }
-        if indirect_validation.1.contains("ignored") {
-            tracing::warn!("WGPU_VALIDATION_INDIRECT_CALL=0 ignored: the DX12 backend needs wgpu's indirect call validation (a draw's first instance reaches the shader through it)");
-        }
-        tracing::info!(
-            gpu = %info.name,
-            kind = ?info.device_type,
-            backend = ?info.backend,
-            asked = %rts_core_engine::hardware::gpu_backend_asked(),
-            indirect_validation = indirect_validation.1,
-            driver = %info.driver,
-            driver_info = %info.driver_info,
-            vendor = format!("{:04x}", info.vendor),
-            device = format!("{:04x}", info.device),
-            "graphics"
-        );
+        let stack = Stack::new(&window, options.gpu_passes).await.unwrap_or_else(|e| panic!("{e}"));
         if let Some(m) = window.current_monitor() {
             let s = m.size();
             tracing::info!(monitor = m.name().unwrap_or_default(), width = s.width, height = s.height, refresh_hz = m.refresh_rate_millihertz().map_or(0, |r| r / 1000), scale = window.scale_factor(), "screen");
         }
-        let errors = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
-            // The first few in full, then one in a hundred (one a frame
-            // would drown the log).
-            let n = errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n < 10 || n % 100 == 0 {
-                tracing::error!(target: "graphics", count = n + 1, "graphics error: {e}");
-            }
-        }));
-        device.set_device_lost_callback(|reason, message| super::note_device_lost(reason, &message));
-
-        let surface_caps = surface.get_capabilities(&adapter);
         let wayland = is_wayland(&window);
-        let surface_format = surface_format(&surface_caps.formats);
-        tracing::info!(target: "graphics", present_modes = ?surface_caps.present_modes, usages = ?surface_caps.usages, formats = surface_caps.formats.len(), "the window's surface offers");
-
-        // COPY_SRC (when offered) lets a frame to save be read back from the
-        // window; without it, that frame is drawn offscreen.
-        let copy = surface_caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
-        let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | if copy { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
-            format: surface_format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: present_mode(true, &surface_caps.present_modes, wayland),
-            alpha_mode: surface_caps.alpha_modes[0],
-            // (The interface draws through the plain view: `UiRenderer::new`.)
-            view_formats: if adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS) { super::ui::target_view_formats(surface_format) } else { Vec::new() },
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&device, &surface_config);
+        let surface_config = stack.config(size.width, size.height, true, wayland, None);
+        let present_modes = stack.caps.present_modes.clone();
 
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
@@ -506,18 +554,9 @@ impl RenderState {
             None,
             Some(2048),
         );
-        let scene = super::scene::Scene::new(&device, &queue, surface_format, surface_config.width, surface_config.height);
         let world = super::world::World::new(surface_config.width, surface_config.height);
         let settings = super::world::RenderSettings { smaa: options.aa, ..Default::default() };
-        let ui_renderer = super::ui::UiRenderer::new(&device, surface_format, &surface_config.view_formats);
-        let scene = super::present::Shared::new(scene);
-        let presenter = super::present::Presenter::new(device.clone(), queue.clone(), Some(surface), surface_config.clone(), scene.clone(), 0, ui_renderer, options.screenshot.is_some(), options.gpu_passes);
-        // The window draws on its own thread, paced by its swapchain; each
-        // frame it starts asks this (the main) thread for the next.
-        let ready = proxy.clone();
-        let presenter = super::present::PresentThread::spawn(move || presenter, "present", move || {
-            let _ = ready.send_event(super::app::UserEvent::PresentReady(0));
-        });
+        let (device, gpu, presenter) = stack.start(&surface_config, options.screenshot.is_some(), options.gpu_passes, proxy.clone());
         let (screenshot_tx, screenshot_rx) = std::sync::mpsc::channel();
         Self {
             window,
@@ -614,7 +653,7 @@ impl RenderState {
             pointer_in_main: false,
             os_cursors: Default::default(),
             prefs: options.prefs.clone(),
-            present_modes: surface_caps.present_modes.clone(),
+            present_modes,
             min_frame: std::time::Duration::ZERO,
             cursor_clip: false,
             spinning: None,
@@ -623,7 +662,10 @@ impl RenderState {
             primary_display: String::new(),
             secondary_display: String::new(),
             displays_saved: false,
-            gpu: Gpu { instance, adapter, queue, scene },
+            gpu,
+            gpu_passes: options.gpu_passes,
+            recovery: Default::default(),
+            egui_resend: false,
             second: None,
             second_wanted: None,
             second_decided: false,
@@ -848,16 +890,59 @@ impl RenderState {
             Some(win) => (win.inner_size().width.max(1), win.inner_size().height.max(1), win.scale_factor() as f32),
             None => (w, h, scale),
         };
-        let surface = match window.as_ref().map(|win| self.gpu.instance.create_surface(win.clone())).transpose() {
-            Ok(s) => s,
+        let (presenter, mode) = match self.start_second_presenter(window.as_ref(), w, h) {
+            Ok(started) => started,
             Err(e) => {
-                tracing::error!("second head: no surface: {e}");
+                tracing::error!("second head: {e}");
                 return;
             }
         };
+        let paced = window.is_some();
+        self.world.resize_head(1, w, h);
+        // `--screenshot x.png`: head 2 saved first, as `x-head2.png`.
+        let capture = self.screenshot.as_ref().map(|(p, _)| {
+            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            p.with_file_name(format!("{stem}-head2.png"))
+        });
+        tracing::info!(?spec, width = w, height = h, windowed = window.is_some(), "second head made");
+        self.second = Some(SecondHead {
+            window,
+            presenter,
+            size: (w, h),
+            scale_factor: scale,
+            ui_items: Default::default(),
+            capture,
+            capture_requested: false,
+            capture_sent: false,
+            captured: false,
+            paced,
+            cpu_ms: 0.0,
+            main_ms: 0.0,
+            gpu_ms: 0.0,
+            gpu_wait_ms: 0.0,
+            present_mode: mode,
+            frame_interval: 1.0 / 60.0,
+            egui_ctx: egui::Context::default(),
+            last_frame: std::time::Instant::now(),
+            visibility: Visibility::default(),
+        });
+        self.pace_main();
+    }
+
+    /// The second head's surface (`window`'s; none: drawn offscreen) on the
+    /// device in use and its present thread, told what the main one was
+    /// (the frame cap, the present mode, its monitor's refresh, where the
+    /// interface's textures come from); and its present mode. The thread
+    /// configures the surface and makes the head's part of the scene and
+    /// its interface renderer ([`Self::make_second_head`] says why).
+    pub fn start_second_presenter(&self, window: Option<&Arc<Window>>, w: u32, h: u32) -> Result<(super::present::PresentThread, wgpu::PresentMode), String> {
+        let surface = window.map(|win| self.gpu.instance.create_surface(win.clone())).transpose().map_err(|e| format!("no surface: {e}"))?;
         let mut config = wgpu::SurfaceConfiguration { width: w, height: h, ..self.surface_config.clone() };
         if let Some(surface) = &surface {
             let caps = surface.get_capabilities(&self.gpu.adapter);
+            if caps.formats.is_empty() || caps.alpha_modes.is_empty() {
+                return Err("the adapter can't draw to its window".into());
+            }
             if !caps.formats.contains(&config.format) {
                 config.format = surface_format(&caps.formats);
                 if !config.view_formats.is_empty() {
@@ -889,40 +974,11 @@ impl RenderState {
         });
         presenter.command(super::present::Command::MinFrame(self.min_frame));
         presenter.command(super::present::Command::PresentMode { mode, vsync: self.vsync });
-        presenter.command(super::present::Command::VsyncPeriod(window.as_ref().and_then(|w| vsync_period(w))));
-        let paced = window.is_some();
+        presenter.command(super::present::Command::VsyncPeriod(window.and_then(|w| vsync_period(w))));
         if let Some(vfs) = self.world.models_vfs() {
             presenter.command(super::present::Command::UiVfs(vfs));
         }
-        self.world.resize_head(1, w, h);
-        // `--screenshot x.png`: head 2 saved first, as `x-head2.png`.
-        let capture = self.screenshot.as_ref().map(|(p, _)| {
-            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            p.with_file_name(format!("{stem}-head2.png"))
-        });
-        tracing::info!(?spec, width = w, height = h, windowed = window.is_some(), "second head made");
-        self.second = Some(SecondHead {
-            window,
-            presenter,
-            size: (w, h),
-            scale_factor: scale,
-            ui_items: Default::default(),
-            capture,
-            capture_requested: false,
-            capture_sent: false,
-            captured: false,
-            paced,
-            cpu_ms: 0.0,
-            main_ms: 0.0,
-            gpu_ms: 0.0,
-            gpu_wait_ms: 0.0,
-            present_mode: mode,
-            frame_interval: 1.0 / 60.0,
-            egui_ctx: egui::Context::default(),
-            last_frame: std::time::Instant::now(),
-            visibility: Visibility::default(),
-        });
-        self.pace_main();
+        Ok((presenter, mode))
     }
 
     /// The second head's window was closed: the head goes, the game runs

@@ -721,6 +721,10 @@ pub struct DebugRequest {
     /// The interface's economy overlay is on (`RenderOverlayEconomy`): each
     /// unit's net economy comes back in [`DebugData::unit_econ`].
     pub econ_overlay: bool,
+    /// The renderer's GPU side started over (its graphics device was lost
+    /// and made again): the next snapshot carries what only a session's
+    /// first ones do ([`Snapshot::resync`]). Taken by the sink.
+    pub resync: bool,
 }
 
 pub type SharedDebugRequest = Arc<std::sync::Mutex<DebugRequest>>;
@@ -1032,6 +1036,12 @@ pub struct Snapshot {
     /// effects) before taking it. Every engine numbers its meshes, clips
     /// and effect assets from 0 again.
     pub new_session: bool,
+    /// Asked for by [`DebugRequest::resync`]: this snapshot carries again
+    /// what the scene is otherwise sent once or as changes (the file
+    /// system, every mesh, clip and effect asset so far, the terrain, the
+    /// whole prop list, the decals, the whole fog texture), for a scene
+    /// that starts from nothing. Not a new session: the numbering goes on.
+    pub resync: bool,
     /// The sim's compiled-script cache (prewarmed), sent with `vfs`: the
     /// interface's VM shares it instead of compiling every script again.
     pub script_cache: Option<Arc<crate::engine::lua::script_cache::ScriptCache>>,
@@ -1214,6 +1224,9 @@ pub struct SnapshotSink {
     fog: fog::FogSink,
     /// A snapshot saying the game is over was delivered.
     sent_game_over: bool,
+    /// [`DebugRequest::resync`] was taken, and no snapshot has gone out
+    /// since: the next is a [`Snapshot::resync`].
+    resyncing: bool,
     /// Lockstep with the consumer (`--headless-with-ui`): every snapshot is
     /// delivered (none dropped), and after each tick the sim waits for the
     /// consumer to have handled all but the latest ([`await_consumer`]).
@@ -1270,7 +1283,7 @@ pub fn channel() -> (SnapshotSink, Receiver<Snapshot>, SharedDebugRequest) {
 
 impl SnapshotSink {
     fn new(tx: SyncSender<Snapshot>, in_flight: Arc<std::sync::atomic::AtomicUsize>, request: SharedDebugRequest) -> Self {
-        SnapshotSink { in_flight, tx, tick: 0, terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, grid_key: None, grid: None, fog: Default::default(), sent_game_over: false, consumer: None }
+        SnapshotSink { in_flight, tx, tick: 0, terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, grid_key: None, grid: None, fog: Default::default(), sent_game_over: false, resyncing: false, consumer: None }
     }
 
     /// The same channel to the renderer for another session, with nothing
@@ -1288,8 +1301,27 @@ impl SnapshotSink {
         tx
     }
 
+    /// The renderer's scene started over ([`DebugRequest::resync`]): what
+    /// it was sent once, or as changes since, all goes again with the next
+    /// snapshot. What the main thread keeps (blueprints, armies, the
+    /// scenario) it still has. Presentation only: the sim isn't touched.
+    fn resync(&mut self) {
+        self.terrain_version = None;
+        self.sent_props = false;
+        self.pending_props.clear();
+        self.sent_meshes = 0;
+        self.sent_clips = 0;
+        self.sent_effect_assets = 0;
+        self.sent_decals = None;
+        self.sent_vfs = false;
+        self.grid_key = None;
+        self.fog.resend();
+        self.resyncing = true;
+    }
+
     /// A snapshot went out: one more for a consumer in lockstep to handle.
     fn delivered(&mut self) {
+        self.resyncing = false;
         if let Some(consumer) = self.consumer.as_mut() {
             consumer.sent += 1;
         }
@@ -3129,8 +3161,13 @@ pub fn republish(lua: &mlua::Lua) {
     offer(lua, None, false);
 }
 
-/// The game is over and the renderer (if any) has been told: nothing more
-/// to send.
+/// The renderer asked for everything again ([`DebugRequest::resync`]) and
+/// hasn't had it: a sim that isn't ticking (paused, over) offers its
+/// snapshot again for that.
+pub fn resync_wanted(lua: &mlua::Lua) -> bool {
+    lua.app_data_ref::<SnapshotSink>().is_some_and(|s| s.resyncing || s.request.lock().is_ok_and(|r| r.resync))
+}
+
 /// A renderer is attached.
 fn has_sink(lua: &mlua::Lua) -> bool {
     lua.app_data_ref::<SnapshotSink>().is_some()
@@ -3169,7 +3206,10 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         return;
     }
     let head_span = crate::prof_span!("snapshot head");
-    let request = sink.request.lock().map(|r| r.clone()).unwrap_or_default();
+    let request = sink.request.lock().map(|mut r| DebugRequest { resync: std::mem::take(&mut r.resync), ..r.clone() }).unwrap_or_default();
+    if request.resync {
+        sink.resync();
+    }
     // Who the snapshot shows the world to (fog of war), if anyone.
     let view = fog::view(lua, &request);
     let domain = crate::engine::api::categories::domain(lua).ok();
@@ -3419,6 +3459,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     snap.engine_counts.decals = lua.app_data_ref::<crate::engine::sim::presentation::Presentation>().map_or(0, |p| p.decals.len() as u32);
     snap.engine_counts.lua_threads = lua.app_data_ref::<crate::engine::sim::scheduler::Scheduler>().map_or(0, |s| s.task_count() as u32);
     snap.ticket = Some(Ticket(sink.in_flight.clone()));
+    snap.resync = sink.resyncing;
     // The whole tick, up to here (a held tick's repeats: none).
     if let Some(started) = started {
         snap.tick_ms = started.elapsed().as_secs_f32() * 1000.0;
