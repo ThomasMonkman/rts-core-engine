@@ -287,7 +287,6 @@ pub const CORE_GLOBALS: &[&str] = &[
     "DiskToLocal",
     "EndLoggingStats",
     "EntityCategoryContains",
-    "EntityCategoryEmpty",
     "EntityCategoryFilterDown",
     "EntityCategoryGetUnitList",
     "EnumColorNames",

@@ -12,7 +12,6 @@ pub const CORE: &[&str] = &[
     "AITarget",
     "BeginLoggingStats",
     "EndLoggingStats",
-    "EntityCategoryEmpty",
     "GetBlueprint",
     "PointVector",
     "RPCSound",
