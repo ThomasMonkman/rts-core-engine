@@ -794,6 +794,53 @@ fn transport_cargo_is_not_picked() {
     assert_eq!(p.selection, vec![transport], "a box over both takes the transport");
 }
 
+/// The snapshot's cargo -> carrier pairs (what `SelectUnits` swaps cargo
+/// for) are only the viewer's side's, as its units' details are: an enemy
+/// transport's cargo gives none; an observer sees every army's.
+#[test]
+fn carrier_pairs_are_the_viewer_s_own() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let ids: mlua::Table = h
+        .engine
+        .sim_lua()
+        .load(
+            r#"
+            local out = {}
+            for i, army in { 'ARMY_1', 'ARMY_2' } do
+                local x = 300 + i * 40
+                local tr = CreateUnitHPR('uea0107', army, x, GetTerrainHeight(x, 600) + 10, 600, 0, 0, 0)
+                local tank = CreateUnitHPR('uel0201', army, x + 4, GetTerrainHeight(x + 4, 600), 600, 0, 0, 0)
+                IssueTransportLoad({ tank }, tr)
+                table.insert(out, tonumber(tr:GetEntityId()))
+                table.insert(out, tonumber(tank:GetEntityId()))
+            end
+            return out
+            "#,
+        )
+        .eval()
+        .expect("spawn");
+    let ids: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
+    let (own, enemy) = ((ids[1], ids[0]), (ids[3], ids[2]));
+    let aboard = |h: &Harness| {
+        let w = h.engine.sim_lua().app_data_ref::<crate::engine::sim::entity::EntityWorld>().unwrap();
+        [own.0, enemy.0].iter().all(|&t| w.get(t).is_some_and(|e| e.attachment.is_some()))
+    };
+    for _ in 0..300 {
+        h.ticks(1);
+        if aboard(&h) {
+            break;
+        }
+    }
+    assert!(aboard(&h), "both tanks boarded");
+    let pairs = |h: &Harness| h.world.latest.as_ref().map_or_else(Vec::new, |s| s.carriers.clone());
+    h.request.lock().unwrap().view_army = Some(1);
+    h.ticks(2);
+    assert_eq!(pairs(&h), vec![own], "the enemy's cargo gives no pair");
+    h.request.lock().unwrap().view_army = None;
+    h.ticks(2);
+    assert_eq!(pairs(&h), vec![own, enemy], "an observer sees both");
+}
+
 /// Selection and right-click orders on a real scene: a box selects the six
 /// tanks (the observer gets the army with most units in the box), a
 /// double-click selects every tank of that type on screen, a right drag sends

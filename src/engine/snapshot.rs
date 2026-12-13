@@ -2640,6 +2640,17 @@ fn unit_econ(id: u32, u: &crate::engine::sim::entity::UnitData, silo: u32, event
     [cm * served, ce * served, pm, pe, cm, ce]
 }
 
+/// Whether the viewer (`view_army`) may see `owner`'s orders and unit
+/// details: its own side's (allies included); observers (no view army)
+/// see everyone's.
+fn orders_visible(armies: Option<&crate::engine::sim::army::Armies>, view_army: Option<u32>, owner: Option<u32>) -> bool {
+    match (view_army, owner) {
+        (None, _) => true,
+        (Some(v), Some(o)) => o == v || armies.is_some_and(|a| a.alliance(v, o) == crate::engine::sim::army::Alliance::Ally),
+        (Some(_), None) => false,
+    }
+}
+
 /// Debug extras the renderer asked for (read-only over the sim).
 fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> DebugData {
     use crate::engine::sim::command::{CommandTarget, Commands};
@@ -2652,11 +2663,7 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
     // observers (no view army) see everyone's. A selected enemy shows no
     // command graph, path or orders, and the interface gets no queue for it.
     let armies = lua.app_data_ref::<crate::engine::sim::army::Armies>();
-    let orders_visible = |owner: Option<u32>| match (req.view_army, owner) {
-        (None, _) => true,
-        (Some(v), Some(o)) => o == v || armies.as_ref().is_some_and(|a| a.alliance(v, o) == crate::engine::sim::army::Alliance::Ally),
-        (Some(_), None) => false,
-    };
+    let orders_visible = |owner: Option<u32>| orders_visible(armies.as_deref(), req.view_army, owner);
     if let Some(e) = req.selected.and_then(|id| world.get(id)).filter(|e| !e.destroyed) {
         let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
         let mut sel = Selected {
@@ -3231,7 +3238,14 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             }
             let mut attached = Vec::new();
             world.attached_into(&mut attached);
-            snap.carriers.extend(attached.into_iter().filter_map(|id| crate::engine::api::transport::transported_by(world, id).map(|t| (id, t))));
+            // Only the viewer's side's cargo (as its units' details).
+            let armies = lua.app_data_ref::<crate::engine::sim::army::Armies>();
+            snap.carriers.extend(
+                attached
+                    .into_iter()
+                    .filter(|&id| world.get(id).is_some_and(|e| orders_visible(armies.as_deref(), request.view_army, e.army)))
+                    .filter_map(|id| crate::engine::api::transport::transported_by(world, id).map(|t| (id, t))),
+            );
             if !sink.sent_props {
                 let mut props = Vec::new();
                 build_where(world, structure, &mut props, |e| e.kind == EntityKind::Prop);
