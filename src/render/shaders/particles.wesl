@@ -35,7 +35,8 @@ struct Particle {
     time: vec4<f32>,
     // Frame width (1 / frame count); strip v offset; strip height; ramp row.
     tex: vec4<f32>,
-    // Drag k, 1/k, 1/k^2; flags (bit cast).
+    // Drag k; weight (what a thinned emitter's survivors are scaled up by:
+    // 1 = as emitted); unused; flags (bit cast).
     drag_flags: vec4<f32>,
 };
 
@@ -43,8 +44,8 @@ struct Particle {
 @group(2) @binding(1) var background_smp: sampler;
 @group(2) @binding(2) var<uniform> pu: ParticleUniforms;
 @group(2) @binding(3) var<storage, read> particles: array<Particle>;
-// Instance -> record slot: a batch's records, wherever its segments sit in
-// the pool, drawn as one run of instances.
+// Instance -> record slot: a batch's records, wherever its runs sit in the
+// pool, drawn as one run of instances.
 @group(2) @binding(4) var<storage, read> indices: array<u32>;
 
 // `Particle::drag_flags.w` bits.
@@ -53,6 +54,9 @@ const ALIGN: u32 = 2u;
 const NO_MOVE: u32 = 4u;
 const DRAG: u32 = 8u;
 const ANIMATED: u32 = 16u;
+// What the weight scales, by the batch's blend: the colour, the alpha.
+const WEIGHT_RGB: u32 = 32u;
+const WEIGHT_ALPHA: u32 = 64u;
 
 struct Out {
     @builtin(position) clip: vec4<f32>,
@@ -157,10 +161,12 @@ fn cam_up() -> vec3<f32> {
     let v = p.vel_rate.xyz;
     let a = p.accel_size.xyz;
     let drag = (flags & DRAG) != 0u;
+    // (1 / k: only read with drag, where k is above 0.)
+    let ik = 1.0 / p.drag_flags.x;
     var pos = p.pos_rot.xyz;
     if (flags & NO_MOVE) == 0u {
         if drag {
-            pos += (p.drag_flags.z * a - p.drag_flags.y * v) * (exp(-p.drag_flags.x * t) - 1.0) + p.drag_flags.y * a * t;
+            pos += (ik * ik * a - ik * v) * (exp(-p.drag_flags.x * t) - 1.0) + ik * a * t;
         } else {
             pos += v * t + 0.5 * a * t * t;
         }
@@ -171,7 +177,7 @@ fn cam_up() -> vec3<f32> {
         // cross with the camera axis, as `WorldVSAlign`).
         var d: vec3<f32>;
         if drag {
-            d = (v - p.drag_flags.y * a) * exp(-p.drag_flags.x * t) + p.drag_flags.y * a;
+            d = (v - ik * a) * exp(-p.drag_flags.x * t) + ik * a;
         } else {
             d = v + a * t;
         }
@@ -200,7 +206,11 @@ fn cam_up() -> vec3<f32> {
     }
     o.uv = uv;
     o.ramp_uv = vec2<f32>(max(alpha, 0.0), p.tex.w);
-    o.color = vec4<f32>(1.0);
+    // A thinned emitter's survivors make up for the ones left out
+    // (`particles.rs` `Thin`): the weight scales what the batch's blend
+    // adds to the frame.
+    let w = p.drag_flags.y;
+    o.color = vec4<f32>(vec3<f32>(select(1.0, w, (flags & WEIGHT_RGB) != 0u)), select(1.0, w, (flags & WEIGHT_ALPHA) != 0u));
     // A ramp row past 360 is an army colour (the ramp's lookup clamps to
     // its last row).
     if pu.time.y > 0.5 && p.tex.w > 360.0 {

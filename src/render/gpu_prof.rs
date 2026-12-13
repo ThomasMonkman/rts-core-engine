@@ -304,7 +304,11 @@ impl GpuProfiler {
     fn empty_pass(&self, encoder: &mut wgpu::CommandEncoder, slot: usize, zone: u32) {
         let base = (slot as u32 * MAX_ZONES + zone) * 2;
         drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some(if zone == 0 { "GPU timing: frame start" } else { "GPU timing: frame end" }),
+            label: Some(match zone {
+                0 => "GPU timing: frame start",
+                1 => "GPU timing: frame end",
+                _ => "GPU timing: a zone whose pass didn't run",
+            }),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &self.bracket_target,
                 resolve_target: None,
@@ -343,6 +347,19 @@ impl GpuProfiler {
         let (i, z) = (self.current?, zone?);
         let base = (i as u32 * MAX_ZONES + z) * 2;
         Some(wgpu::RenderPassTimestampWrites { query_set: &self.queries, beginning_of_pass_write_index: Some(base), end_of_pass_write_index: Some(base + 1) })
+    }
+
+    /// A zone whose pass didn't run this frame (the scene's with no world
+    /// view, the terrain normals' before the map is drawn): its two
+    /// queries are written by a pass of their own, like the brackets'.
+    /// Every query a frame resolves must have been written in it: Vulkan
+    /// copies query results with `VK_QUERY_RESULT_WAIT_BIT` (wgpu-hal), so
+    /// a resolve over a query nothing wrote waits for good, and with it
+    /// the queue: nothing submitted after it ever finishes (NVIDIA; in the
+    /// end the driver blocks its callers or resets the device).
+    pub fn fill(&self, encoder: &mut wgpu::CommandEncoder, zone: Option<u32>) {
+        let (Some(i), Some(z)) = (self.current, zone) else { return };
+        self.empty_pass(encoder, i, z);
     }
 
     /// After the timed passes: resolve this frame's queries for readback.

@@ -1291,7 +1291,7 @@ mod tests {
                 for tick in 1..=TICKS {
                     // As `player_input::take_networked_input`.
                     let _ = tx.send(speed_command((tick % 3) as i32));
-                    let local = link.drain();
+                    let local = link.drain(None);
                     if let Some(sched) = l.tick(&lua, tick, local) {
                         link.mark_scheduled(sched);
                     }

@@ -3,6 +3,7 @@
 import package::globals::{Globals, g, overlay_tex, overlay_smp, shadow_map, shadow_cmp, horizon_tex, environment_cube, environment_aeon, environment_seraphim, brdf_lut, env_smp, insect_lut, water_ramp, sun_shadow, terrain_shadow, frame_rgb, fog_factor};
 import package::vertex_motion::{STILL, motion_local, motion_world};
 import package::mod_techniques::mod_shade;
+import package::mesh_data::{mesh_instance, bone_matrix};
 
 @group(1) @binding(0) var albedo_tex: texture_2d<f32>;
 @group(1) @binding(1) var spec_tex: texture_2d<f32>;
@@ -11,7 +12,6 @@ import package::mod_techniques::mod_shade;
 // The LOD's `LookupName` (else `SecondaryName`) texture: moho's
 // `lookupTexture` (phase shields).
 @group(1) @binding(4) var lookup_tex: texture_2d<f32>;
-@group(2) @binding(0) var<storage, read> palette: array<mat4x4<f32>>;
 
 struct MeshOut {
     // (Invariant: a shield's colour pass must land on exactly the depth
@@ -34,11 +34,18 @@ struct MeshOut {
 
 @vertex fn vs_mesh(
     @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) bone: u32,
-    @location(4) m0: vec4<f32>, @location(5) m1: vec4<f32>, @location(6) m2: vec4<f32>, @location(7) m3: vec4<f32>,
-    @location(8) team: vec4<f32>, @location(9) params: vec4<f32>, @location(10) bones: vec4<u32>,
     @location(11) tangent: vec3<f32>, @location(12) binormal: vec3<f32>, @location(13) uv1: vec2<f32>,
-    @location(14) shading: vec4<f32>,
+    @builtin(instance_index) instance: u32,
 ) -> MeshOut {
+    let inst = mesh_instance(instance);
+    let m0 = inst.m0;
+    let m1 = inst.m1;
+    let m2 = inst.m2;
+    let m3 = inst.m3;
+    let team = inst.team;
+    let params = inst.params;
+    let bones = inst.bones;
+    let shading = inst.shading;
     let motion = bones.y;
     if (motion == STILL) {
         return mesh_vertex(pos, normal, uv, bone, m0, m1, m2, m3, team, params, bones, tangent, binormal, uv1, shading);
@@ -59,7 +66,7 @@ fn mesh_vertex(
 ) -> MeshOut {
     var model = mat4x4<f32>(m0, m1, m2, m3);
     if (bones.x != 0xffffffffu) {
-        model = model * palette[bones.x + bone];
+        model = model * bone_matrix(bones.x + bone);
     }
     var o: MeshOut;
     var local = pos;
@@ -1026,11 +1033,18 @@ const MOD_TECHNIQUES: u32 = 64u;
 // The Cybran shield's second pass: pushed out 0.01 along the normal.
 @vertex fn vs_shield_offset(
     @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) bone: u32,
-    @location(4) m0: vec4<f32>, @location(5) m1: vec4<f32>, @location(6) m2: vec4<f32>, @location(7) m3: vec4<f32>,
-    @location(8) team: vec4<f32>, @location(9) params: vec4<f32>, @location(10) bones: vec4<u32>,
     @location(11) tangent: vec3<f32>, @location(12) binormal: vec3<f32>, @location(13) uv1: vec2<f32>,
-    @location(14) shading: vec4<f32>,
+    @builtin(instance_index) instance: u32,
 ) -> MeshOut {
+    let inst = mesh_instance(instance);
+    let m0 = inst.m0;
+    let m1 = inst.m1;
+    let m2 = inst.m2;
+    let m3 = inst.m3;
+    let team = inst.team;
+    let params = inst.params;
+    let bones = inst.bones;
+    let shading = inst.shading;
     var o = mesh_vertex(pos + normal * 0.01, normal, uv, bone, m0, m1, m2, m3, team, params, bones, tangent, binormal, uv1, shading);
     o.shading.y = 1.0;
     return o;
@@ -1231,10 +1245,12 @@ fn shield_seraphim(i: MeshOut) -> vec4<f32> {
 // frame and its alpha (`Write_RGBA`: the glow becomes 0.04 + 0.8 x glow).
 @vertex fn vs_place(
     @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) bone: u32,
-    @location(4) m0: vec4<f32>, @location(5) m1: vec4<f32>, @location(6) m2: vec4<f32>, @location(7) m3: vec4<f32>,
-    @location(8) team: vec4<f32>, @location(9) params: vec4<f32>, @location(10) bones: vec4<u32>,
+    @builtin(instance_index) instance: u32,
 ) -> MeshOut {
-    let model = mat4x4<f32>(m0, m1, m2, m3);
+    let inst = mesh_instance(instance);
+    let team = inst.team;
+    let params = inst.params;
+    let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
     var o: MeshOut;
     o.normal = normalize((model * vec4<f32>(normal, 0.0)).xyz);
     o.world = (model * vec4<f32>(pos, 1.0)).xyz + o.normal * 0.05;
@@ -1277,11 +1293,18 @@ fn fade_last(f: f32) -> f32 {
 
 @vertex fn vs_build(
     @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) bone: u32,
-    @location(4) m0: vec4<f32>, @location(5) m1: vec4<f32>, @location(6) m2: vec4<f32>, @location(7) m3: vec4<f32>,
-    @location(8) team: vec4<f32>, @location(9) params: vec4<f32>, @location(10) bones: vec4<u32>,
     @location(11) tangent: vec3<f32>, @location(12) binormal: vec3<f32>, @location(13) uv1: vec2<f32>,
-    @location(14) shading: vec4<f32>,
+    @builtin(instance_index) instance: u32,
 ) -> MeshOut {
+    let inst = mesh_instance(instance);
+    let m0 = inst.m0;
+    let m1 = inst.m1;
+    let m2 = inst.m2;
+    let m3 = inst.m3;
+    let team = inst.team;
+    let params = inst.params;
+    let bones = inst.bones;
+    let shading = inst.shading;
     let style = u32(params.x + 0.5);
     let f = team.a;
     var p = pos;
@@ -1296,7 +1319,7 @@ fn fade_last(f: f32) -> f32 {
     }
     var model = mat4x4<f32>(m0, m1, m2, m3);
     if (bones.x != 0xffffffffu) {
-        model = model * palette[bones.x + bone];
+        model = model * bone_matrix(bones.x + bone);
     }
     var o: MeshOut;
     o.clip = g.view_proj * model * vec4<f32>(p, 1.0);
@@ -1943,11 +1966,18 @@ fn phase_shield(i: MeshOut, age: f32, s1: f32, d1: vec2<f32>, s2: f32, d2: vec2<
 // out along the normal.
 @vertex fn vs_overlay(
     @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) bone: u32,
-    @location(4) m0: vec4<f32>, @location(5) m1: vec4<f32>, @location(6) m2: vec4<f32>, @location(7) m3: vec4<f32>,
-    @location(8) team: vec4<f32>, @location(9) params: vec4<f32>, @location(10) bones: vec4<u32>,
     @location(11) tangent: vec3<f32>, @location(12) binormal: vec3<f32>, @location(13) uv1: vec2<f32>,
-    @location(14) shading: vec4<f32>,
+    @builtin(instance_index) instance: u32,
 ) -> MeshOut {
+    let inst = mesh_instance(instance);
+    let m0 = inst.m0;
+    let m1 = inst.m1;
+    let m2 = inst.m2;
+    let m3 = inst.m3;
+    let team = inst.team;
+    let params = inst.params;
+    let bones = inst.bones;
+    let shading = inst.shading;
     let offset = 0.02 / max(length(m0.xyz), 1e-4);
     return mesh_vertex(pos + normal * offset, normal, uv, bone, m0, m1, m2, m3, team, params, bones, tangent, binormal, uv1, shading);
 }
@@ -1958,11 +1988,18 @@ fn phase_shield(i: MeshOut, age: f32, s1: f32, d1: vec2<f32>, s2: f32, d2: vec2<
 // lifetime (`params.z`, seconds; `shading.w` = age).
 @vertex fn vs_feedback(
     @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) bone: u32,
-    @location(4) m0: vec4<f32>, @location(5) m1: vec4<f32>, @location(6) m2: vec4<f32>, @location(7) m3: vec4<f32>,
-    @location(8) team: vec4<f32>, @location(9) params: vec4<f32>, @location(10) bones: vec4<u32>,
     @location(11) tangent: vec3<f32>, @location(12) binormal: vec3<f32>, @location(13) uv1: vec2<f32>,
-    @location(14) shading: vec4<f32>,
+    @builtin(instance_index) instance: u32,
 ) -> MeshOut {
+    let inst = mesh_instance(instance);
+    let m0 = inst.m0;
+    let m1 = inst.m1;
+    let m2 = inst.m2;
+    let m3 = inst.m3;
+    let team = inst.team;
+    let params = inst.params;
+    let bones = inst.bones;
+    let shading = inst.shading;
     let depth = dot(m3.xyz - g.camera.xyz, g.forward.xyz) * g.forward.w;
     let distance_scale = max(mix(1.0, 15.0, (depth - 10.5) * 0.001), 0.0);
     let scale_to = select(0.7, 1.1, u32(shading.x + 0.5) == 43u);

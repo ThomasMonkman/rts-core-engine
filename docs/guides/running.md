@@ -167,9 +167,10 @@ window would, and drops it, so the `Snapshot` and `Sync` stages can be timed wit
 those snapshots (`src/render/headless_ui.rs`). Its orders and `SimCallback`s go to the sim as a
 window's do. An all-AI game sends some: the nuke launch ping (`SpawnSpecialPing`) is one. Interface
 errors are logged as they are with a window, and each callback sent is logged
-(`grep "interface SimCallback"`). The sim waits for the interface after every tick, and the
-interface runs one beat and one 0.1 s frame per tick, so two runs of a game give the same
-checksums. A windowed run is paced by frames, so its commands can land on other ticks and its
+(`grep "interface SimCallback"`). The interface runs one beat and one 0.1 s frame per tick, one
+tick behind the sim: while the sim runs tick N + 1 the interface handles tick N, and the sim waits
+for it only before N + 2, where its replies run. So the interface costs the sim no time when it is
+the faster of the two, and two runs of a game give the same checksums. A windowed run is paced by frames, so its commands can land on other ticks and its
 checksums can differ. Not run: cameras, picks, the draw list, sounds. `--ui-lua` and `--record`
 work.
 
@@ -217,6 +218,7 @@ In the main menu (no session), `--screenshot-tick` counts interface time (10 = 1
 `--ui-lua` code can use the mouse: `ConExecute('dev_mouse X Y')` moves it to a window point
 (physical pixels, as `--cursor`) and `ConExecute('dev_click X Y')` left-clicks there, through the
 same path as a real click (the interface first, then the world).
+`ConExecute('dev_close_second_head')` closes the second head as its window's close button does.
 
 ## Replays
 
@@ -236,6 +238,23 @@ The main menu's **Replay** dialog lists and plays them too. The sim is determini
 build plays the same game. A replay from another build is warned about and may play differently,
 and a map from a vault needs the same `--vault`. File format and internals:
 [replays.md](../architecture/replays.md#recordings).
+
+## Save games
+
+The in-game **Save** dialog and the quick save key write a save game to
+`savegames/<profile>/<name>.rtssave` (`.rtscampaignsave` for a campaign operation; in the working
+directory for a source checkout, else in the settings folder). The **Load** dialog (main menu or in
+game) loads one. From the command line:
+
+```sh
+cargo run -- --load savegames/Player/QuickSave.rtssave                       # play on from a save
+cargo run -- --headless-with-ui --load <file> --ticks 600                     # 600 more ticks, headless
+```
+
+A save holds its session, so `--load` needs no `--map` and ignores one; the init file (`--fa`),
+`--vault` and game data must be as when it was saved, and only the build that saved it loads it.
+A game carried on from a save isn't recorded. Format and internals:
+[replays.md](../architecture/replays.md#save-games).
 
 ## Options
 
@@ -261,11 +280,13 @@ and a map from a vault needs the same `--vault`. File format and internals:
 | `--prebuilt` | FAF's PrebuiltUnits option: each army starts with a small base | off |
 | `--fog <none\|explored\|unexplored>` | the FogOfWar option | explored |
 | `--victory <condition>` | the Victory option: `sandbox` (never ends), `demoralization`, `domination`, `eradication`, `decapitation` | sandbox |
+| `--difficulty <1-3>` | the Difficulty option: 1 easy, 2 normal, 3 hard (campaign operations read it; recorded in the replay) | 2 |
 | `--mod <uid>` | run a mod as if the lobby had it on (repeatable; recorded in the replay) | none |
 | `--vault <dir>` | mount a FAF vault folder's `maps/` and `mods/` (either may be missing: a folder with only `mods/` works), e.g. `--vault ../faf-vault` | none |
 | `--log <file>` | log file; give runs in parallel separate files | `game.log` |
 | `--record <file>` / `--no-record` | record to this file / don't record | windowed: `replays/` |
 | `--replay <file>` | play a recording (headless too; `--ticks` still applies) | off |
+| `--load <file>` | play on from a save game (headless too; `--ticks` runs that many more) | off |
 | `--stall-timeout <secs>` | seconds without a tick before the watchdog reports a stall; 0 = off | 30 |
 | `--tracy-level <1-3>` | how much a `--features tracy` build sends to Tracy: [levels](#profiling-with-tracy) | 1 |
 | `--lua-debug [port]` | serve the Lua debugger (Debug Adapter Protocol) on `127.0.0.1:port` for VS Code: [debugging-lua.md](debugging-lua.md) | off; 4711 |
@@ -274,7 +295,9 @@ and a map from a vault needs the same `--vault`. File format and internals:
 
 The run-ahead process for replay seeking uses `--keyframes-out`, `--keyframe-every`, `--background`
 and `--parent-pid` ([replays.md](../architecture/replays.md)). Networked games use `--net-host`,
-`--net-join` and friends ([networking.md](../architecture/networking.md#running)).
+`--net-join` and friends ([networking.md](../architecture/networking.md#running)). The FAF client's
+launch uses `--gpgnet` and `--save-replay` (moho's `/gpgnet`, `/savereplay`), and reads its other
+switches through `GetCommandLineArg` ([networking.md](../architecture/networking.md#the-faf-client-gpgnet)).
 
 ### Window
 
@@ -286,12 +309,14 @@ and `--parent-pid` ([replays.md](../architecture/replays.md)). Networked games u
 | `--screenshot <png>`, `--screenshot-tick <n>` | save one frame at that tick (default 50), then exit |
 | `--ui-lua <code>` | Lua run in the interface once it's up (open a dialog for a screenshot) |
 | `--cursor X,Y` | where the cursor starts, in physical pixels; screenshot what hovering shows |
-| `--hold-shift` | Shift counts as held (screenshot queued orders, reclaim labels) |
+| `--hold-shift` | Shift counts as held (screenshot queued orders, reclaim labels; the interface's `IsKeyDown('Shift')` too) |
 | `--prefs <file>` | the `Game.prefs` to read and save ([ui.md](../architecture/ui.md#preferences)). Screenshot runs use none unless given this |
 | `--window-size WxH` | the window's size in pixels, whatever the display (profile at another machine's resolution) |
 | `--ui-scale N` | the interface's scale (pixels per interface pixel), whatever the display's: `--ui-scale 1 --window-size 2560x1440` draws as a 2560x1440 screen at scale 1 does, for comparing screenshots with the real game's |
 | `--second-head <windowed\|offscreen\|w,h,hz>` | FAF's second head: a second window, drawn offscreen, or borderless on another monitor |
+| `--bench-window` | with `--bench`: run the case in this window and record each head's FPS and frame time, resolution and the graphics settings ([benchmarks.md](benchmarks.md#whole-game-benchmark---bench)) |
 | `--no-aa` | start with anti-aliasing off |
+| `--vsync on\|off` | vsync on or off, whatever the profile (or a `--bench-window` run, which turns it off) says; the Video options can still change it |
 | `--gpu-passes` | log each render pass's GPU time every 120 frames ([rendering.md](../architecture/rendering.md#gpu-time-per-pass---gpu-passes)) |
 | `--no-audio` | no sound output (use it for test runs); headless runs never open a device |
 | `--audio-dump <wav>` | write the first 20 s of the mix to a WAV ([audio.md](../architecture/audio.md)) |
@@ -477,6 +502,28 @@ slot; it's saved with the replay.
 
 LOUD's AI logs a lot when asked: set `ScenarioInfo.EngineerDialog`, `PriorityDialog`,
 `DisplayFactoryBuilds`, `PlatoonDialog` or `InstanceDialog` to `true` in a `--script`.
+
+## Campaign
+
+FAF turns the campaign off, so the Forged Alliance campaign runs on the retail game's own Lua: its
+`bin/SupComDataPath.lua` init file. A `--map` whose scenario is `type = 'campaign'` is set up as
+the retail front end's `SetupCampaignSession` does: the first army (`Player`) is yours, every
+other army is the operation's (scripted, no AI personality), and the options are the campaign's
+(`Difficulty`, `FACampaignFaction`). `--faction` picks your faction (default UEF), `--difficulty`
+the difficulty.
+
+```sh
+# the first operation, on hard, as Aeon
+cargo run -- --fa "<FA>/bin/SupComDataPath.lua" --game-dir "<FA>" \
+  --map /maps/X1CA_001/X1CA_001_scenario.lua --difficulty 3 --faction aeon
+```
+
+The operations are `/maps/X1CA_001/X1CA_001_scenario.lua` to `X1CA_006`, and the tutorial
+`/maps/X1CA_TUT/x1ca_tut_scenario.lua`. The first operation asks for your faction in a dialog
+after its opening. The cinematics wait on the interface (camera moves, movies), so a headless
+run needs `--headless-with-ui` to get past them; the faction dialog and the tutorial's tasks need a
+player (or a `--script` answering them: `import('/lua/ScenarioFramework.lua').OnFactionSelect({
+Faction = 'uef' })`).
 
 ## Model viewer
 

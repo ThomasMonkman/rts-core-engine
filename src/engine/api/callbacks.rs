@@ -288,6 +288,10 @@ callbacks! {
         ResetSyncTable();
         /// The disk watch, for each changed `.bp` file. An error is logged.
         ReloadBlueprint(path: &str);
+        /// Once after a save game is loaded, before its first tick (after
+        /// `SimSync.lua`'s `SyncPlayableRect`): the game code re-sends what
+        /// the fresh interface needs. An error is logged.
+        OnPostLoad();
     }
 
     module(sim, "/lua/SimCallbacks.lua") SimCallbacks {

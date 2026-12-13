@@ -16,6 +16,9 @@
 //! entity count, cores busy and memory) as
 //! a self-contained HTML page (`write_graph`, `bench_graph.html`).
 //!
+//! `--bench-window` runs the case in a window: the report then also has
+//! each head's frames (`bench_frames`), recorded by the render thread.
+//!
 //! Wall time only, for the report: nothing here reaches sim state. Only a
 //! `--bench` run has a recorder, so other runs pay nothing.
 
@@ -111,9 +114,15 @@ pub struct Recorder {
     wall_ms: Vec<f32>,
     rss_mb: Vec<f32>,
     lua_mb: Vec<f32>,
+    /// `--headless-with-ui`: per tick, the interface's ms on the snapshots
+    /// it handled meanwhile (the sim waits for it as the `Interface` stage).
+    interface_ms: Vec<f32>,
     out: Option<PathBuf>,
     graph: Option<PathBuf>,
     progress: bool,
+    /// `--bench-window`: the game speed, for the report (the frames are
+    /// `bench_frames`').
+    window: Option<String>,
 }
 
 /// The map and the armies a run played (read from the sim's `ScenarioInfo`
@@ -226,6 +235,19 @@ pub struct Report {
     pub wall_ms: Vec<f32>,
     pub rss_mb: Vec<f32>,
     pub lua_mb: Vec<f32>,
+    /// `--headless-with-ui`: per tick (as `tick_ms`), the interface's ms on
+    /// the snapshots it handled since the last tick (it runs a tick behind
+    /// the sim, on its own thread). Absent without the interface.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub interface_ms: Vec<f32>,
+    /// `--headless-with-ui`: the interface's mean and p95 ms a tick over the
+    /// measured ticks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface: Option<(f64, f64)>,
+    /// `--bench-window`: the speed, the graphics settings and each head's
+    /// frames (absent from a headless run's JSON).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<super::bench_frames::WindowReport>,
 }
 
 #[derive(Serialize)]
@@ -304,10 +326,19 @@ impl Recorder {
             wall_ms: Vec::with_capacity((warmup + ticks) as usize),
             rss_mb: Vec::with_capacity((warmup + ticks) as usize),
             lua_mb: Vec::with_capacity((warmup + ticks) as usize),
+            interface_ms: Vec::new(),
             out,
             graph,
             progress: std::io::stderr().is_terminal(),
+            window: None,
         }
+    }
+
+    /// `--bench-window` at game speed `speed` (`max`, `2x`): the report
+    /// takes the frames `bench_frames` recorded.
+    pub fn windowed(mut self, speed: String) -> Self {
+        self.window = Some(speed);
+        self
     }
 
     /// Before tick `tick` runs.
@@ -342,6 +373,9 @@ impl Recorder {
             }
         }
         self.sample_usage(lua);
+        if let Some(took) = crate::engine::snapshot::take_consumer_time(lua) {
+            self.interface_ms.push(to_us(ms(took)));
+        }
         if self.progress && tick % 20 == 0 {
             let (phase, done, of) = if tick <= self.warmup { ("warmup", tick, self.warmup) } else { ("measuring", tick - self.warmup, self.ticks) };
             eprint!("\r  {} {phase} {done}/{of}  {:.1} ms/tick  {entities} entities   ", self.case, ms(took));
@@ -390,6 +424,7 @@ impl Recorder {
         let cpu: f64 = self.cpu_ms[measured.min(self.cpu_ms.len())..].iter().map(|v| f64::from(*v)).sum();
         let wall: f64 = self.wall_ms[measured.min(self.wall_ms.len())..].iter().map(|v| f64::from(*v)).sum();
         let peak = |s: &[f32]| s.iter().fold(0.0f64, |a, v| a.max(f64::from(*v)));
+        let measured_ui = self.warmup_samples.len().min(self.interface_ms.len());
         let report = Report {
             case: self.case,
             warmup_ticks: self.warmup_samples.len() as u64,
@@ -421,8 +456,19 @@ impl Recorder {
                 .collect(),
             cpu_ms: self.cpu_ms,
             wall_ms: self.wall_ms,
+            interface: (self.interface_ms.len() > measured_ui).then(|| {
+                let mut v: Vec<f64> = self.interface_ms[measured_ui..].iter().map(|v| f64::from(*v)).collect();
+                v.sort_by(f64::total_cmp);
+                let p95 = v[((v.len() as f64 * 0.95).ceil() as usize).saturating_sub(1)];
+                (v.iter().sum::<f64>() / v.len() as f64, p95)
+            }),
+            interface_ms: self.interface_ms,
             rss_mb: self.rss_mb,
             lua_mb: self.lua_mb,
+            window: self.window.map(|speed| {
+                let log = super::bench_frames::take().unwrap_or_default();
+                super::bench_frames::summarise(log, speed, first_tick, self.warmup)
+            }),
         };
         println!("{}", report.text());
         if let Some(path) = &self.out {
@@ -476,6 +522,10 @@ impl Report {
         } else {
             String::new()
         };
+        let stage = |name: &str| self.stages.iter().find(|(s, _)| s == name).map_or(0.0, |(_, v)| *v);
+        let process = process + &self.interface.map_or_else(String::new, |(mean, p95)| {
+            format!("\n  interface mean {mean:.2}  p95 {p95:.2} ms/tick on its own thread, the sim waited {:.2} ms/tick for it", stage("Interface"))
+        });
         format!(
             "bench {}: {} ticks after {} warmup{short}, {} entities at most\n\
              \x20 game      {}\n\
@@ -490,7 +540,7 @@ impl Report {
             self.startup_s, self.wall_s,
             self.checksum,
             m.cpu, m.threads, m.ram_text(), m.gpu.as_ref().map_or_else(String::new, |g| format!("GPU {g}, ")), m.os, m.arch, m.build,
-        )
+        ) + &self.window.as_ref().map_or_else(String::new, super::bench_frames::WindowReport::text)
     }
 }
 

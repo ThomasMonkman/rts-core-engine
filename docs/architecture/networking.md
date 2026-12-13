@@ -1,4 +1,4 @@
-# Networking (LAN / direct connect / internet join codes)
+# Networking (LAN / direct connect / internet join codes / the FAF client)
 
 SupCom-style peer-to-peer lockstep: every client runs the whole sim, only
 player input crosses the network. Code in `src/net/` (transport, lockstep)
@@ -11,12 +11,14 @@ and `src/ui/net_lobby.rs` + `src/ui/lobby.lua` (FAF's lobby natives).
 | Link | `net/link.rs` | Reliable, ordered byte channel to one peer over UDP: numbered 1100-byte chunks, cumulative ack + 64-bit selective ack in every packet, RTT-based resend (`srtt + 4*rttvar`, doubling, 30 ms..2 s), keepalive every 250 ms. RTT is measured from every packet, keepalives included (as moho's `CNetUDPConnection`: a ring of sent-packet times matched by echoed serial, MohoEngine.dll 0x10080f00): each header carries the sender's clock, the last stamp it got and how long it held it, so an idle lobby's `ping` stays current. Pure state machine (tested under 30% loss + reordering). |
 | Conditioner | `net/conditioner.rs` | Testing: latency, jitter, spikes and loss on this client's packets each way, set from the stats bar's network panel or `RTS_NET_LAG`. |
 | Transport | `net/transport.rs` | Where packets go: the UDP socket, or an [iroh](https://iroh.computer) endpoint beside it for peers joined by internet join code (below). |
-| Mesh | `net/core.rs` | One UDP socket per client (listens and connects). Host = member 1; a joiner gets an id and the other members' addresses (`Welcome`) and connects to each: full mesh, no relay. Events (`Event`) queue for the lobby UI, then the lockstep. `Established` gossip feeds FAF's `establishedPeers`. Peers silent 20 s are lost; `Bye` on close is immediate. |
+| Mesh | `net/core.rs` | One UDP socket per client (listens and connects). Host = member 1; a joiner gets an id and the other members' addresses (`Welcome`) and connects to each: full mesh, no relay. Events (`Event`) queue for the lobby UI, then the lockstep. `Established` gossip feeds FAF's `establishedPeers`. Peers silent 20 s are lost (not under the FAF client); `Bye` on close is immediate. |
 | Wire | `net/wire.rs` | Frames: `u32` length + tag. Lua tables as `LuaData` (canonical key order); commands as replay lines (`sim::input::encode`, exact fixed-point bits). |
 | Discovery | `net/discovery.rs` | Host beacon every 1 s (FAF's `GameConfigRequested` table + port) to each interface's subnet broadcast, 255.255.255.255 and multicast 239.255.77.77, port 16000. Listener (SO_REUSEADDR/PORT, several local clients) fills `Address` from the sender. |
 | Lockstep | `net/lockstep.rs` | Turns, input delay, speed, catch-up, desync detection, dropped players (below). |
 | Lobby natives | `ui/net_lobby.rs`, `ui/lobby.lua` | `InternalCreateLobby` for 'UDP'/'TCP' (FAF's LAN screen: Create via `gamecreate.lua`, Join / Direct Connect via `gameselect.lua`), `InternalCreateDiscoveryService`, `ValidateIPAddress`, in-game `SessionSendChatMessage` / `GetSessionClients`. 'None' (Skirmish) stays offline: there `SessionSendChatMessage` to the local client loops back to it (`LocalChat`; FAF's notify overlay, the ACU upgrade ETA). |
-| Harness | `net/harness.rs`, `net/bot.rs` | Headless test games (`--net-host`, `--net-join`, `--net-bot`). |
+| Harness | `net/harness.rs`, `net/bot.rs` | Headless test games (`--net-host`, `--net-join`, `--net-bot`, `--gpgnet`). |
+| Vault downloads | `net/vault.rs`, `net/map_download.rs`, `net/mod_download.rs` | A host's map or game sim mod the player lacks, from FAF's content server ([maps](#maps-from-fafs-vault), [mods](#mods-from-fafs-vault)). |
+| FAF client | `net/gpgnet.rs`, `net/replay_stream.rs` | Launched by the FAF client: its control connection (GPGNet) and the live replay ([below](#the-faf-client-gpgnet)). |
 
 No encryption or authentication over UDP (LAN between friends, like
 SupCom's LAN); iroh connections are encrypted and authenticated by key.
@@ -53,6 +55,89 @@ with Ctrl/Cmd+V.
 - **Relays:** n0's public relays are free but rate-limited, with no
   guarantee. For a release, run `iroh-relay` (open source) on a small server
   and point the endpoint at it (`RelayMode::Custom`).
+
+## The FAF client (GPGNet)
+
+The FAF client can run the engine as its game, `bin/ForgedAlliance.exe` of a featured mod, with its
+own ICE adapter (`java-ice-adapter`) carrying the players' packets. Code: `net/gpgnet.rs` (the
+control connection), `net/replay_stream.rs` (the live replay), `ui/front_end.lua` (the commands as
+moho passes them to FAF's lobby), `core.rs` (the mesh with FAF's ids), `net/harness.rs` (headless).
+
+**Launch.** The client runs `ForgedAlliance.exe /init init.lua /nobugreport /<faction> /log <file>
+/gpgnet 127.0.0.1:<port> /mean .. /deviation .. /savereplay gpgnet://127.0.0.1:<port>/<game
+id>/<login>.SCFAreplay /country .. /numgames .. /players .. /startspot .. /map .. /gameoptions
+k:v ...` (`LaunchCommandBuilder.java`). `/init` and `/log` become `--fa` / `--log` (`cli::moho_args`),
+`/gpgnet` and `/savereplay` `--gpgnet` / `--save-replay`; the rest is dropped from our options but
+FAF's Lua reads it as moho's Lua does (`HasCommandLineArg` / `GetCommandLineArg`: `lobby.lua` reads
+`/mean`, `/deviation`, `/clan`, `/country`, `/numgames`, `/init`; `autolobby.lua` `/players` and the
+rest). A negative number (a rating) is a value, not an option.
+
+On Windows the exe's version resource says `ProductName` = `rts-core-engine` (`build.rs`), so the
+client can tell it from moho's exe, which it would patch.
+
+**The control connection** (`GpgNet`): TCP to the adapter, on its own threads (a reader, and a
+writer fed by a queue: nothing in the sim or the interface waits on it). Messages are the adapter's
+format (`gpgnet/FaDataInputStream.java`, `FaDataOutputStream.java`), little-endian: a string (a
+`u32` byte length, UTF-8) naming the command, a `u32` count of arguments, each a type byte and a value
+(`0` an `i32`, anything else a string). We write strings as type `1`, and tabs and newlines in them as
+`/t` and `/n`, which the adapter turns back. The adapter caps a message at 10 arguments.
+
+| When | Game → client | Client → game |
+|---|---|---|
+| connected | `GameState Idle` | `CreateLobby [mode, lobby port, login, FAF id, 1]` |
+| lobby made | `GameState Lobby` (the adapter holds its other commands until this) | `HostGame [map folder]` or `JoinGame [address, host login, host id]` |
+| peers | FAF's lobby: `GameOption`, `PlayerOption`, `ClearSlot`, `GameMods`, `Chat`, `Disconnected` | `ConnectToPeer [address, login, id]`, `DisconnectFromPeer [id]` |
+| launch | FAF's `GameLaunched`: `GameState Launching` (the host's starts the game on the server) | |
+| in game | FAF's `UserSync.lua`: `GameResult`, `JsonStats`, `GameEnded`, `TeamkillHappened`, ... | |
+| exit | `GameState Ended` | |
+
+Under `/gpgnet` the front end shows no main menu: `front_end.lua` polls the commands
+(`__gpgnet_poll`) and calls FAF's lobby module as moho does: `CreateLobby('UDP', port, login, id,
+nil, GetFrame(0), ExitApplication)` (mode 1, the matchmaker's, uses `autolobby.lua`), then
+`HostGame(login, '/maps/<folder>/<folder>_scenario.lua', false)`, `JoinGame(address, false, login,
+id)`, `ConnectToPeer(address, login, id)`, `DisconnectFromPeer(id)`. FAF's lobby does the rest as it
+does under moho. `GpgNetSend(command, ...)` sends numbers as `i32` (fractions dropped), strings as
+strings, booleans as `"true"` / `"false"`, and leaves nil out. `GpgNetActive()` is true under
+`/gpgnet`.
+
+**The mesh.** The adapter gives every peer a loopback address (`127.0.0.1:<port>`, a socket per peer
+that it relays over ICE) and sends what the peers send to our lobby port, so the UDP socket and the
+links are unchanged. What differs (`NetCore::create_with_id`):
+
+- Ids are the players' FAF ids, not handed out by the host (host = 1, joiners 2, 3, ... on a LAN):
+  the lobby port and our id come with `CreateLobby`, a joiner learns the host's from `JoinGame`. FAF's
+  lobby, the session's `OwnerID`s and the lockstep all use them as they are.
+- Nobody introduces anyone: the client tells both ends of each pair (`ConnectToPeer`), and the first
+  `Hello` to arrive makes the connection (the second is ignored). A join request without an id (a LAN
+  `Hello`) is refused. A joiner is `Welcomed` once the host's connection is up.
+- A connection still being made waits as long as the client wants it (ICE can take a while):
+  `DisconnectFromPeer` ends it. FAF's lobby disconnects a peer just before connecting it through the
+  relay (`ConnectToPeer`); that disconnect waits a frame (`ui/lobby.lua`), and a connection that is
+  up at the same address is kept.
+- A member that goes quiet isn't dropped after 20 s either: the adapter reconnects a lost ICE link by
+  itself on the same port, and the server never sends `ConnectToPeer` again, so the link resumes where
+  it stopped. Meanwhile the game waits on its turns and FAF's disconnect dialog offers Eject.
+- Both ends dial, so a connection we made checks the far end's protocol and build as a join does, and
+  takes its `Reject` (the host's fails the join).
+- No iroh, no LAN beacons, no join codes.
+
+**The replay** (`--save-replay`): from the session's start the recording also goes over TCP to the
+client's replay server, after moho's request line `P/<game id>/<login>.SCFAreplay` and a zero byte
+(`ReplayServer.java` drops up to the zero). It's our replay format ([replays.md](replays.md)), not
+moho's: the client saves it as the game's `.fafreplay` and passes it to FAF's replay server, whose
+moho header parsing won't understand it. The stream closes when the game ends, which tells the client
+the replay is complete.
+
+**Headless** (`--headless --gpgnet ADDR`): the lobby is `net::harness::gpgnet`, which answers the
+same commands without FAF's lobby Lua: `GameState Lobby`, then the host waits until `/players`
+(default 2) are connected to each other, sends the map's `GameOption` and each player's
+`PlayerOption`s and `GameState Launching`, and launches on the map `HostGame` named. `tests/gpgnet.rs`
+runs two such games against a fake adapter (GPGNet server and replay server) and checks the states,
+the options and the replay.
+
+Guessed (moho's exe not checked): the game name passed to FAF's `HostGame` (the login), the folder
+name to scenario path, how `GpgNetSend` sends booleans, that `GameState Ended` is ours to send on
+exit, and that the type of a string argument we send is `1`.
 
 ## Ping grid
 
@@ -111,8 +196,10 @@ and modified time), so only changed mods are read again; `RTS_NO_MOD_HASH_CACHE=
 cache only feeds this lobby check: the session's `ModsHash` (in the sim checksum) is always hashed
 from the files. The host can't launch (`TryLaunch`, engine hook) while a player lacks one of the game's sim
 mods, has a different copy, or hasn't sent its list; the lobby chat says who and which mod
-(`NetCore::mod_problems`). Mods aren't transferred: players install them themselves (FAF's client
-downloads them from its vault), as in the base game and FAF.
+(`NetCore::mod_problems`). Each entry also carries the mod's name, version and folder, so a joiner
+can download the host's game mods it lacks ([Mods from FAF's vault](#mods-from-fafs-vault)); FAF's
+own uid check (`IsModAvailable`, which drops a mod a player lacks and ejects a joiner without one) is
+turned off by the engine hook, since this check replaces it.
 
 ## Maps from FAF's vault
 
@@ -141,6 +228,47 @@ The lobby asks `__map_download` whether the map is there, not `DiskGetFileInfo`:
 caches that function's answers, a missing file included, so asking it first would hide the download.
 Nothing checks the downloaded copy against the host's beyond the version in its name; a different
 copy would show as a desync at the first checksum.
+
+## Mods from FAF's vault
+
+The FAF client downloads the game's mods before joining; here the joiner's lobby does
+(`net::mod_download`), as it does maps, sharing the fetch, size limits, safe unpacking and download
+table (`net::vault`). When a host's message (`GameInfo` on joining, `ModsChanged`) names a game sim
+mod the joiner lacks, `ui/lobby.lua` holds it, and every event after it, and calls `__mod_download`
+for each such mod: it waits for the host's `Msg::Mods` (at most 30 s), then fetches
+`https://content.faforever.com/mods/<name>.vNNNN.zip`, where `<name>` is mod_info's `name`
+lowercased with spaces as `_` and `NNNN` its integer `version` ("Instant Assist", 3:
+`instant_assist.v0003`). If that's not there it tries the host's folder name (`<folder>.vNNNN`, then
+`<folder>`); a mod in none of them fails with "install it yourself". Only sim mods are listed, so
+only they are downloaded. `RTS_MOD_VAULT_URL` replaces the address.
+
+The zip holds the mod's folder (`InstantAssist/...`), which is unpacked into the vault's `mods`
+folder (the same vault as maps) and mounted at `/mods/<folder>`: mods import their own files by
+that path, so the folder keeps its name. The mod is then hashed from its files, added to the
+installed mods, and the joiner's `Msg::Mods` goes to everyone again (`NetCore::mods_changed`), so
+the host's launch check clears once the copy matches. FAF's `mods.lua` cache is cleared so its lobby
+sees the mod, and the held events go on. The chat says when each starts, finishes or fails, with
+progress for a slow one as for maps.
+
+An older copy in the way is replaced as the FAF client does (it deletes the folder named in the
+zip), but kept: the folder of that name in the vault's `mods` folder (often an older version: FAF
+mods take a new uid per version but keep their folder), and the player's own copy of the same uid
+with other files (edited: lockstep needs the host's), are moved to
+`mods/.replaced/<folder>.<uid>` (`.2`, `.3`... if taken), and the chat says so ("Moved your older
+copy of X to mods/.replaced/..."). The zip is unpacked into the hidden folder first, then the old
+copies are moved out, then the new one in; a move that fails (a file still open, on Windows) puts
+everything back and fails the download with the reason. The running VFS drops the old files
+(`Vfs::remove_folder`) and every script cache their translated and compiled scripts
+(`ScriptCache::forget_folder`; the startup prewarm compiled every mod) before mounting the new copy.
+`.replaced` isn't loaded as a mod: FAF's init file skips a folder without a `mod_info.lua` directly in
+it, `--vault` skips hidden folders, and `mods::discover` ignores mod_info files in hidden folders
+(the base game's init file mounts every folder in `mods`). A copy from anywhere else (another
+mount, an archive) isn't touched: the download fails with a reason. The folder is never renamed,
+since mods import their own files by `/mods/<folder>`. A downloaded copy whose hash still differs
+from the host's (the host edited theirs) leaves the launch blocked with the usual message. A failed mod is left out of the
+joiner's selection (FAF's `SetSelectedMods` can't take a mod that isn't installed), and the host's
+check names it. None of this touches the sim: the session's `ModsHash` is hashed from the files as
+for any mod.
 
 ## Lockstep
 

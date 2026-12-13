@@ -17,7 +17,7 @@
 //! missing-glyph box.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use ab_glyph::{Font, FontArc, PxScale};
 
@@ -170,10 +170,28 @@ pub struct Placed {
     pub shift: f32,
 }
 
+/// Parsed font files shared by every [`Fonts`] in the process (the interface's
+/// and the renderer's), keyed by a hash of the file's content and its length,
+/// so a path a mod replaces still gets its own font. Holds the bytes once
+/// instead of once per `Fonts`.
+static FILES: LazyLock<Mutex<HashMap<(u64, usize), FontArc>>> = LazyLock::new(Default::default);
+
+/// The shared font for a file's `bytes`: a cached one when the content was
+/// seen before (the fresh copy is dropped), else parsed and cached.
+fn shared_font(bytes: Vec<u8>) -> Option<FontArc> {
+    let key = (xxhash_rust::xxh3::xxh3_64(&bytes), bytes.len());
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(font) = files.get(&key) {
+        return Some(font.clone());
+    }
+    let font = FontArc::try_from_vec(bytes).map_err(|e| tracing::warn!("font failed to load: {e}")).ok()?;
+    files.insert(key, font.clone());
+    Some(font)
+}
+
 /// A font file and the tables its whole-pixel metrics come from.
 struct Face {
     font: FontArc,
-    data: Arc<[u8]>,
     upem: f32,
     win: (f32, f32),
     /// GDI's external leading in font units: the line gap beyond what the
@@ -192,11 +210,9 @@ fn be16(d: &[u8], at: usize) -> Option<u16> {
 }
 
 impl Face {
-    fn new(bytes: Vec<u8>) -> Option<Self> {
+    fn new(font: FontArc) -> Option<Self> {
         use skrifa::raw::types::Tag;
-        let data: Arc<[u8]> = bytes.into();
-        let font = FontArc::try_from_vec(data.to_vec()).map_err(|e| tracing::warn!("font failed to load: {e}")).ok()?;
-        let r = skrifa::FontRef::from_index(&data, 0).ok()?;
+        let r = skrifa::FontRef::from_index(font.font_data(), 0).ok()?;
         let table = |tag: &[u8; 4]| r.table_data(Tag::new(tag)).map(|t| t.as_bytes().to_vec()).unwrap_or_default();
         let (head, hhea, os2) = (table(b"head"), table(b"hhea"), table(b"OS/2"));
         let upem = f32::from(be16(&head, 18).filter(|&u| u > 0).unwrap_or(2048));
@@ -236,7 +252,7 @@ impl Face {
                 }
             }
         }
-        Some(Face { font, data, upem, win, leading, hdmx, vdmx, hinters: HashMap::new(), advances: HashMap::new() })
+        Some(Face { font, upem, win, leading, hdmx, vdmx, hinters: HashMap::new(), advances: HashMap::new() })
     }
 
     /// Whole-pixel ascent and descent (positive) at `ppem`: the `VDMX`
@@ -272,7 +288,7 @@ impl Face {
     fn hinted_advance(&mut self, ppem: u16, glyph: u16) -> Option<f32> {
         use skrifa::MetadataProvider;
         use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, Target, pen::NullPen};
-        let font = skrifa::FontRef::from_index(&self.data, 0).ok()?;
+        let font = skrifa::FontRef::from_index(self.font.font_data(), 0).ok()?;
         let outlines = font.outline_glyphs();
         let hinter = self
             .hinters
@@ -376,7 +392,7 @@ impl Fonts {
                     Some(path) => std::fs::read(path).ok()?,
                     None => vfs.read().ok()?.read(file).ok()?,
                 };
-                let face = Face::new(bytes);
+                let face = shared_font(bytes).and_then(Face::new);
                 if face.is_none() {
                     tracing::warn!(file, "font failed to load");
                 }
@@ -450,5 +466,14 @@ mod tests {
             assert_ne!(p.glyph.0, 0, "{ch}");
             assert!(p.advance > 0.0, "{ch}");
         }
+    }
+
+    /// Two `Fonts` over the same files hold one copy of the bytes.
+    #[test]
+    fn fonts_instances_share_the_file_bytes() {
+        let (Some(mut a), Some(mut b)) = (fonts(), fonts()) else { return };
+        let fa = a.font_file("/fonts/arial.ttf").expect("arial");
+        let fb = b.font_file("/fonts/arial.ttf").expect("arial");
+        assert_eq!(fa.font_data().as_ptr(), fb.font_data().as_ptr());
     }
 }

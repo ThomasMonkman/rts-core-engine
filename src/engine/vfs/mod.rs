@@ -246,7 +246,7 @@ impl VfsIndex {
                     .ok()
             })
             .collect();
-        let _ = index_span;
+        drop(index_span);
 
         // First mount wins: merge in mount order.
         let _s = crate::prof_span!("vfs merge mounts");
@@ -349,8 +349,9 @@ impl Vfs {
     }
 
     /// Mounts one more folder behind the others (files already mounted keep
-    /// their place): a map the lobby downloaded (`net::map_download`). Every
-    /// holder of this `Vfs` sees it; clones made before it don't.
+    /// their place): a map or mod the lobby downloaded (`net::map_download`,
+    /// `net::mod_download`). Every holder of this `Vfs` sees it; clones made
+    /// before it don't.
     pub fn mount_folder(&mut self, mount_point: MountPoint) -> io::Result<()> {
         let folder = get_folder_index(&mount_point)?;
         let index = Arc::make_mut(&mut self.index);
@@ -360,6 +361,38 @@ impl Vfs {
         index.folder_roots.push(folder_root(&mount_point));
         index.mounts.push(mount_point);
         Ok(())
+    }
+
+    /// Where each file under the folder `dir` comes from: its path on disk
+    /// for a loose file, `None` for one in an archive (or built in). Empty
+    /// when nothing is there.
+    pub fn disk_files_under(&self, dir: &str) -> Vec<Option<PathBuf>> {
+        let prefix = format!("{}/", normalise(dir).trim_end_matches('/'));
+        let start = self.index.sorted_paths.partition_point(|p| p.as_str() < prefix.as_str());
+        self.index.sorted_paths[start..]
+            .iter()
+            .take_while(|p| p.starts_with(prefix.as_str()))
+            .map(|p| match self.index.file_system.get(p) {
+                Some(FileLocation::Folder { real_path } | FileLocation::Zstd { real_path }) => Some(real_path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Drops every file under the folder `dir`, the folder mounts at it and
+    /// their translated sources: a mod the lobby replaced on disk with a
+    /// downloaded copy (`net::mod_download`), which is then mounted there
+    /// instead. Every holder of this `Vfs` sees it; clones made before it
+    /// don't.
+    pub fn remove_folder(&mut self, dir: &str) {
+        let root = normalise(dir).trim_end_matches('/').to_string();
+        let prefix = format!("{root}/");
+        let index = Arc::make_mut(&mut self.index);
+        index.file_system.retain(|p, _| !p.starts_with(prefix.as_str()));
+        index.sorted_paths.retain(|p| !p.starts_with(prefix.as_str()));
+        index.mounts.retain(|m| normalise(&m.mountpoint).trim_end_matches('/') != root);
+        index.folder_roots.retain(|(_, m)| normalise(m).trim_end_matches('/') != root);
+        self.layer.processed_cache.write().unwrap().retain(|p, _| !p.starts_with(prefix.as_str()));
     }
 
     /// Stops applying the hook folder `dir` (as given to [`Self::new`]).

@@ -7,6 +7,12 @@
 //! Bones are composed parent-first (`.scm` lists parents before children);
 //! the skinning matrix is `animated world * inverse rest world`, so a rest
 //! pose gives identity. Floats throughout: render-only, never sim state.
+//!
+//! The frame's meshes are posed on the GPU (`render/shaders/pose.wesl`, the
+//! twin of [`evaluate`] over [`interpolate`]d ops, fed [`OpRecord`]s and
+//! the skeletons and clips as [`Skeleton::pack`] and [`pack_clip`] lay them
+//! out). The CPU poses only what it needs a bone of: an attached effect's
+//! ([`bone_chain`]), a test's.
 
 use glam::{Mat4, Quat, Vec3};
 
@@ -64,6 +70,98 @@ impl Skeleton {
     pub fn bind(&self, clip: &Clip) -> Vec<Option<u32>> {
         self.names.iter().map(|n| clip.bones.iter().position(|c| c == n).map(|i| i as u32)).collect()
     }
+
+    /// The skeleton as the GPU's evaluator reads it (`pose.wesl`), appended
+    /// to `out` in words of four floats: a header (the bone count as
+    /// bits), then per bone its rest position with its parent (bits;
+    /// `u32::MAX`: none), its rest rotation `[x, y, z, w]`, and the inverse
+    /// rest world's three rows.
+    pub fn pack(&self, out: &mut Vec<[f32; 4]>) {
+        out.push([f32::from_bits(self.len() as u32), 0.0, 0.0, 0.0]);
+        for b in 0..self.len() {
+            let p = self.rest_pos[b];
+            out.push([p.x, p.y, p.z, f32::from_bits(self.parents[b].unwrap_or(u32::MAX))]);
+            out.push(self.rest_rot[b].to_array());
+            let inv = self.inv_rest[b];
+            out.extend((0..3).map(|r| inv.row(r).to_array()));
+        }
+    }
+}
+
+/// `clip` as the GPU's evaluator reads it (`pose.wesl`), appended to `out`
+/// in words of four floats: a header (frames and bones as bits), the frame
+/// times four to a word, then per frame and bone its position and its
+/// rotation `[x, y, z, w]` (normalised, as [`sample`] reads it).
+pub fn pack_clip(clip: &Clip, out: &mut Vec<[f32; 4]>) {
+    let (frames, bones) = (clip.times.len(), clip.bones.len());
+    out.push([f32::from_bits(frames as u32), f32::from_bits(bones as u32), 0.0, 0.0]);
+    for times in clip.times.chunks(4) {
+        let mut word = [0.0; 4];
+        word[..times.len()].copy_from_slice(times);
+        out.push(word);
+    }
+    // (A clip cut short reads as rest rotations: the layout stays whole.)
+    let missing = ([0.0; 3], [1.0, 0.0, 0.0, 0.0]);
+    for &(p, r) in clip.poses.iter().chain(std::iter::repeat(&missing)).take(frames * bones) {
+        out.push([p[0], p[1], p[2], 0.0]);
+        out.push(quat(r).to_array());
+    }
+}
+
+/// A binding ([`Skeleton::bind`]) as the GPU's evaluator reads it: each
+/// bone's clip bone as bits (`u32::MAX`: none), four to a word.
+pub fn pack_binding(binding: &[Option<u32>], out: &mut Vec<[f32; 4]>) {
+    for bones in binding.chunks(4) {
+        let mut word = [f32::from_bits(u32::MAX); 4];
+        for (w, b) in word.iter_mut().zip(bones) {
+            *w = f32::from_bits(b.unwrap_or(u32::MAX));
+        }
+        out.push(word);
+    }
+}
+
+/// One pose op with last tick's value beside this tick's, as the GPU's
+/// evaluator blends them (`table.wesl` `OpRecord`, 32 bytes; floats as
+/// bits). `a[0]` is the kind with the bone above it (`pose.wesl` lists
+/// each kind's fields). A [`PoseOp::Place`] takes two records.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct OpRecord {
+    pub a: [u32; 4],
+    pub b: [u32; 4],
+}
+
+const RECORD_CLIP: u32 = 1;
+const RECORD_ROTATE: u32 = 2;
+const RECORD_TRANSLATE: u32 = 3;
+const RECORD_HIDE: u32 = 4;
+const RECORD_PLACE: u32 = 5;
+
+/// Appends `ops`' records to `out`, each op paired with its counterpart in
+/// `prev` (last tick's ops of the same entity) as [`interpolate`] pairs
+/// them; an unpaired op holds its own value twice.
+pub fn records(ops: &[Pose], prev: &[Pose], out: &mut Vec<OpRecord>) {
+    let f = f32::to_bits;
+    for pose in ops {
+        let before = paired(pose, prev).map_or(pose.op, |p| p.op);
+        match (before, pose.op) {
+            (PoseOp::Clip { time: t0, .. }, PoseOp::Clip { clip, time, duration, looping }) => out.push(OpRecord { a: [RECORD_CLIP | (looping as u32) << 8, clip, f(t0), f(time)], b: [f(duration), 0, 0, 0] }),
+            (PoseOp::Rotate { radians: a0, .. }, PoseOp::Rotate { bone, axis, radians }) => out.push(OpRecord { a: [RECORD_ROTATE | bone << 8, f(axis[0]), f(axis[1]), f(axis[2])], b: [f(a0), f(radians), 0, 0] }),
+            (PoseOp::Translate { offset: o0, .. }, PoseOp::Translate { bone, offset }) => out.push(OpRecord { a: [RECORD_TRANSLATE | bone << 8, f(o0[0]), f(o0[1]), f(o0[2])], b: [f(offset[0]), f(offset[1]), f(offset[2]), 0] }),
+            (_, PoseOp::Hide { bone }) => out.push(OpRecord { a: [RECORD_HIDE | bone << 8, 0, 0, 0], b: [0; 4] }),
+            (PoseOp::Place { position: p0, rotation: r0, .. }, PoseOp::Place { bone, position, rotation }) => {
+                out.push(OpRecord { a: [RECORD_PLACE | bone << 8, f(p0[0]), f(p0[1]), f(p0[2])], b: [f(position[0]), f(position[1]), f(position[2]), 0] });
+                out.push(OpRecord { a: r0.map(f), b: rotation.map(f) });
+            }
+            // (`paired` gives the same kind.)
+            _ => unreachable!("an op pairs with its own kind"),
+        }
+    }
+}
+
+/// How many records `ops` take ([`records`]).
+pub fn record_count(ops: &[Pose]) -> usize {
+    ops.iter().map(|p| if matches!(p.op, PoseOp::Place { .. }) { 2 } else { 1 }).sum()
 }
 
 /// Reused per-frame buffers.
@@ -83,9 +181,9 @@ fn lerp_angle(a: f32, b: f32, alpha: f32) -> f32 {
     a + d * alpha
 }
 
-/// `op` as of `alpha` of the way from its counterpart in `prev` (same
-/// manipulator, same bone and kind) to it; unpaired ops are taken as is.
-pub fn interpolate(pose: &Pose, prev: &[Pose], alpha: f32) -> PoseOp {
+/// `pose`'s counterpart in `prev` (last tick's ops of the same entity):
+/// the same manipulator's op on the same bone, of the same kind.
+fn paired<'a>(pose: &Pose, prev: &'a [Pose]) -> Option<&'a Pose> {
     let same = |p: &&Pose| {
         p.source == pose.source
             && match (p.op, pose.op) {
@@ -96,7 +194,13 @@ pub fn interpolate(pose: &Pose, prev: &[Pose], alpha: f32) -> PoseOp {
                 _ => false,
             }
     };
-    let Some(p) = prev.iter().find(same) else { return pose.op };
+    prev.iter().find(same)
+}
+
+/// `op` as of `alpha` of the way from its counterpart in `prev` (same
+/// manipulator, same bone and kind) to it; unpaired ops are taken as is.
+pub fn interpolate(pose: &Pose, prev: &[Pose], alpha: f32) -> PoseOp {
+    let Some(p) = paired(pose, prev) else { return pose.op };
     match (p.op, pose.op) {
         (PoseOp::Clip { time: t0, .. }, PoseOp::Clip { clip, time: t1, duration, looping }) => {
             let time = if looping && duration > 0.0 {
@@ -217,6 +321,51 @@ pub fn evaluate<'a>(
     out.extend((0..n).map(|b| if s.hidden[b] { (s.world[b] * hidden * sk.inv_rest[b]).to_cols_array_2d() } else { (s.world[b] * sk.inv_rest[b]).to_cols_array_2d() }));
 }
 
+/// Bone `bone`'s posed transform in mesh space (what [`Skeleton::bone`]
+/// gives with [`evaluate`]'s skinning matrix), evaluating only the bone and
+/// its chain of parents: what an effect attached to a bone needs, without
+/// posing the whole skeleton. `None`: no such bone.
+pub fn bone_chain<'a>(sk: &Skeleton, ops: impl Iterator<Item = PoseOp> + Clone, clip: impl Fn(u32) -> Option<(&'a Clip, &'a [Option<u32>])>, bone: u32) -> Option<Mat4> {
+    if bone as usize >= sk.len() {
+        return None;
+    }
+    // One bone's own pose: `evaluate`'s, for the ops that name it.
+    let local = |b: u32| -> (Mat4, bool) {
+        let (mut pos, mut rot) = (sk.rest_pos[b as usize], sk.rest_rot[b as usize]);
+        let (mut hidden, mut placed) = (false, None);
+        for op in ops.clone().filter(|op| matches!(op, PoseOp::Clip { .. })).chain(ops.clone().filter(|op| !matches!(op, PoseOp::Clip { .. }))) {
+            match op {
+                PoseOp::Clip { clip: c, time, .. } => {
+                    let Some((c, binding)) = clip(c) else { continue };
+                    if let (false, Some(Some(k))) = (c.times.is_empty(), binding.get(b as usize)) {
+                        (pos, rot) = sample(c, *k as usize, time);
+                    }
+                }
+                PoseOp::Rotate { bone, axis, radians } if bone == b => rot = (rot * Quat::from_axis_angle(Vec3::from_array(axis), radians)).normalize(),
+                PoseOp::Translate { bone, offset } if bone == b => pos += rot * Vec3::from_array(offset),
+                PoseOp::Hide { bone } if bone == b => hidden = true,
+                PoseOp::Place { bone, position, rotation } if bone == b => placed = Some(Mat4::from_rotation_translation(Quat::from_array(rotation).normalize(), Vec3::from_array(position))),
+                _ => {}
+            }
+        }
+        match placed {
+            Some(m) => (m, hidden),
+            None => (Mat4::from_rotation_translation(rot, pos), hidden),
+        }
+    };
+    let is_placed = |b: u32| ops.clone().any(|op| matches!(op, PoseOp::Place { bone, .. } if bone == b));
+    let (mut world, hidden) = local(bone);
+    // Up the parents (each before its child in the skeleton), to the root
+    // or a placed bone, which ignores its own.
+    let mut at = bone;
+    while !is_placed(at) {
+        let Some(parent) = sk.parents[at as usize].filter(|&p| p < at) else { break };
+        world = local(parent).0 * world;
+        at = parent;
+    }
+    Some(if hidden { world * Mat4::from_scale(Vec3::splat(HIDDEN_SCALE)) } else { world })
+}
+
 /// How far a hidden bone shrinks its vertices: far below a pixel (a 50-unit
 /// part becomes 5e-5) yet a scale `Mat4::to_scale_rotation_translation` can
 /// still take the facing from.
@@ -289,6 +438,53 @@ mod tests {
         evaluate(&sk, ops.into_iter(), |_| None, &mut Scratch::default(), &mut out);
         assert!(apply(out[2], Vec3::new(0.0, 1.0, 2.0)).abs_diff_eq(Vec3::new(2.0, 1.0, 0.0), 1e-5));
         assert!(apply(out[0], Vec3::new(0.0, 0.0, 2.0)).abs_diff_eq(Vec3::new(0.0, 0.0, 2.0), 1e-6));
+    }
+
+    #[test]
+    fn a_bone_chain_is_the_full_evaluation_of_that_bone() {
+        let sk = Skeleton::new(&bones());
+        let clip = Clip { duration: 1.0, bones: vec!["turret".into()], times: vec![0.0, 1.0], poses: vec![([0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]), ([0.0, 3.0, 0.5], [0.9, 0.1, 0.3, 0.2])] };
+        let binding = sk.bind(&clip);
+        let cases: [&[PoseOp]; 4] = [
+            &[],
+            &[PoseOp::Rotate { bone: 0, axis: [0.0, 1.0, 0.0], radians: 0.7 }, PoseOp::Translate { bone: 1, offset: [0.5, 0.0, 0.25] }, PoseOp::Rotate { bone: 2, axis: [1.0, 0.0, 0.0], radians: -0.4 }, PoseOp::Clip { clip: 0, time: 0.4, duration: 1.0, looping: true }],
+            &[PoseOp::Rotate { bone: 0, axis: [0.0, 1.0, 0.0], radians: 1.0 }, PoseOp::Place { bone: 1, position: [5.0, 0.0, 0.0], rotation: [0.0, 0.3, 0.0, 0.95] }, PoseOp::Hide { bone: 2 }],
+            &[PoseOp::Hide { bone: 1 }, PoseOp::Rotate { bone: 1, axis: [0.0, 0.0, 1.0], radians: 2.0 }],
+        ];
+        for ops in cases {
+            let mut out = Vec::new();
+            evaluate(&sk, ops.iter().copied(), |_| Some((&clip, binding.as_slice())), &mut Scratch::default(), &mut out);
+            for b in 0..3 {
+                let full = sk.bone(b, Some(&out[b])).unwrap();
+                let chain = bone_chain(&sk, ops.iter().copied(), |_| Some((&clip, binding.as_slice())), b as u32).unwrap();
+                assert!(full.abs_diff_eq(chain, 1e-5), "bone {b} of {ops:?}: {full} != {chain}");
+            }
+        }
+        assert!(bone_chain(&sk, std::iter::empty(), |_| None, 3).is_none());
+    }
+
+    #[test]
+    fn op_records_hold_both_ticks_values() {
+        let prev = [
+            Pose { source: 1, op: PoseOp::Rotate { bone: 1, axis: [0.0, 1.0, 0.0], radians: 0.5 } },
+            Pose { source: 2, op: PoseOp::Clip { clip: 3, time: 0.9, duration: 1.0, looping: true } },
+        ];
+        let now = [
+            Pose { source: 2, op: PoseOp::Clip { clip: 3, time: 0.1, duration: 1.0, looping: true } },
+            Pose { source: 1, op: PoseOp::Rotate { bone: 1, axis: [0.0, 1.0, 0.0], radians: 0.75 } },
+            Pose { source: u32::MAX, op: PoseOp::Hide { bone: 2 } },
+            Pose { source: 5, op: PoseOp::Place { bone: 2, position: [1.0, 2.0, 3.0], rotation: [0.0, 0.0, 0.0, 1.0] } },
+        ];
+        let mut out = Vec::new();
+        records(&now, &prev, &mut out);
+        assert_eq!(out.len(), record_count(&now));
+        assert_eq!(out.len(), 5, "a placed bone takes two records");
+        let f = f32::to_bits;
+        assert_eq!(out[0], OpRecord { a: [RECORD_CLIP | 1 << 8, 3, f(0.9), f(0.1)], b: [f(1.0), 0, 0, 0] });
+        assert_eq!(out[1], OpRecord { a: [RECORD_ROTATE | 1 << 8, f(0.0), f(1.0), f(0.0)], b: [f(0.5), f(0.75), 0, 0] });
+        assert_eq!(out[2].a[0], RECORD_HIDE | 2 << 8);
+        assert_eq!(out[3], OpRecord { a: [RECORD_PLACE | 2 << 8, f(1.0), f(2.0), f(3.0)], b: [f(1.0), f(2.0), f(3.0), 0] }, "unpaired: its own value twice");
+        assert_eq!(out[4], OpRecord { a: [0, 0, 0, f(1.0)], b: [0, 0, 0, f(1.0)] });
     }
 
     #[test]

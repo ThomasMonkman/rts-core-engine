@@ -20,6 +20,22 @@ local function request(self, r)
     table.insert(q, r)
 end
 
+-- `WaitFor(camera)` (UserCamera.lua's `WaitForCamera`, which then tells the
+-- sim's cinematic to go on): busy while a timed move asked of it hasn't
+-- reached the renderer or is still under way. Without a renderer
+-- (headless) moves are taken at once and nothing waits, as `SimCamera.lua`
+-- says of headless runs.
+function __engine_camera_busy(cam)
+    local name = type(cam) == 'table' and rawget(cam, '_c_name')
+    if not name then return false end
+    for _, r in rawget(_G, '__engine_camera_requests') or {} do
+        if (r.camera or 'WorldCamera') == name and (r.seconds or 0) > 0 then return true end
+    end
+    local all = rawget(_G, '__engine_cameras')
+    local s = all and all[name]
+    return s ~= nil and s.moving == true
+end
+
 methods.GetFocusPosition = function(self) local f = state(self).focus return Vector(f[1], f[2], f[3]) end
 methods.GetZoom = function(self) return state(self).zoom end
 -- The latest zoom asked for this camera and not yet applied, else the
@@ -63,7 +79,8 @@ methods.MoveToRegion = function(self, region, seconds)
     if not region then return end
     local cx, cz = (region.x0 + region.x1) / 2, (region.y0 + region.y1) / 2
     local size = math.max(region.x1 - region.x0, region.y1 - region.y0)
-    request(self, { focus = { cx, GetTerrainHeight and GetTerrainHeight(cx, cz) or 0, cz }, zoom = size, seconds = seconds or 0 })
+    -- The height stays the camera's: the renderer eases it to the ground.
+    request(self, { focus = { cx, state(self).focus[2], cz }, zoom = size, seconds = seconds or 0 })
 end
 -- Follows the units (user units, or entity ids as the sim's camera requests
 -- send) at their middle, from `zoom`, until the camera is moved by hand or
@@ -81,11 +98,23 @@ methods.Reset = function(self) request(self, { reset = true }) end
 -- the usual view; `HoldRotation` keeps its heading and pitch as it zooms.
 methods.RevertRotation = function(self) request(self, { revert_rotation = true }) end
 methods.HoldRotation = function(self) request(self, { hold_rotation = true }) end
-methods.EnableEaseInOut = function(self) end
+-- How the camera's moves go (the sim's cinematics ask for these through
+-- `SimCamera`): eased in and out (the default) or at an even pace, timed on
+-- the system clock (the default) or the game's, which slows with the game
+-- and stops while it's paused.
+methods.EnableEaseInOut = function(self) request(self, { ease = true }) end
+methods.DisableEaseInOut = function(self) request(self, { ease = false }) end
+methods.UseGameClock = function(self) request(self, { game_clock = true }) end
+methods.UseSystemClock = function(self) request(self, { game_clock = false }) end
 methods.SetAccMode = function(self, mode) end
-methods.Spin = function(self, headingRate, zoomRate) end
+-- Turns `headingRate` turns a second about the vertical (and zooms
+-- `zoomRate` a second) until the camera is moved, reset or reverted.
+methods.Spin = function(self, headingRate, zoomRate) request(self, { spin_heading = headingRate or 0, spin_zoom = zoomRate or 0 }) end
 
--- `UIZoomTo(units, seconds)`: frames the units.
+-- `UIZoomTo(units, seconds)`: frames the units. moho's (0x86ce20) frames
+-- their positions' box widened 20 each way, which sets the zoom to the box's
+-- larger side (0x7af970): one unit zooms to 40, two 40 apart to 80
+-- (`probe_select_zoom`).
 function UIZoomTo(units, seconds)
     local x0, z0, x1, z1
     for _, u in units or {} do
@@ -97,6 +126,16 @@ function UIZoomTo(units, seconds)
     end
     if not x0 then return end
     local cx, cz = (x0 + x1) / 2, (z0 + z1) / 2
-    local size = math.max(x1 - x0, z1 - z0, 25)
-    request({}, { focus = { cx, 0, cz }, zoom = size * 1.5, seconds = seconds or 0 })
+    request({}, { focus = { cx, 0, cz }, zoom = math.max(x1 - x0, z1 - z0) + 40, seconds = seconds or 0 })
+end
+
+-- `UISelectAndZoomTo(userunit, seconds)`: selects the unit and frames it (the
+-- commander and idle-engineer avatars). moho's (0x86cba0) selects it, then
+-- has the world camera frame a box 20 out from the unit's position each way
+-- (0x7afb10), the box UIZoomTo frames for one unit (0x86ce20). (The real
+-- game's box is the unit's bounds: a T1 tank zooms to 40.84, not 40.)
+function UISelectAndZoomTo(unit, seconds)
+    if not unit or unit:IsDead() then return end
+    SelectUnits({ unit })
+    UIZoomTo({ unit }, seconds)
 end

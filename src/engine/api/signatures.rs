@@ -32,7 +32,6 @@ signatures! {
         EndGame();
         EndLoggingStats(exit: Option<bool>);
         EntityCategoryCountAroundPosition(category: EntityCategory, position: Vector, radius: f64, army: LuaValue) -> f64;
-        EntityCategoryEmpty(category: EntityCategory) -> bool;
         GenerateRandomOrientation() -> Quaternion;
         GetBlueprint(object: LuaValue) -> Blueprint;
         GetEntitiesInRect(rectangle: Rect) -> Option<Vec<Obj<moho::Entity>>>;

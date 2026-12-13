@@ -73,6 +73,11 @@ pub struct Cli {
     #[arg(long, value_name = "CONDITION", value_parser = ["sandbox", "demoralization", "domination", "eradication", "decapitation"])]
     pub victory: Option<String>,
 
+    /// The game's difficulty (the `Difficulty` option): 1 easy, 2 normal
+    /// (the default), 3 hard. Campaign operations read it.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=3))]
+    pub difficulty: Option<u32>,
+
     /// Armies start with a prebuilt base (FAF's PrebuiltUnits lobby option:
     /// a factory, generators and extractors).
     #[arg(long)]
@@ -174,6 +179,14 @@ pub struct Cli {
     /// Overlays window toggles it).
     #[arg(long, alias = "no-fxaa")]
     pub no_aa: bool,
+
+    /// Vsync on or off, whatever the profile (or a `--bench-window` run
+    /// without --prefs, which turns it off) says: `--vsync on` holds the
+    /// frames to the display's refresh rate, leaving the CPU and GPU to the
+    /// sim (on a Mac, frames drawn flat out slow it). The Video options and
+    /// `SC_VerticalSync` can still change it later.
+    #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+    pub vsync: Option<bool>,
 
     /// Time every render pass and the debug groups inside them on the GPU
     /// and log the mean ms of each every 120 frames (target `gpu_passes`;
@@ -296,6 +309,12 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     pub replay: Option<PathBuf>,
 
+    /// Load a save game (the in-game Save dialog's, or a quick save) and
+    /// play on from it: its session, at the tick it was saved. `--ticks`
+    /// runs that many more. Not recorded.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["replay", "record", "net_host", "net_join"])]
+    pub load: Option<PathBuf>,
+
     /// With `--replay`: write a keyframe every `--keyframe-every` ticks into
     /// this folder as the replay plays, carrying on from the latest one
     /// already there (the viewer's run-ahead process; `docs/architecture/replays.md`).
@@ -338,6 +357,18 @@ pub struct Cli {
     /// Player name in a network game.
     #[arg(long, value_name = "NAME", default_value = "Player")]
     pub net_name: String,
+
+    /// Launched by the FAF client: talk to it (GPGNet) at `host:port`, and
+    /// play the lobby it asks for (moho's `/gpgnet`). See
+    /// docs/architecture/networking.md. Headless, the lobby is a test
+    /// harness that launches once `/players` (default 2) are connected.
+    #[arg(long, value_name = "ADDR")]
+    pub gpgnet: Option<String>,
+
+    /// Stream the game's replay live to the FAF client
+    /// (`gpgnet://host:port/<game id>/<name>.SCFAreplay`, moho's `/savereplay`).
+    #[arg(long, value_name = "URL")]
+    pub save_replay: Option<String>,
 
     /// In a network game, let a bot play the local army (random move
     /// orders every 3 s): test traffic.
@@ -405,6 +436,16 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "CASE", conflicts_with_all = ["script", "teams", "no_ai", "faction", "mods", "replay", "net_host", "net_join", "audit_table", "audit_test", "dump_api"])]
     pub bench: Option<crate::bench::BenchCase>,
 
+    /// With --bench: run the case in a window rather than headless, and
+    /// record each head's frames (FPS, frame time, what limits it) with its
+    /// resolution, mode and the graphics settings. The speed defaults to max
+    /// and the camera to a path over the case's battle, by sim tick (--speed
+    /// sets the speed, --camera pins one view); the saved preferences are only read from
+    /// --prefs, and without it vsync is off. Combines with --second-head and
+    /// --window-size.
+    #[arg(long, requires = "bench", conflicts_with = "headless")]
+    pub bench_window: bool,
+
     /// With --bench: also write the summary as JSON to this file (`all`: an
     /// array of every case's).
     #[arg(long, value_name = "FILE", requires = "bench")]
@@ -427,6 +468,10 @@ pub struct Cli {
     /// were dropped (see [`moho_args`]), logged at startup.
     #[arg(skip)]
     pub ignored_moho_args: Vec<String>,
+
+    /// `--bench-window`'s scripted camera (`bench::apply` sets it).
+    #[arg(skip)]
+    pub camera_path: Vec<crate::render::camera_path::Key>,
 }
 
 /// Translates the real game's command line (`SupremeCommander.exe /log
@@ -444,6 +489,8 @@ pub struct Cli {
 ///   "LOUD\bin\LOUD.log"` (from the working directory; older versions pass
 ///   `..\LOUD\bin\LOUD.log`, from `bin/`).
 /// - `/EnableDiskWatch` becomes `--enable-disk-watch`.
+/// - `/gpgnet <host:port>` becomes `--gpgnet`, `/savereplay <url>`
+///   `--save-replay` (the FAF client's launch).
 /// - Any other `/switch` (one word after the slash, so
 ///   `/maps/x/x_scenario.lua` stays a value) is dropped with the values
 ///   after it, as moho ignores switches it doesn't read.
@@ -454,7 +501,8 @@ pub fn moho_args(args: Vec<OsString>, exe_dir: Option<&Path>) -> (Vec<OsString>,
         let a = a.to_string_lossy();
         a.strip_prefix('/').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
     };
-    let is_value = |a: &OsString| !is_switch(a) && !a.to_string_lossy().starts_with('-');
+    // A path (`/x/init.lua`) or a negative number is a value; `-x` isn't.
+    let is_value = |a: &OsString| !is_switch(a) && !(a.to_string_lossy().starts_with('-') && is_option_name(&a.to_string_lossy()));
     // `exists` says whether a candidate is the one meant; with neither, the
     // folder moho reads it from (so an error names the path it would have).
     let resolve = |p: &OsString, exists: fn(&Path) -> bool, from_exe: bool| -> OsString {
@@ -486,15 +534,19 @@ pub fn moho_args(args: Vec<OsString>, exe_dir: Option<&Path>) -> (Vec<OsString>,
             out.push("--enable-disk-watch".into());
             continue;
         }
+        let kept: fn(&Path) -> bool = |_| true;
         let ours = match name.as_str() {
             "/init" => Some(("--fa", is_file, true)),
             "/log" => Some(("--log", in_a_folder, false)),
+            "/gpgnet" => Some(("--gpgnet", kept, false)),
+            "/savereplay" => Some(("--save-replay", kept, false)),
             _ => None,
         };
         match (ours, it.next_if(is_value)) {
             (Some((flag, exists, from_exe)), Some(value)) => {
                 out.push(flag.into());
-                out.push(resolve(&value, exists, from_exe));
+                // Only paths are resolved.
+                out.push(if matches!(flag, "--fa" | "--log") { resolve(&value, exists, from_exe) } else { value });
             }
             (_, value) => {
                 ignored.push(arg.to_string_lossy().into_owned());
@@ -506,6 +558,19 @@ pub fn moho_args(args: Vec<OsString>, exe_dir: Option<&Path>) -> (Vec<OsString>,
         }
     }
     (out, ignored)
+}
+
+/// Whether a command-line word is an option's name (`/name`, `-n`,
+/// `--name`) rather than a value. A negative number (`/mean -120.5`, as the
+/// FAF client can pass a rating) is a value.
+pub fn is_option_name(a: &str) -> bool {
+    if a.starts_with('/') {
+        return true;
+    }
+    match a.strip_prefix('-') {
+        Some(rest) => !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.'),
+        None => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -571,7 +636,7 @@ fn parse_overlay(s: &str) -> Result<Overlay, String> {
 /// Options that only mean something in a game session: giving any of them
 /// skips the main menu, as `--session` does.
 const SESSION_OPTIONS: &[&str] = &[
-    "ticks", "map", "armies", "teams", "auto_teams", "fog", "victory", "prebuilt", "no_ai", "ai", "faction", "seed", "script", "camera", "overlay", "select", "player", "record", "replay",
+    "ticks", "map", "armies", "teams", "auto_teams", "fog", "victory", "difficulty", "prebuilt", "no_ai", "ai", "faction", "seed", "script", "camera", "overlay", "select", "player", "record", "replay", "load",
     "profile_stages", "net_host", "net_join", "net_bot", "mods", "model_viewer",
 ];
 
@@ -642,6 +707,7 @@ impl Cli {
             net_bot: self.net_bot,
             fog_of_war: self.fog.clone().or(self.model_viewer.then(|| "none".to_owned())),
             victory: self.victory.clone(),
+            difficulty: self.difficulty,
             mods: self.mods.clone(),
             ai_choice: AiChoice::parse(&self.ai).expect("checked when parsed"),
             factions: AiChoice::parse_flag("--faction", "faction", &self.faction).expect("checked when parsed"),
@@ -686,6 +752,15 @@ fn parse_audit_key(s: &str) -> Result<String, String> {
         Ok(s.to_owned())
     } else {
         Err(format!("'{s}' is not a case key: N or N@BEARING (e.g. 46, 531@180, 238@-90)"))
+    }
+}
+
+/// `on` / `off` (also `true` / `false`, `1` / `0`).
+fn parse_on_off(v: &str) -> Result<bool, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        _ => Err(format!("{v}: on or off")),
     }
 }
 
@@ -792,6 +867,29 @@ mod tests {
         assert!(!menu(&["--auto-teams", "north-south"]));
     }
 
+    /// The FAF client's launch (`LaunchCommandBuilder.java`): `/gpgnet` and
+    /// `/savereplay` are ours, a negative rating is a value, the rest (read by
+    /// FAF's Lua through `GetCommandLineArg`) drops with its values.
+    #[test]
+    fn takes_the_faf_clients_command_line() {
+        let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        let launch = args(&[
+            "exe", "/init", "init.lua", "/nobugreport", "/uef", "/log", "game.log", "/gpgnet", "127.0.0.1:7237", "/mean", "-120.5", "/deviation", "250.0",
+            "/division", "bronze", "/subdivision", "II", "/savereplay", "gpgnet://127.0.0.1:15000/12345/Ann.SCFAreplay", "/country", "GB", "/clan", "ABC",
+            "/replayid", "12345", "/numgames", "7", "/team", "2", "/players", "2", "/startspot", "1", "/map", "scmp_009", "/gameoptions", "Share:FullShare", "UnitCap:1000",
+        ]);
+        let (out, ignored) = moho_args(launch, Some(Path::new("bin")));
+        let c = Cli::try_parse_from(out).unwrap();
+        assert_eq!(c.gpgnet.as_deref(), Some("127.0.0.1:7237"));
+        assert_eq!(c.save_replay.as_deref(), Some("gpgnet://127.0.0.1:15000/12345/Ann.SCFAreplay"));
+        assert!(!c.session, "the FAF client's lobby, not a skirmish");
+        assert_eq!(c.map, "/maps/scmp_009/scmp_009_scenario.lua", "moho's /map isn't ours");
+        assert!(ignored.starts_with(&["/nobugreport".into(), "/uef".into(), "/mean".into(), "-120.5".into()]), "{ignored:?}");
+        assert!(ignored.ends_with(&["/gameoptions".into(), "Share:FullShare".into(), "UnitCap:1000".into()]), "{ignored:?}");
+        assert!(is_option_name("/x") && is_option_name("--x") && is_option_name("-x"));
+        assert!(!is_option_name("-120.5") && !is_option_name("-.5") && !is_option_name("12"));
+    }
+
     /// LOUD's launcher command line: `/init` and `/log` map to ours, `/init`
     /// read from the program's folder and `/log` from the working directory
     /// (each from the other when only that one exists); other switches drop with their values;
@@ -800,12 +898,12 @@ mod tests {
     fn translates_the_real_games_command_line() {
         let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
         let bin = Path::new("C:/FA/bin");
-        let (out, ignored) = moho_args(args(&["exe", "/log", "..\\LOUD\\bin\\LOUD.log", "/init", "..\\LOUD\\bin\\LoudDataPath.lua", "/nobugreport", "/gpgnet", "127.0.0.1:1", "--map", "/maps/x/x_scenario.lua"]), Some(bin));
+        let (out, ignored) = moho_args(args(&["exe", "/log", "..\\LOUD\\bin\\LOUD.log", "/init", "..\\LOUD\\bin\\LoudDataPath.lua", "/nobugreport", "/country", "GB", "--map", "/maps/x/x_scenario.lua"]), Some(bin));
         assert_eq!(
             out,
             args(&["exe", "--log", "..\\LOUD\\bin\\LOUD.log"]).into_iter().chain(["--fa".into(), bin.join("..\\LOUD\\bin\\LoudDataPath.lua").into_os_string(), "--map".into(), "/maps/x/x_scenario.lua".into()]).collect::<Vec<_>>()
         );
-        assert_eq!(ignored, ["/nobugreport", "/gpgnet", "127.0.0.1:1"]);
+        assert_eq!(ignored, ["/nobugreport", "/country", "GB"]);
         let abs = if cfg!(windows) { "C:\\x\\init.lua" } else { "/x/init.lua" };
         assert_eq!(moho_args(args(&["exe", "/INIT", abs]), Some(bin)).0, args(&["exe", "--fa", abs]));
         let c = Cli::try_parse_from(moho_args(args(&["exe", "/init", "a.lua", "/log", "b.log"]), Some(bin)).0).unwrap();
@@ -826,5 +924,14 @@ mod tests {
     fn license_is_built_in() {
         assert!(LICENSE.contains("GNU GENERAL PUBLIC LICENSE") && LICENSE.contains("Version 3"));
         assert!(Cli::try_parse_args(["rts", "--license"]).unwrap().license);
+    }
+
+    #[test]
+    fn vsync_takes_on_or_off() {
+        assert_eq!(parse_on_off("on"), Ok(true));
+        assert_eq!(parse_on_off("OFF"), Ok(false));
+        assert!(parse_on_off("maybe").is_err());
+        let cli = Cli::try_parse_from(["rts-core-engine", "--vsync", "on"]).unwrap();
+        assert_eq!(cli.vsync, Some(true));
     }
 }

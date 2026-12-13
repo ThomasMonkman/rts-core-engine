@@ -152,7 +152,7 @@ pub struct Presentation {
     pub splats: Vec<Splat>,
     /// Timed splats (footprints, tread marks from scripts) not yet sent to
     /// the renderer, which fades them itself; dropped once their duration
-    /// is up (headless runs never take them).
+    /// and fade are up (headless runs never take them).
     pub fresh_splats: Vec<Splat>,
     /// Sound events since the last delivered snapshot (headless runs drop
     /// them each tick).
@@ -335,7 +335,10 @@ impl Presentation {
         let (d, s) = (self.decals.len(), self.splats.len());
         self.decals.retain(|_, x| live(x.created, x.duration));
         self.splats.retain(|x| live(x.created, x.duration));
-        self.fresh_splats.retain(|x| live(x.created, x.duration));
+        // A timed splat still shows while it fades (20 beats after its
+        // duration: `render::terrain::SPLAT_FADE`), so one a late snapshot
+        // takes is still worth sending.
+        self.fresh_splats.retain(|x| tick < x.created + (x.duration * 10.0).ceil() as u64 + 20);
         if (d, s) != (self.decals.len(), self.splats.len()) {
             self.decal_version += 1;
         }

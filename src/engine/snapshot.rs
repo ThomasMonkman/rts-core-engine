@@ -66,6 +66,9 @@ pub struct EntityView {
     pub work: f32,
     /// Its shield's strength, 0..1 (`SetShieldRatio`); -1 = no shield.
     pub shield: f32,
+    /// Its fuel, 0..1 (`GetFuelRatio`); -1 = it uses none (no
+    /// `FuelUseTime`). Render-side: the lifebars' second bar.
+    pub fuel: f32,
     /// Index into [`Snapshot::blueprints`] (`u32::MAX` = unknown); for a
     /// projectile, its strategic icon (`Snapshot::new_projectile_icons`).
     pub blueprint: u32,
@@ -134,6 +137,56 @@ impl EntityView {
     pub fn is_interface_unit(&self) -> bool {
         self.kind.is_unit() && self.sighting != Sighting::Blip
     }
+
+    /// This view (the latest snapshot's) as a frame `alpha` (0..1) of the
+    /// way from the last snapshot draws it: from `before` (its view then),
+    /// or, launched since, from `launched` (where it was fired from).
+    /// Position and rotation; the rest is the latest's.
+    pub fn blended(mut self, before: Option<&EntityView>, launched: Option<[f32; 3]>, alpha: f32) -> EntityView {
+        let lerp = |a: [f32; 3], b: [f32; 3]| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * alpha);
+        if let Some(p) = before {
+            self.position = lerp(p.position, self.position);
+            self.rotation = glam::Quat::from_array(p.rotation).slerp(glam::Quat::from_array(self.rotation), alpha).to_array();
+        } else if let Some(from) = launched {
+            // Launched this tick: it already flew a tick, so lerp it from
+            // its muzzle.
+            self.position = lerp(from, self.position);
+        }
+        self
+    }
+}
+
+/// The views of `latest` (id order) each with its view in `previous` (id
+/// order), if it had one: one walk over both.
+pub fn paired<'a>(latest: &'a [EntityView], previous: &'a [EntityView]) -> impl Iterator<Item = (&'a EntityView, Option<&'a EntityView>)> + 'a {
+    let mut j = 0;
+    latest.iter().map(move |e| {
+        while j < previous.len() && previous[j].id < e.id {
+            j += 1;
+        }
+        (e, previous.get(j).filter(|p| p.id == e.id))
+    })
+}
+
+/// A copy of the props by id ([`apply_props`]): changes are many a tick in
+/// a battle (wrecks, crushed trees) to tens of thousands of props, which a
+/// sorted list would shift its tail for, each.
+pub type Props = std::collections::BTreeMap<u32, EntityView>;
+
+/// Brings a copy of the props up to date with `snap`: every prop in a
+/// session's first snapshot, then the changes. Each side of the renderer
+/// keeps its own copy, so a snapshot carries props only as they change
+/// (see [`Snapshot::props`]).
+pub fn apply_props(props: &mut Props, snap: &Snapshot) {
+    if let Some(all) = &snap.props {
+        *props = all.iter().map(|e| (e.id, *e)).collect();
+    }
+    for &(id, view) in &snap.prop_changes {
+        match view {
+            Some(v) => drop(props.insert(id, v)),
+            None => drop(props.remove(&id)),
+        }
+    }
 }
 
 /// A jammer's fake radar contact as the view army sees it.
@@ -185,32 +238,6 @@ pub struct VisionSource {
     pub position: [f32; 2],
     /// Vision radius, whole world units.
     pub radius: f32,
-}
-
-/// The vision circles a frame draws (presentation only): each of `latest`'s
-/// sources as `[x, z, radius]`, blended from its place and radius in
-/// `previous` (the same id) by `alpha`, as the units are, so the circles
-/// move with them (moho lerps its circles' previous and current position
-/// and radius by the frame's interpolant, MohoEngine.dll 0x103e4350). Those
-/// `keep` passes go into `out` (cleared first). Both lists are in id order:
-/// one walk.
-pub fn blend_vision(latest: &[VisionSource], previous: &[VisionSource], alpha: f32, mut keep: impl FnMut([f32; 3]) -> bool, out: &mut Vec<[f32; 3]>) {
-    out.clear();
-    out.reserve(latest.len());
-    let mut before = previous.iter().peekable();
-    for s in latest {
-        while before.next_if(|p| p.id < s.id).is_some() {}
-        let circle = match before.peek() {
-            Some(p) if p.id == s.id => {
-                let lerp = |a: f32, b: f32| a + (b - a) * alpha;
-                [lerp(p.position[0], s.position[0]), lerp(p.position[1], s.position[1]), lerp(p.radius, s.radius)]
-            }
-            _ => [s.position[0], s.position[1], s.radius],
-        };
-        if keep(circle) {
-            out.push(circle);
-        }
-    }
 }
 
 /// A timed splat for the renderer (see [`Snapshot::splats`]).
@@ -691,6 +718,9 @@ pub struct DebugRequest {
     /// Answered in [`Snapshot::placement`], in order (a read-only query: the
     /// sim's `CanBuildStructureAt` rules). Empty: no query.
     pub placement: Vec<(String, [f32; 3])>,
+    /// The interface's economy overlay is on (`RenderOverlayEconomy`): each
+    /// unit's net economy comes back in [`DebugData::unit_econ`].
+    pub econ_overlay: bool,
 }
 
 pub type SharedDebugRequest = Arc<std::sync::Mutex<DebugRequest>>;
@@ -756,9 +786,6 @@ pub struct UnitDetail {
     /// (`CommandKind` number, where).
     pub factory_commands: Vec<(u8, [f32; 3])>,
     pub focus: Option<u32>,
-    /// Per second: mass consumed, energy consumed, mass produced, energy
-    /// produced, mass requested, energy requested.
-    pub econ: [f32; 6],
     pub fuel: f32,
     pub fire_state: i32,
     pub script_bits: u16,
@@ -846,6 +873,15 @@ pub struct DebugData {
     pub queued_builds: Vec<QueuedBuild>,
     /// The selected units' state for the interface.
     pub units: Vec<UnitDetail>,
+    /// With [`DebugRequest::econ_overlay`]: (unit, net mass a second, net
+    /// energy a second) of every unit whose orders the player sees (moho's
+    /// economy overlay shows them), produced less consumed; units with
+    /// neither left out.
+    pub unit_econ: Vec<(u32, [f32; 2])>,
+    /// (unit, its economy a second: [`unit_econ`]) of every unit whose
+    /// orders the player sees, and of the selected ones, in id order; units
+    /// with none left out. The interface's `GetEconData`.
+    pub econ: Vec<(u32, [f32; 6])>,
     /// (unit, remaining waypoints from its position).
     pub paths: Vec<(u32, Vec<[f32; 3]>)>,
     /// (unit, max range) per weapon.
@@ -918,8 +954,8 @@ pub struct Snapshot {
     /// 0x10100840).
     pub blueprint_pick: Option<Arc<Vec<[f32; 5]>>>,
     /// Each blueprint's lifebar: `LifeBarSize` (width), `LifeBarHeight`,
-    /// `LifeBarOffset` (towards the bottom of the screen), in world units
-    /// (same index; zeros without them, width -1 for `LifeBarRender =
+    /// `LifeBarOffset` (towards the bottom of the screen), in world units,
+    /// moho's defaults filled in (same index; width -1 for `LifeBarRender =
     /// false`).
     pub blueprint_lifebars: Option<Arc<Vec<[f32; 3]>>>,
     /// Each blueprint's build skirt about its position (`x0, z0, x1, z1`,
@@ -942,8 +978,9 @@ pub struct Snapshot {
     pub decals: Option<Arc<Vec<crate::engine::assets::scmap::Decal>>>,
     /// Every live prop's view (id order), in the first snapshot: ~85% of a
     /// map's entities are static props, so `entities` leaves them out
-    /// (except props with pose ops or hidden bones) and the renderer keeps
-    /// its own copy, merged back in by id.
+    /// (except props with pose ops or hidden bones) and each side of the
+    /// renderer keeps its own copy ([`apply_props`]), apart from the
+    /// entities (a posed prop is in both: the snapshot's view is drawn).
     pub props: Option<Arc<Vec<EntityView>>>,
     /// Props changed since the last snapshot (id order): the new view, or
     /// `None` for one gone. Applied to the renderer's copy.
@@ -956,6 +993,10 @@ pub struct Snapshot {
     /// Units with orders, ascending (the rest are idle: the interface's
     /// `+idle` selections).
     pub busy: Vec<u32>,
+    /// Units carried by a transport or held by a carrier / air staging
+    /// (moho's `GetTransportedBy`), with what carries them, by unit id: the
+    /// interface selects the carrier instead (`SelectUnits`).
+    pub carriers: Vec<(u32, u32)>,
     /// Upgrades completed since the last snapshot (old structure, new one):
     /// the interface moves its selection and control groups to the new one.
     pub upgrades: Vec<(u32, u32)>,
@@ -1175,8 +1216,34 @@ pub struct SnapshotSink {
     sent_game_over: bool,
     /// Lockstep with the consumer (`--headless-with-ui`): every snapshot is
     /// delivered (none dropped), and after each tick the sim waits for the
-    /// consumer to say it has handled it ([`await_consumer`]).
-    consumer: Option<Receiver<u64>>,
+    /// consumer to have handled all but the latest ([`await_consumer`]).
+    consumer: Option<Consumer>,
+}
+
+/// A consumer in lockstep with the sim ([`SnapshotSink::lockstep`]) has
+/// handled a snapshot.
+pub struct Handled {
+    /// The player commands it has sent so far (those in reply to this
+    /// snapshot last).
+    pub commands: u64,
+    /// How long it took (wall time, for `--bench`).
+    pub took: std::time::Duration,
+}
+
+/// A consumer in lockstep with the sim ([`SnapshotSink::lockstep`]).
+struct Consumer {
+    /// One message per snapshot handled.
+    rx: Receiver<Handled>,
+    /// Snapshots delivered to it.
+    sent: u64,
+    /// Snapshots it has said it handled.
+    handled: u64,
+    /// The commands it had sent by the last of those: what the sim may take
+    /// from it ([`consumer_commands`]).
+    commands: u64,
+    /// Its time on the snapshots it has handled since the last
+    /// [`take_consumer_time`].
+    took: std::time::Duration,
 }
 
 /// A connected sink/receiver pair (capacity: a few snapshots) and the
@@ -1212,37 +1279,68 @@ impl SnapshotSink {
         Self { consumer: self.consumer, ..Self::new(self.tx, self.in_flight, self.request) }
     }
 
-    /// Runs the sim in lockstep with the consumer: it sends the tick of
-    /// each snapshot it has handled (and anything it does in reply, such as
-    /// player commands, before that) on the returned sender, and the sim
-    /// waits for it after each tick. A consumer that goes away ends the
-    /// lockstep.
-    pub fn lockstep(&mut self) -> std::sync::mpsc::Sender<u64> {
+    /// Runs the sim in lockstep with the consumer: once it has handled a
+    /// snapshot (and sent its player commands in reply) it says so on the
+    /// returned sender. A consumer that goes away ends the lockstep.
+    pub fn lockstep(&mut self) -> std::sync::mpsc::Sender<Handled> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.consumer = Some(rx);
+        self.consumer = Some(Consumer { rx, sent: 0, handled: 0, commands: 0, took: std::time::Duration::ZERO });
         tx
+    }
+
+    /// A snapshot went out: one more for a consumer in lockstep to handle.
+    fn delivered(&mut self) {
+        if let Some(consumer) = self.consumer.as_mut() {
+            consumer.sent += 1;
+        }
     }
 }
 
 /// Between ticks, in lockstep with the consumer ([`SnapshotSink::lockstep`]):
-/// waits until it has handled the latest tick's snapshot, so what it sends
-/// back in reply lands on the next tick whatever the wall clock does.
+/// waits until it has handled every snapshot but the latest. It handles the
+/// latest while the sim runs the next tick, and the sim takes only the
+/// commands sent in reply to the ones it waited for
+/// ([`consumer_commands`]), so a reply to tick N's snapshot runs on tick
+/// N + 2 whatever the wall clock does.
 /// `waiting` runs every second of the wait (the stall watchdog's beat).
+/// The wait is timed as the `Interface` stage.
 pub fn await_consumer(lua: &mlua::Lua, waiting: impl Fn()) {
-    let Some(mut sink) = lua.app_data_mut::<SnapshotSink>() else { return };
-    let tick = sink.tick;
-    let Some(rx) = &sink.consumer else { return };
-    loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(handled) if handled >= tick => return,
-            Ok(_) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => waiting(),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                sink.consumer = None;
-                return;
+    let started = std::time::Instant::now();
+    {
+        let Some(mut sink) = lua.app_data_mut::<SnapshotSink>() else { return };
+        let Some(consumer) = sink.consumer.as_mut() else { return };
+        while consumer.handled + 1 < consumer.sent {
+            match consumer.rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(h) => {
+                    consumer.handled += 1;
+                    consumer.commands = h.commands;
+                    consumer.took += h.took;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => waiting(),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    sink.consumer = None;
+                    break;
+                }
             }
         }
     }
+    if let Some(mut t) = lua.app_data_mut::<crate::engine::watchdog::StageTimes>() {
+        t.add(crate::engine::watchdog::Phase::Interface, started.elapsed());
+    }
+}
+
+/// In lockstep with a consumer: its time on the snapshots it has handled
+/// since the last call (`--bench`'s interface series).
+pub fn take_consumer_time(lua: &mlua::Lua) -> Option<std::time::Duration> {
+    let mut sink = lua.app_data_mut::<SnapshotSink>()?;
+    Some(std::mem::take(&mut sink.consumer.as_mut()?.took))
+}
+
+/// In lockstep with a consumer: how many of its player commands the sim may
+/// take (those sent in reply to snapshots [`await_consumer`] waited for; the
+/// rest wait for a later tick). `None`: no lockstep, take what has come.
+pub fn consumer_commands(lua: &mlua::Lua) -> Option<u64> {
+    lua.app_data_ref::<SnapshotSink>()?.consumer.as_ref().map(|c| c.commands)
 }
 
 fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::engine::sim::category::CategorySet>) -> EntityView {
@@ -1280,6 +1378,7 @@ fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::eng
         build: f(e.fraction_complete),
         work: e.unit.as_deref().map_or(0.0, |u| f(u.work_progress)),
         shield: e.unit.as_deref().filter(|u| u.has_shield).map_or(-1.0, |u| f(u.shield_ratio)),
+        fuel: e.unit.as_deref().filter(|u| u.fuel_use_time > crate::engine::sim::math::Fx::ZERO).map_or(-1.0, |u| f(u.fuel_ratio)),
         blueprint: if e.kind == EntityKind::Projectile { e.cold.strategic_icon } else { e.category_index }.unwrap_or(u32::MAX),
         mesh: e.cold.render_mesh.unwrap_or(u32::MAX),
         scale: [f(e.cold.draw_scale.x), f(e.cold.draw_scale.y), f(e.cold.draw_scale.z)],
@@ -1929,6 +2028,7 @@ impl SnapshotSink {
         self.in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let snap = Snapshot { ticket: Some(Ticket(self.in_flight.clone())), ..snap };
         if self.tx.try_send(snap).is_ok() {
+            self.delivered();
             self.sent_vfs = true;
         }
     }
@@ -1952,6 +2052,7 @@ impl SnapshotSink {
         self.in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let snap = Snapshot { ticket: Some(Ticket(self.in_flight.clone())), ..snap };
         if self.tx.try_send(snap).is_ok() {
+            self.delivered();
             self.terrain_version = Some(t.version);
         }
     }
@@ -2107,18 +2208,31 @@ fn blueprint_pick(lua: &mlua::Lua, ids: &[String]) -> Vec<[f32; 5]> {
         .collect()
 }
 
+/// A blueprint's lifebar from its `LifeBarSize`, `LifeBarHeight` and
+/// `LifeBarOffset` (`None`: not given), with moho's defaults: one not
+/// given is the `REntityBlueprint` constructor's (MohoEngine.dll
+/// 0x10100840: size 1 at +0x100, height 0.1 at +0x104, offset 0 at
+/// +0xfc); a size or height of 0 or less is the lifebar's own fallback
+/// (0x104213f0 reads 1.5 and 0.125 from .data 0x10898ddc / 0x10898dd8). A
+/// probe of FAF (`probe_gfx_lifebars`) measured the size: a blueprint
+/// without `LifeBarSize` draws 1 world unit wide whatever its `SizeX`, and
+/// without `LifeBarOffset` sits at its position.
+fn lifebar([size, height, offset]: [Option<f32>; 3]) -> [f32; 3] {
+    let or = |v: Option<f32>, unset: f32, zero: f32| v.map_or(unset, |v| if v > 0.0 { v } else { zero });
+    [or(size, 1.0, 1.5), or(height, 0.1, 0.125), offset.unwrap_or(0.0)]
+}
+
 /// Each blueprint's lifebar (see [`Snapshot::blueprint_lifebars`]).
 fn blueprint_lifebars(lua: &mlua::Lua, ids: &[String]) -> Vec<[f32; 3]> {
     use mlua::prelude::*;
     let bps: Option<LuaTable> = lua.globals().raw_get("__blueprints").ok().flatten();
     ids.iter()
         .map(|id| {
-            let Some(bp) = bps.as_ref().and_then(|b| b.raw_get::<Option<LuaTable>>(id.as_str()).ok().flatten()) else { return [0.0; 3] };
+            let Some(bp) = bps.as_ref().and_then(|b| b.raw_get::<Option<LuaTable>>(id.as_str()).ok().flatten()) else { return lifebar([None; 3]) };
             if bp.raw_get::<Option<bool>>("LifeBarRender").ok().flatten() == Some(false) {
                 return [-1.0, 0.0, 0.0];
             }
-            let get = |k: &str| bp.raw_get::<Option<f64>>(k).ok().flatten().unwrap_or(0.0) as f32;
-            [get("LifeBarSize"), get("LifeBarHeight"), get("LifeBarOffset")]
+            lifebar(["LifeBarSize", "LifeBarHeight", "LifeBarOffset"].map(|k| bp.raw_get::<Option<f64>>(k).ok().flatten().map(|v| v as f32)))
         })
         .collect()
 }
@@ -2503,6 +2617,40 @@ fn f3(v: crate::engine::sim::math::FxVec3) -> [f32; 3] {
     [x as f32, y as f32, z as f32]
 }
 
+/// A unit's economy a second as the interface reads it (`GetEconData`):
+/// mass consumed, energy consumed, mass produced, energy produced, mass
+/// requested, energy requested. Consumption is as served. A missile in
+/// progress (its fractional economy event) shows as the unit's drain, as
+/// moho's silo build sets the unit's maintenance cost (`probe_ui_units` A: a
+/// tactical launcher reads 120 energy, 8.33 mass a second). `silo` is the
+/// `SiloBuildingAmmo` state's index.
+fn unit_econ(id: u32, u: &crate::engine::sim::entity::UnitData, silo: u32, events: Option<&crate::engine::sim::economy::EconomyEvents>) -> [f32; 6] {
+    let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
+    let served = f(u.resource_consumed);
+    let (mut cm, mut ce) = if u.consumption_active { (f(u.consumption_mass), f(u.consumption_energy)) } else { (0.0, 0.0) };
+    if u.states.contains(silo)
+        && let Some(ev) = events
+    {
+        for e in ev.map.values().filter(|e| e.unit == id && !e.whole_steps && !e.held && !e.done()) {
+            cm += f(e.mass) * 10.0;
+            ce += f(e.energy) * 10.0;
+        }
+    }
+    let (pm, pe) = if u.production_active { (f(u.production_mass), f(u.production_energy)) } else { (0.0, 0.0) };
+    [cm * served, ce * served, pm, pe, cm, ce]
+}
+
+/// Whether the viewer (`view_army`) may see `owner`'s orders and unit
+/// details: its own side's (allies included); observers (no view army)
+/// see everyone's.
+fn orders_visible(armies: Option<&crate::engine::sim::army::Armies>, view_army: Option<u32>, owner: Option<u32>) -> bool {
+    match (view_army, owner) {
+        (None, _) => true,
+        (Some(v), Some(o)) => o == v || armies.is_some_and(|a| a.alliance(v, o) == crate::engine::sim::army::Alliance::Ally),
+        (Some(_), None) => false,
+    }
+}
+
 /// Debug extras the renderer asked for (read-only over the sim).
 fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> DebugData {
     use crate::engine::sim::command::{CommandTarget, Commands};
@@ -2515,11 +2663,7 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
     // observers (no view army) see everyone's. A selected enemy shows no
     // command graph, path or orders, and the interface gets no queue for it.
     let armies = lua.app_data_ref::<crate::engine::sim::army::Armies>();
-    let orders_visible = |owner: Option<u32>| match (req.view_army, owner) {
-        (None, _) => true,
-        (Some(v), Some(o)) => o == v || armies.as_ref().is_some_and(|a| a.alliance(v, o) == crate::engine::sim::army::Alliance::Ally),
-        (Some(_), None) => false,
-    };
+    let orders_visible = |owner: Option<u32>| orders_visible(armies.as_deref(), req.view_army, owner);
     if let Some(e) = req.selected.and_then(|id| world.get(id)).filter(|e| !e.destroyed) {
         let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
         let mut sel = Selected {
@@ -2629,6 +2773,29 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
                 }
             }
         }
+        // Every unit's economy the interface may read (`GetEconData`): its
+        // own side's (moho's FAF reads it for unselected units, e.g. the
+        // assist-to-upgrade check of a mass extractor's adjacency) and the
+        // selected ones'. Units with none are left out (the getter's zeros).
+        {
+            let silo = crate::engine::sim::unit_state::UnitStates::index("SiloBuildingAmmo").expect("unit state");
+            let events = lua.app_data_ref::<crate::engine::sim::economy::EconomyEvents>();
+            for e in world.units().filter(|e| !e.destroyed && !e.cold.killed) {
+                let visible = orders_visible(e.army);
+                let Some(u) = e.unit.as_deref().filter(|_| visible || req.selection.binary_search(&e.id).is_ok()) else { continue };
+                let econ = unit_econ(e.id, u, silo, events.as_deref());
+                if econ == [0.0; 6] {
+                    continue;
+                }
+                out.econ.push((e.id, econ));
+                if req.econ_overlay && visible {
+                    let net = [econ[2] - econ[0], econ[3] - econ[1]];
+                    if net != [0.0, 0.0] {
+                        out.unit_econ.push((e.id, net));
+                    }
+                }
+            }
+        }
         let queue_factory = req.queue_factory.filter(|f| req.selection.binary_search(f).is_err());
         out.units = req
             .selection
@@ -2663,25 +2830,11 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
                     })
                     .collect();
                 let building_silo = u.states.contains(crate::engine::sim::unit_state::UnitStates::index("SiloBuildingAmmo").expect("unit state"));
-                let served = f(u.resource_consumed);
-                let (mut cm, mut ce) = if u.consumption_active { (f(u.consumption_mass), f(u.consumption_energy)) } else { (0.0, 0.0) };
-                // A missile in progress (its fractional economy event) shows
-                // as the unit's drain, as moho's silo build sets the unit's
-                // maintenance cost (`probe_ui_units` A: a tactical launcher
-                // reads 120 energy, 8.33 mass a second).
-                if building_silo && let Some(ev) = lua.app_data_ref::<crate::engine::sim::economy::EconomyEvents>() {
-                    for e in ev.map.values().filter(|e| e.unit == id && !e.whole_steps && !e.held && !e.done()) {
-                        cm += f(e.mass) * 10.0;
-                        ce += f(e.energy) * 10.0;
-                    }
-                }
-                let (pm, pe) = if u.production_active { (f(u.production_mass), f(u.production_energy)) } else { (0.0, 0.0) };
                 Some(UnitDetail {
                     id,
                     commands,
                     factory_commands,
                     focus: u.focus,
-                    econ: [cm * served, ce * served, pm, pe, cm, ce],
                     fuel: if u.fuel_use_time > crate::engine::sim::math::Fx::ZERO { f(u.fuel_ratio) } else { -1.0 },
                     fire_state: u.fire_state,
                     script_bits: u.script_bits,
@@ -3083,6 +3236,16 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
                 snap.busy.sort_unstable();
                 snap.busy.dedup();
             }
+            let mut attached = Vec::new();
+            world.attached_into(&mut attached);
+            // Only the viewer's side's cargo (as its units' details).
+            let armies = lua.app_data_ref::<crate::engine::sim::army::Armies>();
+            snap.carriers.extend(
+                attached
+                    .into_iter()
+                    .filter(|&id| world.get(id).is_some_and(|e| orders_visible(armies.as_deref(), request.view_army, e.army)))
+                    .filter_map(|id| crate::engine::api::transport::transported_by(world, id).map(|t| (id, t))),
+            );
             if !sink.sent_props {
                 let mut props = Vec::new();
                 build_where(world, structure, &mut props, |e| e.kind == EntityKind::Prop);
@@ -3267,6 +3430,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     };
     match sent {
         Ok(()) => {
+            sink.delivered();
             // Only mark one-off data as delivered once it actually went out.
             if terrain_version.is_some() {
                 sink.terrain_version = terrain_version;
@@ -3696,5 +3860,62 @@ mod parallel_build_tests {
         let (a, b) = (build(true), build(false));
         assert!(a.len() > 100_000, "a real build");
         assert!(a == b, "parallel entity side differs from the serial build");
+    }
+}
+
+#[cfg(test)]
+mod lifebar_tests {
+    /// Moho's lifebar defaults: a field not given is the blueprint
+    /// constructor's (size 1, height 0.1, offset 0), one of 0 or less the
+    /// lifebar's own fallback (1.5, 0.125); a given one as it is.
+    #[test]
+    fn lifebar_defaults_are_mohos() {
+        assert_eq!(super::lifebar([None; 3]), [1.0, 0.1, 0.0], "none given (FAF's OPC1001: SizeX 5, still 1 wide)");
+        assert_eq!(super::lifebar([Some(0.65), Some(0.075), Some(0.35)]), [0.65, 0.075, 0.35]);
+        assert_eq!(super::lifebar([Some(0.0), Some(0.0), Some(0.0)]), [1.5, 0.125, 0.0], "zeros");
+    }
+}
+
+#[cfg(test)]
+mod prop_list_tests {
+    use super::*;
+
+    fn view(id: u32, kind: ViewKind, x: f32) -> EntityView {
+        EntityView { id, kind, army: 0, position: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 1.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 }
+    }
+
+    fn ids(v: &[EntityView]) -> Vec<u32> {
+        v.iter().map(|e| e.id).collect()
+    }
+
+    /// The first snapshot's props, then changes: views changed, props gone
+    /// and new ones.
+    #[test]
+    fn prop_changes_keep_the_copy_in_id_order() {
+        let mut props = Props::new();
+        let first = Snapshot { props: Some(Arc::new([2, 4, 6, 8, 10].map(|id| view(id, ViewKind::Prop, 0.0)).to_vec())), ..Default::default() };
+        apply_props(&mut props, &first);
+        let list = |p: &Props| p.values().copied().collect::<Vec<_>>();
+        assert_eq!(ids(&list(&props)), [2, 4, 6, 8, 10]);
+        let changes = Snapshot {
+            prop_changes: vec![(1, Some(view(1, ViewKind::Prop, 0.0))), (4, None), (6, Some(view(6, ViewKind::Prop, 9.0))), (7, Some(view(7, ViewKind::Prop, 0.0))), (10, None), (11, None), (12, Some(view(12, ViewKind::Prop, 0.0)))],
+            ..Default::default()
+        };
+        apply_props(&mut props, &changes);
+        assert_eq!(ids(&list(&props)), [1, 2, 6, 7, 8, 12]);
+        assert_eq!(props[&6].position[0], 9.0);
+    }
+
+    /// Each view with its last-tick self, blended as a frame draws it; a
+    /// projectile fired since from its muzzle.
+    #[test]
+    fn views_pair_and_blend() {
+        let previous = [view(2, ViewKind::Unit, 0.0), view(4, ViewKind::Unit, 10.0)];
+        let latest = [view(1, ViewKind::Unit, 5.0), view(4, ViewKind::Unit, 20.0), view(6, ViewKind::Projectile, 8.0)];
+        let pairs: Vec<(u32, Option<u32>)> = paired(&latest, &previous).map(|(e, p)| (e.id, p.map(|p| p.id))).collect();
+        assert_eq!(pairs, [(1, None), (4, Some(4)), (6, None)]);
+        assert_eq!(latest[1].blended(Some(&previous[1]), None, 0.25).position[0], 12.5);
+        assert_eq!(latest[2].blended(None, Some([4.0, 0.0, 0.0]), 0.5).position[0], 6.0);
+        assert_eq!(latest[0].blended(None, None, 0.5).position[0], 5.0);
     }
 }

@@ -120,27 +120,22 @@ signatures! {
         GetScriptBit(unit: Obj<moho::UserUnit>, bit: f64) -> bool;
         GetUnitById(id: String) -> Option<Obj<moho::UserUnit>>;
         GetUnitCommandDataOfUnit(unit: Obj<moho::UserUnit>) -> (Vec<String>, Vec<String>, EntityCategory);
-        GpgNetSend(command: String, rest: mlua::Variadic<LuaValue>);
         /// Key name to action (a name, or a table with an `action`).
         /// The table given to `IN_AddKeyMapTable`.
         IncreaseBuildCountInQueue(queue_index: f64, count: f64);
         InternalCreateDiscoveryService(service_class: LuaTable) -> Obj<moho::DiscoveryService>;
         /// nil when the lobby can't be created (the network port is taken).
         InternalCreateLobby(lobby_com_class: LuaTable, protocol: String, local_port: f64, max_connections: f64, player_name: String, player_uid: Option<mlua::Either<String, f64>>, nat_traversal_provider: Option<LuaValue>) -> Option<Obj<moho::Lobby>>;
-        InternalSaveGame(filename: String, friendlyname: String, oncompletion: LuaFunction);
         /// `lua_params` is any serialisable value, sent with the command.
         /// `lua_params` is any serialisable value, sent with the command.
         KeycodeMSWToMaui(charcode: f64) -> f64;
         KeycodeMauiToMSW(charcode: f64) -> f64;
         LaunchGPGNet();
-        LaunchSinglePlayerSession(session_info: LuaTable);
-        LoadSavedGame(filename: String) -> bool;
         OpenURL(url: String);
         OrientFromDir(vector: Vector) -> Quaternion;
         PlayTutorialVO(params: LuaValue);
         PrefetchSession(mapname: String, mods: Vec<LuaTable>, hipri: Option<bool>);
         RemoveProfileDirectories(profile: String);
-        RenderOverlayEconomy(render: bool);
         RenderOverlayIntel(render: bool);
         RenderOverlayMilitary(render: bool);
         SavePreferences();
@@ -155,7 +150,6 @@ signatures! {
         SetInvertMidMouseButton(flag: bool);
         /// Range overlay names; an empty list turns them off.
         SetPreference(key: String, obj: LuaValue);
-        SyncPlayableRect(region: Rect);
         UISelectAndZoomTo(userunit: Obj<moho::UserUnit>, seconds: Option<f64>);
         UIZoomTo(units: Vec<Obj<moho::UserUnit>>, seconds: Option<f64>);
         ValidateUnitsList(units: Vec<Obj<moho::UserUnit>>) -> Vec<Obj<moho::UserUnit>>;

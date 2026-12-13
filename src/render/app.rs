@@ -26,7 +26,21 @@ pub struct App {
     control: std::sync::Arc<crate::engine::snapshot::SimControl>,
     options: super::Options,
     proxy: winit::event_loop::EventLoopProxy<UserEvent>,
+    /// Heads whose present thread asked for a frame not yet made
+    /// ([`DEFER_FRAMES`]): made at the window's `RedrawRequested`.
+    wanted: [bool; 2],
 }
+
+/// Frames are made at the window's `RedrawRequested`, not in the
+/// present thread's `PresentReady` (issue #236). On Windows that event is
+/// a posted message, and the queue hands every posted message out before
+/// any input: a main thread slower than its present thread found the next
+/// `PresentReady` already posted each time it finished a frame, so hover,
+/// clicks, keys and title-bar drags waited for as long as that lasted.
+/// `WM_PAINT` (`RedrawRequested`) comes only once the input is through.
+/// macOS and Linux don't order their queues so: their frames stay made
+/// straight away.
+const DEFER_FRAMES: bool = cfg!(windows);
 
 impl App {
     pub fn new(
@@ -40,6 +54,7 @@ impl App {
     ) -> Self {
         Self {
             proxy,
+            wanted: [false; 2],
             state: None,
             collector,
             debug_ui,
@@ -68,6 +83,11 @@ impl ApplicationHandler<UserEvent> for App {
             attributes = attributes.with_position(crate::render::state::centred(&m, size));
         }
         let window = Arc::new(event_loop.create_window(attributes).expect("failed to create window"));
+        // `--bench-window`: in front, so it isn't drawn at a hidden window's
+        // rate (its frames wouldn't count).
+        if rts_core_engine::engine::bench_frames::enabled() {
+            window.focus_window();
+        }
         let Some(snapshots) = self.snapshots.take() else { return };
         let state = pollster::block_on(RenderState::new(
             window,
@@ -94,6 +114,13 @@ impl ApplicationHandler<UserEvent> for App {
             Some(s) => s,
             None => return,
         };
+        // The player is at a window: a surface the present thread is
+        // leaving alone (one that held a frame up: its display asleep) is
+        // asked again (`Command::Wake`), a few times a second at most.
+        if matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::Focused(true)) && s.last_wake.elapsed() >= WAKE_EVERY {
+            s.last_wake = std::time::Instant::now();
+            s.command_heads(|| crate::render::present::Command::Wake);
+        }
         // The second head's window: its own size and scale; the cursor
         // moves onto it; keys and buttons are shared (one keyboard focus).
         let second = s.second.as_ref().and_then(|h| h.window.as_ref()).is_some_and(|w| w.id() == id);
@@ -135,7 +162,13 @@ impl ApplicationHandler<UserEvent> for App {
                     s.close_second_head();
                     return;
                 }
-                WindowEvent::RedrawRequested | WindowEvent::Focused(_) => return,
+                WindowEvent::RedrawRequested => {
+                    if std::mem::take(&mut self.wanted[1]) {
+                        make_frame(s, event_loop, 1);
+                    }
+                    return;
+                }
+                WindowEvent::Focused(_) => return,
                 _ => {}
             }
         }
@@ -189,8 +222,14 @@ impl ApplicationHandler<UserEvent> for App {
             // Onto another monitor: with a second head, its refresh paces
             // this window's frames too.
             WindowEvent::Moved(_) => s.pace_main(),
-            // Frames are the present thread's (`user_event`).
-            WindowEvent::RedrawRequested => return,
+            // Frames are the present thread's: one it asked for is made
+            // now (`DEFER_FRAMES`); others (egui's, the OS's) make none.
+            WindowEvent::RedrawRequested => {
+                if std::mem::take(&mut self.wanted[0]) {
+                    make_frame(s, event_loop, 0);
+                }
+                return;
+            }
             _ => {}
         }
 
@@ -338,6 +377,11 @@ impl ApplicationHandler<UserEvent> for App {
         // (the window closed, the interface's Exit, a `--ticks` run done,
         // the app quit without a `CloseRequested`), key bindings and
         // options set this run are kept.
+        //
+        // And however it ends, it ends: what follows is the GPU's objects
+        // let go of, which waits on the device (a queue that never
+        // finished its work held a `--ticks` run's exit for good).
+        exit_soon();
         if let Some(s) = &self.state
             && let Some(vm) = &s.ui
         {
@@ -356,27 +400,59 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let UserEvent::PresentReady(head) = event;
         let Some(s) = self.state.as_mut() else { return };
-        if head == 1 {
-            frame::second_frame(s);
+        if !DEFER_FRAMES {
+            make_frame(s, event_loop, head);
             return;
         }
-        frame::render_frame(s);
-        // The second head the interface's profile asked for.
-        s.make_second_head(event_loop);
-        apply_cursor(s, event_loop);
-        // The interface's Exit (`ExitApplication`).
-        if s.ui.as_ref().is_some_and(|vm| vm.exit_requested().unwrap_or(false)) {
-            event_loop.exit();
-            return;
+        // Made at the head's `RedrawRequested`, after any input waiting.
+        self.wanted[head] = true;
+        let window = if head == 0 { Some(&s.window) } else { s.second.as_ref().and_then(|h| h.window.as_ref()) };
+        if let Some(w) = window {
+            w.request_redraw();
         }
-        // A `--ticks` run's sim has finished and gone: close, once any
-        // screenshot is taken.
-        if s.exit_when_sim_ends && s.world.sim_ended && s.screenshot.is_none() {
-            tracing::info!("sim ticks complete: closing the window");
-            event_loop.exit();
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // A frame asked for whose `RedrawRequested` didn't come before the
+        // queue ran dry (a hidden or minimised window may get no
+        // `WM_PAINT`; a windowless second head has none): made now, or the
+        // present thread would wait for it for good.
+        let Some(s) = self.state.as_mut() else { return };
+        for head in 0..2 {
+            if std::mem::take(&mut self.wanted[head]) {
+                make_frame(s, event_loop, head);
+            }
         }
     }
 }
+
+/// Head `head`'s next frame, the one its present thread asked for, with
+/// what follows the main window's.
+fn make_frame(s: &mut RenderState, event_loop: &ActiveEventLoop, head: usize) {
+    if head == 1 {
+        frame::second_frame(s);
+        return;
+    }
+    frame::render_frame(s);
+    // The second head the interface's profile asked for.
+    s.make_second_head(event_loop);
+    apply_cursor(s, event_loop);
+    // The interface's Exit (`ExitApplication`).
+    if s.ui.as_ref().is_some_and(|vm| vm.exit_requested().unwrap_or(false)) {
+        event_loop.exit();
+        return;
+    }
+    // A `--ticks` run's sim has finished and gone: close, once any
+    // screenshot is taken.
+    if s.exit_when_sim_ends && s.world.sim_ended && s.screenshot.is_none() {
+        tracing::info!("sim ticks complete: closing the window");
+        event_loop.exit();
+    }
+}
+
+/// The shortest time between two `Command::Wake`s (input comes a thousand
+/// times a second).
+const WAKE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How much to enlarge a cursor image so it shows at its logical size: macOS
 /// (winit makes the cursor's image `width x height` points) and Wayland (the
@@ -687,15 +763,16 @@ impl ScrollState {
 
 }
 
-/// The window was closed: the process ends within [`EXIT_GRACE`] even if a
-/// thread holds it up (the engine thread stuck in a stalled networked
-/// game kept a closed game running until it was killed). A clean shutdown
-/// finishes well before.
+/// The window was closed, or the run is over (`exiting`): the process
+/// ends within [`EXIT_GRACE`] even if a thread holds it up (the engine
+/// thread stuck in a stalled networked game kept a closed game running
+/// until it was killed; a graphics device that never finishes its work
+/// holds whoever lets go of it). A clean shutdown finishes well before.
 fn exit_soon() {
     const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
     let _ = std::thread::Builder::new().name("exit".into()).spawn(|| {
         std::thread::sleep(EXIT_GRACE);
-        tracing::warn!("the window closed but the process didn't end: exiting");
+        tracing::warn!("the game closed but the process didn't end: exiting");
         std::process::exit(0);
     });
 }

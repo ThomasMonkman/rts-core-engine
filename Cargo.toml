@@ -2,7 +2,7 @@ cargo-features = ["codegen-backend"]
 
 [package]
 name = "rts-core-engine"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 repository = "https://github.com/ThomasMonkman/rts-core-engine"
 # Never published to crates.io (cargo-about then leaves it out of the
@@ -188,6 +188,9 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 # The "where is the game?" folder picker when the install isn't found
 # (src/install.rs).
 rfd = "0.17"
+# The scene's lock, handed fairly between the heads' present threads
+# (src/render/present.rs); the version wgpu already uses.
+parking_lot = "0.12"
 # The machine a log came from (OS, CPU, memory: src/diagnostics.rs).
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 # Watching the folder mounts for `--enable-disk-watch` (src/engine/disk_watch.rs).
@@ -197,7 +200,11 @@ notify = "8"
 wgpu = { version = "29", default-features = false, features = ["std", "metal", "wgsl", "parking_lot"] }
 # The GPU memory in use (MTLDevice.currentAllocatedSize, the status bar);
 # the version wgpu-hal already uses.
-objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice", "MTLBlitCommandEncoder", "MTLCommandBuffer", "MTLCommandEncoder", "MTLDrawable", "MTLPixelFormat", "MTLTexture"] }
+# Taking a window's drawables on a thread of their own (vsync off:
+# src/render/drawables.rs); the versions wgpu-hal already uses.
+objc2 = "0.6"
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-metal", "CALayer", "CAMetalLayer"] }
 # Opting the windowed game out of App Nap (src/render/mod.rs).
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSString"] }
 
@@ -215,6 +222,11 @@ ash = { version = "0.38", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[target.'cfg(windows)'.build-dependencies]
+# The exe's version resource (`build.rs`): the FAF client reads its
+# ProductName to tell a rebuilt engine from moho's exe.
+winresource = "0.1"
 
 # Luau with moho-compat VM patches (see vendor/luau0-src/MOHO_PATCHES.md).
 [patch.crates-io]

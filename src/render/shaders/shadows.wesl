@@ -1,12 +1,12 @@
 // Sun shadow casters (`render/shadows.rs`).
 import package::vertex_motion::{STILL, UNDULATING, BLOATING, motion_world};
+import package::mesh_data::{mesh_instance, bone_matrix};
 
 // x of `params`: moho's shader `time` (game ticks the frame shows).
 struct Light { vp: mat4x4<f32>, params: vec4<f32> };
 @group(0) @binding(0) var<uniform> light: Light;
 @group(1) @binding(0) var albedo_tex: texture_2d<f32>;
 @group(1) @binding(2) var smp: sampler;
-@group(2) @binding(0) var<storage, read> palette: array<mat4x4<f32>>;
 
 struct Out {
     @builtin(position) clip: vec4<f32>,
@@ -15,18 +15,20 @@ struct Out {
 
 @vertex fn vs_shadow(
     @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) bone: u32,
-    @location(4) m0: vec4<f32>, @location(5) m1: vec4<f32>, @location(6) m2: vec4<f32>, @location(7) m3: vec4<f32>,
-    @location(8) team: vec4<f32>, @location(9) params: vec4<f32>, @location(10) bones: vec4<u32>,
+    @builtin(instance_index) instance: u32,
 ) -> Out {
-    var model = mat4x4<f32>(m0, m1, m2, m3);
+    let inst = mesh_instance(instance);
+    let m3 = inst.m3;
+    let team = inst.team;
+    let bones = inst.bones;
+    var model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
     if (bones.x != 0xffffffffu) {
-        model = model * palette[bones.x + bone];
+        model = model * bone_matrix(bones.x + bone);
     }
     // A Seraphim unit being built grows from a quarter size, and so does its
     // shadow (moho's `SeraphimBuildDepthVS`, the `SeraphimBuild` techniques'
     // depth technique; the other build techniques cast at full size).
-    // `bones.z` marks it (set for the caster list only), `team.a` is the
-    // fraction complete.
+    // `bones.z` marks it, `team.a` is the fraction complete.
     let p = pos * select(1.0, 0.25 + 0.75 * team.a, bones.z == 1u);
     var world = (model * vec4<f32>(p, 1.0)).xyz;
     if (bones.y != STILL) {

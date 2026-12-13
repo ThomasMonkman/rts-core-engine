@@ -55,8 +55,8 @@ fn repo_scripts_are_game_lua() {
             if own {
                 assert_eq!(hash_comment::rewrite(&source), source, "{}: `#` is a comment in game Lua (table.getn)", f.display());
                 assert_eq!(
-                    translated.matches("bit32.bxor").count(),
-                    source.matches("bit32.bxor").count(),
+                    translated.matches("__bit_xor").count(),
+                    source.matches("__bit_xor").count(),
                     "{}: `^` is XOR in game Lua (math.pow)",
                     f.display()
                 );
@@ -227,4 +227,29 @@ fn actual_fa_files_translate_preserves_line_numbers() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Where FAF uses `ipairs` as a value, which the ipairs pass points at the
+/// slower Lua 5.0 shim: it should be nowhere in the sim's hot paths, and no
+/// file should lose a direct `ipairs(t)` call.
+#[test]
+#[ignore = "requires ../fa checkout, run explicitly"]
+fn ipairs_value_uses_in_fa() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fa");
+    let mut files = Vec::new();
+    lua_files(&root, &mut files);
+    files.sort();
+    assert!(!files.is_empty(), "no .lua files found");
+    let mut sites = 0;
+    for f in &files {
+        let Ok(raw) = std::fs::read_to_string(f) else { continue };
+        let out = super::ipairs50::rewrite(&raw);
+        let n = out.matches("__ipairs50").count() - raw.matches("__ipairs50").count();
+        if n > 0 {
+            println!("{}: {n}", f.strip_prefix(&root).unwrap_or(f).display());
+            sites += n;
+        }
+        assert_eq!(out.matches("ipairs(").count(), raw.matches("ipairs(").count(), "{}", f.display());
+    }
+    println!("=== ipairs value uses rewritten in ../fa: {sites} ===");
 }

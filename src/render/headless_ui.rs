@@ -7,8 +7,11 @@
 //! it: the Sync tables, the units, one beat and one frame of
 //! [`FRAME_SECONDS`]. Its orders and `SimCallback`s become player commands
 //! through [`PlayerControl`], on the window's order channel. Only then is
-//! the tick acknowledged, so the sim applies them on the next tick, the
-//! same tick in every run of the game.
+//! the snapshot acknowledged, with the count of commands sent so far. The
+//! sim runs the next tick meanwhile and waits only before the one after
+//! (`snapshot::await_consumer`), taking exactly the commands acknowledged:
+//! they land a tick later than with no overlap, but on the same tick in
+//! every run of the game.
 //!
 //! Left out (nothing to look at): cameras moving, picks, the draw list,
 //! sounds. A frame-paced window may run several frames a tick or several
@@ -17,8 +20,8 @@
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
-use rts_core_engine::engine::snapshot::{Snapshot, ViewKind};
-use rts_core_engine::ui::{UnitInfo, UserVm};
+use rts_core_engine::engine::snapshot::Snapshot;
+use rts_core_engine::ui::UserVm;
 
 use super::player::PlayerControl;
 use super::world::World;
@@ -57,10 +60,15 @@ struct Driver {
 
 /// Runs the interface on the snapshots from `rx` until the sim ends (the
 /// channel closes), acknowledging each on `handled` once its commands are
-/// on `orders`.
-pub fn run(rx: Receiver<Snapshot>, handled: Sender<u64>, orders: crate::engine::sim::input::OrderSender, options: Options) {
+/// on `orders` (with the count of commands sent so far).
+pub fn run(rx: Receiver<Snapshot>, handled: Sender<rts_core_engine::engine::snapshot::Handled>, orders: crate::engine::sim::input::OrderSender, options: Options) {
+    let sent = orders.clone();
+    // The interface's units are the snapshot's as they are (a window's are
+    // blended between two).
+    let mut world = World::new(SCREEN.0, SCREEN.1);
+    world.fixed_blend = Some(1.0);
     let mut d = Driver {
-        world: World::new(SCREEN.0, SCREEN.1),
+        world,
         player: PlayerControl::new(options.player, Vec::new(), Some(orders)),
         vm: None,
         booting: None,
@@ -78,18 +86,13 @@ pub fn run(rx: Receiver<Snapshot>, handled: Sender<u64>, orders: crate::engine::
     // time, handed on through this one.
     let (one_tx, one) = std::sync::mpsc::channel();
     while let Ok(snap) = rx.recv() {
-        let tick = snap.tick;
+        let started = std::time::Instant::now();
         let _ = one_tx.send(snap);
         drop(d.world.receive(&one, SCREEN.0 as f32 / SCREEN.1 as f32));
-        // The interface's units are the snapshot's (a window's are
-        // interpolated between two); props aren't units.
-        if let Some(latest) = &d.world.latest {
-            d.world.frame.entities = Arc::new(latest.entities.iter().filter(|e| e.kind != ViewKind::Prop).copied().collect());
-        }
         if !d.failed {
             d.update();
         }
-        if handled.send(tick).is_err() {
+        if handled.send(rts_core_engine::engine::snapshot::Handled { commands: sent.sent(), took: started.elapsed() }).is_err() {
             break;
         }
     }
@@ -130,7 +133,7 @@ impl Driver {
         }
         let w = &self.world;
         let (Some(armies), Some(scenario)) = (w.armies.clone(), w.scenario.clone()) else { return };
-        if w.tick < 10 && !w.entities().iter().any(|e| e.army != 0) {
+        if w.tick < 10 && !w.latest_entities().iter().any(|e| e.army != 0) {
             return;
         }
         let Some(vm) = self.booting.take() else { return };
@@ -171,7 +174,7 @@ impl Driver {
         let states: Vec<rts_core_engine::ui::CameraState> = w
             .cameras
             .iter()
-            .map(|(name, c)| rts_core_engine::ui::CameraState { name: name.to_owned(), focus: c.target.into(), zoom: c.zoom, min: c.min_zoom, max: c.max_zoom, pitch: c.pitch(), heading: c.heading })
+            .map(|(name, c)| rts_core_engine::ui::CameraState { name: name.to_owned(), focus: c.target.into(), zoom: c.zoom, min: c.min_zoom, max: c.max_zoom, pitch: c.pitch(), heading: c.heading, moving: false })
             .collect();
         let _ = vm.set_camera_states(&states);
         let _ = vm.take_camera_requests();
@@ -229,13 +232,12 @@ impl Driver {
             self.selection = self.player.selection.clone();
         }
         if w.tick != self.ui_tick {
-            vm.set_world(w.entities().iter().filter(|e| e.army != 0 && e.is_interface_unit()).map(|e| UnitInfo::from_view(e, w.blueprint_name(e.blueprint))).collect());
-            vm.set_busy(w.latest.as_ref().map_or(&[][..], |l| l.busy.as_slice()));
-            vm.set_unselectable(w.entities().iter().filter(|e| e.attached || e.in_builder || w.unselectable(e)).map(|e| e.id).collect());
+            vm.set_world(w.ui_world());
             if let Some(d) = &w.deposits {
                 vm.set_deposits(d.clone());
             }
-            let _ = vm.refresh_held_units(&self.selection, |others| w.interface_units(others));
+            let _ = vm.refresh_held_units(&self.selection);
+
             if vm.update_units(&w.interface_units(&self.selection)).unwrap_or(false)
                 && let Err(e) = vm.refresh_selection()
             {
@@ -290,7 +292,7 @@ impl Driver {
                 Some(kind) => {
                     use rts_core_engine::engine::sim::command::CommandKind as K;
                     let queue = if matches!(kind, K::BuildFactory | K::Upgrade) { !o.clear } else { false };
-                    self.player.issue_ui(w, o.units.as_deref(), kind, o.blueprint.as_deref(), o.count, queue);
+                    self.player.issue_ui(w, o.units.as_deref(), kind, o.blueprint.as_deref(), o.count, queue, o.position);
                 }
                 None => tracing::debug!(command = o.command, "interface order not supported yet"),
             }
@@ -339,8 +341,9 @@ mod tests {
         let (first, applied) = game(150, "a");
         let sent = callbacks(&applied);
         // `--ui-lua` runs 6 interface seconds in (one frame a tick): the
-        // ping goes out with tick 60's reply and runs at the next.
-        assert!(sent.contains(&(61, "SpawnPing".to_string())), "the interface's ping reached the sim: {sent:?}");
+        // ping goes out with tick 60's reply, which the sim waits for only
+        // after tick 61 (it ran 61 meanwhile), so it runs at 62.
+        assert!(sent.contains(&(62, "SpawnPing".to_string())), "the interface's ping reached the sim: {sent:?}");
         let (second, again) = game(150, "b");
         assert_eq!(callbacks(&again), sent, "the same commands on the same ticks");
         assert_eq!(second, first, "the same game");

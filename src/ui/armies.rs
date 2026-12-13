@@ -159,12 +159,18 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     Ok(())
 }
 
-/// Fills FAF's score data (`hotstats.scoreData`, which its score screen
-/// waits for) with every playing army at zero, in the shape of FAF's sim
-/// score table, unless the sim's has already arrived.
+/// Fills the score screen's score data (FAF's `hotstats.scoreData`, which
+/// its score screen waits for; the retail game's is `scoreaccum.scoreData`,
+/// as its `score.lua` reads, with no `hotstats.lua`) with every playing army
+/// at zero, in the shape of the sim's score table, unless the sim's has
+/// already arrived.
 pub fn fill_score_data(lua: &Lua) -> LuaResult<()> {
+    const HOTSTATS: &str = "/lua/ui/dialogs/hotstats.lua";
+    const SCOREACCUM: &str = "/lua/ui/game/scoreaccum.lua";
     let import: LuaFunction = lua.globals().get("import")?;
-    let score_data: LuaTable = import.call::<LuaTable>("/lua/ui/dialogs/hotstats.lua")?.get("scoreData")?;
+    let exists: LuaFunction = lua.globals().get("DiskGetFileInfo")?;
+    let module = if truthy(&exists.call::<LuaValue>(HOTSTATS)?) { HOTSTATS } else { SCOREACCUM };
+    let score_data: LuaTable = import.call::<LuaTable>(module)?.get("scoreData")?;
     if ["interval", "current", "history"].iter().all(|k| score_data.get::<LuaValue>(*k).is_ok_and(|v| truthy(&v))) {
         return Ok(());
     }

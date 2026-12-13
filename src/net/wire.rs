@@ -12,7 +12,7 @@ use crate::engine::sim::lua_data::LuaData;
 
 /// Bumped whenever a message changes shape: peers with another version are
 /// turned away at the handshake.
-pub const PROTOCOL: u32 = 9;
+pub const PROTOCOL: u32 = 10;
 
 /// Largest frame accepted (a launch configuration with every mod is a few
 /// KB; lobby chat far less).
@@ -72,11 +72,13 @@ pub enum Msg {
     /// a second, so every client can show the whole mesh's pings (the ping
     /// grid). Not passed to the lobby or the lockstep.
     Pings { pings: Vec<PeerPing> },
-    /// The sender's installed sim mods, (uid, hash of its files) by uid,
-    /// sent once to each member on connecting: the host refuses to launch
-    /// while anyone's copy of a game mod is missing or differs
-    /// ([`NetCore::mod_problems`](super::core::NetCore::mod_problems)).
-    Mods { mods: Vec<(String, u64)> },
+    /// The sender's installed sim mods by uid, sent to each member on
+    /// connecting, and again when the sender has downloaded one: the host
+    /// refuses to launch while anyone's copy of a game mod is missing or
+    /// differs ([`NetCore::mod_problems`](super::core::NetCore::mod_problems)).
+    /// A joiner downloads the host's game mods it lacks from FAF's vault by
+    /// their name, version and folder (`net::mod_download`).
+    Mods { mods: Vec<ModEntry> },
     /// The sender's checksum after `tick` part by part
     /// (`sim::checksum::PART_NAMES`), sent on its first desync with each
     /// peer: the receiver logs which parts differ.
@@ -85,6 +87,20 @@ pub enum Msg {
 
 /// Most mods a [`Msg::Mods`] may list.
 const MAX_MODS: usize = 1 << 16;
+
+/// One installed sim mod in [`Msg::Mods`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModEntry {
+    pub uid: String,
+    /// `engine::mods::hash` of its files.
+    pub hash: u64,
+    /// `mod_info.lua`'s `name` and `version`: the vault's zip is named
+    /// after them (`net::mod_download::vault_name`).
+    pub name: String,
+    pub version: String,
+    /// Its folder under `/mods` (lowercase).
+    pub folder: String,
+}
 
 /// One entry of [`Msg::Pings`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,9 +236,12 @@ impl Msg {
             Msg::Mods { mods } => {
                 w.push(17);
                 put_u32(w, mods.len() as u32);
-                for (uid, hash) in mods {
-                    put_str(w, uid);
-                    put_u64(w, *hash);
+                for m in mods {
+                    put_str(w, &m.uid);
+                    put_u64(w, m.hash);
+                    put_str(w, &m.name);
+                    put_str(w, &m.version);
+                    put_str(w, &m.folder);
                 }
             }
             Msg::Established { peers } => {
@@ -318,7 +337,7 @@ impl Msg {
                 if n > MAX_MODS {
                     return Err(format!("{n} mods"));
                 }
-                Msg::Mods { mods: (0..n).map(|_| Ok((take_str(r)?, take_u64(r)?))).collect::<Result<_, String>>()? }
+                Msg::Mods { mods: (0..n).map(|_| Ok(ModEntry { uid: take_str(r)?, hash: take_u64(r)?, name: take_str(r)?, version: take_str(r)?, folder: take_str(r)? })).collect::<Result<_, String>>()? }
             }
             18 => {
                 let tick = take_u64(r)?;
@@ -436,7 +455,12 @@ mod tests {
             Msg::EjectVote { target: 3 },
             Msg::Pause { paused: true },
             Msg::ChecksumParts { tick: 12418, parts: vec![1, 2, u64::MAX] },
-            Msg::Mods { mods: vec![("74A9EAB2-E851-11DB-A1F1-F2C755D89593".into(), 0x45062f596479d75e), ("x".into(), 0)] },
+            Msg::Mods {
+                mods: vec![
+                    ModEntry { uid: "74A9EAB2-E851-11DB-A1F1-F2C755D89593".into(), hash: 0x45062f596479d75e, name: "Smart Tactical Missiles".into(), version: "21".into(), folder: "smarttacticalmissiles".into() },
+                    ModEntry { uid: "x".into(), hash: 0, name: String::new(), version: String::new(), folder: String::new() },
+                ],
+            },
             Msg::Pings { pings: vec![PeerPing { peer: 2, rtt_us: 45_000, rtt99_us: 61_000, path: PathKind::IrohRelay }, PeerPing { peer: 3, rtt_us: 900, rtt99_us: 2_100, path: PathKind::Udp }] },
         ];
         for m in msgs {

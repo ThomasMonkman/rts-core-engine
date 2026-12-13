@@ -59,6 +59,10 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
     let networked = take_networked_input(lua, now);
     let Some(due) = take_due(lua, now, networked) else { return Ok(()) };
     for s in due {
+        // Every command the sim runs, on the tick it runs (the replay line):
+        // when two runs' checksums differ, diffing these says whether input
+        // did it (`grep "command applied"`).
+        tracing::info!(tick = now, line = %crate::engine::sim::input::encode(&s), "command applied");
         if let Some(mut r) = lua.app_data_mut::<Recorder>() {
             use std::io::Write;
             let _ = writeln!(r.0, "{}", crate::engine::sim::input::encode(&s));
@@ -85,7 +89,8 @@ fn take_networked_input(lua: &Lua, now: u64) -> bool {
     if lua.app_data_ref::<crate::net::lockstep::Lockstep>().is_none() {
         return false;
     }
-    let mut local = lua.app_data_mut::<InputLink>().map(|mut l| l.drain()).unwrap_or_default();
+    let limit = crate::engine::snapshot::consumer_commands(lua);
+    let mut local = lua.app_data_mut::<InputLink>().map(|mut l| l.drain(limit)).unwrap_or_default();
     if let Some(mut bot) = lua.app_data_mut::<crate::net::bot::Bot>() {
         local.extend(bot.commands(lua, now));
     }
@@ -114,7 +119,8 @@ fn take_due(lua: &Lua, now: u64, networked: bool) -> Option<Vec<Scheduled>> {
         // game speed changes still apply (as moho's replay speed keys).
         let replay = lua.app_data_ref::<crate::engine::api::army::Replay>().is_some_and(|r| r.0);
         let keep = |c: &PlayerCommand| !replay || matches!(c.toggle, Some(crate::engine::sim::input::Toggle::GameSpeed(_)));
-        link.drain_into(&mut stream, now, crate::engine::api::command_source::local_source(lua), keep);
+        let limit = crate::engine::snapshot::consumer_commands(lua);
+        link.drain_into(&mut stream, now, crate::engine::api::command_source::local_source(lua), limit, keep);
     }
     (!stream.is_empty()).then(|| stream.take_due(now))
 }
@@ -376,13 +382,15 @@ fn finish(lua: &Lua, c: &PlayerCommand, units: &[EntityId], target: CommandTarge
             };
             issue(lua, &units, c.kind, CommandTarget::None, Some(bp), c.count.max(1));
         }
-        // Unload-specific carries its cargo filter on the command (a raw
-        // expression here, parsed against the category domain: unparsable
-        // or absent means everything, like a plain unload).
+        // Unload-specific: one order shared by the transports and the cargo
+        // picked in the construction panel (the interface sends both), so
+        // the transport lets off the cargo holding it (`api::transport`).
+        // It may carry a cargo filter too (a raw expression here, parsed
+        // against the category domain: unparsable or absent means none).
         CommandKind::TransportUnloadSpecificUnits => {
             let handle = issue(lua, units, CommandKind::TransportUnloadSpecificUnits, target, None, 0);
             match c.category.as_deref() {
-                None => tracing::debug!("TransportUnloadSpecificUnits without a category: unloading everything"),
+                None => {}
                 Some(expr) => match crate::engine::api::categories::domain(lua).and_then(|d| d.parse(expr).map_err(LuaError::runtime)) {
                     Ok(set) => {
                         if let Some(cmd) = lua.app_data_mut::<Commands>().expect("Commands not in app_data").get_mut(handle.0) {

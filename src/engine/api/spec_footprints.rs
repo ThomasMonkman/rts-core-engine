@@ -152,10 +152,11 @@ mod tests {
     fn parses_and_spawns_specs() {
         let lua = Lua::new();
         register_safe(&lua).unwrap();
+        crate::engine::api::shims::register(&lua).unwrap();
 
         // Mirrors FAF's `lua/footprints.lua`: layer-cap globals combined with the
         // bitwise `|` (e.g. `Caps = LAND | SEABED`). Run through `translate()` so
-        // the `|` is rewritten to `bit32.bor` before the Luau VM sees it — the
+        // the `|` is rewritten to `__bit_or` before the Luau VM sees it — the
         // same path real blueprint scripts take.
         let src = translate(
             r#"

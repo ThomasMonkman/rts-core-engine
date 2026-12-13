@@ -9,7 +9,19 @@ local data = {}
 rawset(_G, '__engine_unit_objects', objects)
 rawset(_G, '__engine_unit_data', data)
 
-local function d(self) return data[self._id] end
+-- The beat the engine is on: a held unit's basics written in an earlier one
+-- are written again from this beat's snapshot when first read (the engine
+-- doesn't rewrite every held unit each beat).
+local beat = 0
+function __engine_units_beat(n) beat = n end
+
+-- Unit `id`'s data, its basics this beat's.
+local function fresh(id)
+    local u = data[id]
+    if u and u.stamp ~= beat then __engine_refresh_unit(id) end
+    return u
+end
+local function d(self) return fresh(self._id) end
 
 methods.GetEntityId = function(self) return tostring(self._id) end
 methods.GetUnitId = function(self) local u = d(self) return u and u.bp end
@@ -300,9 +312,10 @@ end
 -- prediction the sim never confirms.
 function __engine_predict_command(ids, kind, clear)
     for _, id in ids do
-        local u = data[id]
+        local u = fresh(id)
         if u then
             local q = {}
+
             if not clear then
                 for _, c in u.queue or {} do table.insert(q, c) end
             end

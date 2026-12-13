@@ -33,8 +33,8 @@ use super::globals::{FRAME_FORMAT, GLOW_FORMAT};
 const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/ranges.wgsl"));
 const BIN_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/ranges_bin.wgsl"));
 /// Group uniforms are this far apart (the dynamic offset alignment).
-const GROUP_STRIDE: u64 = 256;
-const MAX_GROUPS: usize = 64;
+pub(super) const GROUP_STRIDE: u64 = 256;
+pub(super) const MAX_GROUPS: usize = 64;
 /// The cells of all a view's grids, at most.
 const MAX_CELLS: usize = 1 << 20;
 /// Words per cell (`ranges_grid.wesl` `CELL_WORDS`), after the list
@@ -79,9 +79,9 @@ pub struct Group {
 /// A group's colour and the index of its grid.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GroupUniform {
-    color: [f32; 4],
-    index: [u32; 4],
+pub(super) struct GroupUniform {
+    pub color: [f32; 4],
+    pub index: [u32; 4],
 }
 
 /// A group's grid (`ranges_grid.wesl` `Grid`): origin (world xz), cell size;

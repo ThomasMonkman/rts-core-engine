@@ -1,7 +1,7 @@
 //! What is drawn with the world, laid out on the GPU side at the frame's
 //! interpolated positions so it stays on its units: strategic icons over
 //! the units and projectiles (drawn in the interface pass, under the
-//! interface), and the world overlays (lifebars, order ETAs, the drag box,
+//! interface), and the world overlays (order ETAs, the drag box,
 //! debug paths) in their own egui context. The main thread's part comes in
 //! the frame's input ([`OverlayState`]); the icons' rectangles go back to it
 //! for picking.
@@ -33,16 +33,17 @@ pub struct OverlayState {
     pub projectile_icons: Arc<Vec<Option<crate::engine::sim::projectile::ProjectileIcon>>>,
 }
 
-/// What the overlays read: the frame's scene (interpolated entities, the
-/// views' icon lists, the latest snapshot) and the main thread's input.
+/// What the overlays read: the frame's scene (its entities as drawn, on
+/// demand; the latest snapshot) and the main thread's input.
 pub struct Sources<'a> {
     pub scene: &'a Scene,
     pub input: &'a FrameInput,
 }
 
 impl Sources<'_> {
-    fn entities(&self) -> &[crate::engine::snapshot::EntityView] {
-        &self.scene.frame_entities
+    /// Entity `id` as the frame draws it.
+    fn entity(&self, id: u32) -> Option<crate::engine::snapshot::EntityView> {
+        self.scene.drawn()?.get(id)
     }
 
     /// The view under window pixel (x, y) and its camera (as
@@ -52,12 +53,6 @@ impl Sources<'_> {
         let shown = |v: &&super::camera::View| self.input.cameras.get(&v.camera).is_some();
         let v = views.iter().rev().filter(|v| v.contains(x, y)).find(shown).or_else(|| views.iter().find(shown))?;
         Some((v, self.input.cameras.get(&v.camera)?))
-    }
-
-    /// Whether army `b` is `a`'s ally.
-    fn allied(&self, a: u32, b: u32) -> bool {
-        use crate::engine::sim::army::Alliance;
-        self.input.overlays.alliances.as_deref().is_some_and(|l| l.iter().any(|&(f, t, x)| f == a && t == b && x == Alliance::Ally))
     }
 
     fn debug(&self) -> Option<&crate::engine::snapshot::DebugData> {
@@ -79,15 +74,11 @@ pub struct IconInfo {
     pub paths: [Arc<str>; 4],
 }
 
-/// The icons' sizes, read once from their texture headers.
+/// Textures' sizes, read once from their headers (the projectiles' icons,
+/// the economy overlay's).
 #[derive(Default)]
 pub struct IconCache {
-    info: std::collections::HashMap<String, IconInfo>,
     sizes: std::collections::HashMap<String, (u32, u32)>,
-    /// The frame's icon layers and draw order ([`draw_order`]), kept to
-    /// reuse their memory.
-    layers: Vec<u8>,
-    order: Vec<u32>,
 }
 
 /// What decides whose lifebars show (moho's `ui_RenderUnitBars`,
@@ -106,15 +97,20 @@ pub struct BarRules {
 /// View depth from which lifebars aren't drawn (moho's `ui_LifebarLOD`,
 /// 200: MohoEngine.dll .data 0x10898de0, compared with the view depth at
 /// 0x1042087e).
-const LIFEBAR_LOD: f32 = 200.0;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const LIFEBAR_LOD: f32 = 200.0;
 
-/// Moho's lifebar rule (MohoEngine.dll 0x10420869-0x10420911), for a unit
+/// Moho's lifebar rule as the CPU states it: the frame's passes apply it
+/// on the GPU (`table.wesl` `bar_shown`), and
+/// `gpu_bar_lists_match_the_cpu_rule` holds the two together.
+/// (MohoEngine.dll 0x10420869-0x10420911.) For a unit
 /// that can carry one (`scene::shows_bar`), at any health: bars on, then
 /// the player's own and allied units (every unit when observing), or an
 /// enemy in sight that is forced (`UI_ForceLifbarsOnEnemy`) or under the
 /// cursor; a unit attached to another (on a transport) only with Show
 /// Lifebars of Attached Units. `allied`: the unit's army is the viewer's
 /// or allied to it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn bar_visible(e: &crate::engine::snapshot::EntityView, allied: bool, rules: &BarRules) -> bool {
     use crate::engine::snapshot::Sighting;
     if !rules.render || (e.attached && !rules.show_attached) {
@@ -123,29 +119,13 @@ pub fn bar_visible(e: &crate::engine::snapshot::EntityView, allied: bool, rules:
     rules.viewer.is_none() || allied || (e.sighting == Sighting::Seen && (rules.force_enemy || rules.hovered == Some(e.id)))
 }
 
-/// The lifebar's colour at `health` (0-1): moho's `ui_LifeBarGoodColor`
-/// above `ui_LifeBarGoodCutoff`, `ui_LifeBarMedColor` above
-/// `ui_LifeBarBadCutoff`, else `ui_LifeBarBadColor` (defaults green, yellow,
-/// red, 0.75 and 0.25: MohoEngine.dll .data 0x10898e04-0x10898e14, chosen
-/// at 0x104216ed).
-pub fn lifebar_color(health: f32) -> egui::Color32 {
-    if health > 0.75 {
-        egui::Color32::from_rgb(0, 255, 0)
-    } else if health > 0.25 {
-        egui::Color32::from_rgb(255, 255, 0)
-    } else {
-        egui::Color32::from_rgb(255, 0, 0)
-    }
-}
-
-/// Health bars, paths, weapon ranges and the selection marker, drawn in
-/// their own egui context (over the 3D scene, under the interface).
-/// Lifebars: the on-screen units that can carry one (`scene::shows_bar`;
-/// the posed frame collects them) that moho's rule shows
-/// ([`bar_visible`]), nearer than [`LIFEBAR_LOD`] in view depth.
+/// Paths, weapon ranges and the selection marker, drawn in their own egui
+/// context (over the 3D scene, under the interface). (The lifebars are the
+/// entity table's: `icons.wesl` `vs_bar`, by `table.wesl` `bar_shown`,
+/// whose CPU twin is [`bar_visible`] with [`LIFEBAR_LOD`].)
 pub fn draw_world_overlays(ctx: &egui::Context, scene: &Sources) {
     let player = &scene.input.overlays;
-    let (cursor, rules) = (player.cursor, player.rules);
+    let cursor = player.cursor;
     // Each world view's, clipped to it (egui points).
     let ppp = ctx.pixels_per_point();
     for (index, view) in scene.input.views.iter().enumerate() {
@@ -153,10 +133,11 @@ pub fn draw_world_overlays(ctx: &egui::Context, scene: &Sources) {
         let [l, t, r, b] = view.rect.map(|v| v / ppp);
         let clip = egui::Rect::from_min_max(egui::Pos2::new(l, t), egui::Pos2::new(r, b));
         let painter = ctx.layer_painter(egui::LayerId::background()).with_clip_rect(clip);
-        let to_screen = |p: glam::Vec3| view.project(cam, p).map(|[x, y]| egui::Pos2::new(x / ppp, y / ppp));
+        let projector = view.projector(cam);
+        let to_screen = |p: glam::Vec3| projector.project(p).map(|[x, y]| egui::Pos2::new(x / ppp, y / ppp));
         let started_here = |p: Option<(f64, f64)>| p.is_some_and(|(x, y)| scene.view_at(x as f32, y as f32).is_some_and(|(v, _)| std::ptr::eq(v, view)));
         let here = [started_here(player.left_press), started_here(player.right_press.map(|p| p.0))];
-        draw_view_overlays(&painter, clip, scene, index, cam, &to_screen, player, cursor, rules, here);
+        draw_view_overlays(&painter, scene, index, &to_screen, player, cursor, here);
     }
 }
 
@@ -167,75 +148,15 @@ pub fn draw_world_overlays(ctx: &egui::Context, scene: &Sources) {
 #[allow(clippy::too_many_arguments)]
 fn draw_view_overlays(
     painter: &egui::Painter,
-    clip: egui::Rect,
     scene: &Sources,
     index: usize,
-    cam: &crate::render::camera::Camera,
     to_screen: &dyn Fn(glam::Vec3) -> Option<egui::Pos2>,
     player: &OverlayState,
     cursor: Option<(f64, f64)>,
-    rules: BarRules,
     here: [bool; 2],
 ) {
     use egui::{Color32, Pos2, Stroke};
-    let by_id = |id: u32| scene.entities().binary_search_by_key(&id, |e| e.id).ok().map(|i| &scene.entities()[i]);
-    // Lifebars, by moho's rule, nearer than its LOD in view depth.
-    {
-        let forward = (cam.target - cam.eye()).normalize_or_zero();
-        let eye = cam.eye();
-        let (right, down) = cam.ground_axes();
-        let allied = |e: &crate::engine::snapshot::EntityView| rules.viewer.is_some_and(|v| v == e.army || scene.allied(v, e.army));
-        let bars = scene.scene.bars.iter().filter_map(|&i| scene.entities().get(i as usize));
-        for e in bars.filter(|e| (glam::Vec3::from_array(e.position) - eye).dot(forward) < LIFEBAR_LOD && bar_visible(e, allied(e), &rules)) {
-            // Any work above 0 (moho clamps it to 1 when drawing).
-            let working = e.work > 0.0;
-            // Moho draws the bars flat under the unit, sized in world units
-            // by its blueprint: `LifeBarSize` wide and `LifeBarHeight` tall,
-            // `LifeBarOffset` towards the bottom of the screen, along the
-            // ground (south unless the camera is turned). Without them, the
-            // collision box.
-            let life = player.lifebars.as_deref().and_then(|l| l.get(e.blueprint as usize)).copied().unwrap_or_default();
-            if life[0] < 0.0 {
-                continue;
-            }
-            let (size, height, offset) = if life[0] > 0.0 { (life[0], life[1].max(0.05), life[2]) } else { (e.half[0] * 2.0, 0.075, e.half[2]) };
-            let at = glam::Vec3::from_array(e.position) + down * offset;
-            let (Some(l), Some(r)) = (to_screen(at - right * size / 2.0), to_screen(at + right * size / 2.0)) else { continue };
-            // Off the view: nothing to draw (a big battle has thousands of
-            // damaged units out of view).
-            if r.x < clip.min.x || l.x > clip.max.x || l.y < clip.min.y - 16.0 || l.y > clip.max.y {
-                continue;
-            }
-            let w = r.x - l.x;
-            let h = (height * w / size).max(2.0);
-            // Progress in moho's `ui_ProgressBarColor` (MohoEngine.dll
-            // 0x10898e24: 0xFFFF9900, orange): an unfinished unit's
-            // construction in place of its health, else its job (building,
-            // an upgrade, an enhancement, a missile) under the health bar.
-            let progress = Color32::from_rgb(0xFF, 0x99, 0x00);
-            let mut y = l.y;
-            let mut bar = |frac: f32, color: Color32| {
-                let r = egui::Rect::from_min_size(Pos2::new(l.x, y), egui::vec2(w, h));
-                painter.rect_filled(r.expand(1.0), 0.0, Color32::from_black_alpha(200));
-                painter.rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(w * frac.clamp(0.0, 1.0), h)), 0.0, color);
-                y += h + 1.0;
-            };
-            if e.build < 1.0 {
-                bar(e.build, progress);
-            } else {
-                bar(e.health, lifebar_color(e.health));
-                // Its shield under it, in the blue of the interface's
-                // shield bar (`unit-build-over-panel/shieldbar.dds`:
-                // 0x00C2F7), then its job.
-                if e.shield >= 0.0 {
-                    bar(e.shield, Color32::from_rgb(0x00, 0xC2, 0xF7));
-                }
-                if working {
-                    bar(e.work, progress);
-                }
-            }
-        }
-    }
+    let by_id = |id: u32| scene.entity(id);
     let Some(debug) = scene.debug() else { return };
     let ground = |x: f32, z: f32| glam::Vec3::new(x, scene.surface_at(x, z) + 0.3, z);
     for (_, pts) in &debug.paths {
@@ -350,109 +271,64 @@ fn draw_orders(
     }
 }
 
-/// Units zoomed out past their `IconFadeInZoom` (and past their last LOD
-/// cutoff) as their strategic icons (FA's
-/// `/textures/ui/common/game/strategicicons/<StrategicIconName>_rest.dds`,
-/// `_selected` when selected), at the texture's own pixel size, centred on
-/// the unit, its grey fill in its army's colour (`DrawItem::Icon`).
-pub fn icon_items(scene: &Sources, cache: &mut IconCache) -> (Vec<rts_core_engine::ui::controls::DrawItem>, Vec<(u32, [f32; 4])>) {
-    let mut out = projectile_icon_items(scene, cache);
-    let input = scene.input;
-    let Some(names) = input.blueprint_icons.clone() else { return (out, Vec::new()) };
-    let vfs = scene.scene.vfs().cloned();
-    // Units (seen, or identified on radar: army colour); blips (a plain
-    // contact shape, grey) and remembered structures (their own icon,
-    // army colour); then the enemy jammers' fake contacts (no entity: the
-    // jammer's contact shape).
-    let fakes = scene.scene.latest.as_ref().map(|l| l.fake_blips.clone()).unwrap_or_default();
-    let scale = input.ui_scale;
-    let icon_scale = input.settings.icon_scale;
-    let margin = 32.0 * scale * icon_scale;
-    // Icon names (blips: their generic shape), borrowed or made per kind.
-    let layers = input.blueprint_icon_layer.as_deref();
-    let layer_of = |bp: u32| layers.and_then(|l| l.get(bp as usize).copied()).unwrap_or(0);
-    let blip_names: std::collections::BTreeMap<u32, &'static str> = scene
-        .scene
-        .icons
-        .iter()
-        .flatten()
-        .filter(|i| i.4 == super::scene::IconKind::Blip)
-        .map(|i| i.3)
-        .chain(fakes.iter().map(|f| f.blueprint))
-        .filter_map(|bp| Some((bp, unidentified_icon(names.get(bp as usize).filter(|n| !n.is_empty())?, layer_of(bp) == AIR_LAYER))))
-        .collect();
-    let info_of = |icon_info: &mut std::collections::HashMap<String, IconInfo>, name: &str| icon_info_of(icon_info, vfs.as_ref(), name).sizes[0];
-    // Each view's icons (the lists the frame posed, by camera), clipped to
-    // the view. Laid out first (at the resting state's size: what the
-    // cursor picks), so the one under the cursor (the topmost: drawn last)
-    // shows its `_over` state; the selected states' frames draw around that.
-    let lists: Vec<(crate::render::camera::View, crate::render::camera::Camera, usize)> = scene
-        .scene
-        .icon_cameras
-        .iter()
-        .enumerate()
-        .filter_map(|(i, name)| Some((input.views.iter().find(|v| v.camera == *name)?.clone(), *input.cameras.get(name)?, i)))
-        .collect();
-    // Laid out: (id, icon name, tint, rect, alpha, the view's rect, draw layer).
-    let mut laid: Vec<(u32, &str, Option<[f32; 3]>, [f32; 4], f32, [f32; 4], u8)> = Vec::new();
-    for (view, cam, i) in &lists {
-        let shown = scene.scene.icons[*i].iter().filter_map(|&(id, pos, army, bp, kind, alpha)| {
-            let name = names.get(bp as usize).filter(|n| !n.is_empty())?;
-            // (A contact's layer would give its kind away: the bottom one.)
-            Some(match kind {
-                super::scene::IconKind::Blip => (id, pos, Some(UNIDENTIFIED), *blip_names.get(&bp)?, alpha, 0),
-                // Its real shape in its army's colour: scouted, so known
-                // (probe_re3_intel: remembered structures stay army-coloured
-                // after radar loss).
-                super::scene::IconKind::Remembered => (id, pos, Some(crate::render::scene::army_color(&input.army_rgb, army)), name.as_str(), alpha, layer_of(bp)),
-                super::scene::IconKind::Full => (id, pos, Some(crate::render::scene::army_color(&input.army_rgb, army)), name.as_str(), alpha, layer_of(bp)),
-            })
-        });
-        let fake = fakes.iter().map(|f| (u32::MAX, f.position, Some(UNIDENTIFIED), blip_names.get(&f.blueprint).copied().unwrap_or(LAND_CONTACT), 1.0, 0));
-        let [l, t, r, b] = view.rect;
-        for (id, pos, army, name, alpha, layer) in shown.chain(fake) {
-            let Some([x, y]) = view.project(cam, glam::Vec3::from_array(pos)) else { continue };
-            if x < l - margin || y < t - margin || x > r + margin || y > b + margin {
-                continue;
-            }
-            let (w, h) = info_of(&mut cache.info, name);
-            if w == 0 {
-                continue;
-            }
-            // The icon's texture size is logical pixels.
-            let (hw, hh) = icon_half_size((w, h), icon_scale, scale);
-            laid.push((id, name, army, [x - hw, y - hh, x + hw, y + hh], alpha, view.rect, layer));
-        }
+/// What a view shows of an entity's strategic icon: `table.wesl`
+/// `icon_shown` on the CPU, for the main thread's picks (which icon is
+/// under the cursor) and the test that holds the GPU's lists to it. The
+/// rules are there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IconShown {
+    /// Its blueprint's contact shape (grey), not its own icon.
+    pub contact: bool,
+    pub alpha: f32,
+    /// Its draw layer (`SELECTED_LAYER` when selected).
+    pub layer: u8,
+}
+
+/// The view an icon is asked about ([`icon_shown`]).
+#[derive(Clone, Copy, Debug)]
+pub struct IconView {
+    pub zoom: f32,
+    /// A world view's LOD plane; `None`: the minimap.
+    pub lod: Option<crate::render::camera::LodPlane>,
+    /// Always Show Strategic Icons.
+    pub always: bool,
+}
+
+/// Entity `e`'s icon in `view`: `named` (its blueprint names an icon),
+/// the blueprint's `layer` and `IconFadeInZoom`, its mesh's last LOD
+/// `cutoff` (`f32::MAX`: never past it).
+pub fn icon_shown(e: &crate::engine::snapshot::EntityView, named: bool, layer: u8, fade: Option<f32>, cutoff: f32, view: &IconView, selected: bool) -> Option<IconShown> {
+    use crate::engine::snapshot::{Sighting, ViewKind};
+    if !named {
+        return None;
     }
-    let (mut layered, mut order) = (std::mem::take(&mut cache.layers), std::mem::take(&mut cache.order));
-    layered.clear();
-    layered.extend(laid.iter().map(|l| if input.selection.binary_search(&l.0).is_ok() { SELECTED_LAYER } else { l.6 }));
-    draw_order(&layered, &mut order);
-    let inside = |r: &[f32; 4], x: f32, y: f32| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
-    let over = input.cursor.and_then(|[cx, cy]| {
-        order.iter().rev().map(|&i| &laid[i as usize]).find(|(id, _, _, r, _, v, _)| *id != u32::MAX && inside(r, cx, cy) && inside(v, cx, cy)).map(|l| l.0)
-    });
-    out.reserve(laid.len());
-    for &(id, name, army, rect, alpha, clip, _) in hovered_last(&order, |i| over == Some(laid[i as usize].0)).map(|i| &laid[i as usize]) {
-        let selected = input.selection.binary_search(&id).is_ok();
-        let state = match (selected, over == Some(id)) {
-            (false, false) => 0,
-            (false, true) => 1,
-            (true, false) => 2,
-            (true, true) => 3,
+    let unit = matches!(e.kind, ViewKind::Unit | ViewKind::Structure);
+    let contact = IconShown { contact: true, alpha: 1.0, layer: 0 };
+    let layered = |alpha: f32| IconShown { contact: false, alpha, layer: if selected { SELECTED_LAYER } else { layer } };
+    let Some(lod) = &view.lod else {
+        return match (unit && e.army != 0, e.sighting) {
+            (false, _) => None,
+            (true, Sighting::Blip) => Some(contact),
+            (true, _) => Some(layered(1.0)),
         };
-        let [r, g, b] = army.unwrap_or(UNIDENTIFIED);
-        let Some(info) = cache.info.get(name) else { continue };
-        // The state's texture at its own size, on the resting icon's centre.
-        let (w, h) = info.sizes[state];
-        let (cx, cy) = ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0);
-        let (hw, hh) = icon_half_size((w, h), icon_scale, scale);
-        let Some((rect, uv)) = clip_quad(pixel_rect(cx, cy, hw, hh), clip) else { continue };
-        out.push(rts_core_engine::ui::controls::DrawItem::Icon { rect, texture: info.paths[state].clone(), uv, color: [r, g, b, alpha] });
+    };
+    if e.sighting == Sighting::Blip {
+        return Some(IconShown { layer: if selected { SELECTED_LAYER } else { 0 }, ..contact });
     }
-    let rects = laid.iter().filter(|l| l.0 != u32::MAX).filter_map(|l| Some((l.0, clip_quad(l.3, l.5)?.0))).collect();
-    (cache.layers, cache.order) = (layered, order);
-    (out, rects)
+    if e.sighting == Sighting::Identified && e.kind != ViewKind::Structure {
+        return Some(layered(1.0));
+    }
+    if !(unit && e.army != 0 && e.half != [0.0; 3]) {
+        return None;
+    }
+    let past = e.mesh != u32::MAX && lod.metric(glam::Vec3::from_array(e.position)) > cutoff;
+    if past || view.always {
+        return Some(layered(1.0));
+    }
+    match fade {
+        Some(fade) if fade >= 0.0 && view.zoom >= fade => Some(layered(((view.zoom - fade) / (fade * 0.15).max(1.0)).clamp(0.0, 1.0))),
+        _ => None,
+    }
 }
 
 /// A DDS texture's width and height from its header.
@@ -475,27 +351,12 @@ pub fn icon_info_of<'a>(info: &'a mut std::collections::HashMap<String, IconInfo
 }
 
 /// A selected unit's icon layer: over the blueprints' layers
-/// (`snapshot::icon_layer`).
+/// (`snapshot::icon_layer`). FA's icon pass keeps four, drawn bottom first
+/// (SupremeCommander.exe 0x8616a2): everything else (0), aircraft (1),
+/// `StrategicIconSortPriority` under 65 (2), selected units (3); within a
+/// layer in entity order, and the icon under the cursor over every layer
+/// (the frame's compute passes list them so: `frame_compute.wesl`).
 pub(crate) const SELECTED_LAYER: u8 = 3;
-
-/// The order to draw strategic icons in (indices), from each one's layer,
-/// bottom first, as FA's icon pass keeps them (SupremeCommander.exe
-/// 0x8616a2): everything else (0), aircraft (1), `StrategicIconSortPriority`
-/// under 65 (2), selected units (3); within a layer in the order given. A
-/// pass per layer, nothing but indices moved: 48k icons (a zoomed-out
-/// 63-army battle) in ~0.07 ms, half a counting scatter's time.
-pub(crate) fn draw_order(layers: &[u8], order: &mut Vec<u32>) {
-    order.clear();
-    for layer in 0..=SELECTED_LAYER {
-        order.extend(layers.iter().enumerate().filter(|&(_, &l)| l == layer).map(|(i, _)| i as u32));
-    }
-}
-
-/// `order` with the hovered icon(s) moved last: FA draws the icon under the
-/// cursor over every layer.
-fn hovered_last<'a>(order: &'a [u32], hovered: impl Fn(u32) -> bool + Copy + 'a) -> impl Iterator<Item = u32> + 'a {
-    order.iter().copied().filter(move |&i| !hovered(i)).chain(order.iter().copied().filter(move |&i| hovered(i)))
-}
 
 /// The part of `rect` inside `clip`, and its texture coordinates (of the
 /// whole texture over `rect`); `None` if none of it is.
@@ -525,14 +386,8 @@ pub(crate) fn icon_half_size((w, h): (u32, u32), icon_scale: f32, display: f32) 
     ((w / 2) as f32 * icon_scale * display, (h / 2) as f32 * icon_scale * display)
 }
 
-/// Radar and sonar contacts' colour: FAF's `UnidentifiedColor` ("FF808080",
-/// `/lua/GameColors.lua`; moho reads it through `GetUnidentifiedColor`,
-/// MohoEngine.dll 0x100f2980). On screen their fill reads (128, 128, 128)
-/// running; (94, 94, 94) under FAF's pause overlay.
-pub const UNIDENTIFIED: [f32; 3] = [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0];
-
 /// The land contact's shape (also when a contact's unit has no icon).
-const LAND_CONTACT: &str = "icon_land_generic";
+pub(crate) const LAND_CONTACT: &str = "icon_land_generic";
 
 /// Every aircraft's contact shape (FAF's `GenericIcons.Air`).
 const AIR_CONTACT: &str = "icon_fighter_generic";
@@ -564,52 +419,14 @@ pub(crate) fn unidentified_icon(name: &str, air: bool) -> &'static str {
 /// Zoom from which projectiles are drawn as strategic icons (moho's
 /// `UI_StrategicProjectileLOD`, 128 by default: MohoEngine.dll .data
 /// 0x10898d8c, compared with `CameraGetZoom` at 0x10427330; its description
-/// says "LODMetric" but the code reads the zoom).
+/// says "LODMetric" but the code reads the zoom): a yellow square
+/// `StrategicIconSize` pixels across centred on the projectile, or its
+/// `StrategicIconName` texture at the texture's own size (moho also pulses
+/// a glow over those; not drawn yet), under the units' strategic icons
+/// (MohoEngine.dll 0x104272f0). Drawn from the entity table with the
+/// units' (`table.wesl` `icon_shown`, `PROJECTILE_ICON_ZOOM`).
+#[cfg(test)]
 pub(crate) const STRATEGIC_PROJECTILE_ZOOM: f32 = 128.0;
-/// Their colour without an icon texture: moho's `UI_forceWeaponsToYellow`
-/// (on by default) draws them `FromSolidColor(0xFFFFFF00)` (0x10427732).
-pub(crate) const PROJECTILE_ICON_YELLOW: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
-
-/// Projectiles on the strategic view, as moho draws them zoomed out
-/// (MohoEngine.dll 0x104272f0): a yellow square `StrategicIconSize` pixels
-/// across centred on the projectile, or its `StrategicIconName` texture at
-/// the texture's own size (moho also pulses a glow over those; not drawn
-/// yet). Under the units' strategic icons.
-fn projectile_icon_items(scene: &Sources, cache: &mut IconCache) -> Vec<rts_core_engine::ui::controls::DrawItem> {
-    let mut out = Vec::new();
-    let input = scene.input;
-    let vfs = scene.scene.vfs().cloned();
-    let px = input.ui_scale;
-    for view in &input.views {
-        let Some(cam) = input.cameras.get(&view.camera).filter(|c| c.zoom >= STRATEGIC_PROJECTILE_ZOOM) else { continue };
-        let [l, t, r, b] = view.rect;
-        for e in scene.scene.frame_entities.iter().filter(|e| e.kind == crate::engine::snapshot::ViewKind::Projectile) {
-            let Some(Some(icon)) = input.overlays.projectile_icons.get(e.blueprint as usize) else { continue };
-            let Some([x, y]) = view.project(cam, glam::Vec3::from_array(e.position)) else { continue };
-            let (w, h, texture, color) = match &icon.texture {
-                Some(path) => {
-                    let (w, h) = *cache.sizes.entry(path.clone()).or_insert_with(|| {
-                        let header = vfs.as_ref().and_then(|v| v.read().ok()?.read(path).ok());
-                        rts_core_engine::engine::assets::dds::image_size(header.as_deref().unwrap_or(&[])).unwrap_or((0, 0))
-                    });
-                    (w as f32, h as f32, Some(path.clone()), [1.0; 4])
-                }
-                None => (icon.size, icon.size, None, PROJECTILE_ICON_YELLOW),
-            };
-            // Sizes are logical pixels, as the interface's.
-            let (w, h) = (w * px, h * px);
-            if w <= 0.0 || x < l - w || y < t - h || x > r + w || y > b + h {
-                continue;
-            }
-            let (x, y) = (x.round(), y.round());
-            let Some((rect, uv)) = clip_quad([x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0], view.rect) else { continue };
-            out.push(rts_core_engine::ui::controls::DrawItem::Quad { rect, texture, uv, color, tiled: false });
-        }
-    }
-    out
-}
-
-
 #[cfg(test)]
 mod icon_tests {
     /// Moho halves the texture in whole texels before the patch's scale.
@@ -628,14 +445,12 @@ mod icon_tests {
         assert_eq!(super::icon_half_size((16, 16), 1.5, 2.0), (24.0, 24.0));
     }
 
-    /// FA's four icon lists, bottom to top: everything else, aircraft,
-    /// `StrategicIconSortPriority` under 65, selected; the hovered icon
-    /// over them all. Entity order within a list.
+    /// FA's four icon layers, bottom to top: everything else, aircraft,
+    /// `StrategicIconSortPriority` under 65, selected.
     #[test]
-    fn icons_draw_in_layers_hovered_on_top() {
+    fn icon_layers_follow_the_sort_priority() {
         use crate::engine::snapshot::icon_layer;
-        // (id, layer) in entity order: an ACU, a tank, an air scout, a
-        // second tank (selected), a mass extractor (hovered), a T1 engineer.
+        // An ACU, a tank, an air scout, a mass extractor, a T1 engineer.
         let acu = icon_layer(Some(15.0), false);
         let tank = icon_layer(Some(135.0), false);
         let scout = icon_layer(Some(207.0), true);
@@ -644,14 +459,41 @@ mod icon_tests {
         assert_eq!((acu, tank, scout, extractor, engineer), (2, 0, 1, 0, 2));
         assert_eq!(icon_layer(Some(65.0), false), 0, "65 and over: no priority layer");
         assert_eq!(icon_layer(None, false), 2, "unset is 0: under 65");
-        // Units 1-6 at indices 0-5; the second tank (index 3) selected.
-        let layers = [acu, tank, scout, super::SELECTED_LAYER, extractor, engineer];
-        let mut order = Vec::new();
-        super::draw_order(&layers, &mut order);
-        assert_eq!(order, vec![1, 4, 2, 0, 5, 3]);
-        // The extractor (index 4) hovered: last of all.
-        let drawn: Vec<u32> = super::hovered_last(&order, |i| i == 4).map(|i| i + 1).collect();
-        assert_eq!(drawn, vec![2, 3, 1, 6, 4, 5]);
+    }
+
+    /// What a view shows of a unit's icon (`table.wesl` `icon_shown`).
+    #[test]
+    fn icons_show_by_zoom_lod_and_sighting() {
+        use super::{icon_shown, IconShown, IconView, SELECTED_LAYER};
+        use crate::engine::snapshot::{EntityView, Sighting, ViewKind};
+        let unit = EntityView { id: 7, kind: ViewKind::Unit, army: 1, position: [0.0, 0.0, -100.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        // A camera looking down -z from the origin: the unit is 100 along it.
+        let lod = crate::render::camera::LodPlane::new(glam::Vec3::ZERO, glam::Vec3::NEG_Z, 1.0);
+        let view = |zoom: f32| IconView { zoom, lod: Some(lod), always: false };
+        let shown = |e: &EntityView, zoom: f32, cutoff: f32| icon_shown(e, true, 1, Some(130.0), cutoff, &view(zoom), false);
+        let full = |alpha: f32| Some(IconShown { contact: false, alpha, layer: 1 });
+        assert_eq!(shown(&unit, 100.0, 215.0), None, "zoomed in: the mesh alone");
+        assert_eq!(shown(&unit, 130.0, 215.0), full(0.0), "the fade begins at IconFadeInZoom");
+        assert_eq!(shown(&unit, 139.75, 215.0), full(0.5), "over the next 15% of zoom");
+        assert_eq!(shown(&unit, 400.0, 215.0), full(1.0));
+        assert_eq!(shown(&unit, 100.0, 80.0), full(1.0), "past the mesh's last cutoff: the icon alone");
+        assert_eq!(shown(&EntityView { mesh: u32::MAX, ..unit }, 100.0, 80.0), None, "no mesh: no cutoff to be past");
+        assert_eq!(icon_shown(&unit, true, 1, Some(130.0), 215.0, &IconView { always: true, ..view(20.0) }, false), full(1.0), "Always Show Strategic Icons");
+        assert_eq!(icon_shown(&unit, true, 1, Some(130.0), 215.0, &view(400.0), true), Some(IconShown { contact: false, alpha: 1.0, layer: SELECTED_LAYER }), "selected: the top layer");
+        assert_eq!(icon_shown(&unit, false, 1, Some(130.0), 215.0, &view(400.0), false), None, "no icon name");
+        assert_eq!(shown(&EntityView { half: [0.0; 3], ..unit }, 400.0, 215.0), None, "an upgrade inside its structure");
+        assert_eq!(shown(&EntityView { army: 0, ..unit }, 400.0, 215.0), None);
+        assert_eq!(shown(&EntityView { kind: ViewKind::Dying, ..unit }, 400.0, 215.0), None);
+        // Contacts and remembered units, at any zoom.
+        assert_eq!(shown(&EntityView { sighting: Sighting::Blip, ..unit }, 20.0, 215.0), Some(IconShown { contact: true, alpha: 1.0, layer: 0 }), "a blip: its contact shape on the bottom layer");
+        assert_eq!(shown(&EntityView { sighting: Sighting::Identified, ..unit }, 20.0, 215.0), full(1.0), "seen before, on radar now");
+        assert_eq!(shown(&EntityView { sighting: Sighting::Identified, kind: ViewKind::Structure, ..unit }, 20.0, 215.0), None, "a remembered structure follows the zoom");
+        // The minimap: every army's units at any zoom.
+        let minimap = IconView { zoom: 20.0, lod: None, always: false };
+        assert_eq!(icon_shown(&unit, true, 1, Some(130.0), 215.0, &minimap, false), full(1.0));
+        assert_eq!(icon_shown(&EntityView { half: [0.0; 3], ..unit }, true, 1, None, 215.0, &minimap, false), full(1.0));
+        assert_eq!(icon_shown(&EntityView { sighting: Sighting::Blip, ..unit }, true, 1, None, 215.0, &minimap, true), Some(IconShown { contact: true, alpha: 1.0, layer: 0 }), "a contact is never selected");
+        assert_eq!(icon_shown(&EntityView { kind: ViewKind::Projectile, ..unit }, true, 1, None, 215.0, &minimap, false), None);
     }
 }
 
@@ -660,7 +502,7 @@ mod bar_tests {
     use crate::engine::snapshot::{EntityView, Sighting, ViewKind};
 
     fn unit(health: f32, build: f32) -> EntityView {
-        EntityView { id: 7, kind: ViewKind::Unit, army: 1, position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health, max_health: 100.0, build_rate: 0.0, build, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 }
+        EntityView { id: 7, kind: ViewKind::Unit, army: 1, position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health, max_health: 100.0, build_rate: 0.0, build, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 }
     }
 
     use crate::render::scene::shows_bar;
@@ -722,12 +564,87 @@ mod bar_tests {
         assert_eq!(shape("icon_experimental_generic", true), "icon_fighter_generic", "an air experimental");
     }
 
+}
+
+/// Moho's number format for the economy overlay (SupremeCommander.exe
+/// 0x85edea): under 10 either way with a decimal (`%+4.1f`), else whole
+/// (`%+4i`, truncated).
+fn econ_number(v: f32) -> String {
+    if v > -10.0 && v < 10.0 { format!("{v:+4.1}") } else { format!("{:+4}", v as i32) }
+}
+
+/// The economy overlay (`RenderOverlayEconomy`, moho's world view draw
+/// 0x85e970): over each unit with an economy (the sim's
+/// `DebugData::unit_econ`: its own side's), its net mass a second above its
+/// net energy, each green for a gain and red for a drain (the game's
+/// `EconOverlayParams` colours) with a black shadow, on a backing of the
+/// params' left / middle / right pieces as wide as the wider line, centred
+/// on the unit. Sizes are logical pixels, as the interface's.
+pub fn econ_items(scene: &Sources, text: &mut super::ui::UiRenderer, cache: &mut IconCache) -> Vec<rts_core_engine::ui::controls::DrawItem> {
+    use rts_core_engine::ui::controls::DrawItem;
+    let input = scene.input;
+    let mut out = Vec::new();
+    let (Some(params), Some(latest)) = (input.econ_overlay.as_deref(), scene.scene.latest.as_ref()) else { return out };
+    let econ = &latest.debug.unit_econ;
+    if econ.is_empty() {
+        return out;
+    }
+    let vfs = scene.scene.vfs().cloned();
+    let px = input.ui_scale;
+    let mut size_of = |path: &str| -> (f32, f32) {
+        let (w, h) = *cache.sizes.entry(path.to_owned()).or_insert_with(|| {
+            let header = vfs.as_ref().and_then(|v| v.read().ok()?.read(path).ok());
+            rts_core_engine::engine::assets::dds::image_size(header.as_deref().unwrap_or(&[])).unwrap_or((0, 0))
+        });
+        (w as f32 * px, h as f32 * px)
+    };
+    let pieces: Vec<Option<(String, (f32, f32))>> = params.textures.iter().map(|t| t.as_ref().map(|p| (p.clone(), size_of(p)))).collect();
+    let font_size = params.font_size * px;
+    let line_h = (params.energy_top - params.mass_top).max(0.0) * px + font_size;
+    let height = pieces.iter().flatten().map(|(_, (_, h))| *h).fold(line_h + 2.0 * px, f32::max);
+    let side = |i: usize| pieces[i].as_ref().map_or(0.0, |(_, (w, _))| *w);
+    for view in &input.views {
+        let Some(cam) = input.cameras.get(&view.camera) else { continue };
+        let [l, t, r, b] = view.rect;
+        let projector = view.projector(cam);
+        for &(id, [mass, energy]) in econ {
+            let Some(e) = scene.entity(id) else { continue };
+            let Some([x, y]) = projector.project(glam::Vec3::from_array(e.position)) else { continue };
+            if x < l || y < t || x > r || y > b {
+                continue;
+            }
+            let (mass_text, energy_text) = (econ_number(mass) + " ", econ_number(energy));
+            let width = text.measure(&params.font, font_size, &mass_text).max(text.measure(&params.font, font_size, &energy_text));
+            let total = side(0) + width + side(2);
+            let (left, top) = ((x - total / 2.0).round(), (y - height / 2.0).round());
+            let mut at = left;
+            for (k, w) in [(0, side(0)), (1, width), (2, side(2))] {
+                if let Some((path, _)) = &pieces[k]
+                    && let Some((rect, uv)) = clip_quad([at, top, at + w, top + height], view.rect) {
+                    out.push(DrawItem::Quad { rect, texture: Some(path.clone()), uv, color: [1.0; 4], tiled: false });
+                }
+                at += w;
+            }
+            for (value, line, offset) in [(mass, mass_text, params.mass_top), (energy, energy_text, params.energy_top)] {
+                let color = if value >= 0.0 { params.positive } else { params.negative };
+                let y0 = top + (offset * px).round();
+                out.push(DrawItem::Text { rect: [left + side(0), y0, left + side(0) + width, y0 + font_size], text: line, family: params.font.clone(), size: font_size, color, shadow: true, vertical: false });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod econ_tests {
+    /// Moho's `%+4.1f` under 10 either way, `%+4i` (truncated) from 10.
     #[test]
-    fn lifebar_colours_follow_moho_cutoffs() {
-        use egui::Color32;
-        assert_eq!(super::lifebar_color(1.0), Color32::from_rgb(0, 255, 0));
-        assert_eq!(super::lifebar_color(0.75), Color32::from_rgb(255, 255, 0), "at the good cutoff: medium");
-        assert_eq!(super::lifebar_color(0.3), Color32::from_rgb(255, 255, 0));
-        assert_eq!(super::lifebar_color(0.25), Color32::from_rgb(255, 0, 0), "at the bad cutoff: bad");
+    fn econ_numbers_as_moho_formats_them() {
+        assert_eq!(super::econ_number(0.0), "+0.0");
+        assert_eq!(super::econ_number(2.5), "+2.5");
+        assert_eq!(super::econ_number(-9.94), "-9.9");
+        assert_eq!(super::econ_number(10.0), " +10");
+        assert_eq!(super::econ_number(-281.7), "-281");
+        assert_eq!(super::econ_number(2656.0), "+2656");
     }
 }
