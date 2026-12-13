@@ -292,7 +292,7 @@ impl Driver {
                 Some(kind) => {
                     use rts_core_engine::engine::sim::command::CommandKind as K;
                     let queue = if matches!(kind, K::BuildFactory | K::Upgrade) { !o.clear } else { false };
-                    self.player.issue_ui(w, o.units.as_deref(), kind, o.blueprint.as_deref(), o.count, queue);
+                    self.player.issue_ui(w, o.units.as_deref(), kind, o.blueprint.as_deref(), o.count, queue, o.position);
                 }
                 None => tracing::debug!(command = o.command, "interface order not supported yet"),
             }

@@ -65,7 +65,22 @@ fn order(units: Option<Vec<u32>>, command: Option<String>, params: &LuaValue, cl
     let command = command.unwrap_or_default();
     // A script order's table (`LuaParams`), as it crosses to the sim.
     let script = (params.is_table() && crate::ui::command_kind(&command) == Some(crate::engine::sim::command::CommandKind::Script)).then(|| crate::engine::sim::lua_data::LuaData::from_lua(params));
-    UiOrder { command, units, count: 1, clear: clear.unwrap_or(false), script, ..Default::default() }
+    // A transport unload goes to the point it's given. The real game's
+    // user-layer unload targets (0,0,0) instead, sending the transport to
+    // the map corner (#251 probe); we use the given point on purpose.
+    let unload = matches!(crate::ui::command_kind(&command), Some(crate::engine::sim::command::CommandKind::TransportUnloadUnits | crate::engine::sim::command::CommandKind::TransportUnloadSpecificUnits));
+    let position = if unload { point(params) } else { None };
+    UiOrder { command, units, count: 1, clear: clear.unwrap_or(false), script, position, ..Default::default() }
+}
+
+/// A position table, `{x, y, z}` or `{x = , y = , z = }`.
+fn point(params: &LuaValue) -> Option<[f32; 3]> {
+    let LuaValue::Table(t) = params else { return None };
+    let get = |i: i64, k: &str| -> Option<f32> {
+        let v = t.raw_get::<Option<f64>>(i).ok().flatten().or_else(|| t.raw_get::<Option<f64>>(k).ok().flatten())?;
+        Some(v as f32)
+    };
+    Some([get(1, "x")?, get(2, "y")?, get(3, "z")?])
 }
 
 fn build(units: Option<Vec<u32>>, command: Option<String>, blueprint: Option<String>, count: Option<f64>, clear: Option<bool>) -> UiOrder {

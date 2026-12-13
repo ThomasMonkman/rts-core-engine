@@ -155,6 +155,8 @@ pub struct UiOrder {
     pub callback: Option<crate::engine::sim::input::SimCallback>,
     /// The `CreateUnit` console command: a unit to make.
     pub spawn: Option<UiSpawn>,
+    /// A transport unload's ground point (`IssueCommand`'s position).
+    pub position: Option<[f32; 3]>,
 }
 
 /// A unit the `CreateUnit` console command asks the sim to make (with

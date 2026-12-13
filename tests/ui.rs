@@ -1859,11 +1859,13 @@ fn select_units_selects_cargo_s_transport() {
         .load("IssueCommand('UNITCOMMAND_TransportUnloadUnits', { 100, 20, 200 }, true) IssueUnitCommand({ GetUnitById('10') }, 'UNITCOMMAND_TransportUnloadSpecificUnits', { 100, 20, 200 }, true)")
         .exec()
         .unwrap();
-    let orders: Vec<(String, Option<Vec<u32>>)> = vm.take_orders().unwrap().into_iter().map(|o| (o.command, o.units)).collect();
+    let orders: Vec<(String, Option<Vec<u32>>, Option<[f32; 3]>)> = vm.take_orders().unwrap().into_iter().map(|o| (o.command, o.units, o.position)).collect();
+    // (At the point given: the real game targets 0,0,0 here; we don't.)
+    let at = Some([100.0, 20.0, 200.0]);
     assert_eq!(
         orders,
-        vec![("UNITCOMMAND_TransportUnloadUnits".to_string(), Some(vec![10])), ("UNITCOMMAND_TransportUnloadSpecificUnits".to_string(), Some(vec![10]))],
-        "the transport alone: the listed cargo gets nothing"
+        vec![("UNITCOMMAND_TransportUnloadUnits".to_string(), Some(vec![10]), at), ("UNITCOMMAND_TransportUnloadSpecificUnits".to_string(), Some(vec![10]), at)],
+        "the transport alone, at the point: the listed cargo gets nothing"
     );
     assert_eq!(vm.session_extra_selection(), vec![11], "and the list stays");
 }

@@ -1618,7 +1618,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
                         // the one in progress; other orders replace.
                         use crate::engine::sim::command::CommandKind as K;
                         let queue = if matches!(kind, K::BuildFactory | K::Upgrade) { !o.clear } else { false };
-                        s.player.issue_ui(&s.world, o.units.as_deref(), kind, o.blueprint.as_deref(), o.count, queue);
+                        s.player.issue_ui(&s.world, o.units.as_deref(), kind, o.blueprint.as_deref(), o.count, queue, o.position);
                     }
                     None => tracing::debug!(command = o.command, "interface order not supported yet"),
                 }

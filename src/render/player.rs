@@ -854,10 +854,13 @@ impl PlayerControl {
     }
 
     /// An order from the interface's panels (stop, factory builds, upgrades,
-    /// ...) for `units` (else the selection).
-    pub fn issue_ui(&mut self, scene: &World, units: Option<&[u32]>, kind: CommandKind, blueprint: Option<&str>, count: u32, queue: bool) {
+    /// ...) for `units` (else the selection); `at`: its ground target (a
+    /// script-issued transport unload's point), else none.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_ui(&mut self, scene: &World, units: Option<&[u32]>, kind: CommandKind, blueprint: Option<&str>, count: u32, queue: bool, at: Option<[f32; 3]>) {
         let ids: Vec<u32> = units.map_or_else(|| self.selection.clone(), <[u32]>::to_vec);
-        self.send_split(scene, &ids, kind, CommandTarget::None, queue, None, None, blueprint, count);
+        let target = at.map_or(CommandTarget::None, |[x, y, z]| CommandTarget::Ground(FxVec3::from_f64(x as f64, y as f64, z as f64)));
+        self.send_split(scene, &ids, kind, target, queue, None, None, blueprint, count);
     }
 
     /// `IssueDockCommand(clear)` (moho's user-side function, MohoEngine.dll
@@ -1143,6 +1146,28 @@ mod tests {
         let enemy = EntityView { army: 2, ..view(4, ViewKind::Unit, 30.0, 0) };
         p.attack_mode(&w, &[tank], Some(enemy), ground, false, None, None);
         assert_eq!(rx.try_iter().map(|c| (c.kind, c.target)).collect::<Vec<_>>(), vec![(CommandKind::Attack, CommandTarget::Entity(4))]);
+    }
+
+    /// A script-issued unload (`IssueCommand` with a position) goes to that
+    /// point; without one, no target, as before.
+    #[test]
+    fn a_script_unload_goes_to_its_point() {
+        use crate::engine::snapshot::Sighting;
+        let tr = EntityView { id: 1, kind: ViewKind::Unit, army: 1, position: [10.0, 0.0, 10.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let mut w = World::new(64, 64);
+        w.set_entities(vec![tr]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut p = PlayerControl::new(Some(1), vec![1], Some(tx.into()));
+        p.issue_ui(&w, None, CommandKind::TransportUnloadUnits, None, 1, false, Some([100.0, 20.0, 200.0]));
+        p.issue_ui(&w, None, CommandKind::TransportUnloadUnits, None, 1, false, None);
+        let sent: Vec<(CommandKind, CommandTarget, Vec<u32>)> = rx.try_iter().map(|c| (c.kind, c.target, c.units)).collect();
+        assert_eq!(
+            sent,
+            vec![
+                (CommandKind::TransportUnloadUnits, CommandTarget::Ground(FxVec3::from_f64(100.0, 20.0, 200.0)), vec![1]),
+                (CommandKind::TransportUnloadUnits, CommandTarget::None, vec![1]),
+            ]
+        );
     }
 
     /// A right click on the minimap orders at the ground it shows there
