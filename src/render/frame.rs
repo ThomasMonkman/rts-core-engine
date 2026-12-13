@@ -1357,7 +1357,9 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     if let Err(e) = vm.set_paused(s.control.paused()) {
         tracing::warn!("UI pause: {e}");
     }
-    let _ = vm.set_modifiers(s.input.mods.shift, s.input.mods.ctrl, s.input.mods.alt);
+    // `--hold-shift` reads as Shift held to the interface too (`IsKeyDown`:
+    // ReUI.Ranges and RFA draw their rings only while it's down).
+    let _ = vm.set_modifiers(s.input.mods.shift || s.hold_shift, s.input.mods.ctrl, s.input.mods.alt);
     let mouse_order = s.input.cursor.and_then(|at| s.player.right_click_order(&s.world, at));
     // The unit under the cursor (not over a panel), for `GetRolloverInfo`.
     let rollover = s.input.cursor.filter(|&(x, y)| {

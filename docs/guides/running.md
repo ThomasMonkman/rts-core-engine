@@ -309,7 +309,7 @@ switches through `GetCommandLineArg` ([networking.md](../architecture/networking
 | `--screenshot <png>`, `--screenshot-tick <n>` | save one frame at that tick (default 50), then exit |
 | `--ui-lua <code>` | Lua run in the interface once it's up (open a dialog for a screenshot) |
 | `--cursor X,Y` | where the cursor starts, in physical pixels; screenshot what hovering shows |
-| `--hold-shift` | Shift counts as held (screenshot queued orders, reclaim labels) |
+| `--hold-shift` | Shift counts as held (screenshot queued orders, reclaim labels; the interface's `IsKeyDown('Shift')` too) |
 | `--prefs <file>` | the `Game.prefs` to read and save ([ui.md](../architecture/ui.md#preferences)). Screenshot runs use none unless given this |
 | `--window-size WxH` | the window's size in pixels, whatever the display (profile at another machine's resolution) |
 | `--ui-scale N` | the interface's scale (pixels per interface pixel), whatever the display's: `--ui-scale 1 --window-size 2560x1440` draws as a 2560x1440 screen at scale 1 does, for comparing screenshots with the real game's |
