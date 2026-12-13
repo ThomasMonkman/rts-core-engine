@@ -40,7 +40,13 @@ methods.GetFractionComplete = function(self) local u = d(self) return u and u.bu
 methods.GetPosition = function(self) local u = d(self) return u and Vector(u.x, u.y, u.z) or Vector(0, 0, 0) end
 methods.GetInterpolatedPosition = methods.GetPosition
 methods.IsDead = function(self) return d(self) == nil end
-methods.IsIdle = function(self) local u = d(self) return not (u and u.queue and u.queue[1]) end
+-- No orders, by the latest snapshot's (every unit's, as moho's UserUnit
+-- replicates its queue whether selected or not; the details' `queue` is only
+-- the selected units', and is kept after they are deselected).
+methods.IsIdle = function(self)
+    local u = d(self)
+    return u == nil or not __engine_unit_busy(self._id)
+end
 methods.IsInCategory = function(self, category)
     local u = d(self)
     local cat = categories[category]
