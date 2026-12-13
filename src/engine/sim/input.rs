@@ -42,8 +42,8 @@ pub struct PlayerCommand {
     /// Factory builds: how many.
     pub count: u32,
     /// `TransportUnloadSpecificUnits`: the category expression of the cargo
-    /// to let off (`None`: everything, like a plain unload — the interface
-    /// has no cargo picker yet, so that is all it sends).
+    /// to let off (`None`: no filter). The interface sends none: it picks
+    /// cargo by giving the order to the picked units too (`units`).
     pub category: Option<String>,
     /// A unit setting instead of an order (the order panel's toggles).
     pub toggle: Option<Toggle>,

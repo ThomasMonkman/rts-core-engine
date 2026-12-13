@@ -1826,6 +1826,50 @@ fn get_econ_data_reads_unselected_units() {
     assert_eq!(read(), (6.0, 0.0), "a later frame's economy is read");
 }
 
+/// Issue #251: `SelectUnits` given a unit riding a transport selects the
+/// transport instead (the real game: `{factory, cargo}` gives `{factory,
+/// transport}`), once; cargo the construction panel picks
+/// (`AddToSessionExtraSelectList`) is what an unload then lets off, and
+/// the engine keeps the list across selections (FAF clears it).
+#[test]
+fn select_units_selects_cargo_s_transport() {
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    let unit = |id: u32, blueprint: &str| UnitInfo { id, blueprint: blueprint.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
+    let mut world = rts_core_engine::ui::UiWorld::from_units(vec![unit(10, "uea0107"), unit(11, "uel0201"), unit(12, "uel0201"), unit(20, "ueb0101")]);
+    std::sync::Arc::get_mut(world.latest.as_mut().unwrap()).unwrap().carriers = vec![(11, 10), (12, 10)];
+    vm.set_world(world);
+    let selected = |code: &str| -> String {
+        vm.lua().load(format!("{code} local s = GetSelectedUnits() or {{}} local t = {{}} for _, u in s do table.insert(t, u:GetEntityId()) end return table.concat(t, ',')")).eval().unwrap()
+    };
+    assert_eq!(selected("SelectUnits({ GetUnitById('11') })"), "10", "cargo selects its transport");
+    assert_eq!(selected("SelectUnits({ GetUnitById('20'), GetUnitById('11'), GetUnitById('12') })"), "10,20", "with a factory, each once");
+    vm.lua().load("AddToSessionExtraSelectList(GetUnitById('12')) AddToSessionExtraSelectList(GetUnitById('11')) RemoveFromSessionExtraSelectList(GetUnitById('11'))").exec().unwrap();
+    assert_eq!(vm.session_extra_selection(), vec![12]);
+    selected("SelectUnits({ GetUnitById('20') })");
+    assert_eq!(vm.session_extra_selection(), vec![12], "a selection change keeps it");
+    vm.lua().load("ClearSessionExtraSelectList()").exec().unwrap();
+    assert!(vm.session_extra_selection().is_empty());
+    // Script-issued unloads ignore the list (the real game's, #251 probe):
+    // only the Unload click adds the listed cargo. `IssueCommand` goes to
+    // the selection, `IssueUnitCommand` to the units it names.
+    vm.lua().load("SelectUnits({ GetUnitById('10') }) AddToSessionExtraSelectList(GetUnitById('11'))").exec().unwrap();
+    let _ = vm.take_orders().unwrap();
+    vm.lua()
+        .load("IssueCommand('UNITCOMMAND_TransportUnloadUnits', { 100, 20, 200 }, true) IssueUnitCommand({ GetUnitById('10') }, 'UNITCOMMAND_TransportUnloadSpecificUnits', { 100, 20, 200 }, true)")
+        .exec()
+        .unwrap();
+    let orders: Vec<(String, Option<Vec<u32>>, Option<[f32; 3]>)> = vm.take_orders().unwrap().into_iter().map(|o| (o.command, o.units, o.position)).collect();
+    // (At the point given: the real game targets 0,0,0 here; we don't.)
+    let at = Some([100.0, 20.0, 200.0]);
+    assert_eq!(
+        orders,
+        vec![("UNITCOMMAND_TransportUnloadUnits".to_string(), Some(vec![10]), at), ("UNITCOMMAND_TransportUnloadSpecificUnits".to_string(), Some(vec![10]), at)],
+        "the transport alone, at the point: the listed cargo gets nothing"
+    );
+    assert_eq!(vm.session_extra_selection(), vec![11], "and the list stays");
+}
+
 /// `GetUnitById` answers for any unit of the frame, not just selected ones
 /// (FAF's notify overlay looks up the unit doing an enhancement), and a
 /// unit gone from the frame reads as dead.

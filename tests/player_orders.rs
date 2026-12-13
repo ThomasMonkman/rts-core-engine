@@ -1701,6 +1701,120 @@ fn detach_from_transport_bails_the_passenger_out() {
     assert!(y < 40.0, "set down from the air, not left hanging: y={y}");
 }
 
+/// Three of the tanks loaded into a T1 transport: (engine, transport,
+/// the three tanks).
+fn loaded_transport() -> (engine::Engine, u32, Vec<u32>) {
+    let (mut engine, tanks, _) = setup(None);
+    let cargo = tanks[..3].to_vec();
+    let transport: u32 = engine
+        .sim_lua()
+        .load(format!(
+            "local tr = CreateUnitHPR('uea0107', 'ARMY_1', 400, 40, 600, 0, 0, 0) \
+             IssueTransportLoad({{ GetUnitById('{}'), GetUnitById('{}'), GetUnitById('{}') }}, tr) \
+             return tonumber(tr:GetEntityId())",
+            cargo[0], cargo[1], cargo[2],
+        ))
+        .eval()
+        .expect("transport");
+    for _ in 0..300 {
+        engine.tick().unwrap();
+        if cargo.iter().all(|&t| aboard_of(&engine, t) == Some(transport)) {
+            break;
+        }
+    }
+    assert!(cargo.iter().all(|&t| aboard_of(&engine, t) == Some(transport)), "all three boarded");
+    (engine, transport, cargo)
+}
+
+fn aboard_of(engine: &engine::Engine, unit: u32) -> Option<u32> {
+    engine.sim_lua().app_data_ref::<EntityWorld>().unwrap().get(unit).and_then(|e| e.attachment.map(|a| a.parent))
+}
+
+/// The Unload mode's click with cargo picked in FAF's construction panel
+/// (`AddToSessionExtraSelectList`), as the interface sends it: one
+/// unload-specific order for the transport and the picked cargo.
+fn unload_specific(units: &[u32], x: f64, z: f64, queue: bool) -> PlayerCommand {
+    PlayerCommand { kind: CommandKind::TransportUnloadSpecificUnits, target: ground(x, z), queue, ..move_to(1, units, 0.0, 0.0) }
+}
+
+/// Ticks until the transport is idle again (its orders, sent for the next
+/// tick, done), then a little more for the cargo to land.
+fn run_unloads(engine: &mut engine::Engine, transport: u32) {
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    for _ in 0..600 {
+        engine.tick().unwrap();
+        if engine.sim_lua().app_data_ref::<Commands>().unwrap().is_idle(transport) {
+            break;
+        }
+    }
+    for _ in 0..30 {
+        engine.tick().unwrap();
+    }
+}
+
+/// Issue #251: an unload with one of three cargo units picked lets off
+/// only that one, at the point; it holds the order aboard until then, and
+/// the rest stay aboard.
+#[test]
+fn unload_specific_lets_off_only_the_picked_cargo() {
+    if !have_data() {
+        return;
+    }
+    let (mut engine, transport, cargo) = loaded_transport();
+    send(&engine, tick_now(&engine) + 1, 0, unload_specific(&[transport, cargo[1]], 440.0, 600.0, false));
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    let current = |e: &engine::Engine, id: u32| e.sim_lua().app_data_ref::<Commands>().unwrap().current(id).map(|c| (c.kind, c.id));
+    let (tk, tid) = current(&engine, transport).expect("the transport has the order");
+    assert_eq!(tk, CommandKind::TransportUnloadSpecificUnits);
+    assert_eq!(current(&engine, cargo[1]), Some((tk, tid)), "the picked cargo shares it, aboard");
+    run_unloads(&mut engine, transport);
+    assert_eq!(aboard_of(&engine, cargo[1]), None, "the picked tank is off");
+    let at = position(&engine, cargo[1]);
+    assert!((at.0 - 440.0).hypot(at.1 - 600.0) < 6.0, "at the point: {at:?}");
+    assert_eq!(aboard_of(&engine, cargo[0]), Some(transport), "the others stay aboard");
+    assert_eq!(aboard_of(&engine, cargo[2]), Some(transport), "the others stay aboard");
+    assert!(engine.sim_lua().app_data_ref::<Commands>().unwrap().is_idle(cargo[1]), "its order is done once off");
+}
+
+/// None of the picked cargo still aboard (ordered out first): the
+/// transport lets off everything left, as the real game does.
+#[test]
+fn unload_specific_with_no_picked_cargo_aboard_lets_off_the_rest() {
+    if !have_data() {
+        return;
+    }
+    let (mut engine, transport, cargo) = loaded_transport();
+    send(&engine, tick_now(&engine) + 1, 0, unload_specific(&[transport, cargo[1]], 440.0, 600.0, false));
+    let detach = PlayerCommand { kind: CommandKind::DetachFromTransport, target: CommandTarget::None, ..move_to(1, &[cargo[1]], 0.0, 0.0) };
+    send(&engine, tick_now(&engine) + 3, 0, detach);
+    run_unloads(&mut engine, transport);
+    for &t in &cargo {
+        assert_eq!(aboard_of(&engine, t), None, "{t} is off");
+    }
+    let at = position(&engine, cargo[0]);
+    assert!((at.0 - 440.0).hypot(at.1 - 600.0) < 8.0, "the rest at the point: {at:?}");
+}
+
+/// Two queued unloads, each picked its own unit: each lets off its own
+/// at its own point; the third stays aboard.
+#[test]
+fn queued_unload_specifics_keep_their_own_picks() {
+    if !have_data() {
+        return;
+    }
+    let (mut engine, transport, cargo) = loaded_transport();
+    send(&engine, tick_now(&engine) + 1, 0, unload_specific(&[transport, cargo[0]], 440.0, 600.0, false));
+    send(&engine, tick_now(&engine) + 1, 1, unload_specific(&[transport, cargo[1]], 440.0, 640.0, true));
+    run_unloads(&mut engine, transport);
+    let (a, b) = (position(&engine, cargo[0]), position(&engine, cargo[1]));
+    assert_eq!((aboard_of(&engine, cargo[0]), aboard_of(&engine, cargo[1])), (None, None), "both picked are off");
+    assert!((a.0 - 440.0).hypot(a.1 - 600.0) < 6.0, "first at the first point: {a:?}");
+    assert!((b.0 - 440.0).hypot(b.1 - 640.0) < 6.0, "second at the second point: {b:?}");
+    assert_eq!(aboard_of(&engine, cargo[2]), Some(transport), "the third stays aboard");
+}
+
 fn callback(func: &str, args: LuaData, units: &[u32]) -> PlayerCommand {
     PlayerCommand {
         kind: CommandKind::Stop,

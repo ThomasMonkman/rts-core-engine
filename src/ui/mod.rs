@@ -155,6 +155,8 @@ pub struct UiOrder {
     pub callback: Option<crate::engine::sim::input::SimCallback>,
     /// The `CreateUnit` console command: a unit to make.
     pub spawn: Option<UiSpawn>,
+    /// A transport unload's ground point (`IssueCommand`'s position).
+    pub position: Option<[f32; 3]>,
 }
 
 /// A unit the `CreateUnit` console command asks the sim to make (with
@@ -1482,6 +1484,13 @@ impl UserVm {
         let physics = bps.raw_get::<Option<LuaTable>>(bp.to_lowercase())?.and_then(|b| b.raw_get::<Option<LuaTable>>("Physics").ok().flatten());
         let skirt = |k: &str| physics.as_ref().and_then(|p| p.raw_get::<Option<f64>>(k).ok().flatten()).unwrap_or(0.0) as f32;
         Ok((skirt("SkirtSizeX").max(fx), skirt("SkirtSizeZ").max(fz)))
+    }
+
+    /// The units FAF's construction panel picked from a transport's cargo
+    /// (`AddToSessionExtraSelectList`), id order: an unload given now lets
+    /// off just those.
+    pub fn session_extra_selection(&self) -> Vec<u32> {
+        selection::session_extra_selection(&self.lua)
     }
 
     /// The deposit a blueprint must sit on (`Physics.BuildRestriction`): 1

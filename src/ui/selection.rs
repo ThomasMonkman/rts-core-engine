@@ -47,16 +47,41 @@ fn units_by_id(lua: &Lua, ids: impl IntoIterator<Item = LuaValue>) -> LuaResult<
     Ok(out)
 }
 
+/// The unit carrying `unit` (its transport, carrier or air staging
+/// platform; the outermost, if that is carried too), else `unit` itself.
+fn outermost_carrier(lua: &Lua, unit: LuaTable) -> LuaResult<LuaTable> {
+    let Some(mut id) = unit.raw_get::<Option<u32>>("_id")? else { return Ok(unit) };
+    let mut carrier = None;
+    {
+        let Some(world) = lua.app_data_ref::<crate::ui::UiWorld>() else { return Ok(unit) };
+        // (Bounded: a carrier can't carry itself, but stay safe.)
+        for _ in 0..4 {
+            let Some(c) = world.carrier(id) else { break };
+            carrier = Some(c);
+            id = c;
+        }
+    }
+    let Some(carrier) = carrier else { return Ok(unit) };
+    match lua.globals().get::<LuaFunction>("GetUnitById")?.call::<LuaValue>(carrier)? {
+        LuaValue::Table(t) => Ok(t),
+        _ => Ok(unit),
+    }
+}
+
 /// Makes `units` the selection: each living unit once, in entity id order.
 /// A player selects only the focus army's units: the real game drops the
 /// others (`probe_selcat_focus`: `SelectUnits` handed army 2's units as army
-/// 1 keeps army 1's); an observer (focus -1) selects any army's.
+/// 1 keeps army 1's); an observer (focus -1) selects any army's. A unit
+/// riding a transport (or in a carrier, on air staging) selects what carries
+/// it instead, as the real game's `SelectUnits` does (`{factory, cargo}`
+/// selects `{factory, transport}`: issue #251's probe).
 fn select(lua: &Lua, units: Vec<LuaValue>) -> LuaResult<()> {
     let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
     let mut seen = BTreeSet::new();
     let mut list: Vec<(f64, LuaTable)> = Vec::new();
     for unit in units {
         let LuaValue::Table(unit) = unit else { continue };
+        let unit = outermost_carrier(lua, unit)?;
         let id = match unit.raw_get::<LuaValue>("_id")? {
             LuaValue::Integer(i) => i as f64,
             LuaValue::Number(n) => n,
@@ -129,10 +154,18 @@ fn idle(lua: &Lua, category: &str) -> LuaResult<Option<Units>> {
 }
 
 /// Units added to the selection from the interface (a transport's carried
-/// units in the construction panel), by entity id. Kept; orders don't go
-/// to them yet.
+/// units in the construction panel), by entity id. A transport unload
+/// given while it holds any becomes an unload of just those
+/// ([`session_extra_selection`]). The engine never clears it itself (FAF's
+/// construction.lua does): not after an order, not on a selection change.
 #[derive(Default)]
 struct ExtraSelection(BTreeSet<u32>);
+
+/// The session's extra select list (`AddToSessionExtraSelectList`), id
+/// order.
+pub fn session_extra_selection(lua: &Lua) -> Vec<u32> {
+    lua.app_data_ref::<ExtraSelection>().map(|e| e.0.iter().copied().collect()).unwrap_or_default()
+}
 
 fn extra(lua: &Lua) -> mlua::AppDataRefMut<'_, ExtraSelection> {
     if lua.app_data_ref::<ExtraSelection>().is_none() {

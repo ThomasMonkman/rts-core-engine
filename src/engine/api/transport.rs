@@ -35,7 +35,10 @@
 //!   `TransportHoverHeight` over it (movement); there, each passenger (id
 //!   order) is let go, `transport:OnTransportDetach(bone, unit)` runs, and
 //!   it falls to the ground under its slot ([`detach`]); the order ends. `TransportUnloadSpecificUnits` unloads only cargo
-//!   in the command's category (`IssueTransportUnloadSpecific`). With
+//!   in the command's category (`IssueTransportUnloadSpecific`), and of
+//!   that, the cargo sharing the order when any does (picked in FAF's
+//!   construction panel: [`to_unload`]); picked cargo holds the order
+//!   aboard until it's let off. With
 //!   nothing aboard (of that category) the order ends at once; a submerged
 //!   `SurfacingSub` surfaces before it sets off (moho's `CUnitUnloadUnits`).
 //! - Detaching: a passenger ordered out (`DetachFromTransport`) leaves the
@@ -262,6 +265,10 @@ pub struct Launch {
     submerged: bool,
     /// Empty: the order ends at `ready_at`.
     finishing: bool,
+    /// The order picked units to let off (`to_unload`): only those holding
+    /// this guard order (given them at the start) leave.
+    #[serde(default)]
+    only: Option<crate::engine::sim::command::CommandId>,
 }
 
 /// Transports being loaded, with how many units have boarded since.
@@ -1226,19 +1233,40 @@ fn in_category(lua: &Lua, passenger: EntityId, filter: Option<&crate::engine::si
     filter.is_none_or(|f| entity::world(lua).get(passenger).and_then(|e| e.category_index).is_some_and(|i| f.contains(i)))
 }
 
-/// Puts ashore the passengers of `unit` that `filter` keeps (id order):
-/// stored ones released, the rest detached. `None` keeps all (a plain
-/// unload); unload-specific passes its command's category.
-fn unload_at(lua: &Lua, unit: EntityId, filter: Option<&crate::engine::sim::category::CategorySet>) -> LuaResult<()> {
+/// The passengers of `transport` an unload order (`id`, of `kind`) lets
+/// off, id order. A plain unload: all of them. Unload-specific: those in
+/// its category (all when it has none: the interface's sends none), and of
+/// those, the ones that hold the order themselves when any do. The
+/// interface gives the order to the units picked from the cargo too
+/// (FAF's construction panel, `AddToSessionExtraSelectList`), so the units
+/// sharing it are the ones to let off; none of them aboard (none picked,
+/// or all let off or ordered elsewhere since), it lets off everything, as
+/// the real game does (issue #251's probe).
+fn to_unload(lua: &Lua, transport: EntityId, kind: CommandKind, id: crate::engine::sim::command::CommandId) -> Vec<EntityId> {
+    let aboard = passengers(lua, transport);
+    if kind != CommandKind::TransportUnloadSpecificUnits {
+        return aboard;
+    }
+    let Some(c) = lua.app_data_ref::<Commands>() else { return aboard };
+    let Some(cmd) = c.get(id) else { return aboard };
+    let aboard: Vec<EntityId> = aboard.into_iter().filter(|&p| in_category(lua, p, cmd.category.as_ref())).collect();
+    let picked: Vec<EntityId> = aboard.iter().copied().filter(|p| cmd.units.binary_search(p).is_ok()).collect();
+    if picked.is_empty() { aboard } else { picked }
+}
+
+/// Puts ashore `who`, passengers of `unit` (id order): stored ones
+/// released, the rest detached. Each lets go of the unload order `id` if it
+/// holds it (a picked unit: [`to_unload`]).
+fn unload_at(lua: &Lua, unit: EntityId, id: crate::engine::sim::command::CommandId, who: &[EntityId]) -> LuaResult<()> {
     set_state(lua, unit, "TransportUnloading", true);
-    for passenger in passengers(lua, unit) {
-        if !in_category(lua, passenger, filter) {
-            continue;
-        }
+    for &passenger in who {
         if entity::world(lua).get(passenger).and_then(|e| e.unit.as_deref()).is_some_and(|u| u.stored_in == Some(unit)) {
             release(lua, unit, passenger)?;
         } else {
             detach(lua, unit, passenger)?;
+        }
+        if let Some(mut c) = lua.app_data_mut::<Commands>() {
+            c.remove_from_queue(passenger, id);
         }
     }
     set_state(lua, unit, "TransportUnloading", false);
@@ -1251,9 +1279,10 @@ const LAUNCH_INTERVAL: u64 = 2;
 
 /// One tick of a carrier's launch (moho's `CUnitCarrierLaunch`), from where
 /// the carrier is, as the real game does it (`dev/probes/maps/probe_launch`):
-/// - the first tick it reads `TransportUnloading` and the carried set (that
-///   `filter` keeps) is ordered to guard the unload point, queues cleared,
-///   under the water or not;
+/// - the first tick it reads `TransportUnloading` and the carried set (the
+///   order lets off: [`to_unload`]) is ordered to guard the unload point,
+///   queues cleared, under the water or not; only units on that guard
+///   order leave after (when the order picked some);
 /// - a submerged `SurfacingSub` waits until it is up (`surface_tasks`
 ///   surfaces it), then a tick more;
 /// - from two ticks after the start, one leaves every second tick, id
@@ -1261,23 +1290,30 @@ const LAUNCH_INTERVAL: u64 = 2;
 /// - empty, the order ends four ticks after the last one left.
 ///
 /// An order with nothing aboard at the start ends at once (the caller).
-fn carrier_launch(lua: &Lua, carrier: EntityId, id: crate::engine::sim::command::CommandId, at: FxVec3, filter: Option<&crate::engine::sim::category::CategorySet>) -> LuaResult<()> {
+fn carrier_launch(lua: &Lua, carrier: EntityId, kind: CommandKind, id: crate::engine::sim::command::CommandId, at: FxVec3) -> LuaResult<()> {
     let now = crate::engine::api::sim_time::current_tick(lua);
-    let aboard: Vec<EntityId> = passengers(lua, carrier).into_iter().filter(|&c| in_category(lua, c, filter)).collect();
     let launch = lua.app_data_ref::<CarrierLaunches>().and_then(|l| l.0.get(&carrier).copied()).filter(|l| l.command == id);
     let Some(mut launch) = launch else {
+        let aboard = to_unload(lua, carrier, kind, id);
+        // Picked units (not everything in the category): only they leave.
+        let picked = kind == CommandKind::TransportUnloadSpecificUnits && lua.app_data_ref::<Commands>().and_then(|c| c.get(id).map(|cmd| aboard.iter().any(|u| cmd.units.binary_search(u).is_ok()))).unwrap_or(false);
         set_state(lua, carrier, "TransportUnloading", true);
         if let Some(mut c) = lua.app_data_mut::<Commands>() {
             for &u in &aboard {
                 c.clear(u);
             }
         }
-        crate::engine::api::command::issue(lua, &aboard, CommandKind::Guard, CommandTarget::Ground(at), None, 0);
+        let guard = crate::engine::api::command::issue(lua, &aboard, CommandKind::Guard, CommandTarget::Ground(at), None, 0);
         if let Some(mut l) = lua.app_data_mut::<CarrierLaunches>() {
-            l.0.insert(carrier, Launch { command: id, ready_at: now + LAUNCH_INTERVAL, submerged: false, finishing: false });
+            l.0.insert(carrier, Launch { command: id, ready_at: now + LAUNCH_INTERVAL, submerged: false, finishing: false, only: picked.then_some(guard.0) });
         }
         return Ok(());
     };
+    let category = if kind == CommandKind::TransportUnloadSpecificUnits { lua.app_data_ref::<Commands>().and_then(|c| c.get(id).and_then(|cmd| cmd.category.clone())) } else { None };
+    let mut aboard: Vec<EntityId> = passengers(lua, carrier).into_iter().filter(|&c| in_category(lua, c, category.as_ref())).collect();
+    if let (Some(guard), Some(c)) = (launch.only, lua.app_data_ref::<Commands>()) {
+        aboard.retain(|&u| c.queue(u).any(|cmd| cmd.id == guard));
+    }
     if submerged(lua, carrier) {
         launch.submerged = true;
     } else if launch.submerged {
@@ -1385,6 +1421,9 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                     pop(lua, unit);
                 }
             }
+            // A unit picked from a transport's cargo holds the
+            // unload-specific order with it until let off ([`to_unload`]).
+            (K::TransportUnloadSpecificUnits, CommandTarget::Ground(_)) if transported_by(&entity::world(lua), unit).is_some() => {}
             // Moho's unload task (`CUnitUnloadUnits`, MohoEngine.dll
             // 0x102100f0) ends at once with nothing aboard (none of the
             // category, unloading specific units); a submerged
@@ -1398,7 +1437,7 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                     continue;
                 }
                 if launches(lua, unit) {
-                    carrier_launch(lua, unit, id, p, filter)?;
+                    carrier_launch(lua, unit, kind, id, p)?;
                     continue;
                 }
                 if submerged(lua, unit) {
@@ -1407,7 +1446,8 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                 if xz_dist2(pos, p) > Fx::from_num(9) || !at_hover_height(lua, unit, pos) {
                     continue;
                 }
-                unload_at(lua, unit, filter)?;
+                let who = to_unload(lua, unit, kind, id);
+                unload_at(lua, unit, id, &who)?;
             }
             // Bails out of the transport mid-flight (ordered on the
             // passenger); on the ground it is already over.

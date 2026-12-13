@@ -1618,7 +1618,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
                         // the one in progress; other orders replace.
                         use crate::engine::sim::command::CommandKind as K;
                         let queue = if matches!(kind, K::BuildFactory | K::Upgrade) { !o.clear } else { false };
-                        s.player.issue_ui(&s.world, o.units.as_deref(), kind, o.blueprint.as_deref(), o.count, queue);
+                        s.player.issue_ui(&s.world, o.units.as_deref(), kind, o.blueprint.as_deref(), o.count, queue, o.position);
                     }
                     None => tracing::debug!(command = o.command, "interface order not supported yet"),
                 }
@@ -2337,8 +2337,15 @@ pub fn render_frame(s: &mut RenderState) {
                             continue;
                         }
                         if let Some(kind) = kind {
-                            // (OnCommandIssued below ends the mode.)
-                            s.player.issue_mode(&s.world, (x, y), kind, bp, footprint, mods.shift);
+                            // (OnCommandIssued below ends the mode.) An unload
+                            // with cargo picked in the construction panel lets
+                            // off just those (#251).
+                            let listed = if kind == crate::engine::sim::command::CommandKind::TransportUnloadUnits { vm.session_extra_selection() } else { Vec::new() };
+                            if listed.is_empty() {
+                                s.player.issue_mode(&s.world, (x, y), kind, bp, footprint, mods.shift);
+                            } else {
+                                s.player.issue_unload_specific(&s.world, (x, y), &listed, mods.shift);
+                            }
                             continue;
                         }
                     }

@@ -382,13 +382,15 @@ fn finish(lua: &Lua, c: &PlayerCommand, units: &[EntityId], target: CommandTarge
             };
             issue(lua, &units, c.kind, CommandTarget::None, Some(bp), c.count.max(1));
         }
-        // Unload-specific carries its cargo filter on the command (a raw
-        // expression here, parsed against the category domain: unparsable
-        // or absent means everything, like a plain unload).
+        // Unload-specific: one order shared by the transports and the cargo
+        // picked in the construction panel (the interface sends both), so
+        // the transport lets off the cargo holding it (`api::transport`).
+        // It may carry a cargo filter too (a raw expression here, parsed
+        // against the category domain: unparsable or absent means none).
         CommandKind::TransportUnloadSpecificUnits => {
             let handle = issue(lua, units, CommandKind::TransportUnloadSpecificUnits, target, None, 0);
             match c.category.as_deref() {
-                None => tracing::debug!("TransportUnloadSpecificUnits without a category: unloading everything"),
+                None => {}
                 Some(expr) => match crate::engine::api::categories::domain(lua).and_then(|d| d.parse(expr).map_err(LuaError::runtime)) {
                     Ok(set) => {
                         if let Some(cmd) = lua.app_data_mut::<Commands>().expect("Commands not in app_data").get_mut(handle.0) {
