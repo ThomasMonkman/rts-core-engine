@@ -309,6 +309,8 @@ pub struct Options {
     pub cursor: Option<(f64, f64)>,
     /// Interface Lua to run once it is up (`--ui-lua`).
     pub ui_lua: Option<String>,
+    /// `--player-bot`: started in each game's interface once it is up.
+    pub player_bot: Option<rts_core_engine::ui::player_bot::PlayerBot>,
     /// Watching a recording (`--replay`): the interface's `SessionIsReplay`
     /// and the replay timeline's events.
     pub replay: Option<std::path::PathBuf>,

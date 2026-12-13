@@ -26,6 +26,7 @@ pub mod movie;
 pub mod net_lobby;
 pub mod orders;
 pub mod overlays;
+pub mod player_bot;
 pub mod prefs;
 pub mod replay;
 pub mod selection;

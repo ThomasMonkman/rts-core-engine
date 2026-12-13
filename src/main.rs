@@ -117,6 +117,13 @@ fn main() -> std::process::ExitCode {
     }
     // Before anything asks for a graphics adapter.
     rts_core_engine::hardware::choose_gpu_backend(cli.gpu_backend.and_then(|c| c.0));
+    let player_bot = match cli.player_bot() {
+        Ok(bot) => bot,
+        Err(e) => {
+            eprintln!("{e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     // Before any Lua VM: level 2's zones are chosen as functions register.
     rts_core_engine::engine::tracy::set_level(cli.tracy_level);
     if cli.enable_disk_watch {
@@ -593,7 +600,7 @@ fn main() -> std::process::ExitCode {
             run_engine()
         }).expect("sim thread");
         engine::tracy::name_thread("interface");
-        let options = render::headless_ui::Options { prefs: cli.prefs.clone(), ui_lua: cli.ui_lua.clone(), player: cli.player.filter(|&a| a > 0) };
+        let options = render::headless_ui::Options { prefs: cli.prefs.clone(), ui_lua: cli.ui_lua.clone(), player: cli.player.filter(|&a| a > 0), player_bot: player_bot.clone() };
         render::headless_ui::run(rx, request, handled, orders, options);
         let ok = sim.join().unwrap_or(false);
         close_gpgnet();
@@ -662,6 +669,7 @@ fn main() -> std::process::ExitCode {
         player: cli.player.filter(|&a| a > 0),
         select: cli.select.clone(),
         ui_lua: cli.ui_lua.clone(),
+        player_bot,
         startup_lua: cli.viewer_lua(),
         replay: cli.replay.clone(),
         front_end,

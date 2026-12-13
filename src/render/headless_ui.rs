@@ -43,6 +43,8 @@ pub struct Options {
     pub ui_lua: Option<String>,
     /// `--player`.
     pub player: Option<u32>,
+    /// `--player-bot`: started when `ui_lua` would run.
+    pub player_bot: Option<rts_core_engine::ui::player_bot::PlayerBot>,
 }
 
 struct Driver {
@@ -55,6 +57,7 @@ struct Driver {
     failed: bool,
     prefs: Option<std::path::PathBuf>,
     ui_lua: Option<String>,
+    player_bot: Option<rts_core_engine::ui::player_bot::PlayerBot>,
     ui_tick: u64,
     selection: Vec<u32>,
     alliances: Option<Arc<Vec<(u32, u32, rts_core_engine::engine::sim::army::Alliance)>>>,
@@ -82,6 +85,7 @@ pub fn run(rx: Receiver<Snapshot>, request: SharedDebugRequest, handled: Sender<
         failed: false,
         prefs: options.prefs,
         ui_lua: options.ui_lua,
+        player_bot: options.player_bot,
         ui_tick: u64::MAX,
         selection: Vec::new(),
         alliances: None,
@@ -270,6 +274,12 @@ impl Driver {
         {
             tracing::warn!(target: "lua", "--ui-lua failed: {e}");
         }
+        if vm.time() > 6.0
+            && let Some(bot) = self.player_bot.take()
+            && let Err(e) = bot.start(vm.lua())
+        {
+            tracing::warn!(target: "lua", "--player-bot failed: {e}");
+        }
         // What a window does with them (`frame::update_ui`).
         let orders = match vm.take_orders() {
             Ok(o) => o,
@@ -360,7 +370,7 @@ mod tests {
         // Each snapshot looked at on its way to the interface.
         let (seen_tx, seen) = std::sync::mpsc::channel();
         let ui_request = request.clone();
-        let ui = std::thread::spawn(move || run(seen, ui_request, handled, orders, Options { prefs: None, ui_lua, player }));
+        let ui = std::thread::spawn(move || run(seen, ui_request, handled, orders, Options { prefs: None, ui_lua, player, player_bot: None }));
         for snap in rx {
             look(&snap);
             if seen_tx.send(snap).is_err() {
@@ -446,5 +456,45 @@ mod tests {
         assert_eq!(view, View::Observer, "the interface handed over an observer's view");
         assert!(!shown.fog, "no fog: {shown:?}");
         assert!(shown.enemy_seen > 0 && shown.enemy_unseen == 0, "army 2 shown as it is: {shown:?}");
+
+    /// `--player-bot` playing army 1 against an AI for 3000 ticks (5
+    /// minutes): it has built extractors, power and a factory and made
+    /// units (the sim's count), and all of it came as player commands (the
+    /// recording: army 1's builds at points and its factory orders).
+    #[test]
+    fn the_player_bot_builds_a_base_and_an_army_through_player_commands() {
+        if !rts_core_engine::test_data::require_game("player bot") {
+            return;
+        }
+        use engine::sim::command::CommandKind as K;
+        let record = std::env::temp_dir().join(format!("rts-player-bot-{}.rec", std::process::id()));
+        let (mut sink, rx, request) = engine::snapshot::channel();
+        let handled = sink.lockstep();
+        let (orders, link) = engine::sim::input::channel();
+        let path = record.clone();
+        let sim = std::thread::spawn(move || {
+            let mut engine = engine::Engine::new(crate::INIT_LUA_PATH, crate::FA_PATH, std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new()))).expect("engine");
+            engine.set_snapshot_sink(sink);
+            engine.set_input_link(link);
+            engine.record_commands(&path).expect("recording");
+            let session = engine::session::SessionConfig { ticks: Some(3000), create_initial_units: true, ai: true, ai_armies: 2, human_army: Some(1), ..Default::default() };
+            engine.start(&session).expect("session");
+            let count = "local b = ArmyBrains[1] local function n(c) return table.getn(b:GetListOfUnits(c, false)) end \
+                return n(categories.MASSEXTRACTION), n(categories.ENERGYPRODUCTION * categories.STRUCTURE), n(categories.FACTORY * categories.STRUCTURE), n(categories.MOBILE - categories.COMMAND)";
+            engine.sim_lua().load(count).eval::<(usize, usize, usize, usize)>().expect("army 1's units")
+        });
+        let bot = rts_core_engine::ui::player_bot::PlayerBot::load(None, 1).expect("built-in bot");
+        run(rx, request, handled, orders, Options { prefs: None, ui_lua: None, player: Some(1), player_bot: Some(bot) });
+        let (extractors, power, factories, mobile) = sim.join().expect("sim thread");
+        let text = std::fs::read_to_string(&record).expect("recording");
+        let _ = std::fs::remove_file(&record);
+        let applied: Vec<engine::sim::input::Scheduled> = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).map(|l| engine::sim::input::decode(l).expect("replay line")).collect();
+        assert!(extractors >= 3 && power >= 1 && factories >= 1 && mobile >= 4, "army 1 built a base and units: {extractors} extractors, {power} power, {factories} factories, {mobile} mobile units");
+        let mine = |kind: K| applied.iter().filter(|s| s.command.army == 1 && s.command.kind == kind).collect::<Vec<_>>();
+        let builds = mine(K::BuildMobile);
+        assert!(builds.iter().any(|s| s.command.blueprint.as_deref().is_some_and(|b| b.ends_with("b1103"))), "extractors ordered as builds");
+        assert!(builds.iter().any(|s| s.command.blueprint.as_deref().is_some_and(|b| b.ends_with("b0101"))), "a factory ordered as a build");
+        assert!(builds.iter().all(|s| matches!(s.command.target, engine::sim::command::CommandTarget::Ground(_))), "builds at a point");
+        assert!(!mine(K::BuildFactory).is_empty(), "factory orders");
     }
 }

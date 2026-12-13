@@ -1331,6 +1331,8 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         if let Some(code) = std::env::var("RTS_GAME_UI_LUA").ok().and_then(|p| std::fs::read_to_string(p).ok()) {
             s.pending_ui_lua = Some(code);
         }
+        // `--player-bot` plays every game launched (not a replay: `s.replay`).
+        s.player_bot_pending = s.player_bot.is_some();
         // The model viewer's panel, once its game's interface is up.
         if matches!(launched, rts_core_engine::engine::session::Launch::Viewer { .. }) {
             s.startup_ui_lua = Some("import('/lua/ui/game/modelviewer.lua').Create()".into());
@@ -1595,6 +1597,14 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         if let Some(code) = s.pending_ui_lua.take()
             && let Err(e) = rts_core_engine::ui::run_source(vm.lua(), &code, "=--ui-lua") {
             tracing::warn!(target: "lua", "--ui-lua failed: {e}");
+        }
+        if !s.front_end && !s.replay && s.player_bot_pending {
+            s.player_bot_pending = false;
+            if let Some(bot) = &s.player_bot
+                && let Err(e) = bot.start(vm.lua())
+            {
+                tracing::warn!(target: "lua", "--player-bot failed: {e}");
+            }
         }
     }
     // Orders given from the panels.
