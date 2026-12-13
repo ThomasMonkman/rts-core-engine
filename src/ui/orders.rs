@@ -61,15 +61,29 @@ fn one(unit: &LuaValue) -> Vec<u32> {
     }
 }
 
+/// Orders that go to a point on the ground: an `IssueCommand` /
+/// `IssueUnitCommand` position (`luaParams`) is their target. The rest
+/// (stop, dive, entity orders such as guard or reclaim, builds) ignore one.
+fn takes_ground(kind: crate::engine::sim::command::CommandKind) -> bool {
+    use crate::engine::sim::command::CommandKind as K;
+    matches!(
+        kind,
+        K::Move | K::FormMove | K::Attack | K::FormAttack | K::AggressiveMove | K::FormAggressiveMove | K::Patrol | K::FormPatrol | K::Nuke | K::Tactical | K::Teleport | K::Ferry | K::OverCharge
+            | K::TransportUnloadUnits | K::TransportUnloadSpecificUnits
+    )
+}
+
 fn order(units: Option<Vec<u32>>, command: Option<String>, params: &LuaValue, clear: Option<bool>) -> UiOrder {
     let command = command.unwrap_or_default();
+    let kind = crate::ui::command_kind(&command);
     // A script order's table (`LuaParams`), as it crosses to the sim.
-    let script = (params.is_table() && crate::ui::command_kind(&command) == Some(crate::engine::sim::command::CommandKind::Script)).then(|| crate::engine::sim::lua_data::LuaData::from_lua(params));
-    // A transport unload goes to the point it's given. The real game's
-    // user-layer unload targets (0,0,0) instead, sending the transport to
-    // the map corner (#251 probe); we use the given point on purpose.
-    let unload = matches!(crate::ui::command_kind(&command), Some(crate::engine::sim::command::CommandKind::TransportUnloadUnits | crate::engine::sim::command::CommandKind::TransportUnloadSpecificUnits));
-    let position = if unload { point(params) } else { None };
+    let script = (params.is_table() && kind == Some(crate::engine::sim::command::CommandKind::Script)).then(|| crate::engine::sim::lua_data::LuaData::from_lua(params));
+    // A ground order goes to the point it's given (none: no target, as
+    // before). The real game's user-layer unload targets (0,0,0) instead,
+    // sending the transport to the map corner (#251 probe), so moho may
+    // ignore the position elsewhere too; no FAF caller passes one, and we
+    // use the given point on purpose rather than send a target-less order.
+    let position = if kind.is_some_and(takes_ground) { point(params) } else { None };
     UiOrder { command, units, count: 1, clear: clear.unwrap_or(false), script, position, ..Default::default() }
 }
 

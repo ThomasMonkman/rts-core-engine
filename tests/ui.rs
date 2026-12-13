@@ -1870,6 +1870,40 @@ fn select_units_selects_cargo_s_transport() {
     assert_eq!(vm.session_extra_selection(), vec![11], "and the list stays");
 }
 
+/// Script-issued ground orders (`IssueCommand` / `IssueUnitCommand` with a
+/// position, a `{x, y, z}` list or `x`/`y`/`z` keys) go to that point;
+/// orders that take no ground point, or none given, carry no position.
+#[test]
+fn script_orders_keep_their_position() {
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    let unit = UnitInfo { id: 10, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![unit]));
+    vm.lua().load("SelectUnits({ GetUnitById('10') })").exec().unwrap();
+    let _ = vm.take_orders().unwrap();
+    vm.lua()
+        .load(
+            "IssueCommand('UNITCOMMAND_Move', { 1, 2, 3 }) \
+             IssueCommand('UNITCOMMAND_Attack', { x = 4, y = 5, z = 6 }) \
+             IssueUnitCommand({ GetUnitById('10') }, 'UNITCOMMAND_Patrol', Vector(7, 8, 9), true) \
+             IssueCommand('UNITCOMMAND_Stop', { 1, 2, 3 }) \
+             IssueCommand('UNITCOMMAND_Move')",
+        )
+        .exec()
+        .unwrap();
+    let got: Vec<(String, Option<[f32; 3]>)> = vm.take_orders().unwrap().into_iter().map(|o| (o.command, o.position)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("UNITCOMMAND_Move".into(), Some([1.0, 2.0, 3.0])),
+            ("UNITCOMMAND_Attack".into(), Some([4.0, 5.0, 6.0])),
+            ("UNITCOMMAND_Patrol".into(), Some([7.0, 8.0, 9.0])),
+            ("UNITCOMMAND_Stop".into(), None),
+            ("UNITCOMMAND_Move".into(), None),
+        ]
+    );
+}
+
 /// `GetUnitById` answers for any unit of the frame, not just selected ones
 /// (FAF's notify overlay looks up the unit doing an enhancement), and a
 /// unit gone from the frame reads as dead.
