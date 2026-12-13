@@ -201,6 +201,27 @@ fn bucket(list: u32, level: u32, range: vec2<u32>) -> u32 {
     return at;
 }
 
+// Whether a family's run of the order (start, count) lies inside the order.
+// A run from another tick than the order's, or a garbled one, would place
+// and draw outside the family's part of the lists: the family draws nothing.
+fn run_in_order(range: vec2<u32>) -> bool {
+    return range.x <= frame.meshes.x && range.y <= frame.meshes.x - range.x;
+}
+
+// A bucket's indexed indirect arguments' (first instance, instance count),
+// held inside the family's run of list `list`'s part of the visible buffer
+// (`run`: the run, in range: `run_in_order`), whatever the counts say. The
+// counts come from other dispatches' writes: should they ever be stale or
+// half written, the subtraction would wrap to ~4e9 instances, a draw no GPU
+// finishes. Here a bad count draws too little, never a hang.
+fn bucket_args(list: u32, run: vec2<u32>, first: u32, start: u32, end: u32) -> vec2<u32> {
+    let lo = list * frame.meshes.x + run.x;
+    let hi = lo + run.y;
+    let at = clamp(first, lo, hi);
+    let n = select(0u, end - start, end >= start);
+    return vec2<u32>(at, min(n, hi - at));
+}
+
 @compute @workgroup_size(64) fn cs_mesh_place(@builtin(global_invocation_id) id: vec3<u32>) {
     let entry = id.x;
     if (entry >= frame.meshes.x) {
@@ -216,11 +237,19 @@ fn bucket(list: u32, level: u32, range: vec2<u32>) -> u32 {
     let mesh = rows[slot].mesh;
     let fam = families[mesh];
     let range = family_ticks[mesh].xy;
+    if (!run_in_order(range)) {
+        return;
+    }
     for (var list = 0u; list < lists; list++) {
         for (var level = 0u; level < fam.info.x; level++) {
             let k = list * LEVELS + level;
             if ((mesh_bits[k * words + (entry >> 5u)] & bit) != 0u) {
-                mesh_visible[bucket(list, level, range) + rank(k, entry) - rank(k, range.x)] = vec2<u32>(slot, fam.assets[level]);
+                // (Only inside the family's run: `bucket_args`.)
+                let lo = list * frame.meshes.x + range.x;
+                let at = bucket(list, level, range) + rank(k, entry) - rank(k, range.x);
+                if (at >= lo && at - lo < range.y) {
+                    mesh_visible[at] = vec2<u32>(slot, fam.assets[level]);
+                }
                 break;
             }
         }
@@ -241,7 +270,7 @@ fn bucket(list: u32, level: u32, range: vec2<u32>) -> u32 {
     if (drawn) {
         range = family_ticks[asset.family].xy;
         let fam = families[asset.family];
-        drawn = range.y > 0u && level < fam.info.x && fam.assets[level] == index;
+        drawn = range.y > 0u && run_in_order(range) && level < fam.info.x && fam.assets[level] == index;
     }
     let lists = frame.meshes.z * MESH_LISTS;
     for (var list = 0u; list < lists; list++) {
@@ -250,8 +279,9 @@ fn bucket(list: u32, level: u32, range: vec2<u32>) -> u32 {
         var first = 0u;
         if (drawn) {
             let k = list * LEVELS + level;
-            instances_drawn = rank(k, range.x + range.y) - rank(k, range.x);
-            first = bucket(list, level, range);
+            let args = bucket_args(list, range, bucket(list, level, range), rank(k, range.x), rank(k, range.x + range.y));
+            first = args.x;
+            instances_drawn = args.y;
         }
         mesh_args[at] = asset.index_count;
         mesh_args[at + 1u] = instances_drawn;

@@ -4684,6 +4684,62 @@ fn gpu_poses_match_the_cpu_evaluator_for_every_unit() {
     assert!(longest >= 100, "the longest skeleton is posed: {longest}");
 }
 
+/// The mesh passes' indirect arguments stay inside the family's run of the
+/// list whatever the counts they are made from say (`mesh_compute.wesl`
+/// `bucket_args`): an end before the start draws nothing (the subtraction
+/// would wrap to ~4e9 instances, a draw no GPU finishes: the hang seen on
+/// an Adreno X1-45), an end past the run draws the run, a run outside the
+/// order draws nothing, and a level placed after a garbled one starts at
+/// the run's end at most.
+#[test]
+fn gpu_mesh_args_are_clamped_to_their_run() {
+    use super::frame_compute::{asset, AssetRow, FamilyRow, FrameCompute, LEVELS, MESH_LISTS, NONE};
+    let Some((device, queue, errors)) = device() else { return };
+    let compute = FrameCompute::new(&device);
+    // 128 entries (5 words: one spare), one world view.
+    let (entries, words) = (128u32, 5u32);
+    // (run start, run length) per family; family 4 has two levels.
+    let runs = [[0, 10], [10, 30], [120, 20], [40, 30], [80, 40]];
+    let family = |assets: &[u32]| FamilyRow { cutoffs: [1e9; 4], assets: std::array::from_fn(|l| assets.get(l).copied().unwrap_or(assets[0])), meta: [assets.len() as u32, NONE, 0, 0], past: [1e9; 4] };
+    let families = [family(&[0]), family(&[1]), family(&[2]), family(&[3]), family(&[4, 5])];
+    let ticks: Vec<[u32; 4]> = runs.iter().map(|r| [r[0], r[1], NONE, 0]).collect();
+    let row = |family: u32, level: u32| AssetRow { index_count: 36, flags: asset::READY | level << 16, radius: 1.0, family, ..Default::default() };
+    let assets = [row(0, 0), row(1, 0), row(2, 0), row(3, 0), row(4, 0), row(4, 1)];
+    let lists = MESH_LISTS as u32 * LEVELS as u32;
+    let mut bits = vec![0u32; ((lists + 1) * words) as usize];
+    let mut counts = vec![0u32; (lists * words) as usize];
+    // List 0, level 0: the first 10 entries (family 0's run) in.
+    bits[0] = 0x3ff;
+    // Garbage counts: list 0 level 0 says 0 before word 1 (an end before
+    // family 1's start) and 5000 before word 3 (past family 4's run);
+    // list 1 level 0 says 1000 before word 2 (past family 3's run).
+    counts[3] = 5000;
+    counts[(LEVELS as u32 * words + 2) as usize] = 1000;
+    let args = compute.run_mesh_args(&device, &queue, [entries, words, 1, assets.len() as u32], &families, &ticks, &assets, &bits, &counts);
+    errors.check();
+    // (first instance, instance count) of an asset in a list.
+    let at = |list: u32, a: usize| {
+        let i = (list as usize * assets.len() + a) * 5;
+        (args[i + 4], args[i + 1])
+    };
+    assert_eq!(at(0, 0), (0, 10), "family 0, list 0: its run's 10 entries");
+    assert_eq!(at(0, 1), (10, 0), "family 1, list 0: an end before the start draws nothing");
+    assert_eq!(at(0, 2), (0, 0), "family 2: a run past the order draws nothing");
+    assert_eq!(at(1, 3), (entries + 40, 30), "family 3, list 1: an end past the run draws the run");
+    assert_eq!(at(0, 4), (80, 40), "family 4 level 0, list 0: an end past the run draws the run");
+    assert_eq!(at(0, 5), (120, 0), "family 4 level 1, list 0: placed after a garbled level, at the run's end");
+    for list in 0..MESH_LISTS as u32 {
+        for (a, row) in assets.iter().enumerate() {
+            let [start, len] = runs[row.family as usize];
+            let (first, n) = at(list, a);
+            assert!(n <= len, "list {list} asset {a}: {n} instances, the run has {len}");
+            if n > 0 {
+                assert!(first >= list * entries + start && first + n <= list * entries + start + len, "list {list} asset {a}: {first}+{n} outside the run");
+            }
+        }
+    }
+}
+
 /// What the GPU's mesh passes list for a view is what the CPU's rule says
 /// the view draws (`scene::mesh_shown`: sighting, the family's levels of
 /// detail, the frustum), each bucket in entity order; the props are among
