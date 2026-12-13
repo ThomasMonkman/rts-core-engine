@@ -50,8 +50,8 @@ The interface is told every frame, the sim before each tick (but not in a networ
 | `1then`: a numeral with a name or keyword straight after it (5.0's lexer stops at the end of the numeral) | one malformed number | a space is inserted, `1 then` (`numeral.rs`; hex literals, names like `a1then`, strings and comments untouched) |
 | `a != b` | only `~=` | `!=` → `~=` (`neq.rs`; a plain text replace, so it would also change a `!=` inside a string. FAF has none) |
 | `{&N &M}` (table pre-size hints) | not valid | stripped to `{}` (`prealloc.rs`) |
-| `&`, `\|`, `~`, `<<`, `>>` | no bitwise operators | `bit32.band`, `bor`, `bxor`, `lshift`, `rshift` (`bitwise.rs`, parsed with `full_moon` as Lua 5.3 + Luau) |
-| `a ^ b` is XOR (moho's patch; power is `math.pow`). FAF's `x ^ 0` truncates | power | `bit32.bxor(a, b)` (`bitwise.rs`), keeping `^`'s precedence (above unary minus) |
+| `&`, `\|`, `~`, `<<`, `>>`; on a non-number they call the metamethod `__band`, `__bor`, `__pow`, `__bshl`, `__bshr` (LuaPlus_1081.dll's event table; UMT pipes queries with `__bor`) | no bitwise operators | `__bit_and`, `__bit_or`, `__bit_xor`, `__bit_shl`, `__bit_shr`, `__bit_not` (`bitwise.rs`, parsed with `full_moon` as Lua 5.3 + Luau), shims in `lua50_aliases.lua` that give numbers to `bit32` and dispatch metamethods otherwise |
+| `a ^ b` is XOR (moho's patch; power is `math.pow`). FAF's `x ^ 0` truncates | power | `__bit_xor(a, b)` (`bitwise.rs`), keeping `^`'s precedence (above unary minus) |
 | implicit `arg` table in `function(...)` | no such local | `local arg = table.pack(...)`, only where `arg` is used (`vararg.rs`) |
 | `for k, v in t do` over a table (5.0) | calls the table if it has `__call` (FAF classes do) | `for k, v in __forin(t)`, which iterates tables with `next` (`forin.rs`) |
 | `continue` | native | unchanged |

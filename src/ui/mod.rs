@@ -2531,6 +2531,7 @@ mod tests {
     #[test]
     fn run_source_translates_supcom_lua() {
         let lua = Lua::new();
+        crate::engine::api::shims::register(&lua).unwrap();
         run_source(&lua, "# comment\nr = (1 != 2) and (6 & 3)", "=test").unwrap();
         assert_eq!(lua.globals().get::<i64>("r").unwrap(), 2);
     }

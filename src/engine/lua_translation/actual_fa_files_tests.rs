@@ -55,8 +55,8 @@ fn repo_scripts_are_game_lua() {
             if own {
                 assert_eq!(hash_comment::rewrite(&source), source, "{}: `#` is a comment in game Lua (table.getn)", f.display());
                 assert_eq!(
-                    translated.matches("bit32.bxor").count(),
-                    source.matches("bit32.bxor").count(),
+                    translated.matches("__bit_xor").count(),
+                    source.matches("__bit_xor").count(),
                     "{}: `^` is XOR in game Lua (math.pow)",
                     f.display()
                 );
