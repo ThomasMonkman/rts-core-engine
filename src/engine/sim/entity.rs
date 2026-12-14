@@ -753,7 +753,7 @@ impl EntityWorld {
                 Indexed::Props => &mut self.prop_grid,
             };
             e.grid_cell = grid.cell_of(e.position);
-            grid.insert(id, e.grid_cell);
+            grid.insert_reaching(id, e.grid_cell, crate::engine::sim::collision::reach(&e.collision_shape()));
         }
         if kind == EntityKind::Prop {
             self.note_prop(id);
@@ -819,10 +819,19 @@ impl EntityWorld {
     fn note_reach(&mut self, id: EntityId) {
         let Some(e) = self.get(id) else { return };
         let r = crate::engine::sim::collision::reach(&e.collision_shape());
-        match e.kind {
+        let (cell, kind) = (e.grid_cell, e.kind);
+        match kind {
             EntityKind::Unit => self.unit_reach = self.unit_reach.max(r),
             EntityKind::Prop => self.prop_reach = self.prop_reach.max(r),
             _ => {}
+        }
+        // The grids list each entity with its reach (`touching_shell`).
+        if cell != NOT_INDEXED {
+            match Indexed::of(kind) {
+                Some(Indexed::Units) => self.grid.set_reach(id, cell, r),
+                Some(Indexed::Props) => self.prop_grid.set_reach(id, cell, r),
+                None => {}
+            }
         }
     }
 
@@ -868,7 +877,7 @@ impl EntityWorld {
                 Indexed::Props => &mut self.prop_grid,
             };
             e.grid_cell = grid.cell_of(e.position);
-            grid.insert(e.id, e.grid_cell);
+            grid.insert_reaching(e.id, e.grid_cell, crate::engine::sim::collision::reach(&e.collision_shape()));
         }
     }
 
@@ -889,7 +898,7 @@ impl EntityWorld {
             let cell = grid.cell_of(p);
             if cell != e.grid_cell {
                 grid.remove(e.id, e.grid_cell);
-                grid.insert(e.id, cell);
+                grid.insert_reaching(e.id, cell, crate::engine::sim::collision::reach(&e.collision_shape()));
                 e.grid_cell = cell;
             }
         }
@@ -947,7 +956,9 @@ impl EntityWorld {
             Indexed::Props => self.prop_reach,
         };
         let mut ids = Vec::new();
-        self.grid(which).candidates(center.x - reach, center.z - reach, center.x + reach, center.z + reach, &mut ids);
+        // Only cells something in which can reach the sphere's box (the
+        // test below drops the rest anyway).
+        self.grid(which).for_each_reaching(center.x - r, center.z - r, center.x + r, center.z + r, reach - r, |id| ids.push(id));
         let (r2, min2) = (r.saturating_mul(r), min_r.saturating_mul(min_r));
         let inner = min_r > Fx::ZERO;
         ids.retain(|&id| {
@@ -997,6 +1008,15 @@ impl EntityWorld {
     /// ascending id (what the volume index lists).
     pub fn volumes(&self) -> impl Iterator<Item = &Entity> {
         self.volume_cells.keys().filter_map(|&id| self.get(id))
+    }
+
+    /// The live units whose collision shape may reach into the XZ box:
+    /// those in a grid cell within [`EntityWorld::unit_reach`] of it,
+    /// less the cells none of whose units' own reach gets to the box
+    /// ([`SpatialGrid::for_each_reaching`]). Unsorted, no exact test: every
+    /// unit left out is further from the box, on X or Z, than its reach.
+    pub fn units_reaching(&self, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx, out: &mut Vec<EntityId>) {
+        self.grid.for_each_reaching(min_x, min_z, max_x, max_z, self.unit_reach, |id| out.push(id));
     }
 
     /// Every live unit in a grid cell overlapping the XZ box (unsorted, no
