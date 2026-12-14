@@ -94,6 +94,12 @@ const QUERY_CELL: i32 = 4;
 /// How far past a query's cells a box centre may lie and still reach them.
 const CELL_QUERY_MARGIN: Fx = Fx::const_from_int(16);
 
+/// XZ distance squared from (cx, cz), saturating.
+fn xz_dist2(p: FxVec3, cx: Fx, cz: Fx) -> Fx {
+    let (dx, dz) = (p.x - cx, p.z - cz);
+    dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz))
+}
+
 fn query_cell(v: Fx) -> i32 {
     (v / Fx::from_num(QUERY_CELL)).floor().to_num::<i32>()
 }
@@ -958,7 +964,15 @@ impl EntityWorld {
                     d2 <= r2 && (!inner || d2 > min2)
                 }
                 shape => {
-                    use crate::engine::sim::collision::sphere_touches;
+                    use crate::engine::sim::collision::{reach as shape_reach, sphere_touches};
+                    // Then by its own shape's reach (the box above is the
+                    // largest one's, so in a crowd most candidates get here):
+                    // a shape that can't reach the sphere on some axis can't
+                    // touch it, without the full shape test.
+                    let own = r.saturating_add(shape_reach(&shape));
+                    if dx.abs() > own || dz.abs() > own || (e.position.y - center.y).abs() > own {
+                        return false;
+                    }
                     !(inner && sphere_touches(center, min_r, e.position, e.orientation, &shape))
                         && sphere_touches(center, r, e.position, e.orientation, &shape)
                 }
@@ -1033,6 +1047,24 @@ impl EntityWorld {
             dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)) <= r2
         });
         ids.sort_unstable();
+    }
+
+    /// The live unit nearest (cx, cz) on XZ (distance squared, saturating)
+    /// that both `filter` and `accept` take, ties to the lowest id: one pass
+    /// over every unit. `filter` (cheap) is asked of every unit before its
+    /// distance, `accept` (costly) only of one that would beat the best so far.
+    pub fn nearest_unit_scan(&self, cx: Fx, cz: Fx, filter: impl Fn(&Entity) -> bool, mut accept: impl FnMut(&Entity) -> bool) -> Option<EntityId> {
+        let mut best: Option<(Fx, EntityId)> = None;
+        for e in self.units() {
+            if e.destroyed || !filter(e) {
+                continue;
+            }
+            let key = (xz_dist2(e.position, cx, cz), e.id);
+            if best.is_none_or(|b| key < b) && accept(e) {
+                best = Some(key);
+            }
+        }
+        best.map(|(_, id)| id)
     }
 
     /// Whether the XZ box [min, max] overlaps every unit grid cell: a grid
@@ -1619,6 +1651,84 @@ mod tests {
         id
     }
 
+    /// `FindClosestUnit`'s former finder, the reference for the nearest
+    /// queries: every match, sorted by (distance squared, id), the first.
+    fn nearest_sorted(w: &EntityWorld, cx: Fx, cz: Fx, accept: impl Fn(&Entity) -> bool) -> Option<EntityId> {
+        let mut found: Vec<(Fx, EntityId)> = w.units().filter(|e| !e.destroyed && accept(e)).map(|e| (xz_dist2(e.position, cx, cz), e.id)).collect();
+        found.sort_unstable();
+        found.first().map(|&(_, id)| id)
+    }
+
+    /// Random layouts: mixed armies, categories, layers, a "known" bit,
+    /// destroyed units, units off the map, on cell edges and stacked on one
+    /// point (ties). The nearest queries match the sorted reference.
+    #[test]
+    fn nearest_unit_matches_sorted_reference() {
+        use crate::engine::sim::layer::{Layer, LayerMask};
+        use crate::engine::sim::rng::SimRng;
+        let mut rng = SimRng::new(7);
+        for layout in 0..60 {
+            let mut w = EntityWorld::default();
+            let size = [256, 512, 1024][layout % 3];
+            w.set_bounds(size, size);
+            let n = [0, 1, 5, 50, 400, 2000][layout % 6];
+            // In [lo, hi).
+            let r = |rng: &mut SimRng, lo: i64, hi: i64| rng.range_i64(lo, hi - 1);
+            for _ in 0..n {
+                let pos = match r(&mut rng, 0, 9) {
+                    // Off the map, clamped into a border cell.
+                    0 => FxVec3::from_f64(r(&mut rng, -300, size as i64 + 300) as f64, 0.0, r(&mut rng, -300, 0) as f64),
+                    // On a cell edge.
+                    1 => FxVec3::from_f64((r(&mut rng, 0, size as i64 / 32) * 32) as f64, 0.0, (r(&mut rng, 0, size as i64 / 32) * 32) as f64),
+                    // Stacked: ties at equal distance.
+                    2 => FxVec3::from_f64(100.0, 0.0, 100.0),
+                    _ => FxVec3 { x: Fx::from_bits(r(&mut rng, 0, (size as i64) << 32)), y: Fx::ZERO, z: Fx::from_bits(r(&mut rng, 0, (size as i64) << 32)) },
+                };
+                let army = r(&mut rng, 0, 4) as u32;
+                let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(army), pos, FxQuat::IDENTITY);
+                let e = w.get_mut(id).unwrap();
+                e.category_index = (r(&mut rng, 0, 4) > 0).then(|| r(&mut rng, 0, 5) as u32);
+                e.unit.as_mut().unwrap().layer = [Layer::Land, Layer::Air, Layer::Water][r(&mut rng, 0, 3) as usize];
+                if r(&mut rng, 0, 10) == 0 {
+                    w.destroy(id);
+                }
+            }
+            // Some move after spawning (re-celled).
+            for id in 0..(n as EntityId / 10) {
+                let p = FxVec3::from_f64(r(&mut rng, 0, size as i64) as f64, 0.0, r(&mut rng, 0, size as i64) as f64);
+                w.set_position(id, p);
+            }
+            for _ in 0..40 {
+                let (cx, cz) = match r(&mut rng, 0, 5) {
+                    0 => (Fx::from_num(r(&mut rng, -500, size as i64 + 500)), Fx::from_num(r(&mut rng, -500, size as i64 + 500))),
+                    1 => (Fx::from_num(100), Fx::from_num(100)),
+                    _ => (Fx::from_bits(r(&mut rng, 0, (size as i64) << 32)), Fx::from_bits(r(&mut rng, 0, (size as i64) << 32))),
+                };
+                let (armies, cats) = (r(&mut rng, 1, 16) as u32, r(&mut rng, 1, 32) as u32);
+                let layers = [None, Some(LayerMask::LAND), Some(LayerMask::AIR), Some(LayerMask::empty())][r(&mut rng, 0, 4) as usize];
+                let salt = rng.next_u64();
+                let filter = |e: &Entity| e.army.is_some_and(|a| armies & (1 << a) != 0) && e.category_index.is_some_and(|c| cats & (1 << c) != 0);
+                let accept = |e: &Entity| layers.is_none_or(|l| e.unit.as_deref().is_some_and(|u| l.intersects(u.layer.mask()))) && (e.id as u64 ^ salt) % 3 != 0;
+                let want = nearest_sorted(&w, cx, cz, |e| filter(e) && accept(e));
+                assert_eq!(w.nearest_unit_scan(cx, cz, filter, accept), want, "scan, layout {layout} at ({cx}, {cz})");
+            }
+        }
+    }
+
+    /// No units, or none that matches: nothing.
+    #[test]
+    fn nearest_unit_without_a_match() {
+        let mut w = EntityWorld::default();
+        w.set_bounds(512, 512);
+        assert_eq!(w.nearest_unit_scan(Fx::ZERO, Fx::ZERO, |_| true, |_| true), None);
+        for i in 0..20 {
+            w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3::from_f64(i as f64 * 20.0, 0.0, 30.0), FxQuat::IDENTITY);
+        }
+        assert_eq!(w.nearest_unit_scan(Fx::from_num(9), Fx::ZERO, |e| e.army == Some(2), |_| true), None);
+        assert_eq!(w.nearest_unit_scan(Fx::from_num(9), Fx::ZERO, |_| true, |e| e.army == Some(2)), None);
+        assert_eq!(w.nearest_unit_scan(Fx::from_num(10), Fx::ZERO, |_| true, |_| true), Some(0), "a tie goes to the lower id");
+    }
+
     /// probe_re2_build RECT: a tank 0.55 long each way at z 336.5 shows in
     /// thin rects anywhere over z 332..340, nowhere else.
     #[test]
@@ -1742,6 +1852,44 @@ mod tests {
         // No inner radius: the area gather.
         let area = w.touching_sphere(Indexed::Units, FxVec3::default(), Fx::from_num(10));
         assert_eq!(area, vec![straddles_inner, straddles_outer, inside, bare_inside]);
+    }
+
+    /// With one big unit about, the gather box is wide; each candidate's
+    /// own reach then passes over the small shapes out of reach. The result
+    /// is every shape the sphere touches, as the full test over all.
+    #[test]
+    fn crowd_gather_matches_the_full_shape_test() {
+        use crate::engine::sim::collision::sphere_touches;
+        let mut w = EntityWorld::default();
+        let big = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), None, FxVec3::from_f64(60.0, 0.0, 60.0), FxQuat::IDENTITY);
+        w.set_base_collision(big, CollisionShape::Box { center: FxVec3::from_f64(0.0, 8.0, 0.0), half: FxVec3::from_f64(10.0, 8.0, 10.0) });
+        let mut ids = vec![big];
+        for i in 0..400 {
+            let (x, z) = ((i % 20) as f64 * 1.3 - 12.0, (i / 20) as f64 * 1.3 - 12.0);
+            let turn = FxQuat::from_hpr(Fx::from_num(i as f64 * 0.37), Fx::from_num((i % 5) as f64 * 0.2), Fx::from_num((i % 7) as f64 * 0.15));
+            let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), None, FxVec3::from_f64(x, (i % 3) as f64 * 0.5, z), turn);
+            let shape = if i % 2 == 0 {
+                CollisionShape::Box { center: FxVec3::from_f64(0.2, 0.4, -0.3), half: FxVec3::from_f64(0.5, 0.4, 0.9) }
+            } else {
+                CollisionShape::Sphere { center: FxVec3::from_f64(0.0, 0.5, 0.4), radius: Fx::from_num(0.6) }
+            };
+            w.set_base_collision(id, shape);
+            ids.push(id);
+        }
+        for (c, r) in [((0.0, 0.0, 0.0), 0.5), ((2.1, 0.3, -1.7), 1.0), ((-5.0, 1.0, 4.0), 4.0), ((50.0, 0.0, 50.0), 1.0)] {
+            let center = FxVec3::from_f64(c.0, c.1, c.2);
+            let r = Fx::from_num(r);
+            let mut want: Vec<EntityId> = ids
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let e = w.get(id).unwrap();
+                    sphere_touches(center, r, e.position, e.orientation, &e.collision_shape())
+                })
+                .collect();
+            want.sort_unstable();
+            assert_eq!(w.touching_sphere(Indexed::Units, center, r), want);
+        }
     }
 
     /// Destroying a parent detaches its current children only: one detached

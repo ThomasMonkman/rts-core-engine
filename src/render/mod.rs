@@ -97,6 +97,75 @@ pub(crate) fn view(texture: &wgpu::Texture, label: &str) -> wgpu::TextureView {
     texture.create_view(&wgpu::TextureViewDescriptor { label: Some(label), ..Default::default() })
 }
 
+/// A WGSL shader module, labelled `label` as [`shader_label`] writes it.
+/// Every module goes through here (`shader_tests::every_shader_module_is_made_by_shader_module`).
+pub(crate) fn shader_module(device: &wgpu::Device, label: &str, wgsl: &str) -> wgpu::ShaderModule {
+    let label = shader_label(label);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(&label), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+    #[cfg(any(windows, test))]
+    dx12_shaders::note_module(device, &module, &label, wgsl);
+    module
+}
+
+/// A bind group layout. Every one is made here, as are pipeline layouts and
+/// pipelines (`shader_tests::every_pipeline_is_made_through_render`), so a
+/// DX12 device can take their shaders precompiled (`dx12_shaders`).
+pub(crate) fn bind_group_layout(device: &wgpu::Device, desc: &wgpu::BindGroupLayoutDescriptor) -> wgpu::BindGroupLayout {
+    let layout = device.create_bind_group_layout(desc);
+    #[cfg(any(windows, test))]
+    dx12_shaders::note_bind_group_layout(device, &layout, desc.entries);
+    layout
+}
+
+/// A pipeline layout ([`bind_group_layout`]).
+pub(crate) fn pipeline_layout(device: &wgpu::Device, desc: &wgpu::PipelineLayoutDescriptor) -> wgpu::PipelineLayout {
+    let layout = device.create_pipeline_layout(desc);
+    #[cfg(any(windows, test))]
+    dx12_shaders::note_pipeline_layout(device, &layout, desc);
+    layout
+}
+
+/// A render pipeline: on a DX12 device with precompiled shaders, from them
+/// when they have its stages (`dx12_shaders`); else compiled by wgpu.
+pub(crate) fn render_pipeline(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor) -> wgpu::RenderPipeline {
+    #[cfg(any(windows, test))]
+    if let Some(pipeline) = dx12_shaders::render_pipeline(device, desc) {
+        return pipeline;
+    }
+    device.create_render_pipeline(desc)
+}
+
+/// A compute pipeline ([`render_pipeline`]).
+pub(crate) fn compute_pipeline(device: &wgpu::Device, desc: &wgpu::ComputePipelineDescriptor) -> wgpu::ComputePipeline {
+    #[cfg(any(windows, test))]
+    if let Some(pipeline) = dx12_shaders::compute_pipeline(device, desc) {
+        return pipeline;
+    }
+    device.create_compute_pipeline(desc)
+}
+
+/// `label` as a plain file name: `scene: shader` is `scene.shader`,
+/// `frame compute: meshes` `frame_compute.meshes` (`: ` and `:` become `.`;
+/// anything else outside `A-Z a-z 0-9 _ . -` becomes `_`).
+///
+/// wgpu's DX12 backend gives DXC a module's label as the source's file
+/// name (wgpu-hal `dx12/shader_compilation.rs` `compile_dxc`: its first
+/// argument, the main file of an in-memory source). DXC (1.7.2308,
+/// 1.8.2502 and 1.10.2611) can fail to read that source back when the name has a colon
+/// followed by white space (`error: error reading 'scene: shader'`; not
+/// every time: after other compiles it often passes). On Windows with an
+/// RTX 2080 Ti about 750 such errors a run left most of the fragment and
+/// compute pipelines invalid. Names of `A-Z a-z 0-9 _ . -` never failed;
+/// FXC takes any name. The same names on every backend keep logs and
+/// captures alike.
+pub(crate) fn shader_label(label: &str) -> String {
+    label.replace(": ", ".").chars().map(|c| match c {
+        ':' => '.',
+        c if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') => c,
+        _ => '_',
+    }).collect()
+}
+
 pub mod bench;
 pub mod bloom;
 pub mod camera;
@@ -104,6 +173,8 @@ pub mod camera_path;
 pub mod command_graph;
 pub mod console;
 pub mod debug_lines;
+#[cfg(any(windows, test))]
+pub mod dx12_shaders;
 #[cfg(target_os = "macos")]
 mod drawables;
 pub mod frame;
@@ -175,9 +246,12 @@ pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
 ///   `draw_indexed_indirect` from arguments the GPU writes, each bucket's
 ///   first instance its place in the frame's lists (`frame_compute.rs`).
 ///   Apple silicon has it; on Vulkan it is `drawIndirectFirstInstance`
-///   (near universal on desktop).
+///   (near universal on desktop);
+/// - DX12: `PASSTHROUGH_SHADERS`, when offered (always): pipelines made
+///   from precompiled DXIL (`dx12_shaders`).
 pub fn required_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    (adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC) | wgpu::Features::INDIRECT_FIRST_INSTANCE
+    let passthrough = if adapter.get_info().backend == wgpu::Backend::Dx12 { adapter.features() & wgpu::Features::PASSTHROUGH_SHADERS } else { wgpu::Features::empty() };
+    (adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC) | wgpu::Features::INDIRECT_FIRST_INSTANCE | passthrough
 }
 
 /// Whether `RTS_GFX_DEBUG` (a comma separated list) names `switch`: ways to

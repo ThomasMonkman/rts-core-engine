@@ -966,13 +966,13 @@ impl Scene {
         // the surface (`format`).
         let surface_format = format;
         let format = super::globals::FRAME_FORMAT;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("scene: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let shader = crate::render::shader_module(device, "scene: shader", SHADER);
         let layout = super::globals::layout(device);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("scene: overlay sampler"), ..Default::default() });
         let (overlay_view, _) = overlay_texture(device, "scene: grid overlay (none)", 1, 1);
         let (fog_view, _) = overlay_texture(device, "scene: fog of war (none)", 1, 1);
         let lit = super::models::solid(device, queue, "scene: lit (no shadows)", [255; 4], wgpu::TextureFormat::R8Unorm);
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("scene: pipeline layout"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline_layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some("scene: pipeline layout"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let depth_stencil = |write: bool| wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             depth_write_enabled: Some(write),
@@ -981,7 +981,7 @@ impl Scene {
             bias: wgpu::DepthBiasState::default(),
         };
         let pipeline = |label: &str, vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout], blend: Option<wgpu::BlendState>, depth_write: bool, cull: Option<wgpu::Face>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), buffers, compilation_options: Default::default() },

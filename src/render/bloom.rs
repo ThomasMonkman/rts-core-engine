@@ -115,7 +115,7 @@ impl Bloom {
             ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
             count: None,
         };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("bloom: layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -129,11 +129,11 @@ impl Bloom {
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bloom: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("bloom: pipeline layout"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let shader = crate::render::shader_module(device, "bloom: shader", SHADER);
+        let pipeline_layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some("bloom: pipeline layout"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let srgb = [("SRGB_SURFACE", f64::from(u8::from(format.is_srgb())))];
         let pipeline = |label: &str, fs: &str, target: wgpu::TextureFormat| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },

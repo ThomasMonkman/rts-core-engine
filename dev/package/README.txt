@@ -20,7 +20,8 @@ says "Different versions" and what differs.
 
 Windows
 -------
-Unzip anywhere and run rts-core-engine.exe.
+Unzip anywhere and run rts-core-engine.exe. Keep dxcompiler.dll beside it:
+DirectX 12 compiles its shaders with it (without it, DirectX 12 starts slowly).
 
 If you have the FAF client and Forged Alliance on Steam, it finds both by
 itself. Otherwise it asks for the folders the first time and remembers them.

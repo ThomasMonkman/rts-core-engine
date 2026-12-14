@@ -484,7 +484,7 @@ fn vertex_buffer<T>(device: &wgpu::Device, label: &str, capacity: usize) -> wgpu
 
 impl CommandGraph {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("command graph: texture layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -496,8 +496,8 @@ impl CommandGraph {
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("command graph: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("command graph: pipeline layout"), bind_group_layouts: &[Some(globals), Some(&layout)], immediate_size: 0 });
+        let shader = crate::render::shader_module(device, "command graph: shader", SHADER);
+        let pipeline_layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some("command graph: pipeline layout"), bind_group_layouts: &[Some(globals), Some(&layout)], immediate_size: 0 });
         // `AlphaBlend_SrcAlpha_InvSrcAlpha_Write_RGB`, and the glow pass's
         // alpha write folded in as a max.
         let glow = wgpu::BlendState {
@@ -515,7 +515,7 @@ impl CommandGraph {
             attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
         }];
         let scene_targets = super::globals::scene_targets(format, Some(wgpu::BlendState::ALPHA_BLENDING), super::globals::GlowWrite::Blend(glow));
-        let make = |label, entry, fs, buffers: &[wgpu::VertexBufferLayout], targets: &[Option<wgpu::ColorTargetState>], compare: Option<wgpu::CompareFunction>| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make = |label, entry, fs, buffers: &[wgpu::VertexBufferLayout], targets: &[Option<wgpu::ColorTargetState>], compare: Option<wgpu::CompareFunction>| crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some(entry), buffers, compilation_options: Default::default() },

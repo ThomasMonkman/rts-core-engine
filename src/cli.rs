@@ -407,6 +407,12 @@ pub struct Cli {
     #[arg(long, value_name = "DIR")]
     pub dump_api: Option<PathBuf>,
 
+    /// Windows: compile every pipeline's DX12 shaders with DXC's `dxc.exe`
+    /// into a precompiled set (`dx12-shaders.bin`, shipped beside the exe:
+    /// dev/package/package-windows.ps1), then exit.
+    #[arg(long, num_args = 2, value_names = ["DXC_EXE", "OUT"])]
+    pub precompile_dx12_shaders: Option<Vec<PathBuf>>,
+
     /// With --dump-api: also write `faf-compare.md`, comparing the API with
     /// FAF's `/engine` annotations in this FAF checkout (default: `FAF_REPO`,
     /// else `../fa`). Fails if the checkout isn't there.

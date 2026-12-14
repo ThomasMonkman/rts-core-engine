@@ -103,14 +103,14 @@ impl VisionCircles {
         let sweeps = ranges::storage(device, "vision: circles' sweeps", 4096);
         let bin_bind = binner.bind(device, "vision: binning", &params, &sweeps, &grid, &cells, &lists);
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None };
-        let blend_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let blend_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("vision: blend"),
             entries: &[entry(0, wgpu::BufferBindingType::Uniform), entry(1, wgpu::BufferBindingType::Storage { read_only: true }), entry(2, wgpu::BufferBindingType::Storage { read_only: false })],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("vision: blend"), source: wgpu::ShaderSource::Wgsl(BLEND_SHADER.into()) });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("vision: blend"), bind_group_layouts: &[Some(&blend_layout)], immediate_size: 0 });
-        let blend = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("vision: blend circles"), layout: Some(&layout), module: &shader, entry_point: Some("cs_blend"), compilation_options: Default::default(), cache: None });
-        let sweep = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("vision: circles' sweeps"), layout: Some(&layout), module: &shader, entry_point: Some("cs_sweep"), compilation_options: Default::default(), cache: None });
+        let shader = crate::render::shader_module(device, "vision: blend", BLEND_SHADER);
+        let layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some("vision: blend"), bind_group_layouts: &[Some(&blend_layout)], immediate_size: 0 });
+        let blend = crate::render::compute_pipeline(device, &wgpu::ComputePipelineDescriptor { label: Some("vision: blend circles"), layout: Some(&layout), module: &shader, entry_point: Some("cs_blend"), compilation_options: Default::default(), cache: None });
+        let sweep = crate::render::compute_pipeline(device, &wgpu::ComputePipelineDescriptor { label: Some("vision: circles' sweeps"), layout: Some(&layout), module: &shader, entry_point: Some("cs_sweep"), compilation_options: Default::default(), cache: None });
         Self { binner, blend_layout, blend, blend_params, params, grid, rings, cells, lists, sweep, sweeps, bin_bind, pairs: None, blend_binds: None, tick: VisionTick::default(), seq: 0, binned: Default::default() }
     }
 

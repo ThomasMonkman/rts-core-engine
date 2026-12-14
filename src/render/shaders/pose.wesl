@@ -212,8 +212,14 @@ fn sample(c: u32, k: u32, time: f32) -> Sample {
     if (n == 0u || skeleton == NONE || first == NONE) {
         return;
     }
+    // (Never past the ops' buffer, whatever the header says: a garbled
+    // count would loop for seconds.)
+    let records = arrayLength(&ops);
+    if (block >= records) {
+        return;
+    }
     let header = ops[block];
-    let count = header.a.x;
+    let count = min(header.a.x, records - block - 1u);
     let base = first + header.a.y * n;
     let alpha = frame.blend.x;
     for (var b = 0u; b < n; b++) {

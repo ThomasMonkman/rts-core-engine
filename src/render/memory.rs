@@ -1,6 +1,7 @@
 //! Memory figures for the status bar: the process's resident memory, and
 //! the GPU memory the game holds (Metal: the device's allocated size; other
-//! backends: wgpu's buffer and texture byte counters).
+//! backends: wgpu's buffer and texture byte counters); and, once a minute
+//! in a session, the memory log line (`diagnostics::log_memory`).
 
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ pub struct MemorySample {
     /// GPU memory in use by the game (bytes), if the backend reports it.
     pub vram: Option<u64>,
     taken: Option<Instant>,
+    logged: Option<Instant>,
 }
 
 impl MemorySample {
@@ -25,6 +27,22 @@ impl MemorySample {
         self.taken = Some(Instant::now());
         self.ram = memory_stats::memory_stats().map(|m| m.physical_mem as u64);
         self.vram = vram(device);
+        let logged = *self.logged.get_or_insert(Instant::now());
+        if logged.elapsed() >= rts_core_engine::diagnostics::MEMORY_LOG_PERIOD {
+            self.logged = Some(Instant::now());
+            rts_core_engine::diagnostics::log_memory(gpu_memory(device, self.vram));
+        }
+    }
+}
+
+/// The GPU memory for the log line: the allocator's report where wgpu has
+/// one (Vulkan, DX12: its allocations and the blocks they sit in; a walk
+/// over every allocation, so once a minute only), else `vram`.
+fn gpu_memory(device: &wgpu::Device, vram: Option<u64>) -> Option<rts_core_engine::diagnostics::GpuMemory> {
+    use rts_core_engine::diagnostics::GpuMemory;
+    match device.generate_allocator_report() {
+        Some(r) => Some(GpuMemory { allocated: r.total_allocated_bytes, reserved: r.total_reserved_bytes, allocations: r.allocations.len() as u64 }),
+        None => vram.map(|bytes| GpuMemory { allocated: bytes, reserved: bytes, allocations: 0 }),
     }
 }
 

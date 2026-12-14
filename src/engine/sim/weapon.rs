@@ -740,6 +740,130 @@ pub struct Weapons {
     /// The armies in each unit grid cell this step, reused.
     #[serde(skip)]
     cells: ArmyCells,
+    /// `projectiles` by XZ cell this step, reused.
+    #[serde(skip)]
+    projectile_grid: ProjectileGrid,
+}
+
+/// The projectile views in a coarse XZ grid, built once a step (when some
+/// weapon targets projectiles) from the id-ordered list: an anti-projectile
+/// weapon's search reads only the cells its range reaches instead of every
+/// projectile in flight. Each cell lists indices into the list, ascending;
+/// the search keeps the least (distance, id) of the candidates, so the
+/// order cells are read in can't change its answer. Projectiles off the
+/// grid's span are listed in its edge cells, and a query is clamped the
+/// same way, so it still sees them.
+#[derive(Default)]
+pub struct ProjectileGrid {
+    /// Cell (0, 0)'s corner, whole world units.
+    origin: (i64, i64),
+    /// Cells are `1 << shift` world units square.
+    shift: u32,
+    /// Cells across, down (0 when there's nothing to search).
+    dims: (usize, usize),
+    /// Per cell, its first index in `items` (one more entry at the end).
+    starts: Vec<u32>,
+    /// Indices into the projectile list, cell by cell.
+    items: Vec<u32>,
+    /// Each projectile's cell, reused.
+    cell_of: Vec<u32>,
+}
+
+impl ProjectileGrid {
+    /// Cells per side at most (a wider spread gets bigger cells).
+    const MAX_DIM: i64 = 256;
+    /// The smallest cell, as a shift: 32 world units.
+    const MIN_SHIFT: u32 = 5;
+
+    fn floor(v: Fx) -> i64 {
+        v.floor().to_num::<i64>()
+    }
+
+    /// Lists `projectiles` (empty when `wanted` is false: no searches).
+    pub fn build(&mut self, projectiles: &[ProjectileView], wanted: bool) {
+        self.dims = (0, 0);
+        self.starts.clear();
+        self.items.clear();
+        self.cell_of.clear();
+        if !wanted || projectiles.is_empty() {
+            return;
+        }
+        let (mut lo_x, mut lo_z, mut hi_x, mut hi_z) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        for v in projectiles {
+            let (x, z) = (Self::floor(v.position.x), Self::floor(v.position.z));
+            lo_x = lo_x.min(x);
+            lo_z = lo_z.min(z);
+            hi_x = hi_x.max(x);
+            hi_z = hi_z.max(z);
+        }
+        let mut shift = Self::MIN_SHIFT;
+        while ((hi_x - lo_x) >> shift) >= Self::MAX_DIM || ((hi_z - lo_z) >> shift) >= Self::MAX_DIM {
+            shift += 1;
+        }
+        self.shift = shift;
+        self.origin = (lo_x, lo_z);
+        let dims = ((((hi_x - lo_x) >> shift) + 1) as usize, (((hi_z - lo_z) >> shift) + 1) as usize);
+        self.dims = dims;
+        self.starts.resize(dims.0 * dims.1 + 1, 0);
+        for v in projectiles {
+            let c = self.cell(Self::floor(v.position.x), Self::floor(v.position.z));
+            self.cell_of.push(c as u32);
+            self.starts[c + 1] += 1;
+        }
+        for i in 1..self.starts.len() {
+            self.starts[i] += self.starts[i - 1];
+        }
+        self.items.resize(projectiles.len(), 0);
+        // (Each cell's next free slot; the list is in id order, so each
+        // cell's indices come out ascending.)
+        let mut next = self.starts.clone();
+        for (i, &c) in self.cell_of.iter().enumerate() {
+            let slot = &mut next[c as usize];
+            self.items[*slot as usize] = i as u32;
+            *slot += 1;
+        }
+    }
+
+    /// The cell holding whole-unit point (x, z), clamped onto the grid.
+    fn cell(&self, x: i64, z: i64) -> usize {
+        let cx = ((x - self.origin.0) >> self.shift).clamp(0, self.dims.0 as i64 - 1) as usize;
+        let cz = ((z - self.origin.1) >> self.shift).clamp(0, self.dims.1 as i64 - 1) as usize;
+        cz * self.dims.0 + cx
+    }
+
+    /// The nearest projectile (XZ, ties to the lowest id) within `radius` of
+    /// `at` that `ok` accepts. `ok` must only accept projectiles within
+    /// `radius` (XZ) of `at`: the cells read cover that square, a unit
+    /// wider (fixed-point rounding at the edge), and nothing more. With no
+    /// grid (not built) it reads the whole list.
+    pub fn nearest<'a>(&self, projectiles: &'a [ProjectileView], at: FxVec3, radius: Fx, mut ok: impl FnMut(&ProjectileView) -> bool) -> Option<&'a ProjectileView> {
+        let mut best: Option<(Fx, &ProjectileView)> = None;
+        let mut take = |v: &'a ProjectileView| {
+            if ok(v) {
+                let d = dist2_xz(v.position, at);
+                if best.is_none_or(|(bd, bv)| (d, v.id) < (bd, bv.id)) {
+                    best = Some((d, v));
+                }
+            }
+        };
+        if self.dims.0 == 0 {
+            projectiles.iter().for_each(take);
+            return best.map(|(_, v)| v);
+        }
+        let r = radius.max(Fx::ZERO).saturating_add(Fx::ONE);
+        let (x0, z0) = (Self::floor(at.x.saturating_sub(r)), Self::floor(at.z.saturating_sub(r)));
+        let (x1, z1) = (Self::floor(at.x.saturating_add(r)), Self::floor(at.z.saturating_add(r)));
+        let (c0, c1) = (self.cell(x0, z0), self.cell(x1, z1));
+        let (cx0, cz0, cx1, cz1) = (c0 % self.dims.0, c0 / self.dims.0, c1 % self.dims.0, c1 / self.dims.0);
+        for cz in cz0..=cz1 {
+            let row = cz * self.dims.0;
+            let (a, b) = (self.starts[row + cx0] as usize, self.starts[row + cx1 + 1] as usize);
+            for &i in &self.items[a..b] {
+                take(&projectiles[i as usize]);
+            }
+        }
+        best.map(|(_, v)| v)
+    }
 }
 
 /// Which armies have units in each unit grid cell, and which armies each
@@ -1159,8 +1283,10 @@ pub fn step(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Armies>,
 /// ([`Terrain::blocks_fire`]); none, no test.
 pub fn step_with(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Armies>, intel: Option<&IntelGrids>, terrain: Option<&Terrain>, out: &mut Vec<WeaponEvent>, parallel_min: usize) {
     use rayon::prelude::*;
-    let Weapons { list, scratch, ordered, projectiles, tick, water, filters, cells, .. } = weapons;
+    let Weapons { list, scratch, ordered, projectiles, tick, water, filters, cells, projectile_grid, .. } = weapons;
     let mut held = claims(list, projectiles, world);
+    projectile_grid.build(projectiles, list.iter().any(|w| w.targets_projectiles));
+    let pgrid = &*projectile_grid;
     let (ordered, projectiles, tick, water, filters) = (&*ordered, &projectiles[..], *tick, *water, &*filters);
     cells.build(world, armies);
     let cells = &*cells;
@@ -1174,11 +1300,11 @@ pub fn step_with(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Arm
             .zip(scratch.par_iter_mut())
             .with_min_len(64)
             .filter(|(w, _)| !follows(w))
-            .for_each_init(|| (Vec::new(), crate::prof_span!("weapons advance (worker)")), |(buf, _), (w, ev)| *ev = advance(w, world, armies, intel, ordered, projectiles, tick, water, filters, terrain, cells, buf));
+            .for_each_init(|| (Vec::new(), crate::prof_span!("weapons advance (worker)")), |(buf, _), (w, ev)| *ev = advance(w, world, armies, intel, ordered, projectiles, pgrid, tick, water, filters, terrain, cells, buf));
     } else {
         let mut buf = Vec::new();
         for (w, ev) in list.iter_mut().zip(scratch.iter_mut()).filter(|(w, _)| !follows(w)) {
-            *ev = advance(w, world, armies, intel, ordered, projectiles, tick, water, filters, terrain, cells, &mut buf);
+            *ev = advance(w, world, armies, intel, ordered, projectiles, pgrid, tick, water, filters, terrain, cells, &mut buf);
         }
     }
     // Followers. The list is sorted by unit, then index: a unit's first
@@ -1216,11 +1342,11 @@ pub fn step_with(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Arm
                 .zip(scratch.par_iter_mut())
                 .with_min_len(64)
                 .filter(|(w, _)| ready(w))
-                .for_each_init(|| (Vec::new(), crate::prof_span!("weapons follower (worker)")), |(buf, _), (w, ev)| *ev = advance(w, world, armies, intel, ordered, projectiles, tick, water, filters, terrain, cells, buf));
+                .for_each_init(|| (Vec::new(), crate::prof_span!("weapons follower (worker)")), |(buf, _), (w, ev)| *ev = advance(w, world, armies, intel, ordered, projectiles, pgrid, tick, water, filters, terrain, cells, buf));
         } else {
             let mut buf = Vec::new();
             for (w, ev) in list.iter_mut().zip(scratch.iter_mut()).filter(|(w, _)| ready(w)) {
-                *ev = advance(w, world, armies, intel, ordered, projectiles, tick, water, filters, terrain, cells, &mut buf);
+                *ev = advance(w, world, armies, intel, ordered, projectiles, pgrid, tick, water, filters, terrain, cells, &mut buf);
             }
         }
     }
@@ -1232,7 +1358,7 @@ pub fn step_with(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Arm
         for (i, (w, ev)) in list[start..end].iter_mut().zip(scratch[start..end].iter_mut()).enumerate() {
             if follows(w) {
                 w.primary_target = if i == 0 { None } else { primary };
-                *ev = advance(w, world, armies, intel, ordered, projectiles, tick, water, filters, terrain, cells, &mut buf);
+                *ev = advance(w, world, armies, intel, ordered, projectiles, pgrid, tick, water, filters, terrain, cells, &mut buf);
             }
             if i == 0 {
                 primary = entity_target(w);
@@ -1468,6 +1594,7 @@ fn advance(
     intel: Option<&IntelGrids>,
     ordered: &std::collections::BTreeMap<EntityId, OrderedTarget>,
     projectiles: &[ProjectileView],
+    pgrid: &ProjectileGrid,
     tick: u64,
     water: Option<Fx>,
     filters: &SearchFilters,
@@ -1476,7 +1603,7 @@ fn advance(
     buf: &mut Vec<EntityId>,
 ) -> [Option<WeaponEventKind>; MAX_EVENTS] {
     let before = w.target;
-    let events = advance_target(w, world, armies, intel, ordered, projectiles, tick, water, filters, terrain, cells, buf);
+    let events = advance_target(w, world, armies, intel, ordered, projectiles, pgrid, tick, water, filters, terrain, cells, buf);
     if let Some(m) = w.retarget.as_deref_mut().filter(|_| w.target != before) {
         m.misses = 0;
         if w.target.is_some() && !m.ignored.is_empty() {
@@ -1522,6 +1649,7 @@ fn advance_target(
     intel: Option<&IntelGrids>,
     ordered: &std::collections::BTreeMap<EntityId, OrderedTarget>,
     projectiles: &[ProjectileView],
+    pgrid: &ProjectileGrid,
     tick: u64,
     water: Option<Fx>,
     filters: &SearchFilters,
@@ -1897,14 +2025,12 @@ fn advance_target(
         // the lowest id). One with its `DesiredShooterCap` of units on it
         // already is passed over ([`claims`]).
         let _search = crate::prof_span!("weapons search projectiles");
-        let best = projectiles
-            .iter()
-            // The range test first: it passes over the many far off
-            // without an alliance lookup (both pure: the same result).
-            .filter(|v| v.shooters < v.shooter_cap && range_of(v.position) == Reach::InRange && projectile_ok(v))
-            .map(|v| (dist2_xz(v.position, at), v))
-            .min_by_key(|&(d, v)| (d, v.id));
-        if let Some((_, v)) = best {
+        // Only the cells the weapon's range reaches ([`ProjectileGrid`]).
+        // The range test first: it passes over the many far off without an
+        // alliance lookup (both pure: the same result).
+        let best = pgrid
+            .nearest(projectiles, at, w.max_radius, |v| v.shooters < v.shooter_cap && range_of(v.position) == Reach::InRange && projectile_ok(v));
+        if let Some(v) = best {
             w.target = Some(WeaponTarget::Entity(v.id));
             w.fired_at_target = false;
             took_target = true;
@@ -2471,6 +2597,59 @@ pub fn solve_pitch(trajectory: Trajectory, v: Fx, x: Fx, y: Fx) -> Option<Fx> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The projectile grid's nearest is the full scan's (the least
+    /// (distance, id) in range that the filter takes) on random layouts:
+    /// clustered and spread, off the grid's span, with huge, zero and
+    /// negative radii, and a filter that passes over some.
+    #[test]
+    fn projectile_grid_matches_scan() {
+        use crate::engine::sim::rng::SimRng;
+        let mut rng = SimRng::new(11);
+        let fx = |rng: &mut SimRng, lo: i64, span: u64| Fx::from_bits(((lo << 32) as i128 + (rng.next_u64() % (span << 32)) as i128) as i64);
+        for layout in 0..300 {
+            let n = (rng.next_u64() % 400) as usize;
+            let (lo, span) = match layout % 4 {
+                0 => (0, 64),
+                1 => (0, 1024),
+                2 => (-3000, 9000),
+                _ => (500, 3),
+            };
+            let mut views: Vec<ProjectileView> = (0..n)
+                .map(|i| ProjectileView {
+                    id: (i * 3 + (rng.next_u64() % 3) as usize) as EntityId,
+                    position: FxVec3 { x: fx(&mut rng, lo, span), y: fx(&mut rng, 0, 50), z: fx(&mut rng, lo, span) },
+                    velocity: FxVec3::default(),
+                    army: Some((rng.next_u64() % 3) as u32),
+                    category: None,
+                    shooter_cap: 1,
+                    shooters: (rng.next_u64() % 4 == 0) as u32,
+                })
+                .collect();
+            // (Exact ties: some share a position.)
+            for i in 1..views.len() {
+                if rng.next_u64() % 8 == 0 {
+                    views[i].position = views[i - 1].position;
+                }
+            }
+            let mut grid = ProjectileGrid::default();
+            grid.build(&views, true);
+            for _ in 0..40 {
+                let at = FxVec3 { x: fx(&mut rng, lo - 50, span + 100), y: Fx::ZERO, z: fx(&mut rng, lo - 50, span + 100) };
+                let radius = match rng.next_u64() % 6 {
+                    0 => Fx::ZERO,
+                    1 => -Fx::ONE,
+                    2 => Fx::MAX,
+                    _ => fx(&mut rng, 0, 200),
+                };
+                let max2 = radius.saturating_mul(radius);
+                let army = (rng.next_u64() % 3) as u32;
+                let ok = |v: &ProjectileView| v.shooters < v.shooter_cap && dist2_xz(v.position, at) <= max2 && radius >= Fx::ZERO && v.army != Some(army);
+                let want = views.iter().filter(|v| ok(v)).map(|v| (dist2_xz(v.position, at), v.id)).min().map(|(_, id)| id);
+                assert_eq!(grid.nearest(&views, at, radius, ok).map(|v| v.id), want, "layout {layout}");
+            }
+        }
+    }
     use crate::engine::api::blueprints::BlueprintKind;
     use crate::engine::sim::entity::CollisionShape;
     use crate::engine::sim::layer::Layer;

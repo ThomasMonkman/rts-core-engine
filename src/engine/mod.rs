@@ -617,6 +617,8 @@ impl Engine {
         // Ticks that took longer than their real-time slot (waiting for
         // players excluded: the lockstep logs that), for the log.
         let mut slow_ticks = crate::diagnostics::Hitches::new("sim tick");
+        // (The sim's Lua heap for the memory log line, while this runs.)
+        let _heap = crate::diagnostics::SessionHeap;
         loop {
             self.sync_net_pause(&control);
             let tick = self.sim_lua.app_data_ref::<sim::scheduler::Scheduler>().map_or(0, |s| s.tick());
@@ -665,6 +667,7 @@ impl Engine {
             let step_started = std::time::Instant::now();
             self.step()?;
             self.after_step()?;
+            crate::diagnostics::SIM_LUA_BYTES.store(self.sim_lua.used_memory() as u64, std::sync::atomic::Ordering::Relaxed);
             self.note_net_tick(step_started);
             // `--headless-with-ui`: the interface handles this tick first.
             snapshot::await_consumer(&self.sim_lua, || self.watchdog.beat());

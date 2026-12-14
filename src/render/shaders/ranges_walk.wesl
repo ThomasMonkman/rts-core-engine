@@ -46,7 +46,9 @@ fn on_ring_line(xz: vec2<f32>) -> bool {
             m = test_ring(m, rings[k].radii, distance(xz, rings[k].center_band.xy));
         }
     } else {
-        for (var k = start; k < start + n && !m.z && !(m.y && g.dims.w == 0u); k++) {
+        // (Never past the lists, whatever the counts say.)
+        let end = min(start + min(n, g.rings.y), arrayLength(&lists));
+        for (var k = start; k < end && !m.z && !(m.y && g.dims.w == 0u); k++) {
             let r = rings[lists[k]];
             m = test_ring(m, r.radii, distance(xz, r.center_band.xy));
         }

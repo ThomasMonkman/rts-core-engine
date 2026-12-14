@@ -299,6 +299,9 @@ pub struct Stack {
     pub caps: wgpu::SurfaceCapabilities,
     /// `hardware::indirect_validation`'s answer the instance was made with.
     pub indirect_validation: (bool, &'static str),
+    /// The DX12 shader compiler the instance was made with, and why.
+    pub dx12: Option<wgpu::Dx12Compiler>,
+    pub dx12_why: Option<String>,
 }
 
 impl Stack {
@@ -318,6 +321,7 @@ impl Stack {
             None => (rts_core_engine::hardware::graphics(surface).await?, "new"),
         };
         let indirect_validation = found.indirect_validation;
+        let (dx12, dx12_why, dx12_shaders) = (found.dx12, found.dx12_compiler, found.dx12_shaders);
         let (instance, adapter) = (found.instance, found.adapter);
         let surface = found.surface.ok_or("no surface for the window")?;
         // For bug reports: the GPU and driver.
@@ -333,6 +337,18 @@ impl Stack {
             .map_err(|e| format!("{} ({:?}) gave no device: {e}", info.name, info.backend))?;
         // (And every graphics error, logged, not a crash; and its loss.)
         super::use_device(&device);
+        // DX12: shaders from the precompiled set, where it has them.
+        let dx12_shaders = dx12_shaders.map(|(set, why)| {
+            #[cfg(windows)]
+            if let Some(path) = set
+                && let Err(e) = super::dx12_shaders::use_set(&device, &path)
+            {
+                return format!("compiled at run time: {e}");
+            }
+            #[cfg(not(windows))]
+            let _ = set;
+            why
+        });
         // (And the limits the entity table's passes depend on: an adapter
         // offering fewer storage buffers than they bind can't run them.)
         let (limits, offered) = (device.limits(), adapter.limits());
@@ -356,6 +372,8 @@ impl Stack {
             backend = ?info.backend,
             asked = %rts_core_engine::hardware::gpu_backend_asked(),
             indirect_validation = indirect_validation.1,
+            dx12_compiler = dx12_why.as_deref().unwrap_or("-"),
+            dx12_shaders = dx12_shaders.as_deref().unwrap_or("-"),
             driver = %info.driver,
             driver_info = %info.driver_info,
             vendor = format!("{:04x}", info.vendor),
@@ -369,12 +387,18 @@ impl Stack {
         if caps.formats.is_empty() || caps.alpha_modes.is_empty() {
             return Err(format!("{} ({:?}) can't draw to the window", info.name, info.backend));
         }
-        Ok(Self { instance, adapter, device, queue, surface, caps, indirect_validation })
+        Ok(Self { instance, adapter, device, queue, surface, caps, indirect_validation, dx12, dx12_why })
     }
 
     /// What a device made again after this one's loss goes back to.
     pub fn kept(&self) -> rts_core_engine::hardware::Kept {
-        rts_core_engine::hardware::Kept { instance: self.instance.clone(), backend: self.adapter.get_info().backend, indirect_validation: self.indirect_validation }
+        rts_core_engine::hardware::Kept {
+            instance: self.instance.clone(),
+            backend: self.adapter.get_info().backend,
+            indirect_validation: self.indirect_validation,
+            dx12: self.dx12.clone(),
+            dx12_why: self.dx12_why.clone(),
+        }
     }
 
     /// The surface's configuration for a `w` x `h` window: `mode`, if the

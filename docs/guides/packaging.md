@@ -104,6 +104,11 @@ Players send `game.log` (beside the program). Besides the engine's usual lines i
   wait of 20 ms or more); `hitch: slow in the last 10 s` for sim ticks that overran their
   real-time slot and frames over 100 ms (count, worst, when); `hitch: froze` at once for a
   second or more.
+- **Every minute in a session** (`target: memory`, `diagnostics::log_memory`): `in use` with
+  the process's resident and virtual size (`virtual_mb`: on Windows the commit charge), the
+  machine's free and total RAM, the sim's and the interface's Lua heaps, and the GPU's
+  allocations (`gpu_allocated_mb`, `gpu_reserved_mb`, `gpu_allocations`: wgpu's allocator
+  report on Vulkan and DX12; on Metal the device's allocated size, no count), all in MiB.
 - **Every 10 s in a networked game**: `players:` with each player's ping (and spikes, the 99th
   percentile), their machine's top game speed and their input delay, then ours.
 
@@ -161,7 +166,29 @@ same list. The headless timing scripts (stress, headon, city, crossing) stay dev
 has 64 armies, one over the limit).
 
 - **Windows**: built with `-C target-feature=+crt-static`. Without it the exe needs the VC++
-  redistributable (`MSVCP140.dll`, `VCRUNTIME140.dll`), which a fresh PC may not have. The exe is
+  redistributable (`MSVCP140.dll`, `VCRUNTIME140.dll`), which a fresh PC may not have.
+  Beside the exe goes `dxcompiler.dll`, DXC, the shader compiler DirectX 12 then uses
+  ([rendering.md](../architecture/rendering.md): without it DX12 falls back to Windows' FXC, about
+  10 s slower to start on an RTX 2080 Ti). The script downloads Microsoft's
+  [DXC v1.10.2611](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611)
+  zip (`dxc_2026_11_26.zip`, pinned by its SHA-256; a mismatch stops the build), keeps it in
+  `target/package/dxc/` so a rebuild doesn't fetch it again, and takes the package's architecture's
+  `bin/<x64|arm64>/dxcompiler.dll` (x64 22.5 MB, 9.8 MB more in the zip; arm64 23.8 MB). Since 1.8.2505
+  DXC validates and signs with its own validator, so `dxil.dll` isn't needed. Its licence, the
+  release's `LICENSE-LLVM.txt` (University of Illinois/NCSA), is appended to the package's
+  `THIRD-PARTY-LICENSES.txt` under "Shipped beside the program": only the Windows packages ship it,
+  so the shared generator doesn't. To move to a newer DXC, change `$dxcRelease`, `$dxcUrl` and
+  `$dxcSha256` together (GitHub shows each release asset's SHA-256) and check DX12 on Windows.
+  Beside it goes `dx12-shaders.bin`: every pipeline stage the renderer makes at start-up, compiled
+  to DXIL by the same release's `dxc.exe` (`--precompile-dx12-shaders`,
+  [rendering.md](../architecture/rendering.md): the exe makes its pipelines on wgpu's noop device,
+  so no GPU is needed and CI's runners build it too). DX12 then skips DXC for them as the game
+  starts (ready in about 0.9 s instead of 3.4-3.6 s on an RTX 2080 Ti). 104 shaders, optimised as wgpu
+  compiles them, with their HLSL and debug info embedded (`-Zi -Qembed_debug`, so a PIX capture
+  shows the source): 4.9 MB, 2.6 MB more in the zip, 2 s to compile. DXC runs in the HLSL's
+  folder (`target/package/dx12-shaders.hlsl/`, kept to look at) on bare file names, so the debug
+  info names no folder of the building machine. `dxcompiler.dll` still ships: mods' mesh shaders
+  and anything the file doesn't match compile at run time. The exe is
   unsigned, so SmartScreen warns until a code-signing certificate is used. It's a console program:
   double-clicking it also opens a console window, which shows the log.
 - **macOS**: `RTS Core Engine.app` with an `Info.plist` (including `NSLocalNetworkUsageDescription`, needed
