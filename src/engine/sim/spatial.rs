@@ -34,6 +34,9 @@ pub struct CellRect {
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct SpatialGrid {
+    /// Cell edge = 2^shift world units ([`CELL_SHIFT`] unless made with
+    /// [`SpatialGrid::with_shift`]).
+    shift: u32,
     cols: u32,
     rows: u32,
     cells: Vec<Vec<EntityId>>,
@@ -54,21 +57,35 @@ impl Default for SpatialGrid {
 impl SpatialGrid {
     /// A grid covering a `width` x `height` map (world units).
     pub fn new(width: u32, height: u32) -> Self {
-        let cols = (width >> CELL_SHIFT).max(1) + 1;
-        let rows = (height >> CELL_SHIFT).max(1) + 1;
-        let n = (cols * rows) as usize;
-        Self { cols, rows, cells: vec![Vec::new(); n], reaches: vec![Vec::new(); n], max_reach: vec![Fx::ZERO; n] }
+        Self::with_shift(width, height, CELL_SHIFT)
     }
 
-    fn axis(v: Fx, n: u32) -> u32 {
-        // floor(v / 2^CELL_SHIFT), clamped to the grid.
-        let c = v.floor().to_num::<i64>() >> CELL_SHIFT;
+    /// A grid covering a `width` x `height` map whose cell edge is
+    /// 2^`shift` world units.
+    pub fn with_shift(width: u32, height: u32, shift: u32) -> Self {
+        let cols = (width >> shift).max(1) + 1;
+        let rows = (height >> shift).max(1) + 1;
+        let n = (cols * rows) as usize;
+        Self { shift, cols, rows, cells: vec![Vec::new(); n], reaches: vec![Vec::new(); n], max_reach: vec![Fx::ZERO; n] }
+    }
+
+    /// floor(v / cell edge), clamped to `0..n`.
+    fn axis_of(shift: u32, v: Fx, n: u32) -> u32 {
+        let c = v.floor().to_num::<i64>() >> shift;
         c.clamp(0, n as i64 - 1) as u32
+    }
+
+    fn col(&self, x: Fx) -> u32 {
+        Self::axis_of(self.shift, x, self.cols)
+    }
+
+    fn row(&self, z: Fx) -> u32 {
+        Self::axis_of(self.shift, z, self.rows)
     }
 
     /// Cell index of world position `p`.
     pub fn cell_of(&self, p: FxVec3) -> u32 {
-        Self::axis(p.z, self.rows) * self.cols + Self::axis(p.x, self.cols)
+        self.row(p.z) * self.cols + self.col(p.x)
     }
 
     pub fn insert(&mut self, id: EntityId, cell: u32) {
@@ -110,11 +127,17 @@ impl SpatialGrid {
 
     /// Indices of the cells overlapping the XZ box [min, max], appended.
     pub fn cells_in(&self, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx, out: &mut Vec<u32>) {
-        let (x0, x1) = (Self::axis(min_x, self.cols), Self::axis(max_x, self.cols));
-        let (z0, z1) = (Self::axis(min_z, self.rows), Self::axis(max_z, self.rows));
+        let (x0, x1) = (self.col(min_x), self.col(max_x));
+        let (z0, z1) = (self.row(min_z), self.row(max_z));
         for z in z0..=z1 {
             out.extend((x0..=x1).map(|x| z * self.cols + x));
         }
+    }
+
+    /// The world span the grid's cells cover (its last column and row also
+    /// hold everything beyond).
+    pub fn extent(&self) -> (u32, u32) {
+        (self.cols << self.shift, self.rows << self.shift)
     }
 
     /// The ids in one cell (unordered).
@@ -126,10 +149,10 @@ impl SpatialGrid {
     /// of columns and rows (clamped to the grid like [`SpatialGrid::cell_of`]).
     pub fn rect_of(&self, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx) -> CellRect {
         CellRect {
-            x0: Self::axis(min_x, self.cols),
-            z0: Self::axis(min_z, self.rows),
-            x1: Self::axis(max_x, self.cols),
-            z1: Self::axis(max_z, self.rows),
+            x0: self.col(min_x),
+            z0: self.row(min_z),
+            x1: self.col(max_x),
+            z1: self.row(max_z),
         }
     }
 
@@ -170,14 +193,15 @@ impl SpatialGrid {
     /// box on some axis than its own reach. Unsorted, unfiltered, in no
     /// particular order.
     pub fn for_each_reaching(&self, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx, pad: Fx, mut f: impl FnMut(EntityId)) {
-        let (x0, x1) = (Self::axis(min_x - pad, self.cols), Self::axis(max_x + pad, self.cols));
-        let (z0, z1) = (Self::axis(min_z - pad, self.rows), Self::axis(max_z + pad, self.rows));
+        let (x0, x1) = (self.col(min_x - pad), self.col(max_x + pad));
+        let (z0, z1) = (self.row(min_z - pad), self.row(max_z + pad));
+        let shift = self.shift;
         // How far cell column / row `c` (of `n`) lies outside [lo, hi]; the
         // border cells extend without end (positions off the map clamp
         // into them).
         let gap = |c: u32, n: u32, lo: Fx, hi: Fx| {
-            let start = Fx::from_num((c as i64) << CELL_SHIFT);
-            let end = Fx::from_num(((c as i64) + 1) << CELL_SHIFT);
+            let start = Fx::from_num((c as i64) << shift);
+            let end = Fx::from_num(((c as i64) + 1) << shift);
             let before = if c + 1 < n { lo - end } else { Fx::ZERO };
             let after = if c > 0 { start - hi } else { Fx::ZERO };
             before.max(after).max(Fx::ZERO)
@@ -200,14 +224,179 @@ impl SpatialGrid {
     /// [`SpatialGrid::candidates`] one at a time, without a buffer (in no
     /// particular order: callers' results mustn't depend on it).
     pub fn for_each_candidate(&self, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx, mut f: impl FnMut(EntityId)) {
-        let (x0, x1) = (Self::axis(min_x, self.cols), Self::axis(max_x, self.cols));
-        let (z0, z1) = (Self::axis(min_z, self.rows), Self::axis(max_z, self.rows));
+        let (x0, x1) = (self.col(min_x), self.col(max_x));
+        let (z0, z1) = (self.row(min_z), self.row(max_z));
         for z in z0..=z1 {
             for x in x0..=x1 {
                 for &id in &self.cells[(z * self.cols + x) as usize] {
                     f(id);
                 }
             }
+        }
+    }
+}
+
+/// One unit in a [`ReachIndex`]: where it was and how far its collision
+/// shape reaches (`collision::reach`) when the index was built.
+#[derive(Clone, Copy, Debug)]
+struct Reaching {
+    x: Fx,
+    z: Fx,
+    reach: Fx,
+    id: EntityId,
+}
+
+/// The live units by fine XZ cell, with each one's position and reach kept
+/// inline, rebuilt at fixed points of the tick
+/// (`EntityWorld::index_unit_reaches`). In a crowd the unit grid's 32-unit
+/// cells hold about a thousand units each, and an area-damage or beam query
+/// read them all to keep a handful: this one reads a few small cells'
+/// compact entries and rejects on them without touching the entities.
+///
+/// A unit that moves, changes its collision shape or is spawned after the
+/// build is "changed" ([`ReachIndex::changed`]): its entry is passed over
+/// and it is tested from the list of changed ones instead, so queries stay
+/// exact. Past [`ReachIndex::MAX_CHANGED`] changes (the motion stage moves
+/// everything) the index is off until the next build, and callers fall
+/// back to the unit grid: same answers, slower. Units whose reach is more
+/// than a cell's edge (big structures) are kept in a short list read by
+/// every query, so a cell query pads by a cell, not by the largest unit.
+/// Destroyed units stay listed: callers test `destroyed` (the unit grid
+/// drops them).
+///
+/// Bookkeeping only (never saved): what a query finds doesn't depend on
+/// whether the index is on, only how fast.
+#[derive(Debug, Default)]
+pub struct ReachIndex {
+    on: bool,
+    shift: u32,
+    cols: u32,
+    rows: u32,
+    /// Per cell, its first entry in `items` (one more at the end).
+    starts: Vec<u32>,
+    items: Vec<Reaching>,
+    /// Units whose reach is more than a cell's edge.
+    big: Vec<Reaching>,
+    /// Units changed since the build, ascending, no repeats.
+    changed: Vec<EntityId>,
+}
+
+impl ReachIndex {
+    /// The smallest cell edge, as a shift (8 world units).
+    const MIN_SHIFT: u32 = 3;
+    /// The most cells along an axis (larger maps get larger cells).
+    const MAX_DIM: u32 = 512;
+    /// Changes after which the index is off until rebuilt.
+    pub const MAX_CHANGED: usize = 64;
+
+    /// Whether queries may use the index.
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
+    /// Turns the index off until the next build.
+    pub fn off(&mut self) {
+        self.on = false;
+        self.changed.clear();
+    }
+
+    /// Notes that unit `id` moved, changed shape or appeared since the
+    /// build (no-op while the index is off).
+    pub fn changed(&mut self, id: EntityId) {
+        if !self.on {
+            return;
+        }
+        if let Err(at) = self.changed.binary_search(&id) {
+            if self.changed.len() >= Self::MAX_CHANGED {
+                self.off();
+                return;
+            }
+            self.changed.insert(at, id);
+        }
+    }
+
+    /// The units changed since the build (ascending).
+    pub fn changed_ids(&self) -> &[EntityId] {
+        &self.changed
+    }
+
+    fn edge(&self) -> Fx {
+        Fx::from_num(1i64 << self.shift)
+    }
+
+    fn axis(&self, v: Fx, n: u32) -> u32 {
+        (v.floor().to_num::<i64>() >> self.shift).clamp(0, n as i64 - 1) as u32
+    }
+
+    /// Rebuilds from `units` ((id, x, z, reach) of every live unit) over a
+    /// `width` x `height` world (positions beyond clamp into the border
+    /// cells), and turns the index on.
+    pub fn build(&mut self, width: u32, height: u32, units: &[(EntityId, Fx, Fx, Fx)]) {
+        let mut shift = Self::MIN_SHIFT;
+        while (width >> shift) >= Self::MAX_DIM || (height >> shift) >= Self::MAX_DIM {
+            shift += 1;
+        }
+        self.shift = shift;
+        self.cols = (width >> shift).max(1) + 1;
+        self.rows = (height >> shift).max(1) + 1;
+        let n = (self.cols * self.rows) as usize;
+        self.starts.clear();
+        self.starts.resize(n + 1, 0);
+        self.items.clear();
+        self.big.clear();
+        self.changed.clear();
+        let edge = self.edge();
+        // Counting sort by cell: count, prefix sums, fill.
+        for &(_, x, z, reach) in units {
+            if reach <= edge {
+                let c = (self.axis(z, self.rows) * self.cols + self.axis(x, self.cols)) as usize;
+                self.starts[c + 1] += 1;
+            }
+        }
+        for i in 1..self.starts.len() {
+            self.starts[i] += self.starts[i - 1];
+        }
+        self.items.resize(self.starts[n] as usize, Reaching { x: Fx::ZERO, z: Fx::ZERO, reach: Fx::ZERO, id: 0 });
+        let mut next = self.starts[..n].to_vec();
+        for &(id, x, z, reach) in units {
+            let e = Reaching { x, z, reach, id };
+            if reach <= edge {
+                let c = (self.axis(z, self.rows) * self.cols + self.axis(x, self.cols)) as usize;
+                self.items[next[c] as usize] = e;
+                next[c] += 1;
+            } else {
+                self.big.push(e);
+            }
+        }
+        self.on = true;
+    }
+
+    /// Every unit listed when the index was built, unchanged since, whose
+    /// XZ position then was within its own reach of the XZ box [min, max]
+    /// on both axes (each once, in no particular order). Changed units
+    /// aren't included: callers test [`ReachIndex::changed_ids`] themselves.
+    pub fn for_each_reaching(&self, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx, mut f: impl FnMut(EntityId)) {
+        let edge = self.edge();
+        let (z0, z1) = (self.axis(min_z.saturating_sub(edge), self.rows), self.axis(max_z.saturating_add(edge), self.rows));
+        let (x0, x1) = (self.axis(min_x.saturating_sub(edge), self.cols), self.axis(max_x.saturating_add(edge), self.cols));
+        let mut test = |e: &Reaching| {
+            if e.x >= min_x.saturating_sub(e.reach)
+                && e.x <= max_x.saturating_add(e.reach)
+                && e.z >= min_z.saturating_sub(e.reach)
+                && e.z <= max_z.saturating_add(e.reach)
+                && self.changed.binary_search(&e.id).is_err()
+            {
+                f(e.id);
+            }
+        };
+        for z in z0..=z1 {
+            let row = (z * self.cols) as usize;
+            for e in &self.items[self.starts[row + x0 as usize] as usize..self.starts[row + x1 as usize + 1] as usize] {
+                test(e);
+            }
+        }
+        for e in &self.big {
+            test(e);
         }
     }
 }
