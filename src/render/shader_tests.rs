@@ -158,3 +158,30 @@ fn every_shader_module_is_made_by_shader_module() {
     assert!(direct.is_empty(), "make shader modules with render::shader_module (DXC needs plain names):\n{}", direct.join("\n"));
     assert!(through_helper >= 15, "only {through_helper} calls of render::shader_module found");
 }
+
+/// Every bind group layout, pipeline layout and pipeline in the crate is
+/// made by `render::bind_group_layout` / `pipeline_layout` /
+/// `render_pipeline` / `compute_pipeline`, so a DX12 device can take the
+/// pipelines' shaders precompiled (`render::dx12_shaders` writes each
+/// stage's HLSL from the layouts those noted).
+#[test]
+fn every_pipeline_is_made_through_render() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let own = [root.join("src").join("render").join("mod.rs"), root.join("src").join("render").join("dx12_shaders.rs")];
+    let mut direct = Vec::new();
+    for entry in walkdir::WalkDir::new(root.join("src")).into_iter().chain(walkdir::WalkDir::new(root.join("benches"))).flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "rs") || own.iter().any(|o| o == path) {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).expect("source");
+        for (n, line) in text.lines().enumerate() {
+            for made in ["bind_group_layout", "pipeline_layout", "render_pipeline", "compute_pipeline"] {
+                if line.contains(&format!(".create_{made}(")) {
+                    direct.push(format!("{}:{}: use render::{made}", path.display(), n + 1));
+                }
+            }
+        }
+    }
+    assert!(direct.is_empty(), "{}", direct.join("\n"));
+}

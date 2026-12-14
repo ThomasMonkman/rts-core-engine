@@ -349,6 +349,10 @@ impl Presenter {
             scene.wait_for_ticks = screenshot_run;
         }
         tracing::info!(gpu_timing = gpu_prof.is_some(), "graphics timing");
+        #[cfg(windows)]
+        if let Some((precompiled, compiled, check_ms)) = super::dx12_shaders::summary(&device) {
+            tracing::info!(target: "graphics", precompiled, compiled, check_ms = format!("{check_ms:.0}"), "DX12 shaders so far (stages)");
+        }
         Self {
             device,
             queue,

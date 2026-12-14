@@ -173,7 +173,17 @@ has 64 armies, one over the limit).
   release's `LICENSE-LLVM.txt` (University of Illinois/NCSA), is appended to the package's
   `THIRD-PARTY-LICENSES.txt` under "Shipped beside the program": only the Windows packages ship it,
   so the shared generator doesn't. To move to a newer DXC, change `$dxcRelease`, `$dxcUrl` and
-  `$dxcSha256` together (GitHub shows each release asset's SHA-256) and check DX12 on Windows. The exe is
+  `$dxcSha256` together (GitHub shows each release asset's SHA-256) and check DX12 on Windows.
+  Beside it goes `dx12-shaders.bin`: every pipeline stage the renderer makes at start-up, compiled
+  to DXIL by the same release's `dxc.exe` (`--precompile-dx12-shaders`,
+  [rendering.md](../architecture/rendering.md): the exe makes its pipelines on wgpu's noop device,
+  so no GPU is needed and CI's runners build it too). DX12 then skips DXC for them as the game
+  starts (ready in about 0.9 s instead of 3.4-3.6 s on an RTX 2080 Ti). 104 shaders, optimised as wgpu
+  compiles them, with their HLSL and debug info embedded (`-Zi -Qembed_debug`, so a PIX capture
+  shows the source): 4.9 MB, 2.6 MB more in the zip, 2 s to compile. DXC runs in the HLSL's
+  folder (`target/package/dx12-shaders.hlsl/`, kept to look at) on bare file names, so the debug
+  info names no folder of the building machine. `dxcompiler.dll` still ships: mods' mesh shaders
+  and anything the file doesn't match compile at run time. The exe is
   unsigned, so SmartScreen warns until a code-signing certificate is used. It's a console program:
   double-clicking it also opens a console window, which shows the log.
 - **macOS**: `RTS Core Engine.app` with an `Info.plist` (including `NSLocalNetworkUsageDescription`, needed

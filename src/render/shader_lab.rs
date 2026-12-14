@@ -562,8 +562,8 @@ fn lighting_matches_hand_worked_numbers() {
     const CASES: u32 = 12;
     let vertex = crate::render::shader_module(d, "lab: models shader", SHADER);
     let fragment = crate::render::shader_module(d, "lab: numbers shader", include_str!(concat!(env!("OUT_DIR"), "/lab.wgsl")));
-    let pipeline_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("lab: numbers layout"), bind_group_layouts: &[Some(&lab.layout), Some(&lab.models.layout), Some(&lab.mesh_layout)], immediate_size: 0 });
-    let pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline_layout = crate::render::pipeline_layout(d, &wgpu::PipelineLayoutDescriptor { label: Some("lab: numbers layout"), bind_group_layouts: &[Some(&lab.layout), Some(&lab.models.layout), Some(&lab.mesh_layout)], immediate_size: 0 });
+    let pipeline = crate::render::render_pipeline(d, &wgpu::RenderPipelineDescriptor {
         label: Some("lab: numbers"),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState { module: &vertex, entry_point: Some("vs_mesh"), buffers: &VERTEX_LAYOUTS, compilation_options: Default::default() },

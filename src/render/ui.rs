@@ -279,7 +279,7 @@ impl UiRenderer {
         });
         let screen = device.create_buffer(&wgpu::BufferDescriptor { label: Some("interface: screen size"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("interface: sampler"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("interface: layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
@@ -299,7 +299,7 @@ impl UiRenderer {
         });
         // Movies: the screen, the sampler and three R8 planes.
         let plane = |binding: u32| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
-        let movie_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let movie_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("interface: movie layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
@@ -379,10 +379,10 @@ impl UiRenderer {
         let label = "interface: strategic icons";
         let vertex = crate::render::shader_module(device, label, include_str!(concat!(env!("OUT_DIR"), "/icons.wgsl")));
         let fragment = crate::render::shader_module(device, "interface: shader", SHADER);
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&self.layout), Some(table)], immediate_size: 0 });
+        let pl = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&self.layout), Some(table)], immediate_size: 0 });
         // The occluders write depth and no colour; the icons test it.
         let pipeline = |label: &str, (vs, fs): (&str, &str), occluder: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState { module: &vertex, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
@@ -411,7 +411,7 @@ impl UiRenderer {
         };
         self.table_icons = Some([pipeline("interface: strategic icons' occluders", ("vs_icon_occluder", "fs_icon_occluder"), true), pipeline(label, ("vs_icon", "fs_icon"), false)]);
         // The lifebars, under the icons: plain rectangles, whatever the depth.
-        self.table_bars = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        self.table_bars = Some(crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
             label: Some("interface: lifebars"),
             layout: Some(&pl),
             vertex: wgpu::VertexState { module: &vertex, entry_point: Some("vs_bar"), compilation_options: Default::default(), buffers: &[] },
@@ -497,8 +497,8 @@ impl UiRenderer {
     /// The interface's pipeline over `layout`, with shaders `vs` and `fs`
     /// reading `buffer`.
     fn pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout, label: &str, (vs, fs): (&str, &str), format: wgpu::TextureFormat, buffer: wgpu::VertexBufferLayout<'_>) -> wgpu::RenderPipeline {
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(layout)], immediate_size: 0 });
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pl = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(layout)], immediate_size: 0 });
+        crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&pl),
             vertex: wgpu::VertexState {

@@ -1,7 +1,8 @@
 # Builds the Windows download: dist/rts-core-engine-<version>-<commit>-windows-<arch>.zip
 # (<arch> is x64 or arm64, the toolchain's host: build on the machine it's for),
 # holding rts-core-engine.exe (the C runtime linked in, so no VC++ redistributable
-# is needed), dxcompiler.dll (DXC, DirectX 12's shader compiler), README.txt,
+# is needed), dxcompiler.dll (DXC, DirectX 12's shader compiler), dx12-shaders.bin
+# (the engine's DX12 shaders, precompiled), README.txt,
 # LICENSE.txt, THIRD-PARTY-LICENSES.txt and stress-tests\. See docs/guides/packaging.md.
 #
 #   powershell -ExecutionPolicy Bypass -File dev\package\package-windows.ps1 [-Profile dist|release]
@@ -66,11 +67,19 @@ tar.exe -x -f $dxcZip -C $dxcFiles
 if ($LASTEXITCODE -ne 0) { throw "extracting $dxcZip failed" }
 if (-not (Test-Path "$dxcFiles\bin\$arch\dxcompiler.dll")) { throw "no bin\$arch\dxcompiler.dll in $dxcZip" }
 
+# DX12's shaders, precompiled with that release's dxc.exe (the exe writes each
+# pipeline stage's HLSL as wgpu would, on wgpu's noop device: no GPU needed),
+# so DX12 skips compiling them as the game starts (src/render/dx12_shaders.rs).
+$dx12Shaders = "$env:CARGO_TARGET_DIR\dx12-shaders.bin"
+& $exe --precompile-dx12-shaders "$dxcFiles\bin\$arch\dxc.exe" $dx12Shaders
+if ($LASTEXITCODE -ne 0) { throw "precompiling the DX12 shaders failed" }
+
 $out = "$repo\dist\$name"
 Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $out | Out-Null
 Copy-Item $exe "$out\rts-core-engine.exe"
 Copy-Item "$dxcFiles\bin\$arch\dxcompiler.dll" "$out\dxcompiler.dll"
+Copy-Item $dx12Shaders "$out\dx12-shaders.bin"
 Copy-Item "$repo\dev\package\README.txt" "$out\README.txt"
 Copy-Item "$repo\LICENSE" "$out\LICENSE.txt"
 # The notices, then DXC's (only the Windows packages ship it), with the
