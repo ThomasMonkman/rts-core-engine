@@ -4880,3 +4880,144 @@ fn particles_are_pooled_in_runs_freed_together() {
     let Some((device, queue, _errors)) = device() else { return };
     super::particles::Particles::check_pool(&device, &queue);
 }
+
+/// A device of the test's own to lose: its errors are counted, not a
+/// failure (every call on a lost device is one).
+fn device_to_lose() -> Option<(wgpu::Device, wgpu::Queue, Arc<std::sync::atomic::AtomicU32>)> {
+    let (_, adapter) = pollster::block_on(rts_core_engine::hardware::windowless_adapter()).ok()?;
+    let descriptor = wgpu::DeviceDescriptor {
+        label: Some("render tests: a device to lose"),
+        required_features: super::required_features(&adapter) | super::gpu_prof::features(&adapter, false),
+        required_limits: super::required_limits(&adapter),
+        ..Default::default()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).ok()?;
+    let errors = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = errors.clone();
+    device.on_uncaptured_error(Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+    }));
+    Some((device, queue, errors))
+}
+
+/// Loses `device` as a driver reset does, for this test's thread: wgpu
+/// destroys its buffers once its queue is empty.
+fn lose(device: &wgpu::Device) {
+    device.destroy();
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    super::LOST_HERE.set(true);
+}
+
+/// The crash of the report (a Windows driver reset mid-game): the GPU
+/// timing's readback was mapped when the device went, and reading it
+/// panicked ("Buffer with 'GPU timing: readback' label has been
+/// destroyed"). A lost device's readbacks are skipped.
+#[test]
+fn a_lost_devices_readbacks_are_skipped() {
+    let Some((device, queue, _errors)) = device_to_lose() else { return };
+    // A timed frame, its readback mapped.
+    let mut prof = super::gpu_prof::GpuProfiler::new(&device, &queue, false);
+    if let Some(prof) = prof.as_mut() {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        prof.begin_frame();
+        prof.start_bracket(&mut encoder);
+        prof.end_bracket(&mut encoder);
+        prof.resolve(&mut encoder);
+        queue.submit([encoder.finish()]);
+        prof.after_submit();
+    }
+    // And a plain readback, as a saved frame's.
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("test: readback"), size: 256, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("mapped"));
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    assert!(super::mapped(&buffer).is_some(), "a live device's readback is read");
+    lose(&device);
+    // wgpu's own call panics now; ours reads nothing.
+    assert!(super::guarded(|| drop(buffer.slice(..).get_mapped_range())).is_none(), "wgpu no longer panics on a lost device's mapped range: `render::mapped` may be simpler now");
+    assert!(super::mapped(&buffer).is_none());
+    if let Some(prof) = prof.as_mut() {
+        prof.collect(&device);
+        // (And the frames after it.)
+        prof.begin_frame();
+        prof.collect(&device);
+    }
+    // A background load on it gives up instead of ending the process.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let lost_device = device.clone();
+    rayon::spawn(move || {
+        super::LOST_HERE.set(true);
+        let made = super::guarded(|| {
+            use wgpu::util::DeviceExt;
+            lost_device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("test: made on a lost device"), contents: &[0; 64], usage: wgpu::BufferUsages::VERTEX })
+        });
+        super::LOST_HERE.set(false);
+        let _ = tx.send(made.is_some());
+    });
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the load came back");
+    super::LOST_HERE.set(false);
+}
+
+/// A lost device's scene is made again from nothing (`recovery.rs`): a
+/// device, an empty scene, and the sim asked to send again what it sends a
+/// scene once (`DebugRequest::resync`). The new scene draws what the lost
+/// one drew: the terrain and its textures, the props, the units.
+#[test]
+fn a_scene_made_again_draws_what_the_lost_one_drew() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local ids = {'uel0201', 'uel0202', 'uel0303', 'uel0105', 'uel0101'}
+            for i = 0, 9 do
+                local x, z = 660 + math.mod(i, 5) * 4, 360 + math.floor(i / 5) * 5
+                local u = CreateUnitHPR(ids[math.mod(i, 5) + 1], 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0.3 * i, 0)
+                u:SetFireState(1)
+            end
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(3);
+    h.settle();
+    h.ticks(1);
+    h.scene.record_all_bones = false;
+    h.scene.frozen_time = Some(0.0);
+    if let Some(c) = h.world.camera_mut() {
+        c.target = Vec3::new(668.0, 18.0, 366.0);
+        c.zoom = 55.0;
+    }
+    h.frame();
+    h.settle();
+    let (w, ht) = (480, 270);
+    let before = render_rgba(&mut h, w, ht);
+    // The device goes, and everything made on it: another, with a scene
+    // that has nothing in it.
+    let (device, queue, errors) = device().expect("a second device");
+    let mut scene = Scene::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm, 640, 480);
+    scene.fixed_alpha = Some(1.0);
+    scene.frozen_time = Some(0.0);
+    scene.set_mip_skip(TEST_MIP_SKIP);
+    drop(std::mem::replace(&mut h.scene, scene));
+    drop((std::mem::replace(&mut h.device, device), std::mem::replace(&mut h.queue, queue)));
+    drop(std::mem::replace(&mut h.gpu_errors, errors));
+    h.world.scene_started_over();
+    // A snapshot made before the sim hears of it brings only changes,
+    // which the new scene couldn't place: it isn't handed on.
+    h.ticks(1);
+    assert!(h.scene.vfs().is_none(), "the new scene was handed a snapshot of changes");
+    // The sim's next one brings everything again.
+    h.request.lock().expect("request").resync = true;
+    h.ticks(2);
+    assert!(h.scene.vfs().is_some(), "the snapshot after a resync request carries the file system");
+    assert!(!h.request.lock().expect("request").resync, "the request is taken once");
+    h.settle();
+    let after = render_rgba(&mut h, w, ht);
+    let tolerance = super::golden::Tolerance::SCENE;
+    let d = super::golden::difference(&after, &before, tolerance.off_by);
+    assert!(d.within(tolerance), "the scene made again draws another picture: {d:?}");
+    // (And it is a picture: not the empty scene's clear colour.)
+    let first = &after[..4];
+    let varied = after.chunks_exact(4).filter(|p| *p != first).count() as f64 / (after.len() / 4) as f64;
+    assert!(varied > 0.5, "the scene made again draws nothing ({varied:.2} of its pixels differ from the first)");
+}

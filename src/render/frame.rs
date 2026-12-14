@@ -1838,6 +1838,13 @@ pub struct MinimapPreview {
 }
 
 impl MinimapPreview {
+    /// The presenter that had the minimap's images is gone (its device was
+    /// lost): they are made and sent again.
+    pub fn resend(&mut self) {
+        self.tried = false;
+        self.drawn = None;
+    }
+
     /// The session closed (`close_session`): the next session's map is
     /// looked for afresh (its upload replaces the last one's image).
     pub fn end_session(&mut self) {
@@ -2090,7 +2097,8 @@ fn fill_input(s: &mut RenderState) {
     input.ui_scale = s.scale_factor.max(0.25);
     input.selection.clone_from(&s.player.selection);
     input.show_orders = show_orders;
-    input.settings = s.settings;
+    // (Less memory after the graphics ran out: over the player's own.)
+    input.settings = s.low_memory.apply(s.settings);
     let o = &mut input.overlays;
     o.rules = crate::render::overlays::BarRules { render: s.settings.render_bars, force_enemy: s.settings.force_enemy_bars, show_attached: s.profile.show_attached_bars, viewer: s.player.player, hovered: s.rollover };
     o.display_eta = s.profile.display_eta;
@@ -2197,6 +2205,8 @@ pub fn render_frame(s: &mut RenderState) {
     // The frame's CPU time: all of this function but its waits on the
     // swapchain (acquire, present), where vsync paces it.
     let frame_start = std::time::Instant::now();
+    // A lost graphics device is made again from here, a step a frame.
+    super::recovery::step(s);
     // What the present thread's last frame worked out.
     if let Some(out) = s.presenter.take_out() {
         take_present_out(s, out);
@@ -2207,8 +2217,9 @@ pub fn render_frame(s: &mut RenderState) {
         s.world.receive(&s.snapshots, aspect)
     };
     // To the scene every head draws: the next frame of any takes them in.
-    if !deltas.is_empty() {
-        s.gpu.scene.snapshots.lock().extend(deltas);
+    // (Not to a lost device's scene: nothing takes them in.)
+    if let Some(gpu) = s.gpu.as_ref().filter(|_| !deltas.is_empty() && s.recovery.drawing()) {
+        gpu.scene.snapshots.lock().extend(deltas);
     }
     // (When the world's blend was taken: the scene draws as of then.)
     let received = std::time::Instant::now();
@@ -2536,7 +2547,9 @@ pub fn render_frame(s: &mut RenderState) {
     let raw_input = s.egui_state.take_egui_input(&s.window);
     let collector = s.collector.clone();
     let debug = s.debug_ui.lock().unwrap();
-    s.memory.refresh(&s.device);
+    if let Some(gpu) = &s.gpu {
+        s.memory.refresh(&gpu.device);
+    }
     s.bar.net.refresh();
     let bar_stats = super::status_bar::Stats {
         frame_interval: s.frame_interval,
@@ -2643,6 +2656,8 @@ pub fn render_frame(s: &mut RenderState) {
         Some((path, _)) if s.ui.as_ref().is_some_and(|vm| vm.lua().globals().raw_get::<bool>("__engine_screenshot_now").unwrap_or(false)) => Some(path.clone()),
         _ => None,
     };
+    // (No picture to save while the graphics device is made again.)
+    let capture = capture.filter(|_| s.recovery.drawing());
     // With a second head, its frame is saved first; this one once it is.
     let capture = capture.filter(|_| match s.second.as_mut().filter(|h| h.capture.is_some()) {
         Some(h) => {
@@ -2657,6 +2672,13 @@ pub fn render_frame(s: &mut RenderState) {
     use crate::render::present::Capture;
     // Else `Dump_Frame` (Ctrl-F): this frame, written in the background.
     let capture = capture.map(|path| Capture::Run { path, exit: true }).or_else(|| s.screenshot_request.take());
+    // egui's renderer started over (a device made again): its font
+    // texture whole, before what this frame changed of it.
+    let mut egui_textures = full_output.textures_delta;
+    if std::mem::take(&mut s.egui_resend) {
+        let font = s.egui_ctx.fonts(|f| egui::epaint::ImageDelta::full(f.image(), egui::epaint::TextureAtlas::texture_options()));
+        egui_textures.set.insert(0, (egui::TextureId::default(), font));
+    }
     // The frame to the presenter: the snapshots, the input, the
     // interface's draw list, egui's output.
     let frame = crate::render::present::Frame {
@@ -2665,7 +2687,7 @@ pub fn render_frame(s: &mut RenderState) {
         ui_items: std::sync::Arc::new(std::mem::take(&mut s.ui_items)),
         ui_scale: s.ui_scale(),
         egui: std::sync::Arc::new(primitives),
-        egui_textures: full_output.textures_delta,
+        egui_textures,
         pixels_per_point: full_output.pixels_per_point,
         capture,
     };
@@ -2682,6 +2704,7 @@ pub fn render_frame(s: &mut RenderState) {
 fn take_present_out(s: &mut RenderState, mut out: crate::render::present::PresentOut) {
     if let Some(r) = out.results.take() {
         s.world.set_frame(r);
+        super::recovery::drew(s);
     }
     s.world.add_mesh_bounds(&std::mem::take(&mut out.mesh_bounds));
     s.gpu_frame_ms = out.gpu_ms;

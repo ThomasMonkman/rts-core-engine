@@ -220,6 +220,40 @@ In the main menu (no session), `--screenshot-tick` counts interface time (10 = 1
 same path as a real click (the interface first, then the world).
 `ConExecute('dev_close_second_head')` closes the second head as its window's close button does.
 
+## Losing the graphics device
+
+A driver reset loses the graphics device mid-game; the renderer then makes everything on it again
+([rendering.md](../architecture/rendering.md#a-lost-graphics-device-renderrecoveryrs)). Dev
+triggers destroy the device instead, which leaves it as a reset does, on any platform:
+
+- `RTS_DEV_LOSE_DEVICE=<tick>[,<tick>...]`: the device is lost as the world reaches each tick.
+  A tick with `:oom` (`200:oom`) loses it as a device out of video memory is lost: the next one
+  uses less (texture detail and the shadow map a step lower, for the run).
+- `ConExecute('dev_lose_device')` (from `--ui-lua`, or the interface's console): lost now
+  (`dev_lose_device oom`: as out of memory).
+- `RTS_DEV_REBUILD_FAILS=<n>[:oom]`: the first `n` tries at a new device fail, to see the pauses
+  between tries (`:oom`: each fails as out of memory, and steps the memory use down too).
+
+On Windows a real reset can be forced: `dxcap -forcetdr` from an elevated prompt (`dxcap` comes
+with the Graphics Tools optional feature) resets the driver under every running game.
+
+To check a change to the renderer's start-up or to what a scene keeps, save the same tick with and
+without losses and compare the two pictures (they differ only where the scene is animated: shields,
+particles, water):
+
+```sh
+cargo run -- --no-audio --no-ai --script dev/scenes/visual/graphics_showcase.lua --camera 410,600,60 \
+  --screenshot base.png --screenshot-tick 500
+RTS_DEV_LOSE_DEVICE=200,350 cargo run -- --no-audio --no-ai --script dev/scenes/visual/graphics_showcase.lua \
+  --camera 410,600,60 --screenshot lost.png --screenshot-tick 500
+grep -n "graphics rebuild\|device is lost" game.log
+```
+
+The log's `graphics rebuild: done ms=` is the time making the device and the empty scene took
+(`main_thread_ms=`: the part the main thread was held for), and `drawing again since_lost_ms=` how
+long the picture stood still. Add `--second-head windowed` to
+take the second head through it too.
+
 ## Replays
 
 Every windowed game is recorded unless you pass `--no-record`. Recordings go to

@@ -639,7 +639,7 @@ impl Engine {
                     l.pump(&self.sim_lua);
                     self.sim_lua.set_app_data(l);
                 }
-                if !snapshot::game_over_delivered(&self.sim_lua) && !control.left() {
+                if (!snapshot::game_over_delivered(&self.sim_lua) || snapshot::resync_wanted(&self.sim_lua)) && !control.left() {
                     snapshot::republish(&self.sim_lua);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -653,7 +653,9 @@ impl Engine {
                 if control.paused() {
                     self.serve_save_requests();
                 }
-                if tick >= control.hold_at() {
+                // (Or a renderer that started over, asking for the world
+                // again: no tick comes to bring it.)
+                if tick >= control.hold_at() || snapshot::resync_wanted(&self.sim_lua) {
                     snapshot::republish(&self.sim_lua);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));

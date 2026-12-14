@@ -197,6 +197,7 @@ pub mod pending_orders;
 pub mod player;
 pub mod present;
 pub mod ranges;
+pub mod recovery;
 pub mod resource_icons;
 #[cfg(test)]
 mod golden;
@@ -330,24 +331,183 @@ pub struct Options {
     pub vsync: Option<bool>,
 }
 
-/// The graphics device was lost (its driver reset it, the GPU was
-/// removed): set by the device's callback, for good. Nothing can be drawn
-/// with it from then on ([`present::Presenter`] stops; a tick's job gives
-/// up).
-static DEVICE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The game's graphics devices are numbered as they are made (the first
+/// is 1; [`recovery`] makes another when one is lost): the one in use,
+/// and the latest one lost (its driver reset it, the GPU was removed: said
+/// by the device's callback). Nothing can be drawn with a lost device
+/// ([`present::Presenter`] stops; a tick's job and a load give up), and
+/// work started on an earlier device than the one in use is on a lost one.
+static DEVICE_IN_USE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEVICE_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The device in use is lost (and no other has been made yet).
 pub fn device_lost() -> bool {
-    DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed)
+    lost_since(device_number())
+}
+
+/// The number of the device in use: what work on it takes along to ask
+/// [`lost_since`] later.
+pub fn device_number() -> u64 {
+    DEVICE_IN_USE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Device `number` is lost.
+pub fn lost_since(number: u64) -> bool {
+    #[cfg(test)]
+    if LOST_HERE.get() {
+        return true;
+    }
+    number != 0 && DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) >= number
+}
+
+/// `device` is the game's from now on: its errors go to the log (the first
+/// few in full, then one in a hundred: wgpu's default would abort the
+/// game, and one a frame would drown the log), and its loss is noted.
+pub fn use_device(device: &wgpu::Device) {
+    let number = DEVICE_IN_USE.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let errors = std::sync::atomic::AtomicU64::new(0);
+    let quiet = std::sync::atomic::AtomicBool::new(false);
+    device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+        // Out of memory: what was being made isn't there, and stays
+        // missing from every frame after. The device is given up for one
+        // that uses less (`recovery::LowMemory`).
+        if matches!(e, wgpu::Error::OutOfMemory { .. }) {
+            ran_out_of_memory(number, &e.to_string());
+            return;
+        }
+        // A lost device's errors are expected (every call on it is one:
+        // the frame being drawn, the loads under way), and say nothing
+        // the loss didn't: one line for all of them.
+        if lost_since(number) {
+            if !quiet.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(target: "graphics", device = number, "errors from the lost graphics device are expected and not logged from here on (the first: {})", e.to_string().lines().next().unwrap_or_default());
+            }
+            return;
+        }
+        let n = errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 10 || n % 100 == 0 {
+            tracing::error!(target: "graphics", count = n + 1, "graphics error: {e}");
+        }
+    }));
+    device.set_device_lost_callback(move |reason, message| note_device_lost(number, reason, &message));
+}
+
+/// The latest device that ran out of memory (an allocation wgpu reported
+/// as failed, or a loss whose message says so): the one made after it uses
+/// less (`recovery::LowMemory`).
+static DEVICE_OOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Device `number` ran out of memory.
+pub fn out_of_memory(number: u64) -> bool {
+    number != 0 && DEVICE_OOM.load(std::sync::atomic::Ordering::Acquire) == number
+}
+
+/// Device `number` failed to allocate (`what`: wgpu's error): noted, and
+/// the device given up for another ([`retire_device`]), once.
+fn ran_out_of_memory(number: u64, what: &str) {
+    if DEVICE_OOM.fetch_max(number, std::sync::atomic::Ordering::AcqRel) < number {
+        tracing::error!(target: "graphics", device = number, "the graphics device ran out of memory: {}", what.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(": "));
+        retire_device(number, "out of video memory");
+    }
+}
+
+/// Device `number` isn't lost but can't be drawn with any more (out of
+/// memory, a window's surface it can't configure): from here on it counts
+/// as lost, and [`recovery`] makes another.
+pub fn retire_device(number: u64, why: &str) {
+    if !lost_since(number) {
+        tracing::error!(target: "graphics", device = number, "the graphics device is given up ({why}): another is made");
+        DEVICE_LOST.fetch_max(number, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Ends the process now, whatever its threads are doing: `exit` runs the
+/// libraries' own shutdown, which can wait on a graphics driver that never
+/// answers (a device being reset), so it is given a few seconds and then
+/// the process is aborted.
+pub fn exit_now(code: i32) -> ! {
+    let _ = std::thread::Builder::new().name("exit".into()).spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::process::abort();
+    });
+    std::process::exit(code)
+}
+
+/// The dev trigger (`dev_lose_device`, `RTS_DEV_LOSE_DEVICE`): the device
+/// in use is destroyed, which leaves it as a driver reset does (every
+/// call on it an error, its buffers gone once its queue is empty). `oom`:
+/// as a device that ran out of memory is lost.
+pub fn lose_device(device: &wgpu::Device, oom: bool) {
+    if device_lost() {
+        return;
+    }
+    tracing::warn!(target: "graphics", oom, "dev: destroying the graphics device");
+    if oom {
+        DEVICE_OOM.fetch_max(device_number(), std::sync::atomic::Ordering::AcqRel);
+    }
+    device.destroy();
+    DEVICE_LOST.fetch_max(device_number(), std::sync::atomic::Ordering::AcqRel);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test lost its own device: lost for that test's thread only (the
+    /// other tests' devices, running beside it, are not).
+    pub(crate) static LOST_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What the device calls when it is lost. (Not when it is dropped: a
 /// device let go of, as each test's is, is not a lost one.)
-pub fn note_device_lost(reason: wgpu::DeviceLostReason, message: &str) {
+fn note_device_lost(number: u64, reason: wgpu::DeviceLostReason, message: &str) {
     if reason == wgpu::DeviceLostReason::Destroyed {
         return;
     }
-    DEVICE_LOST.store(true, std::sync::atomic::Ordering::Relaxed);
-    tracing::error!(target: "graphics", ?reason, "graphics device lost: {message}");
+    DEVICE_LOST.fetch_max(number, std::sync::atomic::Ordering::AcqRel);
+    // (wgpu loses a device whose driver says it is out of memory.)
+    if message.to_ascii_lowercase().contains("memory") {
+        DEVICE_OOM.fetch_max(number, std::sync::atomic::Ordering::AcqRel);
+    }
+    // wgpu gives no more than this (`Unknown` and the backend's text): on
+    // Windows the cause (a driver reset, a hang the system timed out, the
+    // adapter removed) is in the system's event log.
+    tracing::error!(target: "graphics", ?reason, device = number, "graphics device lost: {message}");
+}
+
+/// Why a panic is dropped while the device is lost ([`guarded`]).
+const LOST_WHY: &str = "the graphics device is lost";
+
+/// Runs `f`, work on the graphics device: a panic in it once the device is
+/// lost is dropped (`None`). wgpu panics on a lost device's mapped buffers
+/// (a staging buffer made mapped, a readback's range) where its other
+/// calls only report an error.
+pub fn guarded<R>(f: impl FnOnce() -> R) -> Option<R> {
+    // (The device in use as the work starts: lost for it from then on,
+    // whatever is made after.)
+    let number = device_number();
+    rts_core_engine::diagnostics::catch_expected(LOST_WHY, move || lost_since(number), f)
+}
+
+/// A background load that makes things on the graphics device (a model's
+/// buffers, a texture's staging buffer), on rayon's pool: [`guarded`],
+/// since a panic on a spawned task has nowhere to go and ends the game.
+pub fn spawn_load(f: impl FnOnce() + Send + 'static) {
+    let number = device_number();
+    rayon::spawn(move || {
+        if !lost_since(number) {
+            rts_core_engine::diagnostics::catch_expected(LOST_WHY, move || lost_since(number), f);
+        }
+    });
+}
+
+/// The bytes of a buffer whose map finished, or `None` once they can't be
+/// read: a lost device's buffers are destroyed under their owners, and
+/// wgpu panics on a destroyed buffer's range (the GPU timing's readback
+/// did, the frame the device went).
+pub fn mapped(buffer: &wgpu::Buffer) -> Option<wgpu::BufferView> {
+    if device_lost() {
+        return None;
+    }
+    guarded(|| buffer.slice(..).get_mapped_range())
 }
 
 pub fn run(

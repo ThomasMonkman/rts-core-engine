@@ -1352,7 +1352,7 @@ impl Models {
         // A far level of detail: the LOD0 mesh it belongs to.
         let base = self.assets.iter().enumerate().find_map(|(i, a)| a.as_ref().filter(|a| i as u32 != index && a.lods.iter().any(|l| l.1 == index)).map(|a| a.mesh.clone()));
         let (tx, bc, skip, gpu, shared) = (self.done_tx.clone(), self.bc, self.skip, self.gpu.clone(), self.shared.clone());
-        rayon::spawn(move || {
+        super::spawn_load(move || {
             let _ = tx.send(Done::Model(load(&gpu, &shared, &vfs, index, &asset, base.as_deref(), bc, skip, with_mesh)));
         });
         true

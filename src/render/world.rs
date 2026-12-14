@@ -411,6 +411,11 @@ pub struct World {
     /// Sessions started (`Snapshot::new_session` seen): which session the
     /// world shows.
     pub session: u64,
+    /// The scene started over on a device made again (`recovery.rs`) and
+    /// the sim was asked for everything again: until that snapshot comes
+    /// (`Snapshot::resync`, or a new session's first), nothing is handed
+    /// on to the scene, which couldn't place a snapshot's changes.
+    scene_waits: bool,
 }
 
 impl World {
@@ -485,6 +490,7 @@ impl World {
             icon_sizes: Default::default(),
             icons_cache: Default::default(),
             session: 0,
+            scene_waits: false,
         }
     }
 
@@ -500,11 +506,18 @@ impl World {
             team_colors: self.team_colors.take(),
             audio: self.audio.take(),
             session: self.session,
+            scene_waits: self.scene_waits,
             fixed_blend: self.fixed_blend,
             ..Self::new(1, 1)
         };
         *self = fresh;
         self.rebuild_army_rgb();
+    }
+
+    /// The scene started over with nothing: [`Self::receive`] hands it no
+    /// snapshot until the one that brings everything again.
+    pub fn scene_started_over(&mut self) {
+        self.scene_waits = true;
     }
 
     /// The main window is `w` x `h` (see `resize_head`).
@@ -955,7 +968,12 @@ impl World {
             // Replacing drops the snapshot before the previous one (once the
             // GPU side has let go of it too).
             self.previous = self.latest.replace(delta.snapshot.clone());
-            out.push(delta);
+            if delta.new_session || delta.snapshot.resync {
+                self.scene_waits = false;
+            }
+            if !self.scene_waits {
+                out.push(delta);
+            }
         }
         self.alpha = self.fixed_blend.unwrap_or_else(|| self.blend());
         out

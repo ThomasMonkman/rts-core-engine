@@ -35,6 +35,13 @@ pub fn log_panics() {
         if CAUGHT.get() {
             return;
         }
+        // One a caller is ready for ([`catch_expected`]): said, not a crash.
+        if EXPECTED.with_borrow(|e| e.as_ref().is_some_and(|(_, expected)| expected())) {
+            let why = EXPECTED.with_borrow(|e| e.as_ref().map_or("", |(why, _)| why));
+            let thread = std::thread::current();
+            tracing::warn!(target: "panic", thread = thread.name().unwrap_or("?"), "dropped ({why}): {}", info.to_string().lines().take(4).collect::<Vec<_>>().join(" / "));
+            return;
+        }
         let thread = std::thread::current();
         let backtrace = std::backtrace::Backtrace::force_capture();
         tracing::error!(target: "panic", thread = thread.name().unwrap_or("?"), "crashed: {info}\n{backtrace}");
@@ -46,6 +53,29 @@ thread_local! {
     /// Set while [`catch_panic`] runs: its panics are the caller's to
     /// report, not a crash.
     static CAUGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// Set while [`catch_expected`] runs: why a panic may come, and whether
+    /// one that does is that one.
+    static EXPECTED: std::cell::RefCell<Option<(&'static str, std::rc::Rc<dyn Fn() -> bool>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`; a panic in it while `expected()` holds is dropped (`None`,
+/// and a warning in the log saying `why` in place of [`log_panics`]'
+/// "crashed"), any other goes on as it would have. For work on a graphics
+/// device, which wgpu panics in once the device is lost (a mapped buffer
+/// that is no longer there): the caller gives the work up.
+pub fn catch_expected<R>(why: &'static str, expected: impl Fn() -> bool + 'static, f: impl FnOnce() -> R) -> Option<R> {
+    let expected: std::rc::Rc<dyn Fn() -> bool> = std::rc::Rc::new(expected);
+    let was = EXPECTED.replace(Some((why, expected.clone())));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    EXPECTED.set(was);
+    match result {
+        Ok(r) => Some(r),
+        Err(_) if expected() => None,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 /// Runs `f`, turning a panic in it into `Err(message)`, without the

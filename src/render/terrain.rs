@@ -1031,7 +1031,7 @@ impl TerrainRenderer {
     fn start_load(&mut self, vfs: Arc<RwLock<Vfs>>, map: String, reload: bool) {
         let (tx, rx) = std::sync::mpsc::channel();
         let (gpu, bc, skip) = (self.gpu.clone(), self.bc, self.mip_skip);
-        rayon::spawn(move || {
+        super::spawn_load(move || {
             let _ = tx.send(load(&gpu, &vfs, &map, bc, skip));
         });
         self.pending = Some((rx, reload));
@@ -1690,7 +1690,7 @@ fn request_texture(script: &mut ScriptDecals, gpu: &(wgpu::Device, wgpu::Queue),
     let tx = script.loaded.get_or_insert_with(std::sync::mpsc::channel).0.clone();
     script.textures.insert(path.to_string(), DecalTexture::Loading);
     let (path, vfs, gpu) = (path.to_string(), vfs.clone(), gpu.clone());
-    rayon::spawn(move || {
+    super::spawn_load(move || {
         let _s = rts_core_engine::prof_span!("load decal texture");
         let view = vfs.as_ref().and_then(|v| super::texture_load::load(&gpu.0, &gpu.1, v, &path, false, bc, "decal"));
         let _ = tx.send((path, view));

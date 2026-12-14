@@ -210,6 +210,14 @@ pub fn run(s: &mut RenderState, line: &str) {
         // The second head closed as by its window's close button (a
         // `--ui-lua` test of the game running on with one head).
         "dev_close_second_head" => s.close_second_head(),
+        // The graphics device lost, as a driver reset loses it
+        // (`render::recovery` makes it again).
+        // (`dev_lose_device oom`: as one that ran out of memory.)
+        "dev_lose_device" => {
+            if let Some(gpu) = &s.gpu {
+                crate::render::lose_device(&gpu.device, rest.trim() == "oom");
+            }
+        }
         // Lifebars: the `Render_Unit_Bars` key action (bare: a toggle), and
         // Interface > Always Show Enemy Lifebars (`0` / `1`; FAF also sends
         // it at game start, `launchconsolecommands.lua`).

@@ -1409,11 +1409,17 @@ impl Scene {
         loop {
             if let Some((rx, arrived)) = self.tick_job.take() {
                 let done = if wait {
-                    Some(rx.recv().expect("tick job panicked"))
+                    match rx.recv() {
+                        Ok(done) => Some(done),
+                        Err(_) if super::device_lost() => return,
+                        Err(_) => panic!("tick job panicked"),
+                    }
                 } else {
                     match rx.try_recv() {
                         Ok(done) => Some(done),
                         Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                        // (A lost device's job gave up: so does its tick.)
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) if super::device_lost() => return,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("tick job panicked"),
                     }
                 };
@@ -1490,24 +1496,20 @@ impl Scene {
             let job = super::table::TickJob { table: self.table.take().expect("checked"), input };
             let (device_, queue_) = (device.clone(), queue.clone());
             let (tx, rx) = std::sync::mpsc::channel();
+            let number = super::device_number();
             super::pool().spawn(move || {
                 // A lost device: nothing to write the tick to (and its
                 // staging buffers gone: wgpu panics on their mapped
                 // bytes). The job gives up; no frame asks for it again
                 // (`Presenter::lost`).
-                if super::device_lost() {
+                if super::lost_since(number) {
                     return;
                 }
                 // The table and the particles side by side (each splits
                 // its own work over the pool).
-                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rayon::join(|| job.run(&device_, &queue_), || emit.run())));
-                match run {
-                    Ok(((table, tick), (emitter, emitted))) => {
-                        let _ = tx.send((table, tick, emitter, emitted));
-                    }
-                    // (Lost while the job ran.)
-                    Err(_) if super::device_lost() => {}
-                    Err(panic) => std::panic::resume_unwind(panic),
+                // (Lost while the job ran: nothing is sent.)
+                if let Some(((table, tick), (emitter, emitted))) = rts_core_engine::diagnostics::catch_expected("the graphics device is lost", move || super::lost_since(number), || rayon::join(|| job.run(&device_, &queue_), || emit.run())) {
+                    let _ = tx.send((table, tick, emitter, emitted));
                 }
             });
             self.tick_job = Some((rx, arrived));
@@ -2654,7 +2656,7 @@ impl Scene {
         let (Some(next), Some(old)) = (self.terrain_next.take(), self.terrain_view.clone()) else { return };
         let (tx, rx) = std::sync::mpsc::channel();
         let device = device.clone();
-        rayon::spawn(move || {
+        super::spawn_load(move || {
             let _ = tx.send(terrain_patch(&device, &old, next));
         });
         self.terrain_patch = Some(rx);
