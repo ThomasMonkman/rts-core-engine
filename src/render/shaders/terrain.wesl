@@ -1,7 +1,7 @@
 // Map terrain, decals and water (`render/terrain.rs`): FA's `terrain.fx`
 // families and `water2.fx`. Strata 0-7 are written out (albedo bindings
 // 1-8, normals 11-18).
-import package::globals::{Globals, g, overlay_tex, overlay_smp, overlay_value, shadow_map, shadow_cmp, horizon_tex, environment_cube, brdf_lut, env_smp, sun_shadow_ground, terrain_shadow, frame_rgb, fog_factor, heights, terrain_vertex, terrain_cell_corner};
+import package::globals::{Globals, g, overlay_tex, overlay_smp, overlay_value, shadow_map, shadow_cmp, horizon_tex, environment_cube, brdf_lut, env_smp, sun_shadow_ground, terrain_shadow, frame_rgb, fog_factor, heights, terrain_vertex, terrain_cell_corner, frag_rhw};
 
 struct Params {
     albedo_tile: array<vec4<f32>, 3>,
@@ -1017,7 +1017,7 @@ fn water_base(i: WaterOut, sum: vec4<f32>, crest: f32) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(water_behind));
     let screen = i.clip.xy / size;
     let behind = textureSampleLevel(water_behind, clamp_smp, screen, 0.0).rgb;
-    let at = screen - p.water_fresnel.w * n.xz * i.clip.w;
+    let at = screen - p.water_fresnel.w * n.xz * frag_rhw(i.clip.w);
     var refracted = textureSampleLevel(water_behind, clamp_smp, at, 0.0).rgb;
     let texel = vec2<i32>(clamp(at, vec2<f32>(0.0), vec2<f32>(1.0)) * (size - vec2<f32>(1.0)));
     if (textureLoad(water_behind_depth, texel, 0) < i.clip.z) {
@@ -1088,7 +1088,7 @@ fn water_frame(i: WaterOut) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(water_behind));
     let screen = i.clip.xy / size;
     let behind = textureSampleLevel(water_behind, clamp_smp, screen, 0.0).rgb;
-    let at = screen - sqrt(depth) * p.water_fresnel.w * n.xz * i.clip.w;
+    let at = screen - sqrt(depth) * p.water_fresnel.w * n.xz * frag_rhw(i.clip.w);
     var refracted = textureSampleLevel(water_behind, clamp_smp, at, 0.0).rgb;
     let texel = vec2<i32>(clamp(at, vec2<f32>(0.0), vec2<f32>(1.0)) * (size - vec2<f32>(1.0)));
     if (textureLoad(water_behind_depth, texel, 0) < i.clip.z) {

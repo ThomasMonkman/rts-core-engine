@@ -51,7 +51,7 @@ pub struct Globals {
     pub shadow_reach: [f32; 4],
     /// x = `graphics_Fidelity` (0 low, 1 medium, 2 high), y = the look
     /// (`Look`: 0 classic, 1 FAF, 2 LOUD), z = the tier of mesh techniques
-    /// they give (`techniques::tier`).
+    /// they give (`techniques::tier`), w = [`frag_w`].
     pub graphics: [f32; 4],
     /// Fog of war's vision circles' grid (`render/vision.rs`): origin
     /// (world xz), cell size, circles (0: none).
@@ -104,6 +104,16 @@ pub fn scene_targets(format: wgpu::TextureFormat, blend: Option<wgpu::BlendState
     [Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL }), Some(wgpu::ColorTargetState { format: GLOW_FORMAT, blend: glow_blend, write_mask })]
 }
 
+
+/// `Globals::graphics`' w for `device`: 1 where a fragment's position holds
+/// the clip w itself, 0 where it holds 1 / w as WGSL says. D3D's
+/// `SV_Position.w` is w and naga's HLSL passes it on unchanged, so DX12 is
+/// the 1; the shaders that read it go through `globals.wesl`'s `frag_rhw`.
+/// (The water's refraction offset is scaled by it: without this, DX12's
+/// was w squared times too long and read the frame's far edges.)
+pub fn frag_w(device: &wgpu::Device) -> f32 {
+    f32::from(u8::from(device.adapter_info().backend == wgpu::Backend::Dx12))
+}
 
 /// Bind group 0's layout, as `globals.wesl` declares it: the uniforms and
 /// the textures and buffers every scene shader may read.

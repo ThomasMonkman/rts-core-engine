@@ -23,7 +23,8 @@ struct Globals {
     shadow_reach: vec4<f32>,
     // x: the Fidelity (0 low, 1 medium, 2 high). y: the look (0 classic,
     // 1 FAF, 2 LOUD; `render/look.rs`). z: the tier of mesh techniques
-    // they give (`techniques::tier`).
+    // they give (`techniques::tier`). w: 1 where a fragment's position
+    // holds the clip w itself (DX12; `frag_rhw`).
     graphics: vec4<f32>,
     // Fog of war's vision circles' grid: origin (world xz), cell size,
     // circles (0: none); cells across and down.
@@ -67,6 +68,14 @@ fn terrain_cell_corner(ci: u32, cj: u32, k: u32) -> vec2<u32> {
     }
     let step = u32(g.terrain.x);
     return (vec2<u32>(ci, cj) + o) * step;
+}
+
+// 1 / clip w at a fragment, from its position's `w`. WGSL's position holds
+// that reciprocal, and Vulkan's and Metal's do; D3D's `SV_Position.w` is the
+// clip w itself and naga's HLSL hands it over as it is, so on DX12
+// (`graphics.w`, `globals::frag_w`) it is inverted here.
+fn frag_rhw(w: f32) -> f32 {
+    return select(w, 1.0 / w, g.graphics.w != 0.0);
 }
 
 // The frame holds gamma-space colour (see `FRAME_FORMAT`): shaders that

@@ -376,6 +376,8 @@ pub struct Scene {
     current: u32,
     parked: Vec<(u32, Head)>,
     heads: u32,
+    /// [`super::globals::frag_w`] of the device (`Globals::graphics`' w).
+    frag_w: f32,
     /// Group 0's layout; each view binds its own globals with the shared
     /// textures (`ViewGpu::bind_group`), remade when those change
     /// (`bind_generation`).
@@ -1039,6 +1041,7 @@ impl Scene {
             current: 0,
             parked: Vec::new(),
             heads: 1,
+            frag_w: super::globals::frag_w(device),
             ring: None,
             tick_slots: 0,
             tick_icons: 0,
@@ -2325,7 +2328,7 @@ impl Scene {
                     None => [0.0, 1.0, 1.0, 0.0],
                 },
                 shadow_reach: [cascades.ends[cascades.count - 1], 0.0, 0.0, 0.0],
-                graphics: [self.input.settings.fidelity as f32, self.look() as u8 as f32, super::techniques::tier(self.look(), self.input.settings.fidelity) as f32, 0.0],
+                graphics: [self.input.settings.fidelity as f32, self.look() as u8 as f32, super::techniques::tier(self.look(), self.input.settings.fidelity) as f32, self.frag_w],
                 mesh_ps: super::techniques::table(self.look(), self.input.settings.fidelity),
                 vision: self.vision.globals().0,
                 vision_dims: self.vision.globals().1,
