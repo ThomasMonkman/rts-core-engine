@@ -94,6 +94,12 @@ const QUERY_CELL: i32 = 4;
 /// How far past a query's cells a box centre may lie and still reach them.
 const CELL_QUERY_MARGIN: Fx = Fx::const_from_int(16);
 
+/// XZ distance squared from (cx, cz), saturating.
+fn xz_dist2(p: FxVec3, cx: Fx, cz: Fx) -> Fx {
+    let (dx, dz) = (p.x - cx, p.z - cz);
+    dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz))
+}
+
 fn query_cell(v: Fx) -> i32 {
     (v / Fx::from_num(QUERY_CELL)).floor().to_num::<i32>()
 }
@@ -1035,6 +1041,24 @@ impl EntityWorld {
         ids.sort_unstable();
     }
 
+    /// The live unit nearest (cx, cz) on XZ (distance squared, saturating)
+    /// that both `filter` and `accept` take, ties to the lowest id: one pass
+    /// over every unit. `filter` (cheap) is asked of every unit before its
+    /// distance, `accept` (costly) only of one that would beat the best so far.
+    pub fn nearest_unit_scan(&self, cx: Fx, cz: Fx, filter: impl Fn(&Entity) -> bool, mut accept: impl FnMut(&Entity) -> bool) -> Option<EntityId> {
+        let mut best: Option<(Fx, EntityId)> = None;
+        for e in self.units() {
+            if e.destroyed || !filter(e) {
+                continue;
+            }
+            let key = (xz_dist2(e.position, cx, cz), e.id);
+            if best.is_none_or(|b| key < b) && accept(e) {
+                best = Some(key);
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
     /// Whether the XZ box [min, max] overlaps every unit grid cell: a grid
     /// query for it visits exactly the units [`Entity::in_grid`] (any
     /// order), so a pass over [`EntityWorld::units`] can stand in for it.
@@ -1617,6 +1641,84 @@ mod tests {
         let f = crate::engine::sim::math::from_lua;
         w.get_mut(id).unwrap().unit.as_mut().unwrap().build_skirt = (f(skirt.0), f(skirt.1), f(skirt.2), f(skirt.3));
         id
+    }
+
+    /// `FindClosestUnit`'s former finder, the reference for the nearest
+    /// queries: every match, sorted by (distance squared, id), the first.
+    fn nearest_sorted(w: &EntityWorld, cx: Fx, cz: Fx, accept: impl Fn(&Entity) -> bool) -> Option<EntityId> {
+        let mut found: Vec<(Fx, EntityId)> = w.units().filter(|e| !e.destroyed && accept(e)).map(|e| (xz_dist2(e.position, cx, cz), e.id)).collect();
+        found.sort_unstable();
+        found.first().map(|&(_, id)| id)
+    }
+
+    /// Random layouts: mixed armies, categories, layers, a "known" bit,
+    /// destroyed units, units off the map, on cell edges and stacked on one
+    /// point (ties). The nearest queries match the sorted reference.
+    #[test]
+    fn nearest_unit_matches_sorted_reference() {
+        use crate::engine::sim::layer::{Layer, LayerMask};
+        use crate::engine::sim::rng::SimRng;
+        let mut rng = SimRng::new(7);
+        for layout in 0..60 {
+            let mut w = EntityWorld::default();
+            let size = [256, 512, 1024][layout % 3];
+            w.set_bounds(size, size);
+            let n = [0, 1, 5, 50, 400, 2000][layout % 6];
+            // In [lo, hi).
+            let r = |rng: &mut SimRng, lo: i64, hi: i64| rng.range_i64(lo, hi - 1);
+            for _ in 0..n {
+                let pos = match r(&mut rng, 0, 9) {
+                    // Off the map, clamped into a border cell.
+                    0 => FxVec3::from_f64(r(&mut rng, -300, size as i64 + 300) as f64, 0.0, r(&mut rng, -300, 0) as f64),
+                    // On a cell edge.
+                    1 => FxVec3::from_f64((r(&mut rng, 0, size as i64 / 32) * 32) as f64, 0.0, (r(&mut rng, 0, size as i64 / 32) * 32) as f64),
+                    // Stacked: ties at equal distance.
+                    2 => FxVec3::from_f64(100.0, 0.0, 100.0),
+                    _ => FxVec3 { x: Fx::from_bits(r(&mut rng, 0, (size as i64) << 32)), y: Fx::ZERO, z: Fx::from_bits(r(&mut rng, 0, (size as i64) << 32)) },
+                };
+                let army = r(&mut rng, 0, 4) as u32;
+                let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(army), pos, FxQuat::IDENTITY);
+                let e = w.get_mut(id).unwrap();
+                e.category_index = (r(&mut rng, 0, 4) > 0).then(|| r(&mut rng, 0, 5) as u32);
+                e.unit.as_mut().unwrap().layer = [Layer::Land, Layer::Air, Layer::Water][r(&mut rng, 0, 3) as usize];
+                if r(&mut rng, 0, 10) == 0 {
+                    w.destroy(id);
+                }
+            }
+            // Some move after spawning (re-celled).
+            for id in 0..(n as EntityId / 10) {
+                let p = FxVec3::from_f64(r(&mut rng, 0, size as i64) as f64, 0.0, r(&mut rng, 0, size as i64) as f64);
+                w.set_position(id, p);
+            }
+            for _ in 0..40 {
+                let (cx, cz) = match r(&mut rng, 0, 5) {
+                    0 => (Fx::from_num(r(&mut rng, -500, size as i64 + 500)), Fx::from_num(r(&mut rng, -500, size as i64 + 500))),
+                    1 => (Fx::from_num(100), Fx::from_num(100)),
+                    _ => (Fx::from_bits(r(&mut rng, 0, (size as i64) << 32)), Fx::from_bits(r(&mut rng, 0, (size as i64) << 32))),
+                };
+                let (armies, cats) = (r(&mut rng, 1, 16) as u32, r(&mut rng, 1, 32) as u32);
+                let layers = [None, Some(LayerMask::LAND), Some(LayerMask::AIR), Some(LayerMask::empty())][r(&mut rng, 0, 4) as usize];
+                let salt = rng.next_u64();
+                let filter = |e: &Entity| e.army.is_some_and(|a| armies & (1 << a) != 0) && e.category_index.is_some_and(|c| cats & (1 << c) != 0);
+                let accept = |e: &Entity| layers.is_none_or(|l| e.unit.as_deref().is_some_and(|u| l.intersects(u.layer.mask()))) && (e.id as u64 ^ salt) % 3 != 0;
+                let want = nearest_sorted(&w, cx, cz, |e| filter(e) && accept(e));
+                assert_eq!(w.nearest_unit_scan(cx, cz, filter, accept), want, "scan, layout {layout} at ({cx}, {cz})");
+            }
+        }
+    }
+
+    /// No units, or none that matches: nothing.
+    #[test]
+    fn nearest_unit_without_a_match() {
+        let mut w = EntityWorld::default();
+        w.set_bounds(512, 512);
+        assert_eq!(w.nearest_unit_scan(Fx::ZERO, Fx::ZERO, |_| true, |_| true), None);
+        for i in 0..20 {
+            w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3::from_f64(i as f64 * 20.0, 0.0, 30.0), FxQuat::IDENTITY);
+        }
+        assert_eq!(w.nearest_unit_scan(Fx::from_num(9), Fx::ZERO, |e| e.army == Some(2), |_| true), None);
+        assert_eq!(w.nearest_unit_scan(Fx::from_num(9), Fx::ZERO, |_| true, |e| e.army == Some(2)), None);
+        assert_eq!(w.nearest_unit_scan(Fx::from_num(10), Fx::ZERO, |_| true, |_| true), Some(0), "a tie goes to the lower id");
     }
 
     /// probe_re2_build RECT: a tank 0.55 long each way at z 336.5 shows in

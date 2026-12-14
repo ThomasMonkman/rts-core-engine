@@ -321,6 +321,47 @@ fn spatial(c: &mut Criterion) {
         })
     });
 
+    // `Platoon:FindClosestUnit` (no radius: the nearest match anywhere) on a
+    // 1024 map: the sort of every match it replaced, one pass over every
+    // unit (the cheap filter before the distance). Near: a sixth of the units
+    // match; far: one, across the map; absent: none (the worst case).
+    for n in [1_000, 10_000, 50_000] {
+        let mut w = EntityWorld::default();
+        w.set_bounds(1024, 1024);
+        let mut rng = SimRng::new(11);
+        for i in 0..n {
+            let (x, z) = (Fx::from_bits((rng.next_u64() % (1024 << 32)) as i64), Fx::from_bits((rng.next_u64() % (1024 << 32)) as i64));
+            let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(i % 4), FxVec3 { x, y: Fx::ZERO, z }, FxQuat::IDENTITY);
+            w.get_mut(id).unwrap().category_index = Some(i % 3);
+        }
+        let far = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(9), FxVec3::from_f64(1000.0, 0.0, 1000.0), FxQuat::IDENTITY);
+        let (cx, cz) = (Fx::from_num(30), Fx::from_num(40));
+        let cases: [(&str, &dyn Fn(&sim::entity::Entity) -> bool); 3] = [
+            ("near", &|e| e.army == Some(2) && e.category_index != Some(0)),
+            ("far", &|e| e.id == far),
+            ("absent", &|e| e.army == Some(7)),
+        ];
+        for (case, accept) in cases {
+            let mut g = c.benchmark_group(format!("platoon/find_closest {case}"));
+            g.bench_with_input(BenchmarkId::new("sorted", n), &n, |b, _| {
+                b.iter(|| {
+                    let mut found: Vec<(Fx, u32)> = w
+                        .units()
+                        .filter(|e| !e.destroyed && accept(e))
+                        .map(|e| {
+                            let (dx, dz) = (e.position().x - cx, e.position().z - cz);
+                            (dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)), e.id)
+                        })
+                        .collect();
+                    found.sort_unstable();
+                    black_box(found.first().map(|&(_, id)| id))
+                })
+            });
+            g.bench_with_input(BenchmarkId::new("one pass", n), &n, |b, _| b.iter(|| black_box(w.nearest_unit_scan(black_box(cx), cz, accept, |_| true))));
+            g.finish();
+        }
+    }
+
     // DamageArea's gather (once per area-damage impact): a radius-4 blast in
     // a dense 2000-unit clump (tank-sized boxes): origins in the sphere, as
     // before, against collision boxes touching it (moho's test).

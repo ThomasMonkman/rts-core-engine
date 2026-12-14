@@ -444,7 +444,6 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// Ties to the lowest id.
         FindClosestUnit = |lua, (this, squad, alliance, can_attack_only, category): (Obj<moho::Platoon>, String, String, Option<bool>, LuaUserDataRef<crate::engine::api::categories::EntityCategory>)| {
             use crate::engine::sim::army::{Alliance, Armies};
-            use crate::engine::sim::math::Fx;
             let want = Alliance::parse(&alliance).ok_or_else(|| LuaError::runtime(format!("unknown alliance '{alliance}'")))?;
             let id = live_id(lua, &this)?;
             let Some(army) = platoons(lua).get(id).map(|p| p.army) else { return Ok(None) };
@@ -452,25 +451,24 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             if members.is_empty() {
                 members = live_members(lua, &this, |_| true)?;
             }
-            let mut found: Vec<(Fx, u32)> = {
+            // The squad's weapons' layers first (reads the weapons, not the world).
+            let layers = can_attack_only.unwrap_or(false).then(|| fire_layers(lua, &members));
+            let found = {
                 let w = crate::engine::api::entity::world(lua);
                 let Some(centre) = members.first().and_then(|&m| w.get(m)).map(|e| e.position()) else { return Ok(None) };
                 let armies = lua.app_data_ref::<Armies>().expect("Armies");
                 let known = known_to(lua, army);
-                w.units()
-                    .filter(|e| !e.destroyed)
-                    .filter(|e| e.category_index.is_some_and(|c| category.0.contains(c)))
-                    .filter(|e| e.army.is_some_and(|a| armies.alliance(army, a) == want && !(want == Alliance::Ally && a == army)))
-                    .filter(|e| known(e))
-                    .map(|e| {
-                        let (dx, dz) = (e.position().x - centre.x, e.position().z - centre.z);
-                        (dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)), e.id)
-                    })
-                    .collect()
+                w.nearest_unit_scan(
+                    centre.x,
+                    centre.z,
+                    |e| {
+                        e.category_index.is_some_and(|c| category.0.contains(c))
+                            && e.army.is_some_and(|a| armies.alliance(army, a) == want && !(want == Alliance::Ally && a == army))
+                    },
+                    |e| layers.is_none_or(|l| e.unit.as_deref().is_some_and(|u| l.intersects(u.layer.mask()))) && known(e),
+                )
             };
-            found.sort_unstable();
-            let layers = can_attack_only.unwrap_or(false).then(|| fire_layers(lua, &members));
-            match found.into_iter().map(|(_, u)| u).find(|&u| layers.is_none_or(|l| can_attack_with(lua, l, u))) {
+            match found {
                 Some(id) => crate::engine::api::entity::object_as::<moho::Unit>(lua, id),
                 None => Ok(None),
             }
