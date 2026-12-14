@@ -754,6 +754,10 @@ mod tests {
             assert!(s.hlsl.contains(&s.entry), "{} {}", s.label, s.wgsl_entry);
             assert!(s.profile.ends_with("_6_0"), "{}", s.profile);
         }
+        // The water's stage is recorded as DX12 makes it: a fragment's
+        // position w is the clip w there (`globals::frag_w`).
+        let water = shaders.iter().find(|s| s.label == "terrain.shader" && s.wgsl_entry == "fs_water").expect("the water's fragment stage");
+        assert!(water.hlsl.contains("static const bool FRAG_W_IS_CLIP_W = true;"), "{}", water.hlsl);
         // The vertex stages read the special constants where the layout's
         // root signature puts them.
         assert!(shaders.iter().any(|s| s.hlsl.contains("_NagaConstants: register(b")));

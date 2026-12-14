@@ -105,6 +105,21 @@ pub fn scene_targets(format: wgpu::TextureFormat, blend: Option<wgpu::BlendState
 }
 
 
+/// The pipeline constant for `terrain.wesl`'s `frag_rhw` on `device`:
+/// `FRAG_W_IS_CLIP_W` is 1 where a fragment's position holds the clip w
+/// itself, 0 where it holds 1 / w as WGSL says. D3D's `SV_Position.w` is w
+/// and naga's HLSL passes it on unchanged, so DX12 is the 1. An override,
+/// not a uniform: naga folds it away, so Vulkan's and Metal's shaders don't
+/// carry the check. (The water's refraction offset is scaled by it:
+/// without this, DX12's was w squared times too long and read the frame's
+/// far edges.) wgpu's noop device counts as DX12: it records the
+/// precompiled DX12 set (`dx12_shaders::record_every_stage`), whose stages
+/// must be the ones a DX12 device asks for.
+pub fn frag_w(device: &wgpu::Device) -> (&'static str, f64) {
+    let clip_w = matches!(device.adapter_info().backend, wgpu::Backend::Dx12 | wgpu::Backend::Noop);
+    ("FRAG_W_IS_CLIP_W", f64::from(u8::from(clip_w)))
+}
+
 /// Bind group 0's layout, as `globals.wesl` declares it: the uniforms and
 /// the textures and buffers every scene shader may read.
 pub fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
