@@ -260,10 +260,10 @@ struct Reaching {
 /// exact. Past [`ReachIndex::MAX_CHANGED`] changes (the motion stage moves
 /// everything) the index is off until the next build, and callers fall
 /// back to the unit grid: same answers, slower. Units whose reach is more
-/// than a cell's edge (big structures) are kept in a short list read by
-/// every query, so a cell query pads by a cell, not by the largest unit.
-/// Destroyed units stay listed: callers test `destroyed` (the unit grid
-/// drops them).
+/// than [`ReachIndex::BIG_REACH`] (big structures) are kept in a short list
+/// read by every query, so a cell query pads by the largest reach among the
+/// rest, not by the largest unit. Destroyed units stay listed: callers test
+/// `destroyed` (the unit grid drops them).
 ///
 /// Bookkeeping only (never saved): what a query finds doesn't depend on
 /// whether the index is on, only how fast.
@@ -276,15 +276,19 @@ pub struct ReachIndex {
     /// Per cell, its first entry in `items` (one more at the end).
     starts: Vec<u32>,
     items: Vec<Reaching>,
-    /// Units whose reach is more than a cell's edge.
+    /// The largest reach of the units in `items` (how far a query pads).
+    pad: Fx,
+    /// Units whose reach is more than [`ReachIndex::BIG_REACH`].
     big: Vec<Reaching>,
     /// Units changed since the build, ascending, no repeats.
     changed: Vec<EntityId>,
 }
 
 impl ReachIndex {
-    /// The smallest cell edge, as a shift (8 world units).
-    const MIN_SHIFT: u32 = 3;
+    /// The smallest cell edge, as a shift (4 world units).
+    const MIN_SHIFT: u32 = 2;
+    /// Units whose collision reach is more than this go in the big list.
+    pub const BIG_REACH: Fx = Fx::from_bits(8 << 32);
     /// The most cells along an axis (larger maps get larger cells).
     const MAX_DIM: u32 = 512;
     /// Changes after which the index is off until rebuilt.
@@ -335,10 +339,6 @@ impl ReachIndex {
         &self.changed
     }
 
-    fn edge(&self) -> Fx {
-        Fx::from_num(1i64 << self.shift)
-    }
-
     fn axis(&self, v: Fx, n: u32) -> u32 {
         (v.floor().to_num::<i64>() >> self.shift).clamp(0, n as i64 - 1) as u32
     }
@@ -360,10 +360,11 @@ impl ReachIndex {
         self.items.clear();
         self.big.clear();
         self.changed.clear();
-        let edge = self.edge();
+        self.pad = Fx::ZERO;
         // Counting sort by cell: count, prefix sums, fill.
         for &(_, p, reach) in units {
-            if reach <= edge {
+            if reach <= Self::BIG_REACH {
+                self.pad = self.pad.max(reach);
                 let c = (self.axis(p.z, self.rows) * self.cols + self.axis(p.x, self.cols)) as usize;
                 self.starts[c + 1] += 1;
             }
@@ -375,7 +376,7 @@ impl ReachIndex {
         let mut next = self.starts[..n].to_vec();
         for &(id, p, reach) in units {
             let e = Reaching { x: p.x, y: p.y, z: p.z, reach, id };
-            if reach <= edge {
+            if reach <= Self::BIG_REACH {
                 let c = (self.axis(p.z, self.rows) * self.cols + self.axis(p.x, self.cols)) as usize;
                 self.items[next[c] as usize] = e;
                 next[c] += 1;
@@ -440,9 +441,9 @@ impl ReachIndex {
     /// Each entry (cells, then the big ones) whose XZ position was within
     /// its own reach of the XZ box [min, max] on both axes.
     fn visit(&self, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx, mut f: impl FnMut(&Reaching)) {
-        let edge = self.edge();
-        let (z0, z1) = (self.axis(min_z.saturating_sub(edge), self.rows), self.axis(max_z.saturating_add(edge), self.rows));
-        let (x0, x1) = (self.axis(min_x.saturating_sub(edge), self.cols), self.axis(max_x.saturating_add(edge), self.cols));
+        let pad = self.pad;
+        let (z0, z1) = (self.axis(min_z.saturating_sub(pad), self.rows), self.axis(max_z.saturating_add(pad), self.rows));
+        let (x0, x1) = (self.axis(min_x.saturating_sub(pad), self.cols), self.axis(max_x.saturating_add(pad), self.cols));
         let mut test = |e: &Reaching| {
             if e.x >= min_x.saturating_sub(e.reach) && e.x <= max_x.saturating_add(e.reach) && e.z >= min_z.saturating_sub(e.reach) && e.z <= max_z.saturating_add(e.reach) {
                 f(e);
