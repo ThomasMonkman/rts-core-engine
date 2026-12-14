@@ -38,7 +38,7 @@ const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/shadows.wgsl"));
 impl Shadows {
     pub fn new(device: &wgpu::Device, model_textures: &wgpu::BindGroupLayout, palette: &wgpu::BindGroupLayout, vertex_layouts: &[wgpu::VertexBufferLayout]) -> Self {
         let (array_view, layer_views) = maps(device, SIZE);
-        let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let light_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("shadows: light layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -48,9 +48,9 @@ impl Shadows {
             }],
         });
         let shader = crate::render::shader_module(device, "shadows: shader", SHADER);
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadows: pipeline layout"), bind_group_layouts: &[Some(&light_layout), Some(model_textures), Some(palette)], immediate_size: 0 });
+        let layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some("shadows: pipeline layout"), bind_group_layouts: &[Some(&light_layout), Some(model_textures), Some(palette)], immediate_size: 0 });
         let pipeline = |label: &str, fs: Option<&str>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow"), buffers: vertex_layouts, compilation_options: Default::default() },

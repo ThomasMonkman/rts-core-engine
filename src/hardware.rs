@@ -254,8 +254,73 @@ fn instance(backends: wgpu::Backends, validate: Option<bool>, dx12: Option<&wgpu
     }
     if let Some(compiler) = dx12 {
         descriptor.backend_options.dx12.shader_compiler = compiler.clone();
+        if let (wgpu::Dx12Compiler::DynamicDxc { .. }, Some(set)) = (compiler, dx12_shader_set()) {
+            // SAFETY: the token only caps the shader model wgpu compiles
+            // for (a device's own, when lower, still wins), and nothing we
+            // ask for needs more: `--precompile-dx12-shaders` compiled
+            // every shader for it.
+            descriptor.backend_options.dx12.force_shader_model = unsafe { wgpu::ForceShaderModelToken::with_shader_model(wgpu::DxcShaderModel::from_parts(6, set.shader_model)) };
+        }
     }
     wgpu::Instance::new(descriptor)
+}
+
+/// The precompiled DX12 shaders' file: beside the program in the Windows
+/// packages, made by `--precompile-dx12-shaders` (`render/dx12_shaders.rs`).
+pub const DX12_SHADERS_FILE: &str = "dx12-shaders.bin";
+/// The file's first bytes: the format and its version. Then the shader
+/// model's minor version (6.x) and the number of shaders, as `u32`s (LE).
+pub const DX12_SHADERS_MAGIC: [u8; 8] = *b"RTSDXIL1";
+
+/// A precompiled DX12 shader set ([`DX12_SHADERS_FILE`]).
+#[derive(Clone, Debug)]
+pub struct Dx12ShaderSet {
+    pub path: std::path::PathBuf,
+    /// Its shader model's minor version: 6.x.
+    pub shader_model: u32,
+    /// How many shaders it holds.
+    pub shaders: u32,
+}
+
+/// `path`'s header, when it is a shader set (`None`: no file, or not one).
+pub fn read_dx12_shader_set(path: &std::path::Path) -> Option<Dx12ShaderSet> {
+    use std::io::Read;
+    let mut header = [0u8; 16];
+    std::fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+    let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().expect("4 bytes"));
+    (header[..8] == DX12_SHADERS_MAGIC).then(|| Dx12ShaderSet { path: path.to_owned(), shader_model: word(8), shaders: word(12) })
+}
+
+/// The precompiled DX12 shaders beside the program (looked up once).
+/// While there is a set, wgpu compiles any DX12 shader it still has to
+/// (mods', its own) for the set's shader model as well, so a pipeline is
+/// the same whichever way its shaders came.
+fn dx12_shader_set() -> Option<&'static Dx12ShaderSet> {
+    static SET: std::sync::OnceLock<Option<Dx12ShaderSet>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| read_dx12_shader_set(&std::env::current_exe().ok()?.parent()?.join(DX12_SHADERS_FILE))).as_ref()
+}
+
+/// Whether a DX12 device takes its shaders from the precompiled `set`
+/// (`Some`: the set's file) rather than compiling each as it makes a
+/// pipeline, and why, for the `graphics` log line. `compiler`: the one the
+/// instance was given ([`dx12_compiler_for`]); `debug`: the instance has
+/// `InstanceFlags::DEBUG` (`WGPU_DEBUG=1`, or a debug build: wgpu then
+/// compiles with debug info and no optimisation); `env`:
+/// `RTS_DX12_SHADERS`, whose `compile` turns the set off. Only with the
+/// DXC beside the program: the set is DXIL for DXC's shader model (FXC
+/// writes HLSL for 5.1).
+fn dx12_shaders_for(set: Option<&Dx12ShaderSet>, compiler: Option<&wgpu::Dx12Compiler>, debug: bool, env: Option<&str>) -> (Option<std::path::PathBuf>, String) {
+    let Some(set) = set else { return (None, format!("compiled at run time: no {DX12_SHADERS_FILE} beside the program")) };
+    if env.is_some_and(|v| v.eq_ignore_ascii_case("compile")) {
+        return (None, "compiled at run time: RTS_DX12_SHADERS=compile".into());
+    }
+    if debug {
+        return (None, "compiled at run time: wgpu's debug flag (WGPU_DEBUG=1, or a debug build)".into());
+    }
+    if !matches!(compiler, Some(wgpu::Dx12Compiler::DynamicDxc { .. })) {
+        return (None, format!("compiled at run time: not with the {DXC_DLL} beside the program"));
+    }
+    (Some(set.path.clone()), format!("precompiled: {} in {DX12_SHADERS_FILE} (shader model 6.{})", set.shaders, set.shader_model))
 }
 
 /// DXC's file name: the Windows packages ship it beside the program
@@ -340,6 +405,10 @@ pub struct Graphics {
     /// The DX12 shader compiler the instance was given and why
     /// ([`dx12_compiler_for`]; `None`: the adapter isn't DX12).
     pub dx12_compiler: Option<String>,
+    /// DX12: the precompiled shaders' file when the device is to take its
+    /// shaders from it, and why, for the log ([`dx12_shaders_for`];
+    /// `None`: the adapter isn't DX12).
+    pub dx12_shaders: Option<(Option<std::path::PathBuf>, String)>,
 }
 
 /// The first of the backend sets ([`backend_sets`]) with an adapter (the
@@ -393,7 +462,9 @@ pub async fn graphics(surface: impl Fn(&wgpu::Instance) -> Result<Option<wgpu::S
         }
         let (instance, surface, adapter) = found;
         let dx12_compiler = (info.backend == wgpu::Backend::Dx12).then_some(dx12_why);
-        return Ok(Graphics { instance, surface, adapter, indirect_validation: decided, dx12_compiler });
+        let debug = wgpu::InstanceDescriptor::new_without_display_handle_from_env().flags.contains(wgpu::InstanceFlags::DEBUG);
+        let dx12_shaders = (info.backend == wgpu::Backend::Dx12).then(|| dx12_shaders_for(dx12_shader_set(), dx12.as_ref(), debug, std::env::var("RTS_DX12_SHADERS").ok().as_deref()));
+        return Ok(Graphics { instance, surface, adapter, indirect_validation: decided, dx12_compiler, dx12_shaders });
     }
     Err(format!("no usable graphics adapter (this build has: {}; tried {})", GpuBackend::available_names(), tried.join("; ")))
 }
@@ -525,5 +596,46 @@ mod backend_tests {
         for beside in [None, Some(dll.as_path())] {
             assert_eq!(choose(Some("fxc"), beside), ("None".to_string(), "WGPU_DX12_COMPILER=fxc".to_string()));
         }
+    }
+
+    #[test]
+    fn dx12_takes_precompiled_shaders_only_with_the_dxc_beside_and_no_debug() {
+        let set = super::Dx12ShaderSet { path: std::path::Path::new("game").join(super::DX12_SHADERS_FILE), shader_model: 0, shaders: 3 };
+        let dxc = wgpu::Dx12Compiler::DynamicDxc { dxc_path: super::DXC_DLL.into() };
+        let fxc = wgpu::Dx12Compiler::Fxc;
+        let decide = super::dx12_shaders_for;
+        let (used, why) = decide(Some(&set), Some(&dxc), false, None);
+        assert_eq!(used.as_deref(), Some(set.path.as_path()));
+        assert!(why.starts_with("precompiled: 3"), "{why}");
+        let off = [
+            decide(None, Some(&dxc), false, None),
+            decide(Some(&set), Some(&dxc), false, Some("compile")),
+            decide(Some(&set), Some(&dxc), true, None),
+            decide(Some(&set), Some(&fxc), false, None),
+            decide(Some(&set), None, false, None),
+        ];
+        for (used, why) in off {
+            assert!(used.is_none() && why.starts_with("compiled at run time: "), "{why}");
+        }
+        // Anything else in the variable leaves them on.
+        assert!(decide(Some(&set), Some(&dxc), false, Some("1")).0.is_some());
+    }
+
+    #[test]
+    fn a_dx12_shader_set_is_known_by_its_header() {
+        let dir = std::env::temp_dir().join(format!("rts-dx12-set-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(super::DX12_SHADERS_FILE);
+        let mut bytes = super::DX12_SHADERS_MAGIC.to_vec();
+        bytes.extend(6u32.to_le_bytes());
+        bytes.extend(104u32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let set = super::read_dx12_shader_set(&path).expect("a set");
+        assert_eq!((set.shader_model, set.shaders), (6, 104));
+        bytes[0] = b'X';
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(super::read_dx12_shader_set(&path).is_none(), "not a set");
+        assert!(super::read_dx12_shader_set(&dir.join("missing")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

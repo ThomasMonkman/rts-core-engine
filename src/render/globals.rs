@@ -114,7 +114,7 @@ pub fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
         count: None,
     };
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
         label: Some("scene: globals layout"),
         entries: &[
             wgpu::BindGroupLayoutEntry {

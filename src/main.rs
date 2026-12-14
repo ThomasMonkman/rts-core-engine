@@ -151,6 +151,25 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    if let Some(paths) = &cli.precompile_dx12_shaders {
+        #[cfg(windows)]
+        return match render::dx12_shaders::precompile(&paths[0], &paths[1]) {
+            Ok(done) => {
+                println!("--precompile-dx12-shaders: {done}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("--precompile-dx12-shaders failed: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+        #[cfg(not(windows))]
+        {
+            let _ = paths;
+            eprintln!("--precompile-dx12-shaders: Windows builds only");
+            return std::process::ExitCode::FAILURE;
+        }
+    }
     // `--bench`: a stress test's fixed session (`all`: one process per case).
     let bench = match cli.bench {
         Some(bench::BenchCase::All) => return bench::run_all(cli.bench_out.as_deref(), cli.bench_graph.as_deref()),

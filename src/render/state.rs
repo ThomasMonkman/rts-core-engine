@@ -419,6 +419,7 @@ impl RenderState {
             .unwrap_or_else(|e| panic!("{e}"));
         let indirect_validation = found.indirect_validation;
         let dx12_compiler = found.dx12_compiler.clone();
+        let dx12_shaders = found.dx12_shaders.clone();
         let (instance, surface, adapter) = (found.instance, found.surface.expect("asked for above"), found.adapter);
 
         let (device, queue) = adapter
@@ -430,6 +431,18 @@ impl RenderState {
             })
             .await
             .expect("failed to create device");
+        // DX12: shaders from the precompiled set, where it has them.
+        let dx12_shaders = dx12_shaders.map(|(set, why)| {
+            #[cfg(windows)]
+            if let Some(path) = set
+                && let Err(e) = super::dx12_shaders::use_set(&device, &path)
+            {
+                return format!("compiled at run time: {e}");
+            }
+            #[cfg(not(windows))]
+            let _ = set;
+            why
+        });
         // For bug reports: the GPU and driver, and every graphics error
         // (logged, not a crash: wgpu's default would abort the game).
         let info = adapter.get_info();
@@ -457,6 +470,7 @@ impl RenderState {
             asked = %rts_core_engine::hardware::gpu_backend_asked(),
             indirect_validation = indirect_validation.1,
             dx12_compiler = dx12_compiler.as_deref().unwrap_or("-"),
+            dx12_shaders = dx12_shaders.as_deref().unwrap_or("-"),
             driver = %info.driver,
             driver_info = %info.driver_info,
             vendor = format!("{:04x}", info.vendor),

@@ -94,7 +94,7 @@ fn vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
 
 impl ResourceIcons {
     pub fn new(device: &wgpu::Device, globals: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("resource icons: layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -107,14 +107,14 @@ impl ResourceIcons {
             ],
         });
         let shader = crate::render::shader_module(device, "resource icons: shader", SHADER);
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("resource icons: pipeline layout"), bind_group_layouts: &[Some(globals), Some(&layout)], immediate_size: 0 });
+        let pipeline_layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some("resource icons: pipeline layout"), bind_group_layouts: &[Some(globals), Some(&layout)], immediate_size: 0 });
         // Pass 1's `AlphaBlend_SrcAlpha_InvSrcAlpha_Write_A` on the glow
         // target: glow = a² + glow (1 - a).
         let glow = wgpu::BlendState {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Src, dst_factor: wgpu::BlendFactor::OneMinusSrc, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent::REPLACE,
         };
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
             label: Some("resource icons"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {

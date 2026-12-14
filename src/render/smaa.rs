@@ -62,7 +62,7 @@ impl Smaa {
         let uniform = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None };
         let texture = wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false };
         let filtering = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
-        let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries });
+        let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor { label: Some(label), entries });
         // The shader's bindings: 0 params, 1 frame, 2 edges, 3 weights,
         // 4 area, 5 search, 6 linear, 7 point; each pass binds what it reads.
         let layouts = [
@@ -73,8 +73,8 @@ impl Smaa {
         let shader = crate::render::shader_module(device, "SMAA: shader", SHADER);
         let srgb = [("SRGB_SURFACE", f64::from(u8::from(format.is_srgb())))];
         let pipeline = |i: usize, vs: &str, fs: &str, target: wgpu::TextureFormat| {
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(PASSES[i]), bind_group_layouts: &[Some(&layouts[i])], immediate_size: 0 });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let pipeline_layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some(PASSES[i]), bind_group_layouts: &[Some(&layouts[i])], immediate_size: 0 });
+            crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
                 label: Some(PASSES[i]),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), buffers: &[], compilation_options: Default::default() },
