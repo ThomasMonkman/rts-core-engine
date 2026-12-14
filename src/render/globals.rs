@@ -112,9 +112,12 @@ pub fn scene_targets(format: wgpu::TextureFormat, blend: Option<wgpu::BlendState
 /// not a uniform: naga folds it away, so Vulkan's and Metal's shaders don't
 /// carry the check. (The water's refraction offset is scaled by it:
 /// without this, DX12's was w squared times too long and read the frame's
-/// far edges.)
+/// far edges.) wgpu's noop device counts as DX12: it records the
+/// precompiled DX12 set (`dx12_shaders::record_every_stage`), whose stages
+/// must be the ones a DX12 device asks for.
 pub fn frag_w(device: &wgpu::Device) -> (&'static str, f64) {
-    ("FRAG_W_IS_CLIP_W", f64::from(u8::from(device.adapter_info().backend == wgpu::Backend::Dx12)))
+    let clip_w = matches!(device.adapter_info().backend, wgpu::Backend::Dx12 | wgpu::Backend::Noop);
+    ("FRAG_W_IS_CLIP_W", f64::from(u8::from(clip_w)))
 }
 
 /// Bind group 0's layout, as `globals.wesl` declares it: the uniforms and
