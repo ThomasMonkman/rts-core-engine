@@ -205,8 +205,8 @@ fn trace(lua: &Lua, beam: &Beam) -> (Vec<(&'static str, EntityId, FxVec3)>, (&'s
         _ => false,
     };
     let mut near = Vec::new();
-    w.units_reaching(from.x.min(to.x), from.z.min(to.z), from.x.max(to.x), from.z.max(to.z), &mut near);
-    // Candidate order doesn't matter (the grid lists each unit once, and
+    w.units_on_segment(from, to, &mut near);
+    // Candidate order doesn't matter (each unit is listed once, and
     // the hits are sorted by (distance, id) below), so no sort here: in a
     // crowd the box holds thousands of units.
     let (lo, hi) = (FxVec3 { x: from.x.min(to.x), y: from.y.min(to.y), z: from.z.min(to.z) }, FxVec3 { x: from.x.max(to.x), y: from.y.max(to.y), z: from.z.max(to.z) });

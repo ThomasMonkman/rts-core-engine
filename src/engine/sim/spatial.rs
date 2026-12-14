@@ -238,9 +238,10 @@ impl SpatialGrid {
 
 /// One unit in a [`ReachIndex`]: where it was and how far its collision
 /// shape reaches (`collision::reach`) when the index was built.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Reaching {
     x: Fx,
+    y: Fx,
     z: Fx,
     reach: Fx,
     id: EntityId,
@@ -288,6 +289,20 @@ impl ReachIndex {
     const MAX_DIM: u32 = 512;
     /// Changes after which the index is off until rebuilt.
     pub const MAX_CHANGED: usize = 64;
+    /// The longest segment (|dx| + |dy| + |dz|) and the largest unit reach
+    /// the line test is used for. `collision::segment_hit`'s sphere test
+    /// squares lengths in fixed point (I32F32 saturates past ~2.1e9), and
+    /// on a longer segment or a bigger unit the squares can saturate, so
+    /// it may report a hit off the line (kept as it is: such units get
+    /// only the box test, as from the unit grid). Within both, a unit in
+    /// the padded box is at most 128 + (sqrt 3 + 1) * 32 < 216 from the
+    /// segment's start, so its products stay under 128 * 216 squared,
+    /// ~7.6e8.
+    pub const LINE_TEST_MAX: Fx = Fx::from_bits(128 << 32);
+    const LINE_TEST_MAX_REACH: Fx = Fx::from_bits(32 << 32);
+    /// Added to each unit's reach in the line test, for `segment_hit`'s
+    /// rounding (1/64 world unit).
+    const LINE_TEST_SLACK: Fx = Fx::from_bits(1 << 26);
 
     /// Whether queries may use the index.
     pub fn is_on(&self) -> bool {
@@ -328,10 +343,10 @@ impl ReachIndex {
         (v.floor().to_num::<i64>() >> self.shift).clamp(0, n as i64 - 1) as u32
     }
 
-    /// Rebuilds from `units` ((id, x, z, reach) of every live unit) over a
+    /// Rebuilds from `units` ((id, position, reach) of every live unit) over a
     /// `width` x `height` world (positions beyond clamp into the border
     /// cells), and turns the index on.
-    pub fn build(&mut self, width: u32, height: u32, units: &[(EntityId, Fx, Fx, Fx)]) {
+    pub fn build(&mut self, width: u32, height: u32, units: &[(EntityId, FxVec3, Fx)]) {
         let mut shift = Self::MIN_SHIFT;
         while (width >> shift) >= Self::MAX_DIM || (height >> shift) >= Self::MAX_DIM {
             shift += 1;
@@ -347,21 +362,21 @@ impl ReachIndex {
         self.changed.clear();
         let edge = self.edge();
         // Counting sort by cell: count, prefix sums, fill.
-        for &(_, x, z, reach) in units {
+        for &(_, p, reach) in units {
             if reach <= edge {
-                let c = (self.axis(z, self.rows) * self.cols + self.axis(x, self.cols)) as usize;
+                let c = (self.axis(p.z, self.rows) * self.cols + self.axis(p.x, self.cols)) as usize;
                 self.starts[c + 1] += 1;
             }
         }
         for i in 1..self.starts.len() {
             self.starts[i] += self.starts[i - 1];
         }
-        self.items.resize(self.starts[n] as usize, Reaching { x: Fx::ZERO, z: Fx::ZERO, reach: Fx::ZERO, id: 0 });
+        self.items.resize(self.starts[n] as usize, Reaching::default());
         let mut next = self.starts[..n].to_vec();
-        for &(id, x, z, reach) in units {
-            let e = Reaching { x, z, reach, id };
+        for &(id, p, reach) in units {
+            let e = Reaching { x: p.x, y: p.y, z: p.z, reach, id };
             if reach <= edge {
-                let c = (self.axis(z, self.rows) * self.cols + self.axis(x, self.cols)) as usize;
+                let c = (self.axis(p.z, self.rows) * self.cols + self.axis(p.x, self.cols)) as usize;
                 self.items[next[c] as usize] = e;
                 next[c] += 1;
             } else {
@@ -376,17 +391,61 @@ impl ReachIndex {
     /// on both axes (each once, in no particular order). Changed units
     /// aren't included: callers test [`ReachIndex::changed_ids`] themselves.
     pub fn for_each_reaching(&self, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx, mut f: impl FnMut(EntityId)) {
+        self.visit(min_x, min_z, max_x, max_z, |e| {
+            if self.changed.binary_search(&e.id).is_err() {
+                f(e.id);
+            }
+        });
+    }
+
+    /// [`ReachIndex::for_each_reaching`] for the box around the segment
+    /// `from`..`to`, less the units it can't touch: those further from its
+    /// Y span than their reach, and, for a segment up to
+    /// [`ReachIndex::LINE_TEST_MAX`] long and units of reach up to 32, those
+    /// whose XZ square (position
+    /// +- reach, and a little more for rounding) the segment's XZ line
+    /// passes clear of. That is the exact segment-against-square test
+    /// (separating axes X, Z and the segment's normal, in whole integers):
+    /// every unit left out is further from the segment, on some axis at
+    /// every point of it, than its reach.
+    pub fn for_each_on_segment(&self, from: FxVec3, to: FxVec3, mut f: impl FnMut(EntityId)) {
+        let (lo_y, hi_y) = (from.y.min(to.y), from.y.max(to.y));
+        let (dx, dz) = (to.x.to_bits() as i128 - from.x.to_bits() as i128, to.z.to_bits() as i128 - from.z.to_bits() as i128);
+        let span = dx.abs() + dz.abs();
+        let dy = to.y.to_bits() as i128 - from.y.to_bits() as i128;
+        let line_test = span + dy.abs() <= Self::LINE_TEST_MAX.to_bits() as i128;
+        self.visit(from.x.min(to.x), from.z.min(to.z), from.x.max(to.x), from.z.max(to.z), |e| {
+            if e.y < lo_y.saturating_sub(e.reach) || e.y > hi_y.saturating_add(e.reach) {
+                return;
+            }
+            if line_test && e.reach <= Self::LINE_TEST_MAX_REACH {
+                // Twice the signed area of (from, to, unit): how far the
+                // unit is off the line, times the segment's length. The
+                // square's corners lie within reach * (|dx| + |dz|) of it.
+                let (ox, oz) = (e.x.to_bits() as i128 - from.x.to_bits() as i128, e.z.to_bits() as i128 - from.z.to_bits() as i128);
+                let off = dx.checked_mul(oz).zip(dz.checked_mul(ox)).and_then(|(a, b)| a.checked_sub(b));
+                let width = (e.reach.to_bits() as i128 + Self::LINE_TEST_SLACK.to_bits() as i128).checked_mul(span);
+                if let (Some(off), Some(width)) = (off, width)
+                    && off.abs() > width
+                {
+                    return;
+                }
+            }
+            if self.changed.binary_search(&e.id).is_err() {
+                f(e.id);
+            }
+        });
+    }
+
+    /// Each entry (cells, then the big ones) whose XZ position was within
+    /// its own reach of the XZ box [min, max] on both axes.
+    fn visit(&self, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx, mut f: impl FnMut(&Reaching)) {
         let edge = self.edge();
         let (z0, z1) = (self.axis(min_z.saturating_sub(edge), self.rows), self.axis(max_z.saturating_add(edge), self.rows));
         let (x0, x1) = (self.axis(min_x.saturating_sub(edge), self.cols), self.axis(max_x.saturating_add(edge), self.cols));
         let mut test = |e: &Reaching| {
-            if e.x >= min_x.saturating_sub(e.reach)
-                && e.x <= max_x.saturating_add(e.reach)
-                && e.z >= min_z.saturating_sub(e.reach)
-                && e.z <= max_z.saturating_add(e.reach)
-                && self.changed.binary_search(&e.id).is_err()
-            {
-                f(e.id);
+            if e.x >= min_x.saturating_sub(e.reach) && e.x <= max_x.saturating_add(e.reach) && e.z >= min_z.saturating_sub(e.reach) && e.z <= max_z.saturating_add(e.reach) {
+                f(e);
             }
         };
         for z in z0..=z1 {

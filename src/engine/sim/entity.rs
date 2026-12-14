@@ -1068,12 +1068,26 @@ impl EntityWorld {
         }
     }
 
+    /// The live units whose collision shape may touch the segment `from`..
+    /// `to`: [`EntityWorld::units_reaching`] its box, or, from the reach
+    /// index, only those within their own reach of it on every axis
+    /// somewhere along it (`ReachIndex::for_each_on_segment`). Unsorted, no
+    /// exact test; may hold units destroyed since the index was built.
+    pub fn units_on_segment(&self, from: FxVec3, to: FxVec3, out: &mut Vec<EntityId>) {
+        if self.reach_index.is_on() {
+            self.reach_index.for_each_on_segment(from, to, |id| out.push(id));
+            out.extend(self.reach_index.changed_ids().iter().copied().filter(|&id| self.get(id).is_some_and(|e| e.in_grid())));
+        } else {
+            self.units_reaching(from.x.min(to.x), from.z.min(to.z), from.x.max(to.x), from.z.max(to.z), out);
+        }
+    }
+
     /// Rebuilds the reach index ([`EntityWorld::units_reaching`]) from every
     /// live unit as it is now, and turns it on until too many units change
     /// (the motion stage). Call it where queries follow and few units move.
     pub fn index_unit_reaches(&mut self) {
-        let entry = |e: &Entity| (e.id, e.position.x, e.position.z, crate::engine::sim::collision::reach(&e.collision_shape()));
-        let units: Vec<(EntityId, Fx, Fx, Fx)> = if self.unit_slots.len() >= REACH_INDEX_PARALLEL_MIN {
+        let entry = |e: &Entity| (e.id, e.position, crate::engine::sim::collision::reach(&e.collision_shape()));
+        let units: Vec<(EntityId, FxVec3, Fx)> = if self.unit_slots.len() >= REACH_INDEX_PARALLEL_MIN {
             use rayon::prelude::*;
             self.par_units().filter(|e| e.in_grid()).map(entry).collect()
         } else {
@@ -2153,8 +2167,10 @@ mod tests {
                 _ => CollisionShape::Box { center: FxVec3 { x: fx(rng, -1, 2), y: fx(rng, 0, 1), z: fx(rng, -1, 2) }, half: FxVec3 { x: h(rng), y: h(rng), z: h(rng) } },
             }
         };
+        let turn = |rng: &mut SimRng| FxQuat::from_hpr(fx(rng, -3, 6), fx(rng, -1, 2), fx(rng, -1, 2));
         let place = |rng: &mut SimRng| FxVec3 { x: fx(rng, -30, 320), y: fx(rng, 0, 4), z: fx(rng, -30, 320) };
         let reach_of = |w: &EntityWorld, id: EntityId| crate::engine::sim::collision::reach(&w.get(id).unwrap().collision_shape());
+        let mut segment_hits = 0;
         for layout in 0..40 {
             let mut w = EntityWorld::default();
             w.set_bounds(256, 256);
@@ -2167,7 +2183,8 @@ mod tests {
                     p.x /= Fx::from_num(8);
                     p.z /= Fx::from_num(8);
                 }
-                let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), None, p, FxQuat::IDENTITY);
+                let q = turn(&mut rng);
+                let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), None, p, q);
                 let s = shape(&mut rng);
                 w.set_base_collision(id, s);
                 ids.push(id);
@@ -2197,7 +2214,8 @@ mod tests {
                     }
                     _ => {
                         let p = place(&mut rng);
-                        let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), None, p, FxQuat::IDENTITY);
+                        let q = turn(&mut rng);
+                        let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), None, p, q);
                         let s = shape(&mut rng);
                         w.set_base_collision(id, s);
                         ids.push(id);
@@ -2254,8 +2272,36 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(indexed, want, "layout {layout}");
+                // A segment (a beam, a projectile's step): the units it
+                // hits, from the candidates and from every live unit.
+                // Short (beams, projectile steps), degenerate, or long
+                // enough that `segment_hit` saturates.
+                let to = match rng.next_u64() % 4 {
+                    0 => c,
+                    1 => place(&mut rng),
+                    _ => c + FxVec3 { x: fx(&mut rng, -40, 80), y: fx(&mut rng, -3, 6), z: fx(&mut rng, -40, 80) },
+                };
+                // As the beam and projectile tests do: the segment's box,
+                // padded by the unit's reach, holds it, then the shape test
+                // (which on a long segment can report a hit off the line).
+                let (lo, hi) = (FxVec3 { x: c.x.min(to.x), y: c.y.min(to.y), z: c.z.min(to.z) }, FxVec3 { x: c.x.max(to.x), y: c.y.max(to.y), z: c.z.max(to.z) });
+                let hit = |w: &EntityWorld, id: EntityId| {
+                    let e = w.get(id).unwrap();
+                    let (p, r) = (e.position, reach_of(w, id));
+                    e.in_grid()
+                        && p.x >= lo.x - r && p.x <= hi.x + r && p.y >= lo.y - r && p.y <= hi.y + r && p.z >= lo.z - r && p.z <= hi.z + r
+                        && crate::engine::sim::collision::segment_hit(c, to, p, e.orientation, &e.collision_shape()).is_some()
+                };
+                let mut got = Vec::new();
+                w.units_on_segment(c, to, &mut got);
+                got.retain(|&id| hit(&w, id));
+                got.sort_unstable();
+                let want: Vec<EntityId> = ids.iter().copied().filter(|&id| hit(&w, id)).collect();
+                assert_eq!(got, want, "layout {layout}");
+                segment_hits += want.len();
             }
         }
+        assert!(segment_hits > 100, "{segment_hits} segment hits");
     }
 
     /// Destroying a parent detaches its current children only: one detached

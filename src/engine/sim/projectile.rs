@@ -1536,7 +1536,7 @@ fn first_unit_hit(
     use crate::engine::sim::army::Alliance;
     let Scan { ids: buf, hits } = scan;
     buf.clear();
-    world.units_reaching(from.x.min(to.x), from.z.min(to.z), from.x.max(to.x), from.z.max(to.z), buf);
+    world.units_on_segment(from, to, buf);
     // Every hit is kept when only the launcher and last hit are passed
     // through (see [`UnitHits`]).
     let keep = friends && env.skip.is_empty();
