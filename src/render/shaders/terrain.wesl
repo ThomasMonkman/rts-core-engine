@@ -1,7 +1,25 @@
 // Map terrain, decals and water (`render/terrain.rs`): FA's `terrain.fx`
 // families and `water2.fx`. Strata 0-7 are written out (albedo bindings
 // 1-8, normals 11-18).
-import package::globals::{Globals, g, overlay_tex, overlay_smp, overlay_value, shadow_map, shadow_cmp, horizon_tex, environment_cube, brdf_lut, env_smp, sun_shadow_ground, terrain_shadow, frame_rgb, fog_factor, heights, terrain_vertex, terrain_cell_corner, frag_rhw};
+import package::globals::{Globals, g, overlay_tex, overlay_smp, overlay_value, shadow_map, shadow_cmp, horizon_tex, environment_cube, brdf_lut, env_smp, sun_shadow_ground, terrain_shadow, frame_rgb, fog_factor, heights, terrain_vertex, terrain_cell_corner};
+
+// A fragment's position holds the clip w itself, not 1 / w (DX12; set per
+// pipeline from `globals::frag_w`, so the other backends' shaders have no
+// trace of it). Declared here, in the root module: WESL renames what an
+// imported module declares, and a pipeline sets an override by its name.
+override FRAG_W_IS_CLIP_W: bool = false;
+
+// 1 / clip w at a fragment, from its position's `w`. WGSL's position holds
+// that reciprocal, and Vulkan's and Metal's do; D3D's `SV_Position.w` is the
+// clip w itself and naga's HLSL hands it over as it is, so on DX12
+// (`FRAG_W_IS_CLIP_W`) it is inverted here. A pipeline whose shader calls
+// this sets the constant (`globals::frag_w`).
+fn frag_rhw(w: f32) -> f32 {
+    if FRAG_W_IS_CLIP_W {
+        return 1.0 / w;
+    }
+    return w;
+}
 
 struct Params {
     albedo_tile: array<vec4<f32>, 3>,

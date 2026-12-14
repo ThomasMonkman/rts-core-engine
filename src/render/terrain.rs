@@ -904,6 +904,8 @@ impl TerrainRenderer {
         // scene pass's pipelines also carry the glow target, which terrain
         // leaves alone (but `TTerrainGlow`'s writes) and the water clears
         // (`fs_water`).
+        // The water reads its fragments' position w (`frag_rhw`).
+        let water_constants = [super::globals::frag_w(device)];
         let pipeline = |label: &str, layout: &wgpu::PipelineLayout, vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout], target: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, depth: wgpu::DepthStencilState| {
             let targets = if fs == "fs_decal_glow" {
                 // `AlphaBlend_One_One_Write_A`: the glow alone, added.
@@ -931,7 +933,7 @@ impl TerrainRenderer {
                     module: &shader,
                     entry_point: Some(fs),
                     targets: &targets,
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions { constants: if fs == "fs_water" { &water_constants } else { &[] }, ..Default::default() },
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: Some(depth),
