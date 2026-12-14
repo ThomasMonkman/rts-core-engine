@@ -70,7 +70,7 @@ impl Smaa {
             layout("SMAA: weights", &[entry(0, uniform), entry(2, texture), entry(4, texture), entry(5, texture), entry(6, filtering)]),
             layout("SMAA: blend", &[entry(0, uniform), entry(1, texture), entry(3, texture), entry(6, filtering)]),
         ];
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("SMAA: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let shader = crate::render::shader_module(device, "SMAA: shader", SHADER);
         let srgb = [("SRGB_SURFACE", f64::from(u8::from(format.is_srgb())))];
         let pipeline = |i: usize, vs: &str, fs: &str, target: wgpu::TextureFormat| {
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(PASSES[i]), bind_group_layouts: &[Some(&layouts[i])], immediate_size: 0 });

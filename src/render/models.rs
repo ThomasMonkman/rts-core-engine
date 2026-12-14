@@ -609,7 +609,7 @@ struct Pipelines {
 /// layouts.
 #[allow(clippy::too_many_arguments)]
 fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout, layout: &wgpu::BindGroupLayout, mesh_layout: &wgpu::BindGroupLayout, secondary_layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Pipelines {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("models: shader"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+    let shader = crate::render::shader_module(device, "models: shader", wgsl);
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("models: pipeline layout"), bind_group_layouts: &[Some(globals), Some(layout), Some(mesh_layout)], immediate_size: 0 });
     let build_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("models: build pipeline layout"),

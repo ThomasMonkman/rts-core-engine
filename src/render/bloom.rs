@@ -129,7 +129,7 @@ impl Bloom {
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bloom: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let shader = crate::render::shader_module(device, "bloom: shader", SHADER);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("bloom: pipeline layout"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let srgb = [("SRGB_SURFACE", f64::from(u8::from(format.is_srgb())))];
         let pipeline = |label: &str, fs: &str, target: wgpu::TextureFormat| {

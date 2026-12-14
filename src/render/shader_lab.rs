@@ -560,8 +560,8 @@ fn lighting_matches_hand_worked_numbers() {
     // The models' own vertex shader into `lab.wesl`'s fragment shader, a
     // float target one pixel per case.
     const CASES: u32 = 12;
-    let vertex = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lab: models shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-    let fragment = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lab: numbers shader"), source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/lab.wgsl")).into()) });
+    let vertex = crate::render::shader_module(d, "lab: models shader", SHADER);
+    let fragment = crate::render::shader_module(d, "lab: numbers shader", include_str!(concat!(env!("OUT_DIR"), "/lab.wgsl")));
     let pipeline_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("lab: numbers layout"), bind_group_layouts: &[Some(&lab.layout), Some(&lab.models.layout), Some(&lab.mesh_layout)], immediate_size: 0 });
     let pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("lab: numbers"),

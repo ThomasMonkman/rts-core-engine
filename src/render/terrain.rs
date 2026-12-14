@@ -853,7 +853,7 @@ impl TerrainRenderer {
             count: None,
         };
         let normal_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("terrain: normals + light targets layout"), entries: &[target_entry(0), target_entry(1)] });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("terrain: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let shader = crate::render::shader_module(device, "terrain: shader", SHADER);
         let terrain_vertex = wgpu::VertexBufferLayout { array_stride: 24, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3] };
         // Decals and splats are instances; their vertices come from the
         // vertex index and the height buffer.

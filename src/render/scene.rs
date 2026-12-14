@@ -966,7 +966,7 @@ impl Scene {
         // the surface (`format`).
         let surface_format = format;
         let format = super::globals::FRAME_FORMAT;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("scene: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let shader = crate::render::shader_module(device, "scene: shader", SHADER);
         let layout = super::globals::layout(device);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("scene: overlay sampler"), ..Default::default() });
         let (overlay_view, _) = overlay_texture(device, "scene: grid overlay (none)", 1, 1);

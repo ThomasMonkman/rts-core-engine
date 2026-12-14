@@ -243,15 +243,53 @@ fn backend_sets() -> Vec<wgpu::Backends> {
 
 /// An instance over `backends` with wgpu's environment variables applied
 /// (`WGPU_DEBUG=1`: pass labels and debug groups go to the driver as
-/// markers, so a GPU profiler like Nsight times each one), and its indirect
-/// call validation as `validate` says (`None`: wgpu's own choice).
-fn instance(backends: wgpu::Backends, validate: Option<bool>) -> wgpu::Instance {
+/// markers, so a GPU profiler like Nsight times each one), its indirect
+/// call validation as `validate` says (`None`: wgpu's own choice), and
+/// DX12's shader compiler `dx12` (`None`: wgpu's, from `WGPU_DX12_COMPILER`).
+fn instance(backends: wgpu::Backends, validate: Option<bool>, dx12: Option<&wgpu::Dx12Compiler>) -> wgpu::Instance {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     descriptor.backends = backends;
     if let Some(on) = validate {
         descriptor.flags.set(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL, on);
     }
+    if let Some(compiler) = dx12 {
+        descriptor.backend_options.dx12.shader_compiler = compiler.clone();
+    }
     wgpu::Instance::new(descriptor)
+}
+
+/// DXC's file name: the Windows packages ship it beside the program
+/// (`dev/package/package-windows.ps1`).
+pub const DXC_DLL: &str = "dxcompiler.dll";
+
+/// The shader compiler wgpu's DX12 backend is given (`None`: wgpu's own
+/// setting), and why, for the `graphics` log line. `env`:
+/// `WGPU_DX12_COMPILER`, when set; `dxc_beside`: [`DXC_DLL`] beside the
+/// program, when it's there.
+///
+/// - `WGPU_DX12_COMPILER` (`fxc`, `dxc`, `auto`, ...) wins: wgpu reads it.
+/// - DXC beside the program, by its full path: on an RTX 2080 Ti, 4-8 s
+///   to the renderer being ready and a 2-3 s first frame (Vulkan: 1 s and
+///   none). Not wgpu's `Auto`, which loads any `dxcompiler.dll` the DLL
+///   search finds (an older Windows SDK's on `PATH`).
+/// - Else FXC (Windows' own `d3dcompiler_47.dll`): 12.4 s to ready and a
+///   7-8 s first frame (same GPU).
+fn dx12_compiler_for(env: Option<&str>, dxc_beside: Option<&std::path::Path>) -> (Option<wgpu::Dx12Compiler>, String) {
+    match (env, dxc_beside) {
+        (Some(env), _) => (None, format!("WGPU_DX12_COMPILER={env}")),
+        (None, Some(dll)) => (Some(wgpu::Dx12Compiler::DynamicDxc { dxc_path: dll.to_string_lossy().into_owned() }), format!("dxc ({DXC_DLL} beside the program)")),
+        (None, None) => (Some(wgpu::Dx12Compiler::Fxc), format!("fxc (no {DXC_DLL} beside the program)")),
+    }
+}
+
+/// [`dx12_compiler_for`] for this process (looked up once).
+fn dx12_compiler() -> &'static (Option<wgpu::Dx12Compiler>, String) {
+    static CHOICE: std::sync::OnceLock<(Option<wgpu::Dx12Compiler>, String)> = std::sync::OnceLock::new();
+    CHOICE.get_or_init(|| {
+        let env = std::env::var("WGPU_DX12_COMPILER").ok();
+        let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(DXC_DLL))).filter(|dll| dll.is_file());
+        dx12_compiler_for(env.as_deref(), beside.as_deref())
+    })
 }
 
 /// Qualcomm's PCI vendor id (Adreno).
@@ -299,6 +337,9 @@ pub struct Graphics {
     /// [`indirect_validation`]'s answer for the adapter: what the instance
     /// was made with.
     pub indirect_validation: (bool, &'static str),
+    /// The DX12 shader compiler the instance was given and why
+    /// ([`dx12_compiler_for`]; `None`: the adapter isn't DX12).
+    pub dx12_compiler: Option<String>,
 }
 
 /// The first of the backend sets ([`backend_sets`]) with an adapter (the
@@ -321,7 +362,16 @@ pub async fn graphics(surface: impl Fn(&wgpu::Instance) -> Result<Option<wgpu::S
     for backends in backend_sets() {
         // (A first guess that is right for all but Qualcomm's Vulkan.)
         let guess = backends.contains(wgpu::Backends::DX12) || env.unwrap_or(true);
-        let mut found = match attempt(instance(backends, Some(guess)), &surface).await {
+        let (mut dx12, mut dx12_why) = dx12_compiler().clone();
+        let mut found = attempt(instance(backends, Some(guess), dx12.as_ref()), &surface).await;
+        if found.is_err() && backends.contains(wgpu::Backends::DX12) && matches!(dx12, Some(wgpu::Dx12Compiler::DynamicDxc { .. })) {
+            // A DXC that doesn't load (or isn't DXC) leaves the instance
+            // without DX12: FXC instead.
+            tracing::warn!(target: "graphics", "no DX12 adapter with the {DXC_DLL} beside the program (does it load?): trying FXC, slow to start");
+            (dx12, dx12_why) = (Some(wgpu::Dx12Compiler::Fxc), format!("fxc (no DX12 adapter with the {DXC_DLL} beside the program)"));
+            found = attempt(instance(backends, Some(guess), dx12.as_ref()), &surface).await;
+        }
+        let mut found = match found {
             Ok(found) => found,
             Err(e) => {
                 tried.push(format!("{backends:?}: {e}"));
@@ -333,7 +383,7 @@ pub async fn graphics(surface: impl Fn(&wgpu::Instance) -> Result<Option<wgpu::S
         if decided.0 != guess {
             // The same adapter again: only its own backend.
             drop(found);
-            found = match attempt(instance(wgpu::Backends::from(info.backend), Some(decided.0)), &surface).await {
+            found = match attempt(instance(wgpu::Backends::from(info.backend), Some(decided.0), dx12.as_ref()), &surface).await {
                 Ok(found) => found,
                 Err(e) => {
                     tried.push(format!("{:?} again: {e}", info.backend));
@@ -342,7 +392,8 @@ pub async fn graphics(surface: impl Fn(&wgpu::Instance) -> Result<Option<wgpu::S
             };
         }
         let (instance, surface, adapter) = found;
-        return Ok(Graphics { instance, surface, adapter, indirect_validation: decided });
+        let dx12_compiler = (info.backend == wgpu::Backend::Dx12).then_some(dx12_why);
+        return Ok(Graphics { instance, surface, adapter, indirect_validation: decided, dx12_compiler });
     }
     Err(format!("no usable graphics adapter (this build has: {}; tried {})", GpuBackend::available_names(), tried.join("; ")))
 }
@@ -453,5 +504,26 @@ mod backend_tests {
             assert!(!decide(backend, NVIDIA, Some(false)).0);
         }
         assert!(decide(Metal, QUALCOMM, None).0, "only its Vulkan driver");
+    }
+
+    #[test]
+    fn dx12_uses_the_dxc_beside_the_program_else_fxc() {
+        // (`Dx12Compiler` has no `PartialEq`.)
+        let choose = |env: Option<&str>, beside: Option<&std::path::Path>| {
+            let (compiler, why) = super::dx12_compiler_for(env, beside);
+            (format!("{compiler:?}"), why)
+        };
+        let dll = std::path::Path::new("game").join(super::DXC_DLL);
+        // DXC by its full path, not wgpu's search for any dxcompiler.dll.
+        let (compiler, why) = choose(None, Some(dll.as_path()));
+        assert_eq!(compiler, format!("{:?}", Some(wgpu::Dx12Compiler::DynamicDxc { dxc_path: dll.to_string_lossy().into_owned() })));
+        assert!(why.starts_with("dxc"), "{why}");
+        let (compiler, why) = choose(None, None);
+        assert_eq!(compiler, format!("{:?}", Some(wgpu::Dx12Compiler::Fxc)));
+        assert!(why.starts_with("fxc"), "{why}");
+        // The variable wins, read by wgpu.
+        for beside in [None, Some(dll.as_path())] {
+            assert_eq!(choose(Some("fxc"), beside), ("None".to_string(), "WGPU_DX12_COMPILER=fxc".to_string()));
+        }
     }
 }

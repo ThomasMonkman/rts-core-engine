@@ -101,3 +101,60 @@ fn compiled_shaders_translate_to_hlsl() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+/// A name DXC reads its source back under (`render::shader_label`).
+fn dxc_safe(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// Shader module labels become names DXC takes as a source's file name,
+/// still readable in captures.
+#[test]
+fn shader_labels_are_names_dxc_reads() {
+    let label = super::shader_label;
+    assert_eq!(label("scene: shader"), "scene.shader");
+    assert_eq!(label("frame compute: meshes"), "frame_compute.meshes");
+    assert_eq!(label("lab: models shader"), "lab.models_shader");
+    assert_eq!(label("a:\tb (c)/d"), "a._b__c__d");
+    assert_eq!(label("SMAA.shader"), "SMAA.shader");
+    for raw in ["scene: shader", "a:b", "x: y: z", "é ü", "C:\\x", "with space", "tab\there", "interface: strategic icons"] {
+        assert!(dxc_safe(&label(raw)), "{raw:?} -> {:?}", label(raw));
+    }
+}
+
+/// Every shader module in the crate is made by `render::shader_module`,
+/// so its label is one DXC reads (`shader_label`).
+#[test]
+fn every_shader_module_is_made_by_shader_module() {
+    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("source folder") {
+            let path = entry.expect("source entry").path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    for dir in ["src", "crates", "benches", "tests"] {
+        if root.join(dir).is_dir() {
+            sources(&root.join(dir), &mut files);
+        }
+    }
+    let helper = root.join("src").join("render").join("mod.rs");
+    let mut direct = Vec::new();
+    let mut through_helper = 0;
+    for path in &files {
+        let text = std::fs::read_to_string(path).expect("source");
+        for (n, line) in text.lines().enumerate() {
+            if line.contains(concat!(".create_", "shader_module(")) && !(*path == helper && line.contains("Some(&label)")) {
+                direct.push(format!("{}:{}", path.display(), n + 1));
+            }
+            through_helper += line.matches("render::shader_module(").count();
+        }
+    }
+    assert!(direct.is_empty(), "make shader modules with render::shader_module (DXC needs plain names):\n{}", direct.join("\n"));
+    assert!(through_helper >= 15, "only {through_helper} calls of render::shader_module found");
+}

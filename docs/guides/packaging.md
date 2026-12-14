@@ -161,7 +161,19 @@ same list. The headless timing scripts (stress, headon, city, crossing) stay dev
 has 64 armies, one over the limit).
 
 - **Windows**: built with `-C target-feature=+crt-static`. Without it the exe needs the VC++
-  redistributable (`MSVCP140.dll`, `VCRUNTIME140.dll`), which a fresh PC may not have. The exe is
+  redistributable (`MSVCP140.dll`, `VCRUNTIME140.dll`), which a fresh PC may not have.
+  Beside the exe goes `dxcompiler.dll`, DXC, the shader compiler DirectX 12 then uses
+  ([rendering.md](../architecture/rendering.md): without it DX12 falls back to Windows' FXC, about
+  10 s slower to start on an RTX 2080 Ti). The script downloads Microsoft's
+  [DXC v1.10.2611](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611)
+  zip (`dxc_2026_11_26.zip`, pinned by its SHA-256; a mismatch stops the build), keeps it in
+  `target/package/dxc/` so a rebuild doesn't fetch it again, and takes the package's architecture's
+  `bin/<x64|arm64>/dxcompiler.dll` (x64 22.5 MB, 9.8 MB more in the zip; arm64 23.8 MB). Since 1.8.2505
+  DXC validates and signs with its own validator, so `dxil.dll` isn't needed. Its licence, the
+  release's `LICENSE-LLVM.txt` (University of Illinois/NCSA), is appended to the package's
+  `THIRD-PARTY-LICENSES.txt` under "Shipped beside the program": only the Windows packages ship it,
+  so the shared generator doesn't. To move to a newer DXC, change `$dxcRelease`, `$dxcUrl` and
+  `$dxcSha256` together (GitHub shows each release asset's SHA-256) and check DX12 on Windows. The exe is
   unsigned, so SmartScreen warns until a code-signing certificate is used. It's a console program:
   double-clicking it also opens a console window, which shows the log.
 - **macOS**: `RTS Core Engine.app` with an `Info.plist` (including `NSLocalNetworkUsageDescription`, needed

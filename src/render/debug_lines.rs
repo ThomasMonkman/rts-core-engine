@@ -94,7 +94,7 @@ impl DebugLines {
                 count: None,
             }],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("debug lines: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let shader = crate::render::shader_module(device, "debug lines: shader", SHADER);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("debug lines: pipeline layout"), bind_group_layouts: &[Some(globals), Some(&layout)], immediate_size: 0 });
         let instances = [wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Instance>() as u64,
