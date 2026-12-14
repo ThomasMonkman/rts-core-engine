@@ -613,6 +613,8 @@ frame's compute") out of a frame; the log's `graphics debug switches` line names
   validation pass over their arguments. Unset, it is on except on Qualcomm's Vulkan driver (which
   draws nothing through it); DX12 always validates, it needs the pass. The log's `graphics` line
   says which (`indirect_validation=`).
+- `RTS_DX12_SHADERS=compile` (DX12): every shader compiled by DXC at run time, not taken from the
+  precompiled `dx12-shaders.bin` (below).
 
 - `--gpu-backend dx12` (Windows): another graphics API and another driver altogether (below).
 
@@ -639,6 +641,15 @@ DX12 compiles shaders with the `dxcompiler.dll` beside the exe (the Windows pack
 v1.10.2611; v1.8.2502 or later, from Microsoft's DirectXShaderCompiler releases), else with the
 system's FXC, which takes about 10 s more to start; `WGPU_DX12_COMPILER=fxc|dxc` forces one (`dxc`:
 the DLL search, `PATH` included). The `graphics` line's `dx12_compiler=` says which. A `cargo run`
-build has none beside it: copy the DLL into `target/<profile>/`. See
+build has none beside it: copy the DLL into `target/<profile>/`.
+
+The Windows packages also ship the engine's DX12 shaders precompiled (`dx12-shaders.bin` beside the
+exe), so DX12 starts about as fast as Vulkan; the `graphics` line's `dx12_shaders=` says whether
+they're used (or why not), and a later `DX12 shaders so far` line counts the pipeline stages taken
+from the file and compiled at run time (mods' mesh shaders, anything the file doesn't match; each
+such pipeline is logged). `RTS_DX12_SHADERS=compile` compiles every shader at run time instead, as
+does `WGPU_DEBUG=1` (wgpu's debug compile). To make the file for a build of your own:
+`rts-core-engine.exe --precompile-dx12-shaders <dxc.exe> <dir>\dx12-shaders.bin`, with `dxc.exe`
+from the same DXC release (`dev/package/package-windows.ps1` does it). See
 `docs/architecture/rendering.md`, "Device requirements" and "DX12's shader compiler", for what DX12
 needs of the renderer.
