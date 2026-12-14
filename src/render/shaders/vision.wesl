@@ -37,7 +37,9 @@ fn in_vision_at(xz: vec2<f32>, grid: vec4<f32>, dims: vec4<u32>) -> bool {
             inside = in_circle(vision_rings[k], xz);
         }
     } else {
-        for (var k = start; k < start + n && !inside; k++) {
+        // (Never past the lists, whatever the counts say.)
+        let end = min(start + min(n, count), arrayLength(&vision_lists));
+        for (var k = start; k < end && !inside; k++) {
             inside = in_circle(vision_rings[vision_lists[k]], xz);
         }
     }

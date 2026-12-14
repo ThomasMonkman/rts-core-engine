@@ -104,6 +104,11 @@ Players send `game.log` (beside the program). Besides the engine's usual lines i
   wait of 20 ms or more); `hitch: slow in the last 10 s` for sim ticks that overran their
   real-time slot and frames over 100 ms (count, worst, when); `hitch: froze` at once for a
   second or more.
+- **Every minute in a session** (`target: memory`, `diagnostics::log_memory`): `in use` with
+  the process's resident and virtual size (`virtual_mb`: on Windows the commit charge), the
+  machine's free and total RAM, the sim's and the interface's Lua heaps, and the GPU's
+  allocations (`gpu_allocated_mb`, `gpu_reserved_mb`, `gpu_allocations`: wgpu's allocator
+  report on Vulkan and DX12; on Metal the device's allocated size, no count), all in MiB.
 - **Every 10 s in a networked game**: `players:` with each player's ping (and spikes, the 99th
   percentile), their machine's top game speed and their input delay, then ours.
 

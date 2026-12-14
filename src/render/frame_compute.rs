@@ -927,10 +927,12 @@ impl FrameCompute {
                 pass.dispatch_workgroups(n, 1, 1);
             }
         }
-        if self.meshes == 0 || self.world_views == 0 {
+        if self.world_views == 0 {
             return;
         }
-        // The meshes' lists, then the bones of what they show.
+        // The meshes' lists, then the bones of what they show. (With no
+        // entry in the order too: the arguments are then written all zero,
+        // never left from a frame with another asset table.)
         pass.set_bind_group(1, &binds.mesh_table[now], &[]);
         pass.set_bind_group(2, &binds.mesh_out, &[]);
         let lists = self.world_views * (MESH_LISTS * LEVELS) as u32;
@@ -941,7 +943,7 @@ impl FrameCompute {
                 pass.dispatch_workgroups(n, 1, 1);
             }
         }
-        if self.bones > 0 {
+        if self.bones > 0 && self.meshes > 0 {
             pass.set_bind_group(1, &binds.pose_table[now], &[]);
             pass.set_bind_group(2, &binds.pose_out, &[]);
             pass.set_pipeline(&self.pose_pipeline);
@@ -1056,6 +1058,47 @@ impl FrameCompute {
                 })
             })
             .collect()
+    }
+
+    /// Runs `cs_mesh_args` alone over tables and counts the test gives
+    /// (`meshes`: the frame's `meshes`: entries, words, world views,
+    /// assets), and reads back the indirect arguments: per view's list and
+    /// asset, five words.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_mesh_args(&self, device: &wgpu::Device, queue: &wgpu::Queue, meshes: [u32; 4], families: &[FamilyRow], ticks: &[[u32; 4]], assets: &[AssetRow], bits: &[u32], counts: &[u32]) -> Vec<u32> {
+        use wgpu::util::DeviceExt;
+        let frame = FrameUniform { meshes, tables: [families.len() as u32, 0, 0, 0], ..Zeroable::zeroed() };
+        queue.write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
+        let init = |label: &str, bytes: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage: wgpu::BufferUsages::STORAGE });
+        let blank = |label: &str, bytes: u64| storage(device, label, bytes, wgpu::BufferUsages::empty());
+        let args_bytes = u64::from(meshes[2]) * MESH_LISTS as u64 * u64::from(meshes[3]) * ARGS_BYTES;
+        let (rows, order, instances) = (blank("test: rows", 80), blank("test: order", 4), blank("test: instances", INSTANCE_BYTES));
+        let (families, ticks, assets) = (init("test: families", bytemuck::cast_slice(families)), init("test: ticks", bytemuck::cast_slice(ticks)), init("test: assets", bytemuck::cast_slice(assets)));
+        let (bits, counts) = (init("test: bits", bytemuck::cast_slice(bits)), init("test: counts", bytemuck::cast_slice(counts)));
+        let (visible, args) = (blank("test: visible", u64::from(meshes[2]) * MESH_LISTS as u64 * u64::from(meshes[0]) * 8), blank("test: args", args_bytes));
+        let group = |layout: &wgpu::BindGroupLayout, buffers: &[&wgpu::Buffer]| {
+            let entries: Vec<wgpu::BindGroupEntry> = buffers.iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
+            device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("test: mesh args"), layout, entries: &entries })
+        };
+        let shared = group(&self.shared_layout, &[&self.frame, &self.views]);
+        let table = group(&self.mesh_table_layout, &[&rows, &order, &families, &ticks, &assets, &instances]);
+        let out = group(&self.mesh_out_layout, &[&bits, &counts, &visible, &args]);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("test: mesh args") });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("test: mesh args"), timestamp_writes: None });
+            pass.set_bind_group(0, &shared, &[]);
+            pass.set_bind_group(1, &table, &[]);
+            pass.set_bind_group(2, &out, &[]);
+            pass.set_pipeline(&self.mesh_pipelines[4]);
+            pass.dispatch_workgroups(meshes[3].div_ceil(64), 1, 1);
+        }
+        let read = device.create_buffer(&wgpu::BufferDescriptor { label: Some("test: mesh args readback"), size: args_bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        encoder.copy_buffer_to_buffer(&args, 0, &read, 0, args_bytes);
+        queue.submit([encoder.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        bytemuck::pod_collect_to_vec(&read.slice(..).get_mapped_range())
     }
 
     /// Runs the passes and reads back each slot's instance (its bits and
