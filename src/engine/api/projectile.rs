@@ -582,13 +582,19 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
         // Projectile velocities, when some projectile shoots at another.
         let chasing = ps.iter().any(|p| matches!(p.target, Some(projectile::ProjectileTarget::Entity(t)) if w.get(t).is_some_and(|e| e.kind == EntityKind::Projectile)));
         velocities = if chasing { ps.iter().map(|p| (p.id, p.velocity())).collect() } else { Vec::new() };
-        let env = projectile::Env { terrain: terrain.as_deref(), shields: &shields, armies: armies.as_deref(), script_spheres: &script_spheres, projectile_velocities: &velocities, skip: &[], unit_hits: None };
+        // The spheres by cell, so each projectile tests only those near
+        // its path (taken out of `ps` while the step borrows it).
+        let mut grids = std::mem::take(&mut ps.sphere_grids);
+        grids.0.build(&shields);
+        grids.1.build(&script_spheres);
+        let env = projectile::Env { terrain: terrain.as_deref(), shields: &shields, armies: armies.as_deref(), script_spheres: &script_spheres, projectile_velocities: &velocities, skip: &[], unit_hits: None, shield_grid: Some(&grids.0), script_grid: Some(&grids.1) };
         if let Some(mut rng) = lua.app_data_mut::<crate::engine::sim::rng::SimRng>() {
             projectile::roll_zigzags(&mut ps, &mut rng);
         }
         let mut impacts = Vec::new();
         projectile::step(&mut ps, &mut w, env, &mut impacts);
         ps.pending_impacts = impacts;
+        ps.sphere_grids = grids;
     }
     {
         // `OnCollisionCheck` on what each projectile hit, and the sweeps on
@@ -722,7 +728,7 @@ fn run_collision_checks(
             // The step's unit hits still hold if no unit changed since
             // (the scripts asked may have moved or killed some).
             let unit_hits = (w.unit_epoch() == ps.checks_epoch).then_some(&c.hits);
-            let env = projectile::Env { terrain: terrain.as_deref(), shields, armies: armies.as_deref(), script_spheres, projectile_velocities: velocities, skip: &refused, unit_hits };
+            let env = projectile::Env { terrain: terrain.as_deref(), shields, armies: armies.as_deref(), script_spheres, projectile_velocities: velocities, skip: &refused, unit_hits, shield_grid: None, script_grid: None };
             let (next_impact, next_check) = projectile::resweep(&mut ps, &mut w, env, c.id, c.from, c.to);
             let i = ps.pending_impacts.binary_search_by_key(&c.id, |i| i.id);
             match (i, next_impact) {

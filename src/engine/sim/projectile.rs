@@ -374,6 +374,10 @@ pub struct Projectiles {
     /// (a flare riding its projectile) is entered by what it sweeps over.
     #[serde(default)]
     pub script_sphere_centers: Vec<(EntityId, FxVec3)>,
+    /// The step's shield bubbles and script spheres by cell, reused
+    /// ([`SphereGrid`]; rebuilt every step, so not saved).
+    #[serde(skip)]
+    pub sphere_grids: (SphereGrid, SphereGrid),
     /// Impacts found last step, in id order: their `OnImpact` runs at the
     /// start of the next projectile pass (moho's `Projectile::Impact`,
     /// MohoEngine.dll 0x1027f130, at the start of the projectile's next
@@ -654,6 +658,129 @@ pub struct Env<'a> {
     /// For [`resweep`]: the unit hits the step's first test found, when no
     /// unit has changed since ([`UnitHits`]).
     pub unit_hits: Option<&'a UnitHits>,
+    /// `shields` and `script_spheres` by XZ cell ([`SphereGrid`]); `None`
+    /// tests every sphere (the same answer, slower).
+    pub shield_grid: Option<&'a SphereGrid>,
+    pub script_grid: Option<&'a SphereGrid>,
+}
+
+/// A tick's spheres (shield bubbles or script spheres) in a coarse XZ grid,
+/// built once a step, so a projectile's shield test reads only the spheres
+/// whose cells its path touches instead of every one up. Each sphere is
+/// listed in every cell its reach can touch: its radius plus twice its move
+/// this step (the test slides the path by the move: `first_shield_hit`'s
+/// per-axis reject passes only spheres within radius + path + move of the
+/// slid start, so within radius + path + 2 * move of the real one). The
+/// test keeps the least (t, id) of the candidates it's handed, so the order
+/// cells are read in, and a sphere listed twice, can't change its answer.
+/// Positions off the grid's span are clamped onto its edge cells, queries
+/// the same way.
+#[derive(Default)]
+pub struct SphereGrid {
+    origin: (i64, i64),
+    shift: u32,
+    dims: (usize, usize),
+    /// Per cell, its first index in `items` (one more entry at the end).
+    starts: Vec<u32>,
+    /// Indices into the sphere list, cell by cell.
+    items: Vec<u32>,
+}
+
+impl SphereGrid {
+    const MAX_DIM: i64 = 128;
+    /// The smallest cell, as a shift: 32 world units.
+    const MIN_SHIFT: u32 = 5;
+
+    fn floor(v: Fx) -> i64 {
+        v.floor().to_num::<i64>()
+    }
+
+    /// The XZ box sphere `s` can touch this step, whole units (a unit wider
+    /// for fixed-point rounding).
+    fn reach(s: &ShieldSphere) -> (i64, i64, i64, i64) {
+        let m = s.moved.map_or(Fx::ZERO, |m| m.x.abs().saturating_add(m.y.abs()).saturating_add(m.z.abs()));
+        let r = s.radius.max(Fx::ZERO).saturating_add(m.saturating_mul(Fx::from_num(2))).saturating_add(Fx::ONE);
+        (Self::floor(s.center.x.saturating_sub(r)), Self::floor(s.center.z.saturating_sub(r)), Self::floor(s.center.x.saturating_add(r)), Self::floor(s.center.z.saturating_add(r)))
+    }
+
+    /// Lists `spheres` (none: an empty grid, which reads nothing).
+    pub fn build(&mut self, spheres: &[ShieldSphere]) {
+        self.dims = (0, 0);
+        self.starts.clear();
+        self.items.clear();
+        if spheres.is_empty() {
+            return;
+        }
+        let (mut lo_x, mut lo_z, mut hi_x, mut hi_z) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        for s in spheres {
+            let (x0, z0, x1, z1) = Self::reach(s);
+            lo_x = lo_x.min(x0);
+            lo_z = lo_z.min(z0);
+            hi_x = hi_x.max(x1);
+            hi_z = hi_z.max(z1);
+        }
+        let mut shift = Self::MIN_SHIFT;
+        while ((hi_x - lo_x) >> shift) >= Self::MAX_DIM || ((hi_z - lo_z) >> shift) >= Self::MAX_DIM {
+            shift += 1;
+        }
+        self.shift = shift;
+        self.origin = (lo_x, lo_z);
+        self.dims = ((((hi_x - lo_x) >> shift) + 1) as usize, (((hi_z - lo_z) >> shift) + 1) as usize);
+        self.starts.resize(self.dims.0 * self.dims.1 + 1, 0);
+        // Two passes: count each cell's spheres, then fill.
+        for pass in 0..2 {
+            let mut next = if pass == 1 { self.starts.clone() } else { Vec::new() };
+            for (i, s) in spheres.iter().enumerate() {
+                let (x0, z0, x1, z1) = Self::reach(s);
+                let (cx0, cz0, cx1, cz1) = self.cells(x0, z0, x1, z1);
+                for cz in cz0..=cz1 {
+                    for cx in cx0..=cx1 {
+                        let c = cz * self.dims.0 + cx;
+                        if pass == 0 {
+                            self.starts[c + 1] += 1;
+                        } else {
+                            self.items[next[c] as usize] = i as u32;
+                            next[c] += 1;
+                        }
+                    }
+                }
+            }
+            if pass == 0 {
+                for i in 1..self.starts.len() {
+                    self.starts[i] += self.starts[i - 1];
+                }
+                self.items.resize(*self.starts.last().unwrap_or(&0) as usize, 0);
+            }
+        }
+    }
+
+    /// The cell range (x0, z0, x1, z1) covering a whole-unit box, clamped.
+    fn cells(&self, x0: i64, z0: i64, x1: i64, z1: i64) -> (usize, usize, usize, usize) {
+        let cx = |x: i64| ((x - self.origin.0) >> self.shift).clamp(0, self.dims.0 as i64 - 1) as usize;
+        let cz = |z: i64| ((z - self.origin.1) >> self.shift).clamp(0, self.dims.1 as i64 - 1) as usize;
+        (cx(x0), cz(z0), cx(x1), cz(z1))
+    }
+
+    /// Calls `f` with the index of every sphere listed in a cell the XZ box
+    /// (`from` ± `reach`) touches (some more than once).
+    fn each_near(&self, from: FxVec3, reach: Fx, mut f: impl FnMut(usize)) {
+        if self.dims.0 == 0 {
+            return;
+        }
+        let r = reach.max(Fx::ZERO).saturating_add(Fx::ONE);
+        let (cx0, cz0, cx1, cz1) = self.cells(
+            Self::floor(from.x.saturating_sub(r)),
+            Self::floor(from.z.saturating_sub(r)),
+            Self::floor(from.x.saturating_add(r)),
+            Self::floor(from.z.saturating_add(r)),
+        );
+        for cz in cz0..=cz1 {
+            let row = cz * self.dims.0;
+            for &i in &self.items[self.starts[row + cx0] as usize..self.starts[row + cx1 + 1] as usize] {
+                f(i as usize);
+            }
+        }
+    }
 }
 
 /// A shield entity's collision sphere, gathered once per tick.
@@ -733,6 +860,7 @@ fn first_shield_hit(
     from: FxVec3,
     to: FxVec3,
     shields: &[ShieldSphere],
+    grid: Option<&SphereGrid>,
     exits: Option<(Option<u32>, Option<&crate::engine::sim::army::Armies>)>,
     skip: &[EntityId],
 ) -> Option<(Fx, EntityId)> {
@@ -749,31 +877,36 @@ fn first_shield_hit(
     let d = to - from;
     let seg = d.x.abs() + d.y.abs() + d.z.abs();
     let mut best: Option<(Fx, EntityId)> = None;
-    for s in shields {
+    let mut test = |s: &ShieldSphere| {
         if Some(s.id) == p.last_hit || skip.contains(&s.id) {
-            continue;
+            return;
         }
         // The path relative to the sphere: one moving toward the projectile
         // sweeps over it (an Aeon flare closing on a missile, FAF probe
         // probe_tmd).
-        let Some(moved) = s.moved else { continue };
+        let Some(moved) = s.moved else { return };
         let from = from + moved;
         let f = from - s.center;
         // Near enough to touch this tick (keeps the squares below small).
         let seg = seg + moved.x.abs() + moved.y.abs() + moved.z.abs();
         if f.x.abs() > s.radius + seg || f.y.abs() > s.radius + seg || f.z.abs() > s.radius + seg {
-            continue;
+            return;
         }
         let Some(t) = segment_enters_sphere(from, to, s.center, s.radius)
             .or_else(|| if enemy(s.army) { segment_leaves_sphere(from, to, s.center, s.radius) } else { None })
         else {
-            continue;
+            return;
         };
         // Back to a fraction of the real step (the line is 1.01 steps).
         let t = (t * Fx::from_num(101) / Fx::from_num(100) - Fx::ONE / Fx::from_num(100)).max(Fx::ZERO);
         if best.is_none_or(|(bt, bid)| (t, s.id) < (bt, bid)) {
             best = Some((t, s.id));
         }
+    };
+    match grid {
+        // (The candidates' order doesn't matter: the least (t, id) wins.)
+        Some(g) => g.each_near(from, seg, |i| test(&shields[i])),
+        None => shields.iter().for_each(&mut test),
     }
     best
 }
@@ -1117,7 +1250,7 @@ fn sweep(
             Some(unit) => unit,
             None => first_unit_hit(p, position, next, army, world, env, scan, true),
         };
-        let shield = first_shield_hit(p, position, next, env.shields, Some((army, env.armies)), env.skip);
+        let shield = first_shield_hit(p, position, next, env.shields, env.shield_grid, Some((army, env.armies)), env.skip);
         let under_water = |t: Fx| terrain.and_then(|tr| tr.water_surface).is_some_and(|w| (position + (next - position) * t).y < w);
         let mut hit = match (unit, shield) {
             (Some((tu, u, layer)), Some((ts, s))) => Some(if ts < tu { (ts, s, ImpactKind::Shield) } else { (tu, u, ImpactKind::for_unit(layer, under_water(tu))) }),
@@ -1169,7 +1302,7 @@ fn sweep(
         };
         (w > t.height_at(next.x, next.z)).then_some(crossed)
     });
-    let entered = if p.collide_entity && !env.script_spheres.is_empty() { first_shield_hit(p, position, next, env.script_spheres, None, &[]).map(|(_, id)| id) } else { None };
+    let entered = if p.collide_entity && !env.script_spheres.is_empty() { first_shield_hit(p, position, next, env.script_spheres, env.script_grid, None, &[]).map(|(_, id)| id) } else { None };
     Motion { live: true, turned, position: end, orientation: q, impact, target: None, water, entered, sweep: None }
 }
 
@@ -1452,6 +1585,63 @@ fn first_unit_hit(
 mod tests {
     use super::*;
     use crate::engine::api::blueprints::BlueprintKind;
+
+    /// The shield test reading the sphere grid gives what it gives reading
+    /// every sphere, on random layouts: bubbles big and small, spread and
+    /// packed, moving (script spheres) or new this step, paths short and
+    /// long, off the grid's span, with skips, a last hit and enemy bubbles
+    /// (the exit test).
+    #[test]
+    fn sphere_grid_matches_scan() {
+        use crate::engine::sim::rng::SimRng;
+        let mut rng = SimRng::new(7);
+        let fx = |rng: &mut SimRng, lo: i64, span: u64| Fx::from_bits(((lo << 32) as i128 + (rng.next_u64() % (span << 32)) as i128) as i64);
+        let mut hits = 0;
+        for layout in 0..200 {
+            let (lo, span) = match layout % 4 {
+                0 => (0, 200),
+                1 => (0, 2000),
+                2 => (-500, 6000),
+                _ => (1000, 40),
+            };
+            let n = (rng.next_u64() % 120) as usize;
+            let spheres: Vec<ShieldSphere> = (0..n)
+                .map(|i| {
+                    let moved = match rng.next_u64() % 4 {
+                        0 => None,
+                        1 => Some(FxVec3::default()),
+                        _ => Some(FxVec3 { x: fx(&mut rng, -6, 12), y: fx(&mut rng, -3, 6), z: fx(&mut rng, -6, 12) }),
+                    };
+                    ShieldSphere {
+                        id: (i * 2 + 1) as EntityId,
+                        center: FxVec3 { x: fx(&mut rng, lo, span), y: fx(&mut rng, 0, 30), z: fx(&mut rng, lo, span) },
+                        radius: fx(&mut rng, 0, 50),
+                        moved,
+                        army: Some((rng.next_u64() % 3) as u32),
+                    }
+                })
+                .collect();
+            let mut grid = SphereGrid::default();
+            grid.build(&spheres);
+            for _ in 0..200 {
+                let from = FxVec3 { x: fx(&mut rng, lo - 100, span + 200), y: fx(&mut rng, 0, 40), z: fx(&mut rng, lo - 100, span + 200) };
+                let step = if rng.next_u64() % 5 == 0 { 300 } else { 12 };
+                let d = FxVec3 { x: fx(&mut rng, -(step as i64), 2 * step), y: fx(&mut rng, -10, 20), z: fx(&mut rng, -(step as i64), 2 * step) };
+                let to = from + d;
+                let mut p = ProjectileState::new(1000, None, &ProjectileTemplate::default(), FxVec3::default());
+                if n > 0 && rng.next_u64() % 4 == 0 {
+                    p.last_hit = Some(spheres[(rng.next_u64() % n as u64) as usize].id);
+                }
+                let skip: Vec<EntityId> = if n > 0 && rng.next_u64() % 4 == 0 { vec![spheres[(rng.next_u64() % n as u64) as usize].id] } else { Vec::new() };
+                let exits = (rng.next_u64() % 2 == 0).then_some((Some((rng.next_u64() % 3) as u32), None));
+                let want = first_shield_hit(&p, from, to, &spheres, None, exits, &skip);
+                let got = first_shield_hit(&p, from, to, &spheres, Some(&grid), exits, &skip);
+                assert_eq!(got, want, "layout {layout}");
+                hits += want.is_some() as u32;
+            }
+        }
+        assert!(hits > 500, "the layouts hit something ({hits})");
+    }
     use crate::engine::sim::entity::EntityKind;
 
     fn launch(w: &mut EntityWorld, ps: &mut Projectiles, t: &ProjectileTemplate, pos: FxVec3, vel: FxVec3) -> EntityId {
