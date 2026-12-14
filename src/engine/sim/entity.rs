@@ -601,6 +601,11 @@ const REMOVED: u32 = u32::MAX;
 /// `grid_cell` of an entity the spatial grid doesn't index.
 const NOT_INDEXED: u32 = u32::MAX;
 
+/// Attached entities above which the follow pass computes their poses in
+/// parallel ([`EntityWorld::follow_attachments_posed_with`]); ~0.5 µs each
+/// serially, and waking rayon costs ~100 µs.
+pub const FOLLOW_PARALLEL_MIN: usize = 1024;
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct EntityWorld {
     /// Entities destroyed since the last [`EntityWorld::take_destroyed_log`]
@@ -659,6 +664,11 @@ pub struct EntityWorld {
     /// The follow pass's list of attached entities, reused.
     #[serde(skip)]
     follow_scratch: Vec<u32>,
+    /// The follow pass's wave per child and computed poses, reused.
+    #[serde(skip)]
+    follow_waves: Vec<u32>,
+    #[serde(skip)]
+    follow_poses: Vec<Option<(FxQuat, FxVec3)>>,
     /// Bumped by anything that may change a unit (any mutable access to
     /// one, a unit spawned, the grids rebuilt): a unit query cached earlier
     /// in a tick is still right while this is unchanged
@@ -1463,26 +1473,43 @@ impl EntityWorld {
     /// Puts attached entity `i` where `a` says, if its parent still exists:
     /// on the parent bone as `posed` places it (else its rest pose).
     fn snap(&mut self, i: usize, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<FxVec3>) {
-        let Some(p) = self.get(a.parent) else { return };
-        let orientation = p.orientation;
-        let offset = self.dense[i].cold.parent_offset;
+        let Some(bone_at) = self.parent_bone_at(a, posed) else { return };
+        let pose = self.snapped(i, a, bone_at);
+        self.place_snapped(i, pose);
+    }
+
+    /// Where attachment `a`'s parent bone is (as `posed` places it, else
+    /// its rest pose), and the parent's facing; `None` if the parent is gone.
+    fn parent_bone_at(&self, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<FxVec3>) -> Option<(FxVec3, FxQuat)> {
+        let p = self.get(a.parent)?;
         let bone_at = match a.parent_bone {
             Some(CENTRE_BONE) => p.collision_centre(),
             bone => bone.and_then(|b| posed(p, b)).unwrap_or_else(|| p.bone_world_position(bone)),
         };
-        let target = bone_at + orientation.rotate(offset);
-        if self.dense[i].kind == EntityKind::Unit {
-            self.unit_epoch += 1;
-        }
-        let c = &mut self.dense[i];
-        c.orientation = orientation;
-        let bone = c.bone_world_position(a.self_bone);
+        Some((bone_at, p.orientation))
+    }
+
+    /// The facing and position attached entity `i` takes with its parent
+    /// bone at `bone_at` ([`EntityWorld::parent_bone_at`]). Reads only `i`.
+    fn snapped(&self, i: usize, a: Attachment, (bone_at, orientation): (FxVec3, FxQuat)) -> (FxQuat, FxVec3) {
+        let c = &self.dense[i];
+        let target = bone_at + orientation.rotate(c.cold.parent_offset);
+        let bone = c.bone_world_position_facing(a.self_bone, orientation);
         let p = FxVec3 {
             x: target.x - (bone.x - c.position.x),
             y: target.y - (bone.y - c.position.y),
             z: target.z - (bone.z - c.position.z),
         };
-        if p != c.position {
+        (orientation, p)
+    }
+
+    /// Puts attached entity `i` at a pose from [`EntityWorld::snapped`].
+    fn place_snapped(&mut self, i: usize, (orientation, p): (FxQuat, FxVec3)) {
+        if self.dense[i].kind == EntityKind::Unit {
+            self.unit_epoch += 1;
+        }
+        self.dense[i].orientation = orientation;
+        if p != self.dense[i].position {
             self.move_to(i, p);
         }
     }
@@ -1504,13 +1531,28 @@ impl EntityWorld {
         self.follow_attachments_posed(|_, _| None);
     }
 
+    /// [`EntityWorld::follow_attachments_posed`] with its parallel threshold.
+    pub fn follow_attachments_posed(&mut self, posed: impl Fn(&Entity, u32) -> Option<FxVec3> + Sync) {
+        self.follow_attachments_posed_with(posed, FOLLOW_PARALLEL_MIN);
+    }
+
     /// [`EntityWorld::follow_attachments`] onto parent bones as `posed`
     /// places them (FA's tractor claw reels its victim in on a slid bone).
     ///
     /// Walks the attach index, not every entity, and drops its stale pairs
     /// (a child detached by script, or since removed), so it stays the size
     /// of the live attachments.
-    pub fn follow_attachments_posed(&mut self, posed: impl Fn(&Entity, u32) -> Option<FxVec3>) {
+    ///
+    /// The result is that of snapping each in id order (a child of an
+    /// earlier-id attached parent sees the parent's new pose; of a later-id
+    /// one, its pose before the pass). Computed in waves: wave 0 is every
+    /// child whose parent isn't moved earlier in the pass, so it reads only
+    /// the pass's starting state; wave d+1 the children of wave d. Each
+    /// wave's poses are computed (in parallel from `parallel_min` children)
+    /// and then applied serially in id order, so the result is the same for
+    /// any thread count. Nearly always a single wave.
+    pub fn follow_attachments_posed_with(&mut self, posed: impl Fn(&Entity, u32) -> Option<FxVec3> + Sync, parallel_min: usize) {
+        use rayon::prelude::*;
         if self.children.is_empty() {
             return;
         }
@@ -1530,15 +1572,61 @@ impl EntityWorld {
             self.children.retain(|&(p, c)| matches!(slot.get(c as usize), Some(&i) if i != REMOVED && dense[i as usize].attachment.is_some_and(|a| a.parent == p)));
         }
         kids.sort_unstable();
-        for &i in &kids {
-            let e = &self.dense[i as usize];
-            if e.destroyed {
-                continue;
+        // Destroyed children don't move.
+        kids.retain(|&i| !self.dense[i as usize].destroyed);
+        // Each child's wave: one past its parent's if the parent is a child
+        // earlier in id order (moved before it), else 0.
+        let mut waves = std::mem::take(&mut self.follow_waves);
+        waves.clear();
+        let mut deepest = 0;
+        for k in 0..kids.len() {
+            let i = kids[k] as usize;
+            let a = self.dense[i].attachment.expect("kids are attached");
+            let wave = match self.index(a.parent) {
+                Some(pi) if pi < i => kids[..k].binary_search(&(pi as u32)).map_or(0, |pk| waves[pk] + 1),
+                _ => 0,
+            };
+            deepest = deepest.max(wave);
+            waves.push(wave);
+        }
+        let mut poses = std::mem::take(&mut self.follow_poses);
+        for wave in 0..=deepest {
+            // (A single wave, nearly always: the list itself, no copy.)
+            let ids: Vec<u32> = if deepest == 0 { std::mem::take(&mut kids) } else { kids.iter().zip(&waves).filter(|&(_, &w)| w == wave).map(|(&i, _)| i).collect() };
+            // Children of one parent bone are usually neighbours in id
+            // order: each worker keeps the last parent bone it posed.
+            let world = &*self;
+            let pose = |last: &mut Option<(Attachment, Option<(FxVec3, FxQuat)>)>, i: u32| {
+                let i = i as usize;
+                let a = world.dense[i].attachment.expect("kids are attached");
+                let at = match *last {
+                    Some((la, at)) if la.parent == a.parent && la.parent_bone == a.parent_bone => at,
+                    _ => {
+                        let at = world.parent_bone_at(a, &posed);
+                        *last = Some((a, at));
+                        at
+                    }
+                };
+                at.map(|at| world.snapped(i, a, at))
+            };
+            poses.clear();
+            if ids.len() >= parallel_min {
+                ids.par_iter().with_min_len(256).map_init(|| None, |last, &i| pose(last, i)).collect_into_vec(&mut poses);
+            } else {
+                let mut last = None;
+                poses.extend(ids.iter().map(|&i| pose(&mut last, i)));
             }
-            if let Some(a) = e.attachment {
-                self.snap(i as usize, a, &posed);
+            for (&i, pose) in ids.iter().zip(&poses) {
+                if let Some(pose) = *pose {
+                    self.place_snapped(i as usize, pose);
+                }
+            }
+            if deepest == 0 {
+                kids = ids;
             }
         }
+        self.follow_poses = poses;
+        self.follow_waves = waves;
         self.follow_scratch = kids;
     }
 }
@@ -1596,9 +1684,14 @@ impl Entity {
     /// applied): the bone's precomputed mesh-space position, scaled, then
     /// rotated and translated by the entity transform. `None` -> origin.
     pub fn bone_world_position(&self, bone: Option<u32>) -> FxVec3 {
+        self.bone_world_position_facing(bone, self.orientation)
+    }
+
+    /// [`Entity::bone_world_position`] were the entity facing `orientation`.
+    pub fn bone_world_position_facing(&self, bone: Option<u32>, orientation: FxQuat) -> FxVec3 {
         let (Some(bone), Some(sk)) = (bone, &self.cold.skeleton) else { return self.position };
         let Some(&(pos, _)) = self.copied_bone(bone).or_else(|| sk.model.get(bone as usize)) else { return self.position };
-        self.position + self.orientation.rotate(pos * self.cold.scale)
+        self.position + orientation.rotate(pos * self.cold.scale)
     }
 
     /// `bone`'s mesh-space frame in a copied pose (`TryCopyPose`), if held.
@@ -1847,6 +1940,75 @@ mod tests {
         let e = w.get(prop).unwrap();
         assert!(e.in_build_range(FxVec3::from_f64(14.0, 0.0, 0.0), Fx::from_num(4)));
         assert!(!e.in_build_range(FxVec3::from_f64(15.0, 0.0, 0.0), Fx::from_num(4)));
+    }
+
+    /// The follow pass in parallel waves gives what snapping each child in
+    /// id order gives: chains through earlier- and later-id parents (a
+    /// later-id parent's child lags it a tick), shared parents, a destroyed
+    /// child and a gone parent, over several ticks of moving parents.
+    #[test]
+    fn follow_pass_waves_match_snapping_in_id_order() {
+        use crate::engine::sim::rng::SimRng;
+        let build = || {
+            let mut rng = SimRng::new(5);
+            let mut w = EntityWorld::default();
+            let mut ids = Vec::new();
+            for k in 0..3000 {
+                let pos = FxVec3::from_f64((rng.next_u64() % 500) as f64, 0.0, (rng.next_u64() % 500) as f64);
+                let yaw = Fx::from_num((rng.next_u64() % 628) as i64) / Fx::from_num(100);
+                let kind = if k % 3 == 0 { EntityKind::Script } else { EntityKind::Unit };
+                let id = w.spawn(kind, BlueprintKind::Unit, String::new(), None, pos, FxQuat::from_hpr(yaw, Fx::ZERO, Fx::ZERO));
+                ids.push(id);
+            }
+            // Children: any parent, earlier or later in id order (chains form).
+            for (k, &c) in ids.iter().enumerate() {
+                if k % 4 == 0 {
+                    continue;
+                }
+                let p = ids[(rng.next_u64() % ids.len() as u64) as usize];
+                if p == c || w.get(p).unwrap().attachment.is_some_and(|a| a.parent == c) {
+                    continue;
+                }
+                w.get_mut(c).unwrap().cold.parent_offset = FxVec3::from_f64((rng.next_u64() % 7) as f64 - 3.0, 1.0, (rng.next_u64() % 5) as f64);
+                let parent_bone = (rng.next_u64() % 3 == 0).then_some(CENTRE_BONE);
+                w.attach(c, Attachment { parent: p, parent_bone, self_bone: None });
+            }
+            w.destroy(ids[7]);
+            let gone = ids[11];
+            w.destroy(gone);
+            w.finish_destroys();
+            (w, ids)
+        };
+        let (mut serial, ids) = build();
+        let (mut waves, _) = build();
+        let (mut parallel, _) = build();
+        for tick in 0..4 {
+            // Every parent-less entity moves.
+            for w in [&mut serial, &mut waves, &mut parallel] {
+                for &id in &ids {
+                    if w.get(id).is_some_and(|e| e.attachment.is_none() && !e.destroyed) {
+                        let p = w.get(id).unwrap().position + FxVec3::from_f64(0.5 + tick as f64, 0.0, -0.25);
+                        w.set_position(id, p);
+                    }
+                }
+            }
+            // The reference: each child snapped in turn, in id order.
+            let mut kids: Vec<usize> = serial.children.iter().filter_map(|&(p, c)| serial.index(c).filter(|&i| serial.dense[i].attachment.is_some_and(|a| a.parent == p))).collect();
+            kids.sort_unstable();
+            for i in kids {
+                if let Some(a) = serial.dense[i].attachment.filter(|_| !serial.dense[i].destroyed) {
+                    serial.snap(i, a, &|_, _| None);
+                }
+            }
+            waves.follow_attachments_posed_with(|_, _| None, usize::MAX);
+            parallel.follow_attachments_posed_with(|_, _| None, 0);
+            for &id in &ids {
+                let pose = |w: &EntityWorld| w.get(id).map(|e| (e.position, e.orientation));
+                assert_eq!(pose(&serial), pose(&waves), "tick {tick} entity {id}");
+                assert_eq!(pose(&serial), pose(&parallel), "tick {tick} entity {id}");
+            }
+        }
+        assert!(waves.follow_waves.iter().any(|&w| w >= 2), "no chains formed");
     }
 
     /// A ring hits a shape that reaches into it, even with its origin
