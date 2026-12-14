@@ -1534,10 +1534,9 @@ fn first_unit_hit(
     friends: bool,
 ) -> Option<(Fx, EntityId, crate::engine::sim::layer::Layer)> {
     use crate::engine::sim::army::Alliance;
-    let reach = world.unit_reach();
     let Scan { ids: buf, hits } = scan;
     buf.clear();
-    world.unit_candidates(from.x.min(to.x) - reach, from.z.min(to.z) - reach, from.x.max(to.x) + reach, from.z.max(to.z) + reach, buf);
+    world.units_reaching(from.x.min(to.x), from.z.min(to.z), from.x.max(to.x), from.z.max(to.z), buf);
     // Every hit is kept when only the launcher and last hit are passed
     // through (see [`UnitHits`]).
     let keep = friends && env.skip.is_empty();
