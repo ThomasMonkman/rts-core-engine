@@ -245,6 +245,9 @@ struct Reaching {
     z: Fx,
     reach: Fx,
     id: EntityId,
+    /// Its army, [`ReachIndex::NO_ARMY`] for none (a unit's army never
+    /// changes once set).
+    army: u32,
 }
 
 /// The live units by fine XZ cell, with each one's position and reach kept
@@ -293,6 +296,8 @@ impl ReachIndex {
     const MAX_DIM: u32 = 512;
     /// Changes after which the index is off until rebuilt.
     pub const MAX_CHANGED: usize = 64;
+    /// A unit without an army.
+    pub const NO_ARMY: u32 = u32::MAX;
     /// The longest segment (|dx| + |dy| + |dz|) and the largest unit reach
     /// the line test is used for. `collision::segment_hit`'s sphere test
     /// squares lengths in fixed point (I32F32 saturates past ~2.1e9), and
@@ -343,10 +348,11 @@ impl ReachIndex {
         (v.floor().to_num::<i64>() >> self.shift).clamp(0, n as i64 - 1) as u32
     }
 
-    /// Rebuilds from `units` ((id, position, reach) of every live unit) over a
+    /// Rebuilds from `units` ((id, position, reach, army or
+    /// [`ReachIndex::NO_ARMY`]) of every live unit) over a
     /// `width` x `height` world (positions beyond clamp into the border
     /// cells), and turns the index on.
-    pub fn build(&mut self, width: u32, height: u32, units: &[(EntityId, FxVec3, Fx)]) {
+    pub fn build(&mut self, width: u32, height: u32, units: &[(EntityId, FxVec3, Fx, u32)]) {
         let mut shift = Self::MIN_SHIFT;
         while (width >> shift) >= Self::MAX_DIM || (height >> shift) >= Self::MAX_DIM {
             shift += 1;
@@ -362,7 +368,7 @@ impl ReachIndex {
         self.changed.clear();
         self.pad = Fx::ZERO;
         // Counting sort by cell: count, prefix sums, fill.
-        for &(_, p, reach) in units {
+        for &(_, p, reach, _) in units {
             if reach <= Self::BIG_REACH {
                 self.pad = self.pad.max(reach);
                 let c = (self.axis(p.z, self.rows) * self.cols + self.axis(p.x, self.cols)) as usize;
@@ -374,8 +380,8 @@ impl ReachIndex {
         }
         self.items.resize(self.starts[n] as usize, Reaching::default());
         let mut next = self.starts[..n].to_vec();
-        for &(id, p, reach) in units {
-            let e = Reaching { x: p.x, y: p.y, z: p.z, reach, id };
+        for &(id, p, reach, army) in units {
+            let e = Reaching { x: p.x, y: p.y, z: p.z, reach, id, army };
             if reach <= Self::BIG_REACH {
                 let c = (self.axis(p.z, self.rows) * self.cols + self.axis(p.x, self.cols)) as usize;
                 self.items[next[c] as usize] = e;
@@ -408,8 +414,9 @@ impl ReachIndex {
     /// passes clear of. That is the exact segment-against-square test
     /// (separating axes X, Z and the segment's normal, in whole integers):
     /// every unit left out is further from the segment, on some axis at
-    /// every point of it, than its reach.
-    pub fn for_each_on_segment(&self, from: FxVec3, to: FxVec3, mut f: impl FnMut(EntityId)) {
+    /// every point of it, than its reach. Units of an army `skip_army`
+    /// answers true for are left out too.
+    pub fn for_each_on_segment(&self, from: FxVec3, to: FxVec3, skip_army: impl Fn(u32) -> bool, mut f: impl FnMut(EntityId)) {
         let (lo_y, hi_y) = (from.y.min(to.y), from.y.max(to.y));
         let (dx, dz) = (to.x.to_bits() as i128 - from.x.to_bits() as i128, to.z.to_bits() as i128 - from.z.to_bits() as i128);
         let span = dx.abs() + dz.abs();
@@ -432,7 +439,7 @@ impl ReachIndex {
                     return;
                 }
             }
-            if self.changed.binary_search(&e.id).is_err() {
+            if (e.army == Self::NO_ARMY || !skip_army(e.army)) && self.changed.binary_search(&e.id).is_err() {
                 f(e.id);
             }
         });

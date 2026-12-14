@@ -1073,10 +1073,12 @@ impl EntityWorld {
     /// index, only those within their own reach of it on every axis
     /// somewhere along it (`ReachIndex::for_each_on_segment`). Unsorted, no
     /// exact test; may hold units destroyed since the index was built.
-    pub fn units_on_segment(&self, from: FxVec3, to: FxVec3, out: &mut Vec<EntityId>) {
+    /// From the index, units of an army `skip_army` answers true for are
+    /// left out (callers still test them: the grid doesn't leave them out).
+    pub fn units_on_segment(&self, from: FxVec3, to: FxVec3, skip_army: impl Fn(u32) -> bool, out: &mut Vec<EntityId>) {
         if self.reach_index.is_on() {
-            self.reach_index.for_each_on_segment(from, to, |id| out.push(id));
-            out.extend(self.reach_index.changed_ids().iter().copied().filter(|&id| self.get(id).is_some_and(|e| e.in_grid())));
+            self.reach_index.for_each_on_segment(from, to, &skip_army, |id| out.push(id));
+            out.extend(self.reach_index.changed_ids().iter().copied().filter(|&id| self.get(id).is_some_and(|e| e.in_grid() && !e.army.is_some_and(&skip_army))));
         } else {
             self.units_reaching(from.x.min(to.x), from.z.min(to.z), from.x.max(to.x), from.z.max(to.z), out);
         }
@@ -1086,8 +1088,8 @@ impl EntityWorld {
     /// live unit as it is now, and turns it on until too many units change
     /// (the motion stage). Call it where queries follow and few units move.
     pub fn index_unit_reaches(&mut self) {
-        let entry = |e: &Entity| (e.id, e.position, crate::engine::sim::collision::reach(&e.collision_shape()));
-        let units: Vec<(EntityId, FxVec3, Fx)> = if self.unit_slots.len() >= REACH_INDEX_PARALLEL_MIN {
+        let entry = |e: &Entity| (e.id, e.position, crate::engine::sim::collision::reach(&e.collision_shape()), e.army.unwrap_or(ReachIndex::NO_ARMY));
+        let units: Vec<(EntityId, FxVec3, Fx, u32)> = if self.unit_slots.len() >= REACH_INDEX_PARALLEL_MIN {
             use rayon::prelude::*;
             self.par_units().filter(|e| e.in_grid()).map(entry).collect()
         } else {
@@ -2184,7 +2186,8 @@ mod tests {
                     p.z /= Fx::from_num(8);
                 }
                 let q = turn(&mut rng);
-                let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), None, p, q);
+                let army = [None, Some(0), Some(1), Some(2)][(rng.next_u64() % 4) as usize];
+                let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), army, p, q);
                 let s = shape(&mut rng);
                 w.set_base_collision(id, s);
                 ids.push(id);
@@ -2215,7 +2218,8 @@ mod tests {
                     _ => {
                         let p = place(&mut rng);
                         let q = turn(&mut rng);
-                        let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), None, p, q);
+                        let army = [None, Some(0), Some(1), Some(2)][(rng.next_u64() % 4) as usize];
+                        let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), army, p, q);
                         let s = shape(&mut rng);
                         w.set_base_collision(id, s);
                         ids.push(id);
@@ -2293,10 +2297,14 @@ mod tests {
                         && crate::engine::sim::collision::segment_hit(c, to, p, e.orientation, &e.collision_shape()).is_some()
                 };
                 let mut got = Vec::new();
-                w.units_on_segment(c, to, &mut got);
+                // Leaving out one army's units, as a beam leaves out its
+                // allies.
+                let skip = (rng.next_u64() % 3) as u32;
+                w.units_on_segment(c, to, |a| a == skip, &mut got);
+                got.retain(|&id| w.get(id).unwrap().army != Some(skip));
                 got.retain(|&id| hit(&w, id));
                 got.sort_unstable();
-                let want: Vec<EntityId> = ids.iter().copied().filter(|&id| hit(&w, id)).collect();
+                let want: Vec<EntityId> = ids.iter().copied().filter(|&id| hit(&w, id) && w.get(id).unwrap().army != Some(skip)).collect();
                 assert_eq!(got, want, "layout {layout}");
                 segment_hits += want.len();
             }
