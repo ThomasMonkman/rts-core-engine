@@ -264,8 +264,12 @@ fn fa_candidates(saved: Option<PathBuf>) -> Vec<(&'static str, PathBuf)> {
         c.push(("beside the program", dir.join("fa")));
         c.push(("beside the program", dir.join("FAForever")));
     }
+    // Ahead of the FAF client, whose Lua follows FAF's releases, so a source
+    // checkout plays the version its tests run. Players' builds never use it.
+    if is_dev_checkout() {
+        c.extend(cached_fa_dir().map(|p| (CACHED_FAF, p)));
+    }
     c.extend(faf_client_dir().map(|p| ("the FAF client's folder", p)));
-    c.extend(cached_fa_dir().map(|p| (CACHED_FAF, p)));
     c
 }
 
