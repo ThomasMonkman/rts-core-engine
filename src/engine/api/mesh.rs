@@ -826,14 +826,9 @@ mod tests {
     #[test]
     #[ignore = "requires the FA install"]
     fn parses_acu_skeleton() {
-        let f = std::fs::File::open("../Supreme Commander Forged Alliance/gamedata/units.scd").unwrap();
-        let mut z = zip::ZipArchive::new(f).unwrap();
-        let name = (0..z.len())
-            .map(|i| z.by_index(i).unwrap().name().unwrap().into_owned())
-            .find(|n| n.eq_ignore_ascii_case("units/uel0001/uel0001_lod0.scm"))
-            .unwrap();
-        let mut b = Vec::new();
-        std::io::Read::read_to_end(&mut z.by_name(&name).unwrap(), &mut b).unwrap();
+        let Some(b) = crate::test_data::require_scd("ACU skeleton", "units.scd", "units/uel0001/uel0001_lod0.scm") else {
+            return;
+        };
         let s = crate::engine::assets::scm::read_skeleton(&b).unwrap();
         assert_eq!(s.bones.len(), 29);
         assert_eq!(s.bones[1].name, "Torso");

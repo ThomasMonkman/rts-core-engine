@@ -530,12 +530,10 @@ mod tests {
     /// (`RTS_SKIP_DATA_TESTS=1` skips).
     #[test]
     fn stock_walk_clip_poses_near_rest() {
-        let dir = std::path::Path::new("../original supreme commander unpacked/gamedata/units/URL0106");
-        let (mesh, clip) = (dir.join("URL0106_LOD0.scm"), dir.join("URL0106_Awalk01.sca"));
-        if !crate::test_data::require("the stock walker", &[&mesh, &clip]) {
+        let file = |name: &str| crate::test_data::require_scd("the stock walker", "units.scd", &format!("units/URL0106/{name}"));
+        let (Some(mesh), Some(clip)) = (file("URL0106_LOD0.scm"), file("URL0106_Awalk01.sca")) else {
             return;
-        }
-        let (mesh, clip) = (std::fs::read(mesh).expect("read mesh"), std::fs::read(clip).expect("read clip"));
+        };
         let mesh = crate::engine::assets::scm::read_mesh(&mesh).unwrap();
         let clip = crate::engine::assets::sca::read_clip(&clip).unwrap();
         let sk = Skeleton::new(&mesh.bones);
