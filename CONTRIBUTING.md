@@ -5,23 +5,32 @@ For what the project is, see the [README](README.md). For how it's built, see [`
 
 ## Setup
 
-### What you need
+### Quick start
 
-- **Rust**: nothing to choose. `rust-toolchain.toml` pins a nightly, and rustup installs it on the first build. Every lockstep peer must build with the same compiler, so it's bumped deliberately, never floating.
-- **Supreme Commander: Forged Alliance**: a bought copy (Steam or GOG). The engine ships no game assets: models, textures, sounds and maps come from your install, found automatically or given with `--game-dir`.
-- **FAF's Lua**: free. A checkout of [FAForever/fa](https://github.com/FAForever/fa) beside this repo, on tag **3841**, the version the engine is developed and tested against (the golden tests assume it): `git clone https://github.com/FAForever/fa ../fa && git -C ../fa checkout 3841`.
-- **Linux**: `libasound2-dev`, `pkg-config` and Vulkan drivers. macOS and Windows need nothing extra.
+1. Install Supreme Commander: Forged Alliance from Steam or GOG. The engine ships no game assets (models, textures, sounds, maps); it finds your install automatically, or you give it with `--game-dir`.
+2. `cargo xtask download-game-data` downloads FAF's Lua (at tag 3841, the version the engine is developed and tested against) and the vault maps the tests read, into the engine's cache folder, checked against recorded hashes. `cargo run` and the tests find it there by themselves.
+3. `cargo run -- --session` to run the game, `cargo test` to run the tests.
+
+You need nothing else for Rust: `rust-toolchain.toml` pins a nightly, and rustup installs it on the first build. Every lockstep peer must build with the same compiler, so it's bumped deliberately, never floating. On Linux you also need `libasound2-dev`, `pkg-config` and Vulkan drivers; macOS and Windows need nothing extra.
+
+### Your own FAF checkout
+
+If you want FAF's code to read beside the engine's (the reference for every moho API), check out [FAForever/fa](https://github.com/FAForever/fa) beside this repo on tag **3841**: `git clone https://github.com/FAForever/fa ../fa && git -C ../fa checkout 3841`. It is used in place of the downloaded copy. The golden tests assume that tag, so a checkout at another one fails the tests.
+
+### Where data is looked for
+
+Tests find the FAF checkout, the game install and the FAF vault beside the main checkout (so in a git worktree too, with no symlinks), or where `RTS_FA`, `RTS_GAME_DIR` and `RTS_VAULT_DIR` point. The full order, and `RTS_SKIP_DATA_TESTS=1` for a machine without the data, are in [testing.md](docs/guides/testing.md#game-data).
 
 ### Reference checkouts
 
-Check these out beside this repo, since the engine and the docs refer to them:
+Check these out beside this repo if you work on the engine's bindings, since the engine and the docs refer to them:
 
 | Folder | What it is | Used for |
 |---|---|---|
-| `../fa/` | [FAForever/fa](https://github.com/FAForever/fa) | the Lua the engine runs; the reference for every moho API |
+| `../fa/` (optional) | [FAForever/fa](https://github.com/FAForever/fa) | FAF's Lua to read; the reference for every moho API |
 | `../FA-Binary-Patches/` | [FAForever/FA-Binary-Patches](https://github.com/FAForever/FA-Binary-Patches) | `moho.h` and the engine's real bindings: signatures, struct layouts |
 | `../faf-wiki/` (optional) | [FAForever/wiki-pages](https://github.com/FAForever/wiki-pages) | what blueprint fields and APIs mean, as modders describe them |
-| `../Supreme Commander Forged Alliance/` | your game install | game data, if it isn't found automatically |
+| `../Supreme Commander Forged Alliance/` (optional) | your game install | game data, if it isn't found automatically |
 
 ## Finding something to work on
 

@@ -41,13 +41,19 @@ _at the bottom in the ip address box input the code, and in the port input 1_
   or given with `--game-dir <DIR>`.
 - **FAF's Lua**: the FAF client's data folder, or a checkout of
   [FAForever/fa](https://github.com/FAForever/fa), found automatically or given with `--fa <DIR>`.
-  For development, put `fa` and `Supreme Commander Forged Alliance` beside this repo.
+  For development, `cargo xtask download-game-data` fetches the pinned version (below).
 - **Linux**: `libasound2-dev` and `pkg-config`; Vulkan drivers.
 
 
 ## Running this repo
 
-_For development, put `fa` and `Supreme Commander Forged Alliance` beside this repo._
+With Forged Alliance installed (Steam or GOG, found automatically), fetch FAF's Lua once:
+```sh
+cargo xtask download-game-data                  # FAF's Lua at the pinned tag + the tests' vault items, into the cache
+```
+It downloads into the engine's cache folder and never touches your game or FAF folders. A checkout
+of `fa` (tag 3841) beside this repo works instead, and is handy when you're reading FAF's code.
+
 ```sh
 cargo run --release                             # main menu
 cargo run --release -- --session                # straight into a skirmish against the AI

@@ -32,13 +32,44 @@ results. A golden failure after a profile-only change is an engine bug, never a 
 
 ## Game data
 
-Tests and benches that need data outside the repo (`../fa`, `../Supreme Commander Forged Alliance`,
-`../original supreme commander unpacked`, `../faf-vault`) **fail** when it's missing, naming the path
+Tests and benches that need data outside the repo (FAF's Lua, the game install, the FAF vault) **fail** when it's missing, naming where they looked
 (`rts_core_engine::test_data::require`). They don't pass silently. `RTS_SKIP_DATA_TESTS=1` skips
 them instead, for a machine without the data (CI does this).
 
-The paths are relative to the crate root, so in a git worktree under `.claude/worktrees/<name>/`
-they resolve inside `.claude/worktrees/`: symlink the four folders there.
+`rts_core_engine::test_data` finds each folder, first match wins:
+
+| Folder | Environment variable | Sibling folder |
+|---|---|---|
+| FAF's Lua (`fa_dir()`) | `RTS_FA` | `fa` |
+| The game install (`game_dir()`) | `RTS_GAME_DIR` | `Supreme Commander Forged Alliance` |
+| The FAF vault (`vault_dir()`) | `RTS_VAULT_DIR` | `faf-vault` |
+
+1. The environment variable.
+2. The sibling folder beside the **main checkout**. A git worktree finds it there too (the main
+   checkout is found from the worktree's `.git` file), so no symlinks are needed.
+3. The sibling folder beside the crate root.
+4. For the game install only, the program's own search (`install::locate`: Steam, GOG, the FAF client).
+5. For FAF's Lua and the vault, the folder `cargo xtask download-game-data` fills (below).
+
+Tests only read these folders; they never write into them. From the game install they read the loose
+`maps/` directly, and files inside `gamedata/*.scd` (units, effects, the base game's Lua) through the
+engine's VFS (`test_data::game_file`, `game_files`).
+
+### Fetching the data
+
+`cargo xtask download-game-data` (works the same on macOS, Linux and Windows) downloads FAF's Lua at tag
+`3841` (GitHub's archive of the tag), the AI-Uveso mod (from its GitHub repository) and the two FAF
+vault maps the tests read (from FAF's content server) into the engine's cache folder,
+under `game-data/` (`RTS_GAME_DATA_DIR` names another folder). It never writes into a game or FAF
+folder. Each download is checked against a SHA-256 kept in `crates/xtask/src/main.rs`; a mismatch is
+an error and nothing is written. A second run skips what is already there. The tests never download:
+run it once, and they find the folder as the last fallback above. It does not fetch the game
+install, which is bought (Steam, GOG). It also writes the repo's own `monument_valley_63` (in
+`tests/vault/maps/`) beside the map whose terrain it uses.
+
+The FAF checkout must be at tag `3841` (`test_data::FA_TAG`, the version the goldens assume). A git
+checkout at another tag fails with a message naming the tag. A folder that isn't a git checkout
+(a downloaded archive) is accepted. Set `RTS_ANY_FA_VERSION=1` to run on another version anyway.
 
 ## Golden tests
 

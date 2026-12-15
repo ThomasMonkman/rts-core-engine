@@ -57,7 +57,7 @@ All are siblings of this repo (go up exactly one level).
 
 | Folder | When to read |
 |------|-------------|
-| `../original supreme commander unpacked/` | The original Supreme Commander files |
+| `../Supreme Commander Forged Alliance/` | The game install (Forged Alliance): loose `maps/`, and `gamedata/*.scd` zips the tests read through the VFS |
 | `../fa/` | FAF's code |
 | `../FA-Binary-Patches/` | FAF's binary patches, with the `moho.h` bindings |
 | `../faf-wiki/` (clone of `FAForever/wiki-pages`, the source of wiki.faforever.com) | Game mechanics as players and modders describe them: blueprint field meanings (`Development/Modding/Blueprints.md`), Lua API notes (`LUADOC.md`, `LUAGLOBALS.md`), per-unit stats (`generated/`) |

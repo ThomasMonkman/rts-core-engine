@@ -22,6 +22,7 @@ First match wins:
 | 2 | `../fa`, `../Supreme Commander Forged Alliance` | the development layout, relative to the working directory (ahead of the settings, so a saved pick never redirects `cargo run`) |
 | 3 | `settings.ini` in the settings folder | written when the player picks folders in the "not found" dialog; a saved folder that's gone is skipped |
 | 4 | beside the executable (beside the `.app` on macOS): `fa/`, `FAForever/`, `Supreme Commander Forged Alliance/` | a portable folder |
+| 4½ | `fa-<tag>` in `game-data/` in the cache folder (`RTS_GAME_DATA_DIR` names another) | FAF's Lua only, and only in a source checkout: what `cargo xtask download-game-data` downloads, at the pinned tag. Ahead of the FAF client, whose Lua follows FAF's releases |
 | 5 | `%ProgramData%\FAForever` (Windows), `~/.faforever` (Linux, macOS) | the FAF client: `bin/init_faf.lua`, and the game folder from its `fa_path.lua` |
 | 6 | Steam libraries (`steamapps/libraryfolders.vdf`), then GOG's default folders | Windows, macOS and Linux Steam roots (Linux: `$XDG_DATA_HOME/Steam`, `~/.local/share/Steam`, `~/.steam/steam`, Flatpak's `~/.var/app/com.valvesoftware.Steam/.local/share/Steam`, Snap's `~/snap/steam/common/.local/share/Steam`, as faf-linux's `setup.sh` looks) |
 
