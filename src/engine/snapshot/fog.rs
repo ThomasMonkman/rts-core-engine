@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{DebugRequest, EntityView, View, FogUpdate, GroundSplat, Sighting, Snapshot, ViewKind, VisionSource};
+use super::{DebugRequest, EntityView, FogUpdate, GroundSplat, SeatSighting, Sighting, Snapshot, View, ViewKind, VisionSource};
 use crate::engine::sim::army::{Alliance, Armies};
 use crate::engine::sim::entity::EntityWorld;
 use crate::engine::sim::layer::Layer;
@@ -161,6 +161,43 @@ pub(super) fn apply(lua: &mlua::Lua, fog: &mut FogSink, view: Option<(u32, FogMo
     // The jammer fakes it believes in (known fakes aren't drawn), with
     // their jammer's blueprint for the contact's shape.
     snap.fake_blips = grids.fake_blips(army).map(|f| super::FakeBlip { position: super::f3(f.position), blueprint: world.get(f.jammer).and_then(|e| e.category_index).unwrap_or(u32::MAX) }).collect();
+}
+
+/// Each of `armies`' view of the other armies' units ([`Snapshot::sightings`]),
+/// by the same rules as a view army's snapshot ([`filter_entities`]), each
+/// with its own memory of structures seen (`seats`; memory of armies no
+/// longer asked about is kept, as a player's map keeps it). `entities` are
+/// the snapshot's, not yet cut down for the view army. Without fog of war
+/// every unit is seen.
+pub(super) fn sightings(lua: &mlua::Lua, seats: &mut BTreeMap<u32, FogSink>, armies: &[u32], entities: &[EntityView]) -> Vec<(u32, std::sync::Arc<Vec<SeatSighting>>)> {
+    if armies.is_empty() {
+        return Vec::new();
+    }
+    let _s = crate::prof_span!("snapshot seat sightings");
+    let fogged = game_mode(lua) != FogMode::None;
+    let (Some(world), Some(all), Some(grids)) = (lua.app_data_ref::<EntityWorld>(), lua.app_data_ref::<Armies>(), lua.app_data_ref::<IntelGrids>()) else { return Vec::new() };
+    let (world, all, grids): (&EntityWorld, &Armies, &IntelGrids) = (&world, &all, &grids);
+    armies
+        .iter()
+        .map(|&army| {
+            let mut units: Vec<EntityView> = entities.iter().filter(|v| v.kind.is_unit() && v.army != 0 && v.army != army).copied().collect();
+            let mut out = Vec::with_capacity(units.len());
+            if fogged {
+                let side = |owner: u32| owner == army || all.alliance(army, owner) == Alliance::Ally;
+                let fog = seats.entry(army).or_default();
+                fog.builds += 1;
+                filter_entities(world, grids, army, &side, fog, &mut units);
+            }
+            out.extend(units.iter().map(|v| {
+                let blip = v.sighting == Sighting::Blip;
+                SeatSighting { id: if blip { 0 } else { v.id }, army: if blip { 0 } else { v.army }, blueprint: if blip { u32::MAX } else { v.blueprint }, position: v.position, sighting: v.sighting }
+            }));
+            if fogged {
+                out.extend(grids.fake_blips(army).map(|f| SeatSighting { id: 0, army: 0, blueprint: u32::MAX, position: super::f3(f.position), sighting: Sighting::Blip }));
+            }
+            (army, std::sync::Arc::new(out))
+        })
+        .collect()
 }
 
 /// `army`'s side's vision sources at their positions this tick (the

@@ -20,10 +20,18 @@ local GameMain = import('/lua/ui/game/gamemain.lua')
 
 local Core = {}
 
+-- All seats (`--player-bot-seats all`): the army this copy of the core
+-- plays (each seat loads its own, so all the state below is the seat's).
+-- The engine acts as that army around each of its steps and runs it only
+-- one beat in `__player_bot_step_scale`, so the step does that much more.
+-- False: the interface's own army, run every beat by FAF's beat functions.
+Core.seat = __player_bot_seat
+Core.Name = Core.seat and string.format('player bot (army %d)', Core.seat) or 'player bot'
+
 -- A decision pass every PASS_TICKS sim ticks (when the last is done).
 Core.PASS_TICKS = 10
 -- Work units (units looked at, cells, sightings) a beat's step may do.
-Core.STEP_WORK = 40
+Core.STEP_WORK = 40 * (Core.seat and __player_bot_step_scale or 1)
 -- Ticks a unit given an order is left alone, while the order reaches the
 -- sim and its snapshot shows it busy.
 Core.ORDER_GRACE = 30
@@ -200,6 +208,7 @@ end
 function Core.SetUp()
     local army = GetFocusArmy()
     if not army or army < 1 then return false end
+    if Core.seat and army ~= Core.seat then return false end
     local avatars = GetArmyAvatars()
     local acu = avatars and avatars[1]
     if not acu then return false end
@@ -227,7 +236,7 @@ function Core.SetUp()
     for _, d in GetDepositsAroundPoint(w / 2, h / 2, math.sqrt(w * w + h * h), 1) or {} do
         table.insert(bot.deposits, { x = (d.X1 + d.X2) / 2 + 0.5, z = (d.Z1 + d.Z2) / 2 + 0.5 })
     end
-    LOG(string.format('player bot: army %d (%s) at %.0f, %.0f; %d enemies, %d mass deposits', army, bot.prefix, bot.home[1], bot.home[2], table.getn(bot.enemies), table.getn(bot.deposits)))
+    LOG(string.format(Core.Name .. ': army %d (%s) at %.0f, %.0f; %d enemies, %d mass deposits', army, bot.prefix, bot.home[1], bot.home[2], table.getn(bot.enemies), table.getn(bot.deposits)))
     return true
 end
 
@@ -259,7 +268,7 @@ local function finishBeat(started)
     if dt > 0.001 then c.over1 = c.over1 + 1 end
     if dt > 0.004 then
         c.slow = c.slow + 1
-        if c.slow <= 20 then LOG(string.format('player bot: slow beat %.3f ms in %s', dt * 1000, bot.stage or '?')) end
+        if c.slow <= 20 then LOG(string.format(Core.Name .. ': slow beat %.3f ms in %s', dt * 1000, bot.stage or '?')) end
     end
 end
 
@@ -278,8 +287,12 @@ local function onBeat()
         nextPass = tick + Core.PASS_TICKS
         local ok, ready = pcall(Core.SetUp)
         if not ok then
-            WARN('player bot: set up failed: ' .. tostring(ready))
-            GameMain.RemoveBeatFunction(onBeat)
+            WARN(Core.Name .. ': set up failed: ' .. tostring(ready))
+            if Core.seat then
+                __player_bot_seats[Core.seat] = nil
+            else
+                GameMain.RemoveBeatFunction(onBeat)
+            end
             return
         end
         if not ready then return end
@@ -294,7 +307,7 @@ local function onBeat()
         local ok, err = coroutine.resume(running, tick)
         if not ok then
             bot.errors = bot.errors + 1
-            if bot.errors <= 5 then WARN('player bot: ' .. tostring(err)) end
+            if bot.errors <= 5 then WARN(Core.Name .. ': ' .. tostring(err)) end
             running = nil
         elseif coroutine.status(running) == 'dead' then
             running = nil
@@ -307,6 +320,13 @@ end
 -- spread over beats by `Core.Step`.
 function Core.Run(pass)
     passFn = pass
+    if Core.seat then
+        -- (Run by the engine, acting as the seat's army; both tables are
+        -- the engine's.)
+        __player_bot_seats[Core.seat] = onBeat
+        __player_bot_states[Core.seat] = bot
+        return
+    end
     GameMain.AddBeatFunction(onBeat)
     -- For scripts and tests: what it has done.
     __player_bot = bot
@@ -550,7 +570,7 @@ function Core.SettlePending(s, tick)
         elseif gaveUp or tick - p.tick > 1200 then
             Core.Block(p.x, p.z, tick, 3000)
             bot.stats.failed = bot.stats.failed + 1
-            if bot.stats.failed <= 10 then LOG(string.format("player bot: %s at %.1f, %.1f not built (%s)", p.bp, p.x, p.z, builder and "builder idle" or "builder lost")) end
+            if bot.stats.failed <= 10 then LOG(string.format(Core.Name .. ": %s at %.1f, %.1f not built (%s)", p.bp, p.x, p.z, builder and "builder idle" or "builder lost")) end
         else
             table.insert(keep, p)
         end

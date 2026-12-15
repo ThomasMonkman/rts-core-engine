@@ -605,7 +605,8 @@ impl GhostChecks {
     /// One beat: the sim's answers to the open checks go to the interface
     /// (once all are in, the checks close), then any it asked since take
     /// their place. The placement query's part for them: `None` unchanged.
-    pub(crate) fn beat(&mut self, world: &crate::render::world::World, vm: &rts_core_engine::ui::UserVm) -> Option<Vec<(String, [f32; 3])>> {
+    /// `army`: whose checks (the focus army that asked; -1 an observer).
+    pub(crate) fn beat(&mut self, world: &crate::render::world::World, vm: &rts_core_engine::ui::UserVm, army: i64) -> Option<Vec<(String, [f32; 3])>> {
         let mut query = None;
         if self.open {
             let answers: Vec<(String, [f32; 3], bool)> = self
@@ -620,9 +621,9 @@ impl GhostChecks {
                 self.open = false;
                 query = Some(Vec::new());
             }
-            vm.set_ghost_answers(answers);
+            vm.set_ghost_answers(army, answers);
         }
-        let asked = vm.take_ghost_checks();
+        let asked = vm.take_ghost_checks(army);
         if !asked.is_empty() {
             self.spots = asked.into_iter().map(|(bp, at)| { let spot = build_click_spot(world, vm, &bp, glam::Vec3::from_array(at)); (bp, at, spot) }).collect();
             self.open = true;
@@ -1736,7 +1737,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         let _ = vm.refresh_held_units(&s.ui_selection);
         drop(known_span);
         // (Asked of the sim with the cursor's ghost: `update_build_ghost`.)
-        let _ = s.ghost_checks.beat(&s.world, vm);
+        let _ = s.ghost_checks.beat(&s.world, vm, vm.focus_army().map_or(-1, i64::from));
 
         {
             let _s = rts_core_engine::prof_span!("beat: selection refresh");

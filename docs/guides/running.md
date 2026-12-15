@@ -263,10 +263,40 @@ sightings or threat cells looked at), so no beat runs a whole pass. Every 30 pas
 |---|---|---|
 | `--player-bot [FILE]` | let the bot play; `FILE`: an interface Lua script to run instead of the built-in one | off |
 | `--player-bot-seed <n>` | the bot's own random seed (its choices only, never the sim's) | a new one each run, logged as `player bot starting seed=` |
+| `--player-bot-seats all` | dev only, `--headless` local games: a bot for every army (see below) | off |
 
 In a local game it plays army 1 unless given `--player`. In a networked game each client's bot plays
 that client's army ([networking.md](../architecture/networking.md#headless-test-games)). Not done:
-assisting and reclaiming (the interface gives those by a click on a unit).
+assisting and reclaiming (the interface gives those by a click on a unit). A headless interface sees
+the world as its army's player does (fog of war), as a window's does.
+
+**Every seat** (`--player-bot-seats all`) is for timing a game of player traffic alone: every army
+is a player seat (no AI; commanders as usual), each played by a bot of its own in one headless
+interface. Record it, then time the replay, which holds only player commands:
+
+```sh
+cargo run --release -- --headless --vault dev/vault --armies 0 --map /maps/stress_63/stress_63_scenario.lua \
+    --player-bot --player-bot-seats all --victory sandbox --ticks 18000 --record seats.rtsreplay
+cargo run --release -- --headless --replay seats.rtsreplay --ticks 18000
+```
+
+- **Each bot is its own.** Each army gets its own copy of the core and the mode (its own state;
+  its seed is `--player-bot-seed` plus the army), named `player bot (army N)` in the log.
+- **Each sees and commands only its own army.** The interface is an observer, and around each
+  seat's step the engine acts as that army (`UserVm::act_as`): the focus army, so `GetFocusArmy`,
+  the selection, `GetArmyAvatars` and the build ghosts (`__engine_placement`, kept per army) are
+  its own, and `GetEconomyTotals` is its economy. Its orders go out as that army's player commands,
+  and the sim drops any unit of another army. `__engine_sightings` reads the army's own view of
+  the others from the sim (`Snapshot::sightings`, asked for the seats that ran, so it is ready by
+  their next turn, a few ticks old): the fog of war and remembered structures by the same rules
+  as a player's map (`snapshot/fog.rs`), each army with its own memory, never the observer's world.
+- **Pacing.** Each beat runs the next 16 seats in turn (`player_bot::SEATS_PER_BEAT`), and a
+  seat's step does as much more work as the beats it waits (4 times with 63 seats), so a decision
+  pass still starts every 10 ticks at most, and takes a few turns: about one every 1 to 2 s.
+- **Log.** Every 300 ticks a `player bot seats:` line: units, seats, the seats' wall-clock ms per
+  beat (mean and worst, overall and for the last 300 beats) and the commands sent.
+- `stress_63` has no mass deposits, so its bots live on their commanders' income. Any map works
+  (`--armies 0` takes every start spot).
 
 Against FAF's AI (`adaptive`) on Winter Duel (`/maps/scmp_013/scmp_013_scenario.lua`,
 `--victory demoralization`), bot seeds 1 to 6, the skirmish mode won 2 of 6 and lasted 7,500 to

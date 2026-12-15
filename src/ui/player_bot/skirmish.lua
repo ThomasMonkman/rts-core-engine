@@ -319,7 +319,7 @@ local function fight(s, tick)
             Core.AttackMove(army, danger.x, danger.z, tick)
             if not m or m.kind ~= 'defend' then
                 bot.stats.defences = bot.stats.defences + 1
-                LOG(string.format('player bot: defending (%.0f, %.0f) against threat %.0f with %d units at tick %d', danger.x, danger.z, amount, table.getn(army), tick))
+                LOG(string.format(Core.Name .. ': defending (%.0f, %.0f) against threat %.0f with %d units at tick %d', danger.x, danger.z, amount, table.getn(army), tick))
             end
             plan.mission = { kind = 'defend', x = danger.x, z = danger.z, tick = tick }
             return 1
@@ -352,7 +352,7 @@ local function fight(s, tick)
                 -- (Not out again until it is clearly stronger, or a while.)
                 plan.regroup = { tick = tick, value = s.armyValue }
                 bot.stats.retreats = bot.stats.retreats + 1
-                LOG(string.format('player bot: pulling back (army %.0f against threat %.0f) at tick %d', mine, t.land, tick))
+                LOG(string.format(Core.Name .. ': pulling back (army %.0f against threat %.0f) at tick %d', mine, t.land, tick))
                 return 1
             end
         end
@@ -384,7 +384,7 @@ local function fight(s, tick)
         Core.AttackMove(army, target.x, target.z, tick)
         plan.mission = { kind = 'attack', x = target.x, z = target.z, tick = tick }
         bot.stats.attacks = bot.stats.attacks + 1
-        LOG(string.format('player bot: attack %d of %d units (%.0f) on %s (%.0f, %.0f), threat there %.0f, at tick %d', bot.stats.attacks, table.getn(army), mine, target.outlying and 'an outlying target' or 'the base', target.x, target.z, target.threat, tick))
+        LOG(string.format(Core.Name .. ': attack %d of %d units (%.0f) on %s (%.0f, %.0f), threat there %.0f, at tick %d', bot.stats.attacks, table.getn(army), mine, target.outlying and 'an outlying target' or 'the base', target.x, target.z, target.threat, tick))
         return 1
     end
     if m then
@@ -408,7 +408,7 @@ local function pass(tick)
         bot.commanderSeen = tick
     elseif not bot.commanderLost and bot.commanderSeen then
         bot.commanderLost = tick
-        LOG(string.format('player bot: commander lost at tick %d', tick))
+        LOG(string.format(Core.Name .. ': commander lost at tick %d', tick))
     end
     bot.stage = 'settle'
     Core.SettlePending(s, tick)
@@ -498,17 +498,17 @@ local function pass(tick)
         local known = 0
         for _, _ in bot.memory.units do known = known + 1 end
         local t = bot.threat.totals
-        LOG(string.format('player bot: tick %d mass %.0f (+%.1f/s) energy %.0f%% (+%.0f/s, -%.0f/s) | engineers %d factories %d (t2 %d) mex %d pgen %d army %d (%.0f) units %d | enemy known %d threat land %.0f air %.0f | builds %d (failed %d, ghosts red %d) upgrades %d waves %d defences %d retreats %d',
+        LOG(string.format(Core.Name .. ': tick %d mass %.0f (+%.1f/s) energy %.0f%% (+%.0f/s, -%.0f/s) | engineers %d factories %d (t2 %d) mex %d pgen %d army %d (%.0f) units %d | enemy known %d threat land %.0f air %.0f | builds %d (failed %d, ghosts red %d) upgrades %d waves %d defences %d retreats %d',
             tick, econ.mass, econ.massIncome, econ.energyRatio * 100, econ.energyIncome, econ.energyUse, table.getn(s.engineers), (c.landFactory or 0) + (c.airFactory or 0), c.factory2 or 0,
             c.mex or 0, c.pgen or 0, table.getn(s.army), s.armyValue, s.total, known, t.land, t.air, bot.stats.builds, bot.stats.failed, bot.stats.ghostRed, bot.stats.upgrades, bot.stats.attacks, bot.stats.defences, bot.stats.retreats))
-        LOG('player bot: cost ' .. Core.CostLine())
+        LOG(Core.Name .. ': cost ' .. Core.CostLine())
     end
     bot.last = s
 end
 
 bot.onGameOver = function(tick)
     local s = bot.last or { army = {}, total = 0 }
-    LOG(string.format('player bot: game over at tick %d, commander %s; units %d, army %d | %s', tick, bot.commanderLost and ('lost at ' .. bot.commanderLost) or 'alive', s.total, table.getn(s.army), Core.CostLine()))
+    LOG(string.format(Core.Name .. ': game over at tick %d, commander %s; units %d, army %d | %s', tick, bot.commanderLost and ('lost at ' .. bot.commanderLost) or 'alive', s.total, table.getn(s.army), Core.CostLine()))
 end
 
 Core.Run(pass)

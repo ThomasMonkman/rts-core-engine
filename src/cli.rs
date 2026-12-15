@@ -397,6 +397,14 @@ pub struct Cli {
     #[arg(long, value_name = "N")]
     pub player_bot_seed: Option<u64>,
 
+    /// Dev only: `all` gives every army a player bot of its own, in one
+    /// headless interface (a local game with no AI: every army is a player
+    /// seat). Each bot sees and commands only its own army. For timing a
+    /// game of player traffic alone (record it, then time the replay). See
+    /// docs/guides/running.md.
+    #[arg(long, value_name = "all", value_parser = ["all"], requires_all = ["player_bot", "headless"], conflicts_with_all = ["player", "net_host", "net_join", "gpgnet", "replay", "load", "no_ai", "ai"])]
+    pub player_bot_seats: Option<String>,
+
     /// Write every path the virtual file system mounts (sorted, one per
     /// line) to FILE, default `vfs_dump.txt`. Off unless given.
     #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "vfs_dump.txt")]
@@ -711,7 +719,7 @@ impl Cli {
         cli.session |= cli.headless || SESSION_OPTIONS.iter().any(|id| matches.value_source(id) == Some(ValueSource::CommandLine));
         // A local game's bot plays army 1 unless given another (a networked
         // game gives each client its own).
-        if cli.session && cli.player_bot.is_some() && cli.player.is_none() && cli.net_host.is_none() && cli.net_join.is_none() && cli.gpgnet.is_none() && cli.replay.is_none() {
+        if cli.session && cli.player_bot.is_some() && cli.player_bot_seats.is_none() && cli.player.is_none() && cli.net_host.is_none() && cli.net_join.is_none() && cli.gpgnet.is_none() && cli.replay.is_none() {
             cli.player = Some(1);
         }
         Ok(cli)
@@ -722,7 +730,8 @@ impl Cli {
         let Some(file) = &self.player_bot else { return Ok(None) };
         let file = Some(file.as_path()).filter(|f| f.as_os_str() != BUILT_IN_BOT);
         let seed = self.player_bot_seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64));
-        rts_core_engine::ui::player_bot::PlayerBot::load(file, seed).map(Some).map_err(|e| format!("--player-bot {}: {e}", file.map_or("".into(), |f| f.display().to_string())))
+        let seats = if self.player_bot_seats.is_some() { rts_core_engine::ui::player_bot::Seats::All } else { rts_core_engine::ui::player_bot::Seats::Focus };
+        rts_core_engine::ui::player_bot::PlayerBot::load(file, seed).map(|b| Some(rts_core_engine::ui::player_bot::PlayerBot { seats, ..b })).map_err(|e| format!("--player-bot {}: {e}", file.map_or("".into(), |f| f.display().to_string())))
     }
 
     /// The Lua that opens the model viewer's windows
@@ -745,7 +754,8 @@ impl Cli {
             // Headless without --ticks: setup only.
             ticks: self.ticks.or(self.headless.then_some(0)),
             script: self.script.clone(),
-            ai: !self.no_ai && !self.model_viewer,
+            // (Every army a player bot's seat: no AI, but commanders.)
+            ai: !self.no_ai && !self.model_viewer && self.player_bot_seats.is_none(),
             create_initial_units: !self.no_ai && !self.model_viewer,
             model_viewer: self.model_viewer,
             human_army: self.player.filter(|&a| a > 0),
@@ -910,6 +920,16 @@ mod tests {
         assert_eq!(own.player, Some(2));
         assert!(own.player_bot().is_err(), "a missing script is an error");
         assert!(Cli::try_parse_args(["rts"]).unwrap().player_bot().unwrap().is_none());
+        // Every army a seat: no army of its own, no AI, but commanders.
+        let all = Cli::try_parse_args(["rts", "--headless", "--player-bot", "--player-bot-seats", "all"]).unwrap();
+        assert_eq!(all.player, None, "the interface is an observer");
+        assert_eq!(all.player_bot().unwrap().expect("a bot").seats, rts_core_engine::ui::player_bot::Seats::All);
+        let session = all.session();
+        assert!(!session.ai && session.create_initial_units && session.human_army.is_none());
+        assert!(Cli::try_parse_args(["rts", "--headless", "--player-bot-seats", "all"]).is_err(), "needs --player-bot");
+        assert!(Cli::try_parse_args(["rts", "--player-bot", "--player-bot-seats", "all"]).is_err(), "headless only");
+        assert!(Cli::try_parse_args(["rts", "--headless", "--player-bot", "--player-bot-seats", "all", "--net-join", "127.0.0.1:16010"]).is_err(), "local games only");
+        assert!(Cli::try_parse_args(["rts", "--headless", "--player-bot", "--player-bot-seats", "some"]).is_err());
     }
 
     #[test]

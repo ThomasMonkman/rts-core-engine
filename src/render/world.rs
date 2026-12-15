@@ -351,6 +351,9 @@ pub struct World {
     /// The sim's latest answer to the placement query (blueprint, spot,
     /// skirt, allowed).
     pub placement: Vec<(String, [f32; 3], Option<[f32; 4]>, bool)>,
+    /// The sim's per-army views of other armies' units
+    /// (`Snapshot::sightings`), received and not yet taken.
+    pub sightings: Vec<(u32, Arc<Vec<rts_core_engine::engine::snapshot::SeatSighting>>)>,
     /// The sim's compiled-script cache, for the interface's VM.
     pub script_cache: Option<Arc<crate::engine::lua::script_cache::ScriptCache>>,
     /// The props by id, kept apart from the snapshots' entities: every one
@@ -454,6 +457,7 @@ impl World {
             blueprint_assist_range: None,
             deposits: None,
             placement: Vec::new(),
+            sightings: Vec::new(),
             script_cache: None,
             props: Default::default(),
             sim_ended: false,
@@ -862,6 +866,7 @@ impl World {
             if !snap.placement.is_empty() {
                 self.placement = std::mem::take(&mut snap.placement);
             }
+            self.sightings.append(&mut snap.sightings);
             if let Some(c) = snap.blueprint_order_categories.take() {
                 self.blueprint_order_categories = Some(c);
             }

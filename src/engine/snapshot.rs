@@ -189,6 +189,19 @@ pub fn apply_props(props: &mut Props, snap: &Snapshot) {
     }
 }
 
+/// Another army's unit as one army's player sees it (see
+/// [`Snapshot::sightings`]). A blip has no army or blueprint (`0`,
+/// `u32::MAX`); a jammer's fake is a blip with id 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatSighting {
+    pub id: u32,
+    pub army: u32,
+    /// Blueprint index (as [`EntityView::blueprint`]).
+    pub blueprint: u32,
+    pub position: [f32; 3],
+    pub sighting: Sighting,
+}
+
 /// A jammer's fake radar contact as the view army sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FakeBlip {
@@ -715,6 +728,11 @@ pub struct DebugRequest {
     /// and the view army: its vision / radar coverage as the grid overlay,
     /// the snapshot filtered for it, its fake jammer blips ringed.
     pub fog_army: Option<u32>,
+    /// Armies whose players' view of the other armies' units the snapshot
+    /// carries ([`Snapshot::sightings`]): each army's own fog of war, kept
+    /// apart from [`Self::view_army`]'s. The player bot's all-seats mode
+    /// (`--player-bot-seats all`), where one interface plays every army.
+    pub sightings: Vec<u32>,
     /// Build placement under the cursor (one ghost, or a drag build's line /
     /// a template's structures): may blueprint `.0` be built at `.1`?
     /// Answered in [`Snapshot::placement`], in order (a read-only query: the
@@ -1109,6 +1127,11 @@ pub struct Snapshot {
     /// Fake radar contacts (enemy jammers) the view army believes in now:
     /// on its radar, not known fakes.
     pub fake_blips: Vec<FakeBlip>,
+    /// For each army in [`DebugRequest::sightings`]: the other armies'
+    /// units as its side knows them (fog of war, remembered structures,
+    /// radar contacts, its jammer fakes), as [`Self::entities`] would carry
+    /// them with that army as the view army.
+    pub sightings: Vec<(u32, Arc<Vec<SeatSighting>>)>,
     /// While fog of war is on: the view army's side's vision sources, in
     /// entity order. The renderer draws the clear ground as their circles,
     /// blended between snapshots as the units are (moho's vision pass), while
@@ -1247,6 +1270,8 @@ pub struct SnapshotSink {
     grid: Option<Arc<GridOverlay>>,
     /// The view army's fog of war (texture rows delivered, structures seen).
     fog: fog::FogSink,
+    /// Each [`DebugRequest::sightings`] army's own fog memory.
+    seat_fog: std::collections::BTreeMap<u32, fog::FogSink>,
     /// A snapshot saying the game is over was delivered.
     sent_game_over: bool,
     /// [`DebugRequest::resync`] was taken, and no snapshot has gone out
@@ -1308,7 +1333,7 @@ pub fn channel() -> (SnapshotSink, Receiver<Snapshot>, SharedDebugRequest) {
 
 impl SnapshotSink {
     fn new(tx: SyncSender<Snapshot>, in_flight: Arc<std::sync::atomic::AtomicUsize>, request: SharedDebugRequest) -> Self {
-        SnapshotSink { in_flight, tx, tick: 0, terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, grid_key: None, grid: None, fog: Default::default(), sent_game_over: false, resyncing: false, consumer: None }
+        SnapshotSink { in_flight, tx, tick: 0, terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, grid_key: None, grid: None, fog: Default::default(), seat_fog: Default::default(), sent_game_over: false, resyncing: false, consumer: None }
     }
 
     /// The same channel to the renderer for another session, with nothing
@@ -1702,8 +1727,10 @@ pub fn manipulator_poses<'m>(
 }
 
 /// The most placement spots answered a snapshot (a drag build's longest
-/// line, `render::player::DRAG_BUILD_MAX`, with room for a template).
-const PLACEMENT_QUERIES_MAX: usize = 128;
+/// line, `render::player::DRAG_BUILD_MAX`, with room for a template; and
+/// the player bot's all-seats mode, where every seat's build ghosts are
+/// asked at once: up to 16 a seat, a few seats at a time).
+const PLACEMENT_QUERIES_MAX: usize = 512;
 
 /// Manipulators from which [`manipulator_poses`] splits across threads.
 const POSES_PARALLEL_MIN: usize = 1024;
@@ -3469,6 +3496,8 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         debug_data(lua, &request, view_army, &mut sink)
     };
     snap.debug.draw = crate::engine::api::debug_draw::current(lua);
+    // (Before `fog::apply` cuts the entities down to the view army's.)
+    snap.sightings = fog::sightings(lua, &mut sink.seat_fog, &request.sightings, &snap.entities);
     fog::apply(lua, &mut sink.fog, view, &mut snap);
     let tail_span = crate::prof_span!("snapshot sync");
     let (terrain_version, blueprints) = (lua.app_data_ref::<Terrain>().map(|t| t.version), snap.blueprints.is_some());

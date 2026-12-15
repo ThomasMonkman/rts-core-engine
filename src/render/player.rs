@@ -923,6 +923,11 @@ impl PlayerControl {
         }
     }
 
+    /// Commands sent so far (none without an order channel).
+    pub fn orders_sent(&self) -> u64 {
+        self.orders.as_ref().map_or(0, OrderSender::sent)
+    }
+
     /// A unit setting from the interface (fire state, pause, toggle bit).
     pub fn toggle_ui(&mut self, scene: &World, units: Option<&[u32]>, toggle: crate::engine::sim::input::Toggle) {
         let Some(tx) = &self.orders else { return };
