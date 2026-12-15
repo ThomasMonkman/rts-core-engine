@@ -353,9 +353,8 @@ fn stamp_disc(s: &Stamp, add: bool, cols: i32, rows: i32, counts: &mut [u16], co
 /// stamp, position).
 type Stamped = ((EntityId, usize), Stamp, FxVec3);
 
-/// Intel sources (entities from [`EntityWorld::intel_indices`]) per chunk of
-/// [`IntelGrids::update`]'s gather and merge. Fixed,
-/// so the split (and the order outputs are joined in) never depends on the
+/// Intel sources (see [`IntelGrids::update_with`]) per chunk of
+/// [`IntelGrids::update`]'s gather and merge. Fixed, so the split (and the order outputs are joined in) never depends on the
 /// thread count.
 const UPDATE_CHUNK: usize = 1024;
 /// Units per task of the parallel blip scan.
@@ -366,9 +365,8 @@ const SCAN_CHUNK: usize = 1024;
 /// unit, so waking rayon (~100 µs) pays from a few thousand.
 #[derive(Clone, Copy)]
 struct ParallelMin {
-    /// Intel sources ([`EntityWorld::intel_indices`]: everything but the
-    /// army-less props, which a map has thousands of) for the gather and
-    /// merge.
+    /// Intel sources (entities with an army: not the map's thousands of
+    /// props) for the gather and merge.
     update: usize,
     /// Units for the blip scan.
     scan: usize,
@@ -396,9 +394,10 @@ impl UpdateChunk {
     }
 }
 
-/// Gathers the wanted stamps of `ents[i]` for each `i` in `idx` (in (entity, sensor) order: id order,
-/// intel types in sensor order), own cloak / stealth flags and active
-/// jammers into `out`. Reads only the world.
+/// Gathers the wanted stamps of `ents[i]` for each `i` in `idx` (in
+/// (entity, sensor) order: id order, intel types in sensor order), own
+/// cloak / stealth flags and active jammers into `out`. Reads only the
+/// world.
 fn gather_chunk(ents: &[Entity], idx: &[u32], jammer: &impl Fn(&Entity) -> Option<JammerSpec>, out: &mut UpdateChunk) {
     for e in idx.iter().map(|&i| &ents[i as usize]) {
         if e.destroyed || e.fraction_complete < Fx::ONE {
@@ -450,6 +449,10 @@ pub struct IntelGrids {
     /// every update: not saved).
     #[serde(skip)]
     update_chunks: Vec<UpdateChunk>,
+    /// This update's sources: indices into the world's entities (scratch,
+    /// refilled every update: not saved).
+    #[serde(skip)]
+    sources: Vec<u32>,
     /// This update's disc adds / removes (reused buffer).
     ops: Vec<(Stamp, bool)>,
     /// Allied-or-self masks by army index (bit `b` = army `b` shares intel
@@ -665,8 +668,15 @@ impl IntelGrids {
         use rayon::prelude::*;
         self.tick += 1;
         let ents = world.as_slice();
-        let idx = world.intel_indices();
-        debug_assert!(world.intel_indices_match(), "the intel index is out of step: a prop's army was set without EntityWorld::adopt_army");
+        // The sources, found afresh every update (nothing kept that could go
+        // stale): only an entity with an army has intel (`gather_chunk`
+        // skips the rest), and most of a map's entities are army-less
+        // props. A serial pass reading two fields each (~1 ns), so the
+        // parallel threshold and chunks count the sources, not the trees.
+        let mut idx = std::mem::take(&mut self.sources);
+        idx.clear();
+        idx.extend(ents.iter().enumerate().filter(|(_, e)| e.army.is_some()).map(|(i, _)| i as u32));
+        let idx = idx;
         let old = std::mem::take(&mut self.stamps);
         let mut out = UpdateChunk {
             wanted: std::mem::take(&mut self.wanted),
@@ -715,12 +725,13 @@ impl IntelGrids {
             self.update_chunks = chunks;
         } else {
             let gather = crate::prof_span!("intel gather");
-            gather_chunk(ents, idx, &jammer, &mut out);
+            gather_chunk(ents, &idx, &jammer, &mut out);
             drop(gather);
             let merge = crate::prof_span!("intel merge");
             self.merge_chunk(&old, &mut out);
             drop(merge);
         }
+        self.sources = idx;
         let UpdateChunk { wanted, ops, own_flags, jammers } = out;
         self.own_flags = own_flags;
         self.jammers = jammers;
@@ -1567,6 +1578,27 @@ mod tests {
     /// props the chunks skip and props given intel (`InitIntel`) they
     /// don't, moves, deaths and compaction (old stamps of freed ids at chunk
     /// boundaries).
+    /// A prop that gains an army and vision mid-game (`InitIntel`, or any
+    /// other write of its fields) sees from the next update: the sources
+    /// are found afresh each update, so there's no list to keep in step.
+    #[test]
+    fn prop_given_intel_mid_game_sees() {
+        let mut w = EntityWorld::default();
+        w.set_bounds(512, 512);
+        let mut g = IntelGrids::new(512, 512);
+        g.set_alliances(2, |a, b| a == b);
+        let at = FxVec3::from_f64(100.0, 0.0, 100.0);
+        let prop = w.spawn(EntityKind::Prop, BlueprintKind::Prop, String::new(), None, at, FxQuat::IDENTITY);
+        g.update(&w, |_| None);
+        assert!(!g.sees_point(1, at, false));
+        let e = w.get_mut(prop).unwrap();
+        e.army = Some(1);
+        e.cold.intel.insert(IntelType::Vision, IntelState { enabled: true, radius: Fx::from_num(20) });
+        g.update(&w, |_| None);
+        assert!(g.sees_point(1, at, false), "the prop is a source the next update");
+        assert!(!g.sees_point(2, at, false));
+    }
+
     #[test]
     fn parallel_update_matches_serial() {
         use crate::engine::sim::rng::SimRng;
@@ -1591,7 +1623,7 @@ mod tests {
                         let prop = w.spawn(EntityKind::Prop, BlueprintKind::Prop, String::new(), None, FxVec3::from_f64(x, 0.0, z), FxQuat::IDENTITY);
                         // ... unless `InitIntel` gave it an army.
                         if i % 5 == 0 {
-                            w.adopt_army(prop, 1 + i % 4);
+                            w.get_mut(prop).unwrap().army = Some(1 + i % 4);
                             give(&mut w, prop, IntelType::Vision, 20.0);
                             ids.push(prop);
                         }

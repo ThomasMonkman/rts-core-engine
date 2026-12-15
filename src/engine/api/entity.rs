@@ -1008,11 +1008,10 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             with_entity_mut(lua, &this, |e| {
                 let s = e.cold.intel.entry(t).or_default();
                 s.radius = crate::engine::sim::math::from_lua(radius.unwrap_or(0.0));
-            })?;
-            if let Some(army) = army {
-                world(lua).adopt_army(entity_id(&this)?, army);
-            }
-            Ok(())
+                if e.army.is_none() {
+                    e.army = army;
+                }
+            })
         })?;
     lua_method!(lua, moho::Entity,
         /// Turns on the intel of `type` the entity has (from its blueprint or
