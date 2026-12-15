@@ -1265,6 +1265,7 @@ user __engine_idle_units native
 user __engine_predict_command luau
 user __engine_refresh_unit native
 user __engine_select_by_category native
+user __engine_sightings native
 user __engine_toggle_ping_grid luau
 user __engine_unit luau
 user __engine_unit_busy native

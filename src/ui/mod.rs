@@ -642,6 +642,52 @@ impl UserVm {
                 avatars.sort();
                 Ok(avatars.into_iter().map(|(_, id)| id).collect::<Vec<u32>>())
             })?;
+        lua_fn!(&lua, global_raw,
+            /// Other armies' units as the focus army's player sees them on the
+            /// map and the minimap, fog of war and all (engine extension for the
+            /// player bot, `ui/player_bot/core.lua`; moho's interface shows them
+            /// only as pictures): `{id, army, bp, x, z, sighting}` for a unit
+            /// seen now (`'seen'`), one seen before and on radar now
+            /// (`'identified'`) and a structure as last seen (`'remembered'`);
+            /// a radar contact or a jammer's fake is `{x, z, sighting = 'blip'}`
+            /// only. In id order, then the fakes; empty for an observer.
+            #[lua(internal)]
+            __engine_sightings = |lua, ()| {
+                use crate::engine::snapshot::Sighting;
+                let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
+                let world = lua.app_data_ref::<UiWorld>().map(|w| w.clone()).unwrap_or_default();
+                let out = lua.create_table()?;
+                if focus < 1 {
+                    return Ok(out);
+                }
+                for e in world.entities().iter().filter(|e| e.kind.is_unit() && e.army != 0 && i64::from(e.army) != focus) {
+                    let p = world.position(e);
+                    let t = lua.create_table_with_capacity(0, 6)?;
+                    t.raw_set("x", p[0])?;
+                    t.raw_set("z", p[2])?;
+                    let sighting = match e.sighting {
+                        Sighting::Blip => "blip",
+                        Sighting::Seen => "seen",
+                        Sighting::Remembered => "remembered",
+                        Sighting::Identified => "identified",
+                    };
+                    t.raw_set("sighting", sighting)?;
+                    if e.sighting != Sighting::Blip {
+                        t.raw_set("id", e.id.to_string())?;
+                        t.raw_set("army", e.army)?;
+                        t.raw_set("bp", &*world.name(e.blueprint))?;
+                    }
+                    out.raw_push(t)?;
+                }
+                for f in world.latest.as_ref().map_or(&[][..], |s| s.fake_blips.as_slice()) {
+                    let t = lua.create_table_with_capacity(0, 3)?;
+                    t.raw_set("x", f.position[0])?;
+                    t.raw_set("z", f.position[2])?;
+                    t.raw_set("sighting", "blip")?;
+                    out.raw_push(t)?;
+                }
+                Ok(out)
+            })?;
         lua_fn!(&lua, global,
             /// As the sim's (`api::deposits::around`), over the deposits the
             /// engine handed over.
