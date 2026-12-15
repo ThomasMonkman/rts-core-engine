@@ -575,29 +575,30 @@ fn read_heightmap_inner(bytes: &[u8]) -> io::Result<(ScMapHeader, Heightmap, Rea
 mod tests {
     use super::*;
 
-    /// Every stock map parses to exactly its end. Fails without the files
-    /// (`RTS_SKIP_DATA_TESTS=1` skips).
+    /// Seton's Clutch, in the game install.
+    const SETONS: &str = "maps/SCMP_009/SCMP_009.scmap";
+
     /// Seton's Clutch's minimap settings (moho's loader, FA exe 0x8a1f87:
     /// the count, then deep water, contour, shore, land start, land end).
     /// Fails without the file (`RTS_SKIP_DATA_TESTS=1` skips).
     #[test]
     fn reads_the_minimap_colours() {
-        const MAP: &str = "../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap";
-        if !crate::test_data::require("Seton's Clutch", &[MAP]) {
+        let Some(map) = crate::test_data::require_game_path("Seton's Clutch", SETONS) else {
             return;
-        }
-        let (water, colors) = read_minimap(&std::fs::read(MAP).unwrap()).unwrap();
+        };
+        let (water, colors) = read_minimap(&std::fs::read(map).unwrap()).unwrap();
         assert_eq!(colors, MinimapColors { contour_interval: 24, deep_water: 0xff478cb5, contour: 0xff707070, shore: 0xff8cc9e0, land_start: 0xff75636b, land_end: 0xffceceb0 });
         assert_eq!(water, Some(WaterLevels { surface: 17.5, deep: 15.0, abyss: 2.5 }));
     }
 
+    /// Every stock map parses to exactly its end. Fails without the files
+    /// (`RTS_SKIP_DATA_TESTS=1` skips).
     #[test]
     fn parses_every_stock_map_to_the_end() {
-        const DIR: &str = "../original supreme commander unpacked/maps";
-        if !crate::test_data::require("stock maps", &[DIR]) {
+        let Some(maps) = crate::test_data::require_game_path("stock maps", "maps") else {
             return;
-        }
-        let dirs = std::fs::read_dir(DIR).expect("read maps");
+        };
+        let dirs = std::fs::read_dir(maps).expect("read maps");
         let mut n = 0;
         for d in dirs.flatten() {
             let Ok(files) = std::fs::read_dir(d.path()) else { continue };
@@ -610,31 +611,29 @@ mod tests {
         assert!(n > 10, "{n} maps");
     }
 
-    /// Seton's Clutch's shoreline wave generators, as the editor wrote them:
-    /// turbulence sprites on the waterline, 30-70 tick lives, one every
-    /// 4.5-5.5 s. Fails without the file (`RTS_SKIP_DATA_TESTS=1` skips).
     /// Seton's Clutch's sky dome as the file holds it (printed by the test
-    /// on failure). Fails without the file (`RTS_SKIP_DATA_TESTS=1` skips).
+    /// on failure). Fails without the game install (`RTS_SKIP_DATA_TESTS=1` skips).
     #[test]
     fn reads_the_sky_box() {
-        const MAP: &str = "../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap";
-        if !crate::test_data::require("SCMP_009", &[MAP]) {
+        let Some(map) = crate::test_data::require_game_path("Seton's Clutch", SETONS) else {
             return;
-        }
-        let (_, m) = read_render(&std::fs::read(MAP).unwrap()).unwrap();
+        };
+        let (_, m) = read_render(&std::fs::read(map).unwrap()).unwrap();
         let s = m.sky.expect("a v60 map's sky");
         println!("{s:#?}");
         assert!(s.scale > 0.0 && s.subdivisions.0 > 2 && s.subdivisions.1 > 0, "{s:?}");
         assert!(!s.cirrus_layers.is_empty() && s.cirrus_texture.ends_with(".dds"), "{s:?}");
     }
 
+    /// Seton's Clutch's shoreline wave generators, as the editor wrote them:
+    /// turbulence sprites on the waterline, 30-70 tick lives, one every
+    /// 4.5-5.5 s. Fails without the game install (`RTS_SKIP_DATA_TESTS=1` skips).
     #[test]
     fn reads_wave_generators() {
-        const MAP: &str = "../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap";
-        if !crate::test_data::require("SCMP_009", &[MAP]) {
+        let Some(map) = crate::test_data::require_game_path("Seton's Clutch", SETONS) else {
             return;
-        }
-        let (_, m) = read_render(&std::fs::read(MAP).unwrap()).unwrap();
+        };
+        let (_, m) = read_render(&std::fs::read(map).unwrap()).unwrap();
         assert_eq!(m.wave_generators.len(), 6939);
         let w = &m.wave_generators[0];
         assert_eq!((w.texture.as_str(), w.ramp.as_str()), ("/env/common/decals/shoreline/turbulance02_albedo.dds", "/env/common/decals/shoreline/waveramptest.dds"));
@@ -644,24 +643,25 @@ mod tests {
     }
 
     /// A stock FA map (v60, TTerrain) and two FAF vault maps (v56, TTerrainXP
-    /// and Terrain200) parse to exactly their end. Fails without the files
-    /// (`RTS_SKIP_DATA_TESTS=1` skips).
+    /// and Terrain200) parse to exactly their end. Fails without the game
+    /// install (`RTS_SKIP_DATA_TESTS=1` skips); the vault maps are cached on
+    /// demand when absent locally.
     #[test]
     fn parses_render_data_of_stock_and_faf_maps() {
-        let maps = [
-            ("../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap", "TTerrain"),
-            ("../faf-vault/maps/adaptive_monument_valley.v0005/adaptive_monument_valley.scmap", "TTerrainXP"),
-            ("../faf-vault/maps/texture_test_map.v0003/texture_test_map.scmap", "Terrain200"),
-        ];
-        if !crate::test_data::require("stock and vault maps", &maps.map(|(path, _)| path)) {
+        let Some(setons) = crate::test_data::require_game_path("stock and vault maps", SETONS) else {
             return;
-        }
+        };
+        let Some(vault) = crate::test_data::require_vault_maps("stock and vault maps") else {
+            return;
+        };
+        let [xp, terrain200] = crate::test_data::VAULT_MAPS.map(|folder| vault.join(crate::test_data::vault_map_file(folder, ".scmap")));
+        let maps = [(setons, "TTerrain"), (xp, "TTerrainXP"), (terrain200, "Terrain200")];
         for (path, shader) in maps {
-            let b = std::fs::read(path).expect("read map");
-            let (t, m) = read_render(&b).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let b = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let (t, m) = read_render(&b).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             assert_eq!(m.shader, shader);
             assert!(!m.mask_low.is_empty() && !m.normal_map.is_empty());
-            eprintln!("{path}: v{} {:?} lighting {:?}", t.header.version, m.shader, m.lighting);
+            eprintln!("{}: v{} {:?} lighting {:?}", path.display(), t.header.version, m.shader, m.lighting);
             eprintln!("  albedo {:?}", m.albedo.iter().map(|s| (s.path.as_str(), s.scale)).collect::<Vec<_>>());
             eprintln!("  normals {:?}", m.normals.iter().map(|s| (s.path.as_str(), s.scale)).collect::<Vec<_>>());
             eprintln!("  water {:?}", m.water.as_ref().map(|w| (&w.ramp, w.surface_color, &w.waves)));

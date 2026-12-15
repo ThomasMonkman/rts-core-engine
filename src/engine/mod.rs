@@ -83,18 +83,11 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    /// An engine on the files `init_path` mounts, and with `vault` a FAF vault
+    /// folder's maps too (`<vault>/maps/<name>` at `/maps/<name>`, as FAF's
+    /// `MountMapContent`).
     // #[instrument(skip(debug_ui))]
     pub fn new(
-        init_path: &str,
-        fa_path: &str,
-        debug_ui: Arc<Mutex<DebugUiState>>,
-    ) -> LuaResult<Self> {
-        Self::new_with_vault(init_path, fa_path, debug_ui, None)
-    }
-
-    /// Like [`Self::new`], also mounting a FAF vault folder's maps
-    /// (`<vault>/maps/<name>` at `/maps/<name>`, as FAF's `MountMapContent`).
-    pub fn new_with_vault(
         init_path: &str,
         fa_path: &str,
         debug_ui: Arc<Mutex<DebugUiState>>,

@@ -226,7 +226,7 @@ fn scenario_result(lua: &Lua) -> Option<LuaTable> {
 /// breakage; the script's own reports are the result's `failures`.
 pub fn run_session(paths: Paths, script: &str) -> Result<Session, String> {
     let mut engine =
-        engine::Engine::new_with_vault(paths.init, paths.game, Arc::new(Mutex::new(DebugUiState::new())), Some(paths.vault))
+        engine::Engine::new(paths.init, paths.game, Arc::new(Mutex::new(DebugUiState::new())), Some(paths.vault))
             .map_err(|e| format!("engine init: {e}"))?;
     engine.start(&session_config(script.into())).map_err(|e| format!("session: {e}"))?;
     let mut ticks = 0u32;

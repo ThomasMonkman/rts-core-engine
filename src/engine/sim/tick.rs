@@ -18,7 +18,7 @@ use crate::engine::watchdog::{Phase, Watchdog};
 static STRICT_STAGE_ERRORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(test));
 
 /// Makes a stage error end the run (`true`) or be logged and passed over
-/// (`false`, the default outside tests). Process-wide; `test_data::require`
+/// (`false`, the default outside tests). Process-wide; `test_data`
 /// turns it on, so every test that loads the game stops at the first error.
 pub fn set_strict_stage_errors(strict: bool) {
     STRICT_STAGE_ERRORS.store(strict, std::sync::atomic::Ordering::Relaxed);

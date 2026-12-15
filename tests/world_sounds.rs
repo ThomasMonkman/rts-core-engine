@@ -1,23 +1,13 @@
 //! World sounds leave the sim through snapshots only: the `dev/scenes/fight.lua`
 //! skirmish's weapon, impact and death cues arrive positioned, and a run
 //! without a renderer keeps none (nothing piles up, nothing reaches the sim).
-//! Needs the FAF checkout (`../fa`) and game data; fails without them (`RTS_SKIP_DATA_TESTS=1` skips).
+//! Needs FAF's Lua and game data; fails without them (`RTS_SKIP_DATA_TESTS=1` skips).
 
-use std::sync::{Arc, Mutex};
-
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine::{self, sim};
+use rts_core_engine::test_data::GameData;
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
-
-/// Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
-fn have_data() -> bool {
-    rts_core_engine::test_data::require_game("world_sounds")
-}
-
-fn fight() -> engine::Engine {
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+fn fight(data: &GameData) -> engine::Engine {
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { script: Some("dev/scenes/fight.lua".into()), ticks: Some(0), ..Default::default() };
     engine.start(&session).expect("session");
     engine
@@ -25,10 +15,10 @@ fn fight() -> engine::Engine {
 
 #[test]
 fn fight_sounds_reach_snapshots() {
-    if !have_data() {
+    let Some(data) = rts_core_engine::test_data::require_game("world_sounds") else {
         return;
-    }
-    let mut engine = fight();
+    };
+    let mut engine = fight(&data);
     let (sink, rx, _request) = engine::snapshot::channel();
     engine.set_snapshot_sink(sink);
     let mut sounds = Vec::new();
@@ -48,10 +38,10 @@ fn fight_sounds_reach_snapshots() {
 
 #[test]
 fn headless_runs_keep_no_sounds() {
-    if !have_data() {
+    let Some(data) = rts_core_engine::test_data::require_game("world_sounds") else {
         return;
-    }
-    let mut engine = fight();
+    };
+    let mut engine = fight(&data);
     for _ in 0..100 {
         engine.tick().expect("tick");
     }
@@ -61,9 +51,9 @@ fn headless_runs_keep_no_sounds() {
 
 /// The positioned sounds of the fight's first 150 ticks as `listener` hears
 /// them, each with whether `listener` saw its spot when it was published.
-fn heard_by(listener: Option<u32>) -> Vec<(rts_core_engine::audio::WorldSound, bool)> {
+fn heard_by(data: &GameData, listener: Option<u32>) -> Vec<(rts_core_engine::audio::WorldSound, bool)> {
     use sim::math::{Fx, FxVec3};
-    let mut engine = fight();
+    let mut engine = fight(data);
     let (sink, rx, request) = engine::snapshot::channel();
     request.lock().unwrap().view_army = listener;
     engine.set_snapshot_sink(sink);
@@ -88,16 +78,16 @@ fn heard_by(listener: Option<u32>) -> Vec<(rts_core_engine::audio::WorldSound, b
 /// nothing on the map hears nothing; observers hear everything.
 #[test]
 fn unseen_sounds_are_dropped() {
-    if !have_data() {
+    let Some(data) = rts_core_engine::test_data::require_game("world_sounds") else {
         return;
-    }
-    let everything = heard_by(None);
+    };
+    let everything = heard_by(&data, None);
     assert!(!everything.is_empty());
-    let fighter = heard_by(Some(1));
+    let fighter = heard_by(&data, Some(1));
     assert!(!fighter.is_empty(), "army 1 sees its own fight");
     assert!(fighter.iter().all(|(_, seen)| *seen), "army 1 hears only what it sees");
     assert!(fighter.len() <= everything.len());
     // The map has more start spots than the fight's two armies: army 3
     // has no units, so no vision.
-    assert!(heard_by(Some(3)).is_empty(), "an army that sees nothing hears nothing");
+    assert!(heard_by(&data, Some(3)).is_empty(), "an army that sees nothing hears nothing");
 }

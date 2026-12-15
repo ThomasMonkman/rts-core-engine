@@ -322,19 +322,10 @@ mod tests {
     use super::*;
     use crate::engine::vfs::MountPoint;
 
-    /// The FA install's movies mounted at `/movies`, next to the repo (or
-    /// the worktree). Fails the test without them; `None` only when skipping
-    /// (`RTS_SKIP_DATA_TESTS=1`).
+    /// The FA install's movies mounted at `/movies`. Fails the test without
+    /// them; `None` only when skipping (`RTS_SKIP_DATA_TESTS=1`).
     fn vfs() -> Option<RwLock<Vfs>> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let dirs = ["..", "../../../.."].map(|up| root.join(up).join("Supreme Commander Forged Alliance/movies"));
-        let dir = match dirs.iter().find(|d| d.join("Abasi.sfd").exists()) {
-            Some(d) => d.clone(),
-            None => {
-                crate::test_data::require("FA movies", &[dirs[0].join("Abasi.sfd")]);
-                return None;
-            }
-        };
+        let dir = crate::test_data::require_game_path("FA movies", "movies")?;
         Some(RwLock::new(Vfs::new(vec![MountPoint { source: dir, mountpoint: "/movies".into() }], vec![]).ok()?))
     }
 

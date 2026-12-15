@@ -1,29 +1,24 @@
 //! Keyframes: the sim saved at a tick loads into a fresh engine of
 //! the same session and carries on exactly as the original did.
 //!
-//! Needs the FAF checkout (`../fa`) and game data; fails without them
+//! Needs FAF's Lua and game data; fails without them
 //! (`RTS_SKIP_DATA_TESTS=1` skips).
 
-use std::sync::{Arc, Mutex};
-
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine::{self, keyframe, sim};
+use rts_core_engine::test_data::GameData;
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
-
-fn have_data() -> bool {
+fn game_data() -> Option<GameData> {
     rts_core_engine::test_data::require_game("keyframes")
 }
 
 /// The default skirmish (two AIs on Seton's Clutch), started and stopped
 /// at its base.
-fn started() -> engine::Engine {
-    started_with(None, engine::session::SessionConfig { ticks: Some(0), ..Default::default() })
+fn started(data: &GameData) -> engine::Engine {
+    started_with(data, None, engine::session::SessionConfig { ticks: Some(0), ..Default::default() })
 }
 
-fn started_with(vault: Option<&str>, session: engine::session::SessionConfig) -> engine::Engine {
-    let mut engine = engine::Engine::new_with_vault(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), vault.map(std::path::Path::new)).expect("engine");
+fn started_with(data: &GameData, vault: Option<&std::path::Path>, session: engine::session::SessionConfig) -> engine::Engine {
+    let mut engine = data.engine_with_vault(vault);
     engine.start(&session).expect("session");
     engine
 }
@@ -80,18 +75,18 @@ fn report_contents(original: &engine::Engine, loaded: &engine::Engine) {
 
 #[test]
 fn a_loaded_keyframe_plays_on_as_the_original() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     const AFTER: u64 = 400;
-    let mut original = started();
+    let mut original = started(&data);
     to_collection_tick(&mut original, 600);
     let at = tick_of(&original);
     let saved = keyframe::save(original.sim_lua(), at).expect("save");
     let state_bytes: usize = saved.state.values().map(Vec::len).sum();
     eprintln!("tick {at}: heap {} bytes, userdata {} bytes, state {state_bytes} bytes", saved.heap.len(), saved.userdata.len());
 
-    let mut loaded = started();
+    let mut loaded = started(&data);
     keyframe::load(loaded.sim_lua(), &saved).expect("load");
     assert_eq!(tick_of(&loaded), at, "the loaded sim is at the saved tick");
     assert_eq!(loaded.checksum(), original.checksum(), "checksum straight after the load");
@@ -136,10 +131,10 @@ fn a_loaded_keyframe_plays_on_as_the_original() {
 /// AIs do this all game; the default skirmish's first minute doesn't.
 #[test]
 fn a_keyframe_after_dropped_category_results_loads_the_same() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let mut original = started();
+    };
+    let mut original = started(&data);
     to_collection_tick(&mut original, 100);
     original.tick().expect("tick");
     original
@@ -160,7 +155,7 @@ fn a_keyframe_after_dropped_category_results_loads_the_same() {
     let at = tick_of(&original);
     let saved = keyframe::save(original.sim_lua(), at).expect("save");
 
-    let loaded = started();
+    let loaded = started(&data);
     keyframe::load(loaded.sim_lua(), &saved).expect("load");
     let resaved = keyframe::save(loaded.sim_lua(), at).expect("save the loaded sim");
     if saved.heap != resaved.heap {
@@ -184,10 +179,10 @@ fn a_keyframe_after_dropped_category_results_loads_the_same() {
 /// `TargetPos ~= targetPosition` hold across a save.
 #[test]
 fn a_kept_get_position_table_is_still_shared_after_a_load() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let mut original = started();
+    };
+    let mut original = started(&data);
     to_collection_tick(&mut original, 100);
     original.tick().expect("tick");
     original
@@ -206,7 +201,7 @@ fn a_kept_get_position_table_is_still_shared_after_a_load() {
     let at = tick_of(&original);
     let saved = keyframe::save(original.sim_lua(), at).expect("save");
 
-    let loaded = started();
+    let loaded = started(&data);
     keyframe::load(loaded.sim_lua(), &saved).expect("load");
     if let Some(d) = difference(&saved, &keyframe::save(loaded.sim_lua(), at).expect("save the loaded sim")) {
         panic!("the loaded sim saves differently: {d}");
@@ -223,11 +218,11 @@ fn a_kept_get_position_table_is_still_shared_after_a_load() {
 /// saved.
 #[test]
 fn a_keyframe_mid_ferry_plays_on_as_the_original() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     let session = || engine::session::SessionConfig { script: Some("tests/scenarios/ferry_service.lua".into()), ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
-    let mut original = started_with(None, session());
+    let mut original = started_with(&data, None, session());
     let mut saves = Vec::new();
     // Riding (collection ticks: every 100), then delivered.
     let mut states = Vec::new();
@@ -242,19 +237,19 @@ fn a_keyframe_mid_ferry_plays_on_as_the_original() {
     assert!(states.iter().any(|&(w, _)| w > 0), "a save with units on a ferry wait: {states:?}");
     assert!(states.iter().any(|&(_, r)| r > 0), "a save with units riding: {states:?}");
     for (at, saved) in saves {
-        let a = started_with(None, session());
+        let a = started_with(&data, None, session());
         keyframe::load(a.sim_lua(), &saved).expect("load");
         let resaved = keyframe::save(a.sim_lua(), at).expect("save the loaded sim");
         if let Some(d) = difference(&saved, &resaved) {
             panic!("the sim loaded at {at} saves differently: {d}");
         }
-        let mut fresh = started_with(None, session());
+        let mut fresh = started_with(&data, None, session());
         while tick_of(&fresh) < at {
             fresh.tick().expect("tick");
         }
         // (`fresh` is a straight replay up to the save: it then matches the
         // loaded one tick for tick.)
-        let mut loaded = started_with(None, session());
+        let mut loaded = started_with(&data, None, session());
         keyframe::load(loaded.sim_lua(), &saved).expect("load");
         assert_eq!(loaded.checksum(), fresh.checksum(), "checksum straight after the load at {at}");
         for _ in 0..300 {
@@ -266,7 +261,7 @@ fn a_keyframe_mid_ferry_plays_on_as_the_original() {
 }
 
 /// The same check late in a big game, with sizes and times: an 8v8 of AIs
-/// on monument_valley_63 (from `../faf-vault`) saved at tick 18000 (30
+/// on monument_valley_63 (from `RTS_VAULT` or `../faf-vault`) saved at tick 18000 (30
 /// minutes) by default. Slow (plays the game twice): run it on purpose,
 ///
 /// ```sh
@@ -276,12 +271,12 @@ fn a_keyframe_mid_ferry_plays_on_as_the_original() {
 #[test]
 #[ignore = "plays a 30-minute 8v8 twice; run on purpose"]
 fn late_game_keyframe_plays_on_as_the_original() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (at, after) = (env("KEYFRAME_AT", 18000), env("KEYFRAME_AFTER", 600));
-    let vault = "../faf-vault";
+    let vault = rts_core_engine::test_data::try_vault_dir().expect("needs a vault with monument_valley_63: RTS_VAULT or ../faf-vault");
     let session = engine::session::SessionConfig {
         scenario: "/maps/monument_valley_63/monument_valley_63_scenario.lua".into(),
         ai_armies: 16,
@@ -289,7 +284,7 @@ fn late_game_keyframe_plays_on_as_the_original() {
         ticks: Some(0),
         ..Default::default()
     };
-    let mut original = started_with(Some(vault), session.clone());
+    let mut original = started_with(&data, Some(&vault), session.clone());
     to_collection_tick(&mut original, at);
     let at = tick_of(&original);
     let t = std::time::Instant::now();
@@ -301,7 +296,7 @@ fn late_game_keyframe_plays_on_as_the_original() {
     eprintln!("tick {at}: saved in {save_ms:.0} ms; heap {:.1} MB, userdata {:.2} MB, state {:.1} MB", mb(saved.heap.len()), mb(saved.userdata.len()), mb(state_bytes));
     eprintln!("largest state parts: {:?}", parts.iter().take(12).map(|(k, n)| format!("{k} {:.2} MB", mb(*n))).collect::<Vec<_>>());
 
-    let mut loaded = started_with(Some(vault), session);
+    let mut loaded = started_with(&data, Some(&vault), session);
     let t = std::time::Instant::now();
     keyframe::load(loaded.sim_lua(), &saved).expect("load");
     eprintln!("loaded in {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
@@ -347,15 +342,15 @@ fn mb(n: usize) -> f64 {
 /// keyframe another run of it wrote (a seek): the same game at the end.
 #[test]
 fn a_replay_resumed_from_a_keyframe_matches_one_played_straight() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("keyframes-replay-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let recording = dir.join("game.rtsreplay");
     {
-        let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut engine = data.engine();
         engine.record_commands(&recording).expect("record");
         engine.start(&engine::session::SessionConfig { ticks: Some(0), ..Default::default() }).expect("session");
         for _ in 0..1000 {
@@ -364,7 +359,7 @@ fn a_replay_resumed_from_a_keyframe_matches_one_played_straight() {
     }
     // A replay engine: the recording's session, keyframes in `keyframes`.
     let replaying = |keyframes: Option<(u64, Option<u64>)>| {
-        let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut engine = data.engine();
         if let Some((every, resume)) = keyframes {
             engine.set_keyframes(dir.join("keyframes"), every, resume);
         }
@@ -399,11 +394,11 @@ fn a_replay_resumed_from_a_keyframe_matches_one_played_straight() {
 /// before the base: their keyframes load into each other.
 #[test]
 fn a_windowed_engine_has_the_same_base() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let plain = started();
-    let mut windowed = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let plain = started(&data);
+    let mut windowed = data.engine();
     let (sink, _snapshots, _request) = engine::snapshot::channel();
     windowed.set_snapshot_sink(sink);
     let (_orders, link) = engine::sim::input::channel();

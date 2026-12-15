@@ -39,7 +39,7 @@ Hook folders apply in order: the init file's `hook` list (FAF: `/schook`), the e
 - **Lockstep**: as a backstop, a hash of the session's sim mods is XORed into the sim checksum, so peers that somehow run different sim mods show as a desync from the first check.
 
 ## .scmap decoder
-Versions 56 (FAF / Ozonex editor maps) and 60 (FA) parse; `read_terrain` gives the sim's part, `read_render` also the renderer's (shader, lighting, water, strata, decals, mask / normal / water map blobs). Every stock map parses to exactly its end (test). FAF vault maps mount with `--vault <dir>`; two are kept in `../faf-vault/maps` (Adaptive Monument Valley: TTerrainXP; Texture Test Map: Terrain200), downloaded from `https://content.faforever.com/maps/<folder>.zip`.
+Versions 56 (FAF / Ozonex editor maps) and 60 (FA) parse; `read_terrain` gives the sim's part, `read_render` also the renderer's (shader, lighting, water, strata, decals, mask / normal / water map blobs). Every stock map parses to exactly its end (test). FAF vault maps mount with `--vault <dir>`. The tests read two (Adaptive Monument Valley: TTerrainXP; Texture Test Map: Terrain200), downloaded from `https://content.faforever.com/maps/<folder>.zip` if they aren't there ([testing.md](../guides/testing.md#game-data)).
 Key sections in order:
 1. Magic `\x00map` + version (56=vanilla, 60=FA)
 2. World width/height floats

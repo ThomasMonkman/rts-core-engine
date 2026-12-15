@@ -483,10 +483,9 @@ mod tests {
     /// replaces one of FAF's files would be changed, not new.
     #[test]
     fn engine_modules_are_not_in_faf() {
-        let faf = std::path::Path::new("../fa");
-        if !crate::test_data::require("engine_modules_are_not_in_faf", &[faf.join("lua")]) {
+        let Some(faf) = crate::test_data::require_fa_dir("engine_modules_are_not_in_faf") else {
             return;
-        }
+        };
         let in_faf: Vec<&str> = engine_modules().map(|(_, path, _)| path).filter(|path| faf.join(path.trim_start_matches('/')).exists()).collect();
         assert!(in_faf.is_empty(), "FAF has these files, so they aren't new (mark them changed): {in_faf:?}");
     }

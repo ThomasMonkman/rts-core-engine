@@ -2,17 +2,12 @@
 //! hotkey action, draggers, panels) driven in the game interface with units
 //! selected, failing on any Lua warning it logs. Placeholders that warn
 //! ("not implemented yet") and script errors both count, so these find what
-//! a player hits that headless sim runs never reach. Needs the FAF checkout
-//! and game data.
+//! a player hits that headless sim runs never reach. Needs FAF's Lua and
+//! game data.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rts_core_engine::debug_ui::DebugUiState;
-use rts_core_engine::engine;
 use rts_core_engine::ui::{UnitInfo, UserVm};
-
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
 
 /// Warnings logged, with the thread that logged them (tests run in
 /// parallel; each reads its own).
@@ -66,10 +61,8 @@ fn hud() -> Option<UserVm> {
         let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Capture));
     });
     // Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
-    if !rts_core_engine::test_data::require_game("UI interaction tests") {
-        return None;
-    }
-    let engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let data = rts_core_engine::test_data::require_game("UI interaction tests")?;
+    let engine = data.engine();
     let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
     vm.init().expect("userInit.lua");
     // What the game hands the interface before it starts (render::frame):

@@ -517,21 +517,11 @@ mod tests {
     /// pass draws names the pixel shader the table gives.
     #[test]
     fn matches_the_mounted_mesh_fx() {
-        let files = [
-            (Look::Faf, "../fa/effects/mesh.fx"),
-            (Look::Classic, "../original supreme commander unpacked/gamedata/effects/mesh.fx"),
-            (Look::Loud, "../Supreme Commander Forged Alliance/Git-LOUD/gamedata/effects/effects/mesh.fx"),
-        ];
-        if !rts_core_engine::test_data::require("the games' mesh.fx", &[files[0].1, files[1].1]) {
+        let Some(sources) = super::super::look::tests::real_mesh_fx("the games' mesh.fx") else {
             return;
-        }
+        };
         let mut wrong = Vec::new();
-        for (look, path) in files {
-            // (LOUD's is checked where it's on disk.)
-            if look == Look::Loud && !std::path::Path::new(path).exists() {
-                continue;
-            }
-            let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        for (look, path, bytes) in sources {
             assert_eq!(Look::of_mesh_fx(&bytes), look, "{path}");
             let source = String::from_utf8_lossy(&bytes);
             let mut checked = 0;

@@ -19,11 +19,11 @@ First match wins:
 |---|---|---|
 | 1 | `--fa <DIR>` / `--game-dir <DIR>`, then `RTS_FA` / `RTS_GAME_DIR` | a path given here that's wrong is an error, not skipped: nothing else is tried, and a saved pick isn't used in its place (the message names the folder, what gave it and what was expected in it) |
 | 1½ | the folder above the executable's (game folder only) | when it stands in for the game's `bin/SupremeCommander.exe` (below); an absolute path, so it wins over the dev layout's `../`, which a launcher's working directory can point anywhere |
-| 2 | `../fa`, `../Supreme Commander Forged Alliance` | the development layout, relative to the working directory (ahead of the settings, so a saved pick never redirects `cargo run`) |
-| 3 | `settings.ini` in the settings folder | written when the player picks folders in the "not found" dialog; a saved folder that's gone is skipped |
+| 2 | `../fa`, `../Supreme Commander Forged Alliance` (and beside a linked git worktree's main checkout) | the development layout, ahead of the settings, so a saved pick never redirects `cargo run` |
+| 3 | `settings.ini` in the settings folder | written when the player picks folders in the "not found" dialog; a saved folder that's gone is skipped; the test cache's FAF archive (5) is never saved |
 | 4 | beside the executable (beside the `.app` on macOS): `fa/`, `FAForever/`, `Supreme Commander Forged Alliance/` | a portable folder |
-| 5 | `%ProgramData%\FAForever` (Windows), `~/.faforever` (Linux, macOS) | the FAF client: `bin/init_faf.lua`, and the game folder from its `fa_path.lua` |
-| 6 | Steam libraries (`steamapps/libraryfolders.vdf`), then GOG's default folders | Windows, macOS and Linux Steam roots (Linux: `$XDG_DATA_HOME/Steam`, `~/.local/share/Steam`, `~/.steam/steam`, Flatpak's `~/.var/app/com.valvesoftware.Steam/.local/share/Steam`, Snap's `~/snap/steam/common/.local/share/Steam`, as faf-linux's `setup.sh` looks) |
+| 5 | `%ProgramData%\FAForever` (Windows), `~/.faforever` (Linux, macOS), then the test cache's pinned FAF archive if present | the FAF client: `bin/init_faf.lua`, and the game folder from its `fa_path.lua` |
+| 6 | Steam libraries (`config/libraryfolders.vdf` & `steamapps/libraryfolders.vdf`), then GOG / Heroic folders | Windows: Steam & GOG Registry entries plus `%ProgramFiles(x86)%\Steam`, `%ProgramFiles%\Steam`, `%SystemDrive%\GOG Games`, `%ProgramFiles(x86)%\GOG Galaxy\Games`, `%ProgramFiles%\GOG Galaxy\Games`; macOS: `~/Library/Application Support/Steam`; Linux: `$XDG_DATA_HOME/Steam`, `~/.local/share/Steam`, `~/.steam/steam`, `~/.steam/debian-installation`, Flatpak's `~/.var/app/com.valvesoftware.Steam/.local/share/Steam`, Snap's `~/snap/steam/common/.local/share/Steam`; macOS & Linux GOG/Heroic: `~/GOG Games`, `~/Games/Heroic`, `~/Games` |
 
 A game folder must hold `gamedata/units.scd`. If something is still missing, a windowed run asks with a
 native folder picker (`rfd`) and saves the answer; a headless run logs what's missing and how to give
@@ -81,8 +81,8 @@ Logging to a file costs nothing measurable: the file is written by `tracing_appe
 thread. Measured 2026-10-08 on Windows, dist build, a 3000-tick 4v4 AI game: 13.6-13.7 s whether the log
 went to a file or to `NUL` (3 alternating runs each), and the game wrote 7000 lines (0.9 MB).
 
-The FAF client's Lua is FAF's current release. The engine is developed against the `../fa` checkout,
-so release-only differences show up there first. Seen 2026-10-07: release `Prop.lua` reads
+The FAF client's Lua is FAF's current release. The engine is developed against a pinned tag
+([testing.md](testing.md#game-data)), so release-only differences show up there first. Seen 2026-10-07: release `Prop.lua` reads
 `Economy.ReclaimMassMax` on every prop with no `RECLAIMABLE` guard. Props without an `Economy` table
 (e.g. `massDeposit01_prop.bp`) then fail `OnCreate` 116 times on Seton's Clutch.
 

@@ -3,25 +3,15 @@
 //! now, radar blips, remembered structures) and a fog texture whose
 //! incremental row updates add up to the sim's current grids; with `'none'`
 //! (or no view army) everything is there. Runs the default skirmish (two AI
-//! armies) plus `dev/scenes/fight.lua`. Needs the FAF checkout (`../fa`) and game
-//! data; fails without them (`RTS_SKIP_DATA_TESTS=1` skips).
+//! armies) plus `dev/scenes/fight.lua`. Needs FAF's Lua and game data; fails
+//! without them (`RTS_SKIP_DATA_TESTS=1` skips).
 
-use std::sync::{Arc, Mutex};
-
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine::snapshot::{FogUpdate, Sighting, Snapshot};
 use rts_core_engine::engine::{self, sim};
+use rts_core_engine::test_data::GameData;
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
-
-/// Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
-fn have_data() -> bool {
-    rts_core_engine::test_data::require_game("fog_of_war")
-}
-
-fn game(fog: &str) -> engine::Engine {
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+fn game(data: &GameData, fog: &str) -> engine::Engine {
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { script: Some("dev/scenes/fight.lua".into()), ticks: Some(0), fog_of_war: Some(fog.into()), ..Default::default() };
     engine.start(&session).expect("session");
     engine
@@ -60,8 +50,8 @@ impl Texture {
 /// Runs `ticks` ticks viewing as `army`, checking every snapshot with
 /// `check` (against the sim as it is when the snapshot was made), and
 /// returns the fog texture the updates built.
-fn view(fog: &str, army: Option<u32>, ticks: u32, mut check: impl FnMut(&engine::Engine, &Snapshot)) -> (engine::Engine, Texture) {
-    let mut engine = game(fog);
+fn view(data: &GameData, fog: &str, army: Option<u32>, ticks: u32, mut check: impl FnMut(&engine::Engine, &Snapshot)) -> (engine::Engine, Texture) {
+    let mut engine = game(data, fog);
     let (sink, rx, request) = engine::snapshot::channel();
     request.lock().unwrap().view_army = army;
     engine.set_snapshot_sink(sink);
@@ -91,11 +81,11 @@ fn enemy_units(engine: &engine::Engine, army: u32) -> usize {
 /// blips only for radar / sonar contacts, and fewer enemies than exist.
 #[test]
 fn explored_hides_undetected_enemies() {
-    if !have_data() {
+    let Some(data) = rts_core_engine::test_data::require_game("fog_of_war") else {
         return;
-    }
+    };
     let mut hidden_some = false;
-    let (_, texture) = view("explored", Some(1), 300, |engine, snap| {
+    let (_, texture) = view(&data, "explored", Some(1), 300, |engine, snap| {
         let lua = engine.sim_lua();
         let world = lua.app_data_ref::<sim::entity::EntityWorld>().unwrap();
         let grids = lua.app_data_ref::<sim::vision::IntelGrids>().unwrap();
@@ -128,11 +118,11 @@ fn explored_hides_undetected_enemies() {
 /// 'none', and observers: every unit is there and there's no fog.
 #[test]
 fn none_and_observers_see_everything() {
-    if !have_data() {
+    let Some(data) = rts_core_engine::test_data::require_game("fog_of_war") else {
         return;
-    }
+    };
     for (fog, army) in [("none", Some(1)), ("explored", None)] {
-        let (engine, texture) = view(fog, army, 150, |engine, snap| {
+        let (engine, texture) = view(&data, fog, army, 150, |engine, snap| {
             let n = snap.entities.iter().filter(|v| v.sighting != Sighting::Seen).count();
             assert_eq!(n, 0, "{fog}: no blips or memories");
             let world = engine.sim_lua().app_data_ref::<sim::entity::EntityWorld>().unwrap();
@@ -149,10 +139,10 @@ fn none_and_observers_see_everything() {
 /// row-by-row updates always equal a fresh build from the sim's grids.
 #[test]
 fn unexplored_starts_black_and_updates_add_up() {
-    if !have_data() {
+    let Some(data) = rts_core_engine::test_data::require_game("fog_of_war") else {
         return;
-    }
-    let (engine, texture) = view("unexplored", Some(1), 300, |_, _| {});
+    };
+    let (engine, texture) = view(&data, "unexplored", Some(1), 300, |_, _| {});
     let grids = engine.sim_lua().app_data_ref::<sim::vision::IntelGrids>().unwrap();
     let (cols, rows, _) = grids.dimensions();
     assert_eq!((texture.cols, texture.rows), (cols, rows));

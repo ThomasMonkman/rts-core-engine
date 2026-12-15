@@ -308,15 +308,15 @@ mod tests {
     /// One headless game of `ticks` with the interface, which sends a ping
     /// (`--ui-lua`) once up: the sim's checksum at the end and the commands
     /// it applied (its recording).
-    fn game(ticks: u64, name: &str) -> (u64, Vec<engine::sim::input::Scheduled>) {
+    fn game(data: &rts_core_engine::test_data::GameData, ticks: u64, name: &str) -> (u64, Vec<engine::sim::input::Scheduled>) {
         let record = std::env::temp_dir().join(format!("rts-headless-ui-{}-{name}.rec", std::process::id()));
         let (mut sink, rx, _) = engine::snapshot::channel();
         let handled = sink.lockstep();
         let (orders, link) = engine::sim::input::channel();
         let path = record.clone();
+        let data = data.clone();
         let sim = std::thread::spawn(move || {
-            let vault = std::path::Path::new("../faf-vault");
-            let mut engine = engine::Engine::new_with_vault(crate::INIT_LUA_PATH, crate::FA_PATH, std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new())), vault.exists().then_some(vault)).expect("engine");
+            let mut engine = data.engine();
             engine.set_snapshot_sink(sink);
             engine.set_input_link(link);
             engine.record_commands(&path).expect("recording");
@@ -334,17 +334,17 @@ mod tests {
 
     #[test]
     fn interface_callbacks_reach_the_sim_on_the_same_tick_every_run() {
-        if !rts_core_engine::test_data::require_game("headless interface") {
+        let Some(data) = rts_core_engine::test_data::require_game("headless interface") else {
             return;
-        }
+        };
         let callbacks = |applied: &[engine::sim::input::Scheduled]| applied.iter().filter_map(|s| Some((s.tick, s.command.callback.as_ref()?.func.clone()))).collect::<Vec<_>>();
-        let (first, applied) = game(150, "a");
+        let (first, applied) = game(&data, 150, "a");
         let sent = callbacks(&applied);
         // `--ui-lua` runs 6 interface seconds in (one frame a tick): the
         // ping goes out with tick 60's reply, which the sim waits for only
         // after tick 61 (it ran 61 meanwhile), so it runs at 62.
         assert!(sent.contains(&(62, "SpawnPing".to_string())), "the interface's ping reached the sim: {sent:?}");
-        let (second, again) = game(150, "b");
+        let (second, again) = game(&data, 150, "b");
         assert_eq!(callbacks(&again), sent, "the same commands on the same ticks");
         assert_eq!(second, first, "the same game");
     }

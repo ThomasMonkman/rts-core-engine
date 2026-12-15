@@ -587,15 +587,14 @@ EmitterBlueprint {
         assert_eq!((b.length, b.thickness, b.start_color), (8.0, 0.025, [0.2, 0.2, 1.0, 0.3]));
     }
 
-    /// Every FAF effect blueprint parses. Fails without the FAF checkout
+    /// Every FAF effect blueprint parses. Fails without FAF's Lua
     /// (`RTS_SKIP_DATA_TESTS=1` skips).
     #[test]
     fn parses_every_faf_effect_blueprint() {
-        const DIR: &str = "../fa/effects/emitters";
-        if !crate::test_data::require("FAF effect blueprints", &[DIR]) {
+        let Some(fa) = crate::test_data::require_fa_dir("FAF effect blueprints") else {
             return;
-        }
-        let dir = std::fs::read_dir(DIR).expect("read emitters");
+        };
+        let dir = std::fs::read_dir(fa.join("effects/emitters")).expect("read emitters");
         let mut n = 0;
         for f in dir.flatten() {
             let src = String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()).into_owned();

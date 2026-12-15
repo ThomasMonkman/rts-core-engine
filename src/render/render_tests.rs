@@ -5,8 +5,8 @@
 //! load. GPU-independent results, so they hold on any platform; image
 //! comparisons are a later layer.
 //!
-//! Skips without a GPU adapter; fails without the game data (`../fa`, the
-//! FA install) unless `RTS_SKIP_DATA_TESTS=1`.
+//! Skips without a GPU adapter; fails without FAF's Lua or the game
+//! install unless `RTS_SKIP_DATA_TESTS=1`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use glam::Vec3;
 
 use crate::engine::snapshot::Snapshot;
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
 
 use super::scene::Scene;
@@ -144,31 +143,29 @@ impl Harness {
     /// by it; `None` (test skipped) without a GPU, or without the data with
     /// `RTS_SKIP_DATA_TESTS=1` (otherwise missing data fails).
     fn new(script: Option<&str>, ai: bool, map: Option<&str>) -> Option<Self> {
-        Self::new_in(script, ai, map, std::path::Path::new("../faf-vault"))
+        Self::new_costed(script, ai, map, None, super::gpu_budget::HARNESS_MB)
     }
 
     /// [`Harness::new`] for a test whose GPU memory peaks at several
     /// harnesses' worth ([`super::gpu_budget::HEAVY_HARNESS_MB`]).
     fn heavy(script: Option<&str>, ai: bool, map: Option<&str>) -> Option<Self> {
-        Self::new_costed(script, ai, map, std::path::Path::new("../faf-vault"), super::gpu_budget::HEAVY_HARNESS_MB)
+        Self::new_costed(script, ai, map, None, super::gpu_budget::HEAVY_HARNESS_MB)
     }
 
     /// [`Harness::new`] mounting maps from `vault` (e.g. `dev/vault`, the
     /// stress maps).
     fn new_in(script: Option<&str>, ai: bool, map: Option<&str>, vault: &std::path::Path) -> Option<Self> {
-        Self::new_costed(script, ai, map, vault, super::gpu_budget::HARNESS_MB)
+        Self::new_costed(script, ai, map, Some(vault), super::gpu_budget::HARNESS_MB)
     }
 
     /// [`Harness::new_in`] charged `gpu_mb` of the GPU test budget, waited
     /// for before the device is made (`gpu_budget.rs`).
-    fn new_costed(script: Option<&str>, ai: bool, map: Option<&str>, vault: &std::path::Path, gpu_mb: u64) -> Option<Self> {
+    fn new_costed(script: Option<&str>, ai: bool, map: Option<&str>, vault: Option<&std::path::Path>, gpu_mb: u64) -> Option<Self> {
         // Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips).
-        if !rts_core_engine::test_data::require_game("render tests") {
-            return None;
-        }
+        let data = rts_core_engine::test_data::require_game("render tests")?;
         let gpu = super::gpu_budget::acquire(gpu_mb);
         let (device, queue, gpu_errors) = device()?;
-        let mut engine = engine::Engine::new_with_vault(crate::INIT_LUA_PATH, crate::FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), vault.exists().then_some(vault)).expect("engine");
+        let mut engine = data.engine_with_vault(vault.filter(|v| v.exists()));
         let (sink, rx, request) = crate::engine::snapshot::channel();
         engine.set_snapshot_sink(sink);
         let mut session = engine::session::SessionConfig { script: script.map(String::from), ticks: Some(0), create_initial_units: ai, ai, ai_armies: if map.is_some_and(|m| m.contains("stress")) { 0 } else { 2 }, ..Default::default() };
@@ -284,8 +281,9 @@ impl Harness {
     /// renderer's snapshot channel. The scene isn't swapped (the presenter
     /// does that); tests of it read the world only (`world_frames`).
     fn next_session(&mut self, map: &str) {
+        let data = rts_core_engine::test_data::require_game("render tests").expect("game data");
         let (sink, _) = self.engine.release_renderer();
-        let mut engine = engine::Engine::new_with_vault(crate::INIT_LUA_PATH, crate::FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), Some(std::path::Path::new("../faf-vault"))).expect("engine");
+        let mut engine = data.engine();
         engine.set_snapshot_sink(sink.expect("the renderer's sink"));
         let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ai_armies: 2, scenario: map.to_owned(), ..Default::default() };
         engine.start(&session).expect("session");
@@ -483,14 +481,19 @@ fn stock_game_assets_all_load() {
 }
 
 /// FAF vault maps (TTerrainXP, Terrain200) load all their map textures.
-/// Fails without `../faf-vault` (`RTS_SKIP_DATA_TESTS=1` skips).
+/// Cached on demand into `<cache_dir>/test-vault/maps/` when absent locally
+/// (`RTS_SKIP_DATA_TESTS=1` skips).
 #[test]
 fn vault_map_textures_load() {
-    if !rts_core_engine::test_data::require("vault map textures", &["../faf-vault/maps"]) {
+    if rts_core_engine::test_data::require_game_dir("vault map textures").is_none() {
         return;
     }
-    for map in ["/maps/adaptive_monument_valley.v0005/adaptive_monument_valley_scenario.lua", "/maps/texture_test_map.v0003/texture_test_map_scenario.lua"] {
-        let Some(mut h) = Harness::new(None, false, Some(map)) else { return };
+    let Some(vault) = rts_core_engine::test_data::require_vault_maps("vault map textures") else {
+        return;
+    };
+    for folder in rts_core_engine::test_data::VAULT_MAPS {
+        let map = format!("/{}", rts_core_engine::test_data::vault_map_file(folder, "_scenario.lua"));
+        let Some(mut h) = Harness::new_in(None, false, Some(&map), &vault) else { return };
         h.ticks(2);
         h.settle();
         assert!(h.scene.map.is_ready(), "{map}: map textures not uploaded");

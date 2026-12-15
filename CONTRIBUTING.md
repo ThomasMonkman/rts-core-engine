@@ -8,20 +8,20 @@ For what the project is, see the [README](README.md). For how it's built, see [`
 ### What you need
 
 - **Rust**: nothing to choose. `rust-toolchain.toml` pins a nightly, and rustup installs it on the first build. Every lockstep peer must build with the same compiler, so it's bumped deliberately, never floating.
-- **Supreme Commander: Forged Alliance**: a bought copy (Steam or GOG). The engine ships no game assets: models, textures, sounds and maps come from your install, found automatically or given with `--game-dir`.
-- **FAF's Lua**: free. A checkout of [FAForever/fa](https://github.com/FAForever/fa) beside this repo, on tag **3841**, the version the engine is developed and tested against (the golden tests assume it): `git clone https://github.com/FAForever/fa ../fa && git -C ../fa checkout 3841`.
+- **Supreme Commander: Forged Alliance**: a bought copy (Steam or GOG). The engine ships no game assets: models, textures, sounds and maps come from your install, found automatically ([where it looks](docs/guides/packaging.md#finding-the-games-files-srcinstallrs)) or given with `--game-dir` / `RTS_GAME_DIR`. Your install is treated as strictly read-only.
+- **FAF's Lua**: free. `cargo test` and `cargo bench` fetch and cache the pinned version of [FAForever/fa](https://github.com/FAForever/fa) the first time they need it. To read or edit it, clone it beside this repo (`git clone https://github.com/FAForever/fa ../fa`) and check out the pinned tag. [testing.md](docs/guides/testing.md#game-data) has the tag, the download's size, where the cache is and what overrides it.
 - **Linux**: `libasound2-dev`, `pkg-config` and Vulkan drivers. macOS and Windows need nothing extra.
 
-### Reference checkouts
+### Reference checkouts (optional)
 
-Check these out beside this repo, since the engine and the docs refer to them:
+Tests and benchmarks do not require manually maintaining sibling folders when Forged Alliance is installed via Steam/GOG, but these sibling checkouts remain useful while developing or inspecting game code (and are automatically found from linked git worktrees too):
 
 | Folder | What it is | Used for |
 |---|---|---|
-| `../fa/` | [FAForever/fa](https://github.com/FAForever/fa) | the Lua the engine runs; the reference for every moho API |
+| `../fa/` | [FAForever/fa](https://github.com/FAForever/fa) | reading/editing the Lua the engine runs (used instead of the tests' cached copy when present) |
 | `../FA-Binary-Patches/` | [FAForever/FA-Binary-Patches](https://github.com/FAForever/FA-Binary-Patches) | `moho.h` and the engine's real bindings: signatures, struct layouts |
-| `../faf-wiki/` (optional) | [FAForever/wiki-pages](https://github.com/FAForever/wiki-pages) | what blueprint fields and APIs mean, as modders describe them |
-| `../Supreme Commander Forged Alliance/` | your game install | game data, if it isn't found automatically |
+| `../faf-wiki/` | [FAForever/wiki-pages](https://github.com/FAForever/wiki-pages) | what blueprint fields and APIs mean, as modders describe them |
+| `../Supreme Commander Forged Alliance/` | your game install | game data, if it isn't found automatically (it's used ahead of a Steam or GOG install) |
 
 ## Finding something to work on
 

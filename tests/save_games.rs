@@ -3,18 +3,14 @@
 //! campaign operation's save sends its objectives to the interface again
 //! (`OnPostLoad`).
 //!
-//! Needs the FAF checkout (`../fa`) and game data; fails without them
+//! Needs FAF's Lua and game data; fails without them
 //! (`RTS_SKIP_DATA_TESTS=1` skips). The campaign test needs the retail
 //! game's Lua (`bin/SupComDataPath.lua`) and is skipped without it.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine::{self, save, sim};
-
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data::GameData;
 
 fn tick_of(engine: &engine::Engine) -> u64 {
     engine::api::sim_time::current_tick(engine.sim_lua())
@@ -35,10 +31,10 @@ fn temp_save(name: &str) -> PathBuf {
 /// Loads the save at `path` into a fresh engine (the save's session, to its
 /// base, then the keyframe and `OnPostLoad`), with `prepare` to attach
 /// what it needs first (a snapshot sink).
-fn load(init: &str, path: &std::path::Path, prepare: impl FnOnce(&mut engine::Engine)) -> engine::Engine {
+fn load(data: &GameData, path: &std::path::Path, prepare: impl FnOnce(&mut engine::Engine)) -> engine::Engine {
     let game = save::SaveGame::read(path).expect("read the save");
     let session = engine::session::SessionConfig { ticks: Some(0), ..game.session.clone() };
-    let mut engine = engine::Engine::new(init, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut engine = data.engine();
     prepare(&mut engine);
     engine.load_save(game);
     engine.start(&session).expect("start the saved session");
@@ -51,18 +47,18 @@ fn load(init: &str, path: &std::path::Path, prepare: impl FnOnce(&mut engine::En
 /// tick and state, and the same game for 400 ticks after.
 #[test]
 fn a_loaded_save_plays_on_as_the_original() {
-    if !rts_core_engine::test_data::require_game("save games") {
+    let Some(data) = rts_core_engine::test_data::require_game("save games") else {
         return;
-    }
+    };
     const AFTER: u64 = 400;
-    let mut original = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut original = data.engine();
     original.start(&engine::session::SessionConfig { ticks: Some(0), ..Default::default() }).expect("session");
     to_collection_tick(&mut original, 600);
     let at = tick_of(&original);
     let path = temp_save("skirmish");
     original.save_game(&path, "skirmish").expect("save");
 
-    let mut loaded = load(INIT_LUA_PATH, &path, |_| {});
+    let mut loaded = load(&data, &path, |_| {});
     let _ = std::fs::remove_file(&path);
     assert_eq!(tick_of(&loaded), at, "the loaded game is at the saved tick");
     assert_eq!(loaded.checksum(), original.checksum(), "checksum straight after the load");
@@ -80,15 +76,15 @@ fn a_loaded_save_plays_on_as_the_original() {
 /// loads at the tick it was asked for.
 #[test]
 fn a_save_is_taken_at_the_next_tick_and_its_replay_keeps_up() {
-    if !rts_core_engine::test_data::require_game("save games") {
+    let Some(data) = rts_core_engine::test_data::require_game("save games") else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("rts-save-instant-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let recording = dir.join("game.rtsreplay");
     let path = dir.join(format!("instant.{}", save::EXTENSION));
-    let mut original = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut original = data.engine();
     original.record_commands(&recording).expect("record");
     original.serve_saves();
     original.start(&engine::session::SessionConfig { ticks: Some(0), ..Default::default() }).expect("session");
@@ -126,11 +122,11 @@ fn a_save_is_taken_at_the_next_tick_and_its_replay_keeps_up() {
     let text = std::fs::read_to_string(&recording).unwrap();
     assert!(text.lines().any(|l| l == format!("# collect {at}")), "the recording notes the save's collection");
 
-    let loaded = load(INIT_LUA_PATH, &path, |_| {});
+    let loaded = load(&data, &path, |_| {});
     assert_eq!(tick_of(&loaded), at, "the save is of the tick after the request");
     drop(loaded);
 
-    let mut replay = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut replay = data.engine();
     let (_, header) = replay.replay_commands(&recording).expect("replay");
     replay.start(&engine::session::SessionConfig { ticks: Some(0), ..header.session.expect("session") }).expect("session");
     while tick_of(&replay) < 650 {
@@ -188,10 +184,9 @@ fn marks(log: &str) -> Vec<String> {
 /// without errors.
 #[test]
 fn a_campaign_save_loads_with_its_objectives() {
-    let init = format!("{FA_PATH}/bin/SupComDataPath.lua");
-    if !rts_core_engine::test_data::require("campaign save test", &[init.as_str(), FA_PATH]) {
+    let Some(data) = rts_core_engine::test_data::require_retail("campaign save test") else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("rts-campaign-save-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("op1.{}", save::CAMPAIGN_EXTENSION));
@@ -205,7 +200,7 @@ fn a_campaign_save_loads_with_its_objectives() {
             InternalSaveGame('{lua_path}', 'op 1', function(worked, why) LOG('SAVETEST saved ', tostring(worked), ' ', tostring(why)) end)
         end)"#
     );
-    let common = ["--fa", init.as_str(), "--game-dir", FA_PATH, "--headless-with-ui"];
+    let common = ["--fa", data.init_str(), "--game-dir", data.game_str(), "--headless-with-ui"];
     let play = [
         &common[..],
         &["--map", "/maps/X1CA_001/X1CA_001_scenario.lua", "--difficulty", "1", "--faction", "uef", "--script", "tests/scenarios/campaign_faction.lua", "--ticks", "600", "--ui-lua", &save_ui],

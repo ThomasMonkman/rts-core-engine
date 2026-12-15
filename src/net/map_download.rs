@@ -59,7 +59,7 @@ pub fn start(scenario: &str, vfs: Arc<RwLock<Vfs>>) -> Option<Status> {
     let job_folder = folder.clone();
     Some(DOWNLOADS.start(&folder, "map-download", move || {
         let folder = job_folder;
-        let result = download(&folder, &maps_dir).and_then(|dest| {
+        let result = download(&folder, &maps_dir, |received, total| DOWNLOADS.set(&folder, Status::Downloading { received, total })).and_then(|dest| {
             vfs.write().unwrap().mount_folder(MountPoint { source: dest, mountpoint: format!("/maps/{folder}") }).map_err(|e| format!("couldn't mount it: {e}"))
         });
         match &result {
@@ -75,8 +75,9 @@ pub fn status(scenario: &str) -> Option<Status> {
     DOWNLOADS.status(&vault_folder(scenario)?)
 }
 
-/// Downloads and unpacks `folder` into `maps_dir`; returns where it went.
-fn download(folder: &str, maps_dir: &Path) -> Result<PathBuf, String> {
+/// Downloads and unpacks `folder` into `maps_dir`, calling
+/// `progress(received, total)` as it comes; returns where it went.
+pub fn download(folder: &str, maps_dir: &Path, progress: impl FnMut(u64, Option<u64>)) -> Result<PathBuf, String> {
     let dest = maps_dir.join(folder);
     // Already on disk (a vault folder the init file didn't mount): mount it.
     if dest.is_dir() {
@@ -84,12 +85,12 @@ fn download(folder: &str, maps_dir: &Path) -> Result<PathBuf, String> {
     }
     let url = format!("{}{folder}.zip", vault_url());
     tracing::info!(%url, "map download: fetching");
-    let bytes = fetch(&url, folder)?;
+    let bytes = fetch(&url, progress)?;
     unpack(&bytes, maps_dir, folder).map_err(|e| format!("couldn't unpack it into {}: {e}", maps_dir.display()))
 }
 
-fn fetch(url: &str, folder: &str) -> Result<Vec<u8>, String> {
-    vault::fetch(url, "FAF's map vault", |received, total| DOWNLOADS.set(folder, Status::Downloading { received, total })).map_err(|e| match e {
+fn fetch(url: &str, progress: impl FnMut(u64, Option<u64>)) -> Result<Vec<u8>, String> {
+    vault::fetch(url, "FAF's map vault", progress).map_err(|e| match e {
         FetchError::NotFound => "it isn't in FAF's map vault".to_owned(),
         FetchError::Failed(reason) => reason,
     })
@@ -152,11 +153,11 @@ mod tests {
     #[test]
     #[ignore]
     fn downloads_from_the_vault() {
-        let bytes = fetch(&format!("{CONTENT_URL}adaptive_monument_valley.v0005.zip"), "adaptive_monument_valley.v0005").unwrap();
+        let bytes = fetch(&format!("{CONTENT_URL}adaptive_monument_valley.v0005.zip"), |_, _| {}).unwrap();
         let dir = temp_dir("vault");
         let dest = unpack(&bytes, &dir, "adaptive_monument_valley.v0005").unwrap();
         assert!(dest.join("adaptive_monument_valley_scenario.lua").is_file());
-        assert_eq!(fetch(&format!("{CONTENT_URL}no_such_map.v0001.zip"), "no_such_map.v0001"), Err("it isn't in FAF's map vault".to_owned()));
+        assert_eq!(fetch(&format!("{CONTENT_URL}no_such_map.v0001.zip"), |_, _| {}), Err("it isn't in FAF's map vault".to_owned()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

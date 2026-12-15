@@ -16,13 +16,6 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::fmt;
 use tracing_subscriber::prelude::*;
 
-// The development layout the render tests run against (the program itself
-// finds its files with `install::locate`).
-#[cfg(test)]
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-#[cfg(test)]
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
-
 /// The Tracy layer with `--features tracy`, else nothing.
 #[cfg(feature = "tracy")]
 fn tracy_layer() -> Option<tracing_tracy::TracyLayer> {
@@ -133,11 +126,11 @@ fn main() -> std::process::ExitCode {
         rts_core_engine::engine::set_vfs_dump(path.clone());
     }
     if let Some(dir) = &cli.dump_api {
-        let faf = cli.faf_compare.clone().map(|dir| dir.unwrap_or_else(|| std::env::var("FAF_REPO").unwrap_or_else(|_| "../fa".into()).into()));
+        let faf = cli.faf_compare.clone().map(|dir| dir.unwrap_or_else(install::fa_checkout_dir));
         if let Some(faf) = &faf
             && !faf.join("engine").is_dir()
         {
-            eprintln!("--faf-compare: no FAF checkout at {} (expected its `engine/` folder); pass the path or set FAF_REPO", faf.display());
+            eprintln!("--faf-compare: no FAF checkout at {} (expected its `engine/` folder); pass the path or set RTS_FA", faf.display());
             return std::process::ExitCode::FAILURE;
         }
         return match rts_core_engine::lua_api::dump::write(dir, faf.as_deref()) {
@@ -401,7 +394,7 @@ fn main() -> std::process::ExitCode {
         // The run-ahead process writing the watched replay's keyframes.
         let mut run_ahead: Option<RunAhead> = None;
         loop {
-            let mut engine = match engine::Engine::new_with_vault(&init_path, &game_path, debug_ui_engine.clone(), vault.as_deref()) {
+            let mut engine = match engine::Engine::new(&init_path, &game_path, debug_ui_engine.clone(), vault.as_deref()) {
                 Ok(engine) => engine,
                 Err(e) => {
                     tracing::error!("engine init failed: {e}");

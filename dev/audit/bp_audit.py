@@ -20,8 +20,8 @@ reason, so check a gap in the disassembly before implementing it
     cargo run -- --headless --ticks 1 --no-ai --script dev/audit/bp_dump.lua
     python3 dev/audit/bp_audit.py game.log > docs/api/blueprint-fields.md
 
-Options: --game DIR (default ../Supreme Commander Forged Alliance),
---fa DIR (default ../fa), --all (also list the fields we read).
+Options: --game DIR (default `RTS_GAME_DIR`, else ../Supreme Commander Forged Alliance),
+--fa DIR (default `RTS_FA`, else ../fa), --all (also list the fields we read).
 """
 import argparse
 import glob
@@ -29,6 +29,8 @@ import os
 import re
 import sys
 from collections import defaultdict
+
+from data_paths import FA, GAME, require_checkout, require_game
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, '..', '..'))
@@ -184,10 +186,12 @@ def leaf(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('log')
-    ap.add_argument('--game', default=os.path.join(REPO, '..', 'Supreme Commander Forged Alliance'))
-    ap.add_argument('--fa', default=os.path.join(REPO, '..', 'fa'))
+    ap.add_argument('--game', default=GAME)
+    ap.add_argument('--fa', default=FA)
     ap.add_argument('--all', action='store_true')
     args = ap.parse_args()
+    require_checkout(args.fa)
+    require_game(args.game)
 
     bins = [p for p in (os.path.join(args.game, 'bin', n) for n in ('MohoEngine.dll', 'SupremeCommander.exe', 'ForgedAlliance.exe')) if os.path.exists(p)]
     if not bins:

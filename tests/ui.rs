@@ -1,39 +1,29 @@
 //! The user layer (moho's UI Lua state) with FAF's real scripts: it boots
 //! `/lua/userInit.lua`, and FAF's `maui` classes build controls whose
-//! layout comes out of the draw list. Needs the FAF checkout and game data.
+//! layout comes out of the draw list. Needs FAF's Lua and game data.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use mlua::prelude::*;
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
+use rts_core_engine::test_data::GameData;
 use rts_core_engine::ui::controls::DrawItem;
 use rts_core_engine::ui::UserVm;
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
-
 fn vm() -> Option<UserVm> {
     // Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
-    if !rts_core_engine::test_data::require_game("UI tests") {
-        return None;
-    }
-    Some(vm_on(INIT_LUA_PATH))
+    Some(vm_on(&rts_core_engine::test_data::require_game("UI tests")?))
 }
 
 /// The retail game's own Lua (its `bin/SupComDataPath.lua`, as the
 /// campaign runs), or `None` without the retail install.
 fn retail_vm() -> Option<UserVm> {
-    let init = format!("{FA_PATH}/bin/SupComDataPath.lua");
-    if !rts_core_engine::test_data::require("retail UI tests", &[init.as_str(), FA_PATH]) {
-        return None;
-    }
-    Some(vm_on(&init))
+    Some(vm_on(&rts_core_engine::test_data::require_retail("retail UI tests")?))
 }
 
-fn vm_on(init: &str) -> UserVm {
+fn vm_on(data: &rts_core_engine::test_data::GameData) -> UserVm {
     let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_max_level(tracing::Level::WARN).try_init();
-    let engine = engine::Engine::new(init, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let engine = data.engine();
     let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
     vm.init().expect("userInit.lua");
     // A session always has a map and an army: FAF's game start
@@ -110,10 +100,10 @@ fn engine_stat(vm: &UserVm, path: &[&str]) -> (Option<String>, LuaValue) {
 /// samples `Unit` once a second, as read here with its own loop.
 #[test]
 fn engine_stats_count_the_sims_entities() {
-    if !rts_core_engine::test_data::require_game("UI tests") {
+    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else {
         return;
-    }
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");
     let (sink, rx, _request) = engine::snapshot::channel();
@@ -258,17 +248,17 @@ fn engine_stats_heap_is_the_process_memory() {
 /// `Instance Counts`, `Heap` and `Frame` and formats them once a game
 /// minute; its own code, cut from the mod, runs once here and gets
 /// numbers for every `%d` (missing classes stay its 0). Skipped without
-/// the mod (`../faf-vault/mods/AI-Uveso`).
+/// the mod (`mods/AI-Uveso` in `RTS_VAULT` or `../faf-vault`).
 #[test]
 fn engine_stats_feed_ai_uvesos_report() {
-    let Ok(hook) = std::fs::read_to_string("../faf-vault/mods/AI-Uveso/hook/lua/ui/game/gamemain.lua") else {
-        eprintln!("skipped: no AI-Uveso in ../faf-vault");
+    let Some(hook) = rts_core_engine::test_data::try_vault_dir().and_then(|v| std::fs::read_to_string(v.join("mods/AI-Uveso/hook/lua/ui/game/gamemain.lua")).ok()) else {
+        eprintln!("skipped: no AI-Uveso in vault");
         return;
     };
-    if !rts_core_engine::test_data::require_game("UI tests") {
+    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else {
         return;
-    }
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");
     let (sink, rx, _request) = engine::snapshot::channel();
@@ -1962,10 +1952,10 @@ fn chat_to_the_local_client_loops_back_without_a_network() {
 fn unselected_acu_work_progress_follows_the_sim() {
     use rts_core_engine::engine::sim::entity::EntityWorld;
     use rts_core_engine::engine::snapshot::{self, EntityView};
-    if !rts_core_engine::test_data::require_game("UI tests") {
+    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else {
         return;
-    }
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");
     let acu: u32 = engine
@@ -2696,15 +2686,15 @@ fn faf_profile_created_from_the_main_menu() {
 /// the same, with LOUD's main menu and profile dialog. Skipped without it.
 #[test]
 fn loud_profile_created_from_the_main_menu() {
-    const LOUD_INIT: &str = "../Supreme Commander Forged Alliance/Git-LOUD/bin/SupComDataPath.lua";
-    if !std::path::Path::new(LOUD_INIT).is_file() {
-        eprintln!("skipping: no LOUD at {LOUD_INIT}");
+    let Some(game) = rts_core_engine::test_data::require_game_dir("LOUD UI test") else {
+        return;
+    };
+    let loud_init = game.join("Git-LOUD/bin/SupComDataPath.lua");
+    if !loud_init.is_file() {
+        eprintln!("skipping: no LOUD at {}", loud_init.display());
         return;
     }
-    if !rts_core_engine::test_data::require_game("LOUD UI test") {
-        return;
-    }
-    let engine = engine::Engine::new(LOUD_INIT, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let engine = GameData::new(&loud_init, &game).engine();
     let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
     vm.init().expect("userInit.lua");
     assert_eq!(create_profile_from_the_main_menu(&vm), ["Player", "Tester"]);
@@ -3250,10 +3240,10 @@ fn a_player_keeps_their_armys_view() {
 /// set of defaults over them) and `GetOptions` reads them.
 #[test]
 fn preferences_reach_profiles_by_index() {
-    if !rts_core_engine::test_data::require_game("UI tests") {
+    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else {
         return;
-    }
-    let engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let engine = data.engine();
     let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
     let p = std::env::temp_dir().join(format!("profiles-by-index-{}.prefs", std::process::id()));
     std::fs::write(&p, "profile = {\n current = 1,\n profiles = {\n { Name = 'tester', options = { secondary_adapter = '1920,1080,60', vsync = 0 } },\n },\n}\n").unwrap();
@@ -3424,10 +3414,10 @@ fn ui_unit_values_follow_the_sim() {
 #[test]
 fn sim_build_rate_and_names_reach_the_interface() {
     use rts_core_engine::ui::UnitInfo;
-    if !rts_core_engine::test_data::require_game("UI tests") {
+    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else {
         return;
-    }
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");
     let (sink, rx, _request) = engine::snapshot::channel();
@@ -3976,14 +3966,14 @@ fn set_max_chars_cuts_the_text() {
 #[test]
 fn every_strings_db_key_resolves_through_loc() {
     let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_max_level(tracing::Level::WARN).try_init();
-    if !rts_core_engine::test_data::require_game("UI tests") {
+    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("loc_hook_mod_{}", std::process::id()));
     let hook = dir.join("mods/lochook/hook/loc/us/strings_db.lua");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     std::fs::write(&hook, "\u{feff}\r\nlochook_0001=\"Hooked\"\r\n").unwrap();
-    let engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let engine = data.engine();
     let mut vfs = engine.vfs.read().unwrap().clone();
     vfs.mount_folder(engine::vfs::MountPoint { source: dir.clone(), mountpoint: "/".into() }).expect("mount");
     let vfs = Arc::new(std::sync::RwLock::new(vfs));
@@ -3994,8 +3984,9 @@ fn every_strings_db_key_resolves_through_loc() {
     let lua = vm.lua();
     let loc: mlua::Function = lua.globals().get("LOC").expect("LOC");
     let loc = |s: &str| -> String { loc.call(s).expect("LOC") };
-    // The keys and texts as FAF's file assigns them, read on its own.
-    let src = std::fs::read_to_string("../fa/loc/US/strings_db.lua").expect("strings_db.lua");
+    // The keys and texts as FAF's file assigns them, read on its own (from the unhooked engine VFS).
+    let raw = engine.vfs.read().unwrap().read("/loc/us/strings_db.lua").expect("strings_db.lua");
+    let src = String::from_utf8_lossy(&raw);
     let env = lua.create_table().unwrap();
     lua.load(src.trim_start_matches('\u{feff}')).set_name("=strings_db").set_environment(env.clone()).exec().expect("strings_db.lua");
     let (mut total, mut failed) = (0, Vec::new());

@@ -241,7 +241,7 @@ pub fn install(zip: &[u8], entry: &ModEntry, ours: Option<&str>, mods_dir: &Path
         }
     }
     std::fs::create_dir_all(mods_dir).map_err(|e| format!("couldn't make {}: {e}", mods_dir.display()))?;
-    let partial = vault::unpack_partial(zip, mods_dir, &folder).map_err(|e| format!("couldn't unpack it into {}: {e}", mods_dir.display()))?;
+    let partial = vault::unpack_partial(zip, mods_dir, &folder, &folder).map_err(|e| format!("couldn't unpack it into {}: {e}", mods_dir.display()))?;
     let checked = match read_info_at(&partial, &folder) {
         Some(m) if m.uid == entry.uid => Ok(()),
         Some(m) => Err(format!("the vault's copy is another mod (uid {})", m.uid)),
