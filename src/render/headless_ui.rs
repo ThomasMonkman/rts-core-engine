@@ -468,7 +468,9 @@ mod tests {
     /// `--player-bot` playing army 1 against an AI for 3000 ticks (5
     /// minutes): it has built extractors, power and a factory and made
     /// units (the sim's count), and all of it came as player commands (the
-    /// recording: army 1's builds at points and its factory orders).
+    /// recording: army 1's builds at points, its factory orders and a
+    /// scout's move); with the build ghost looked at first, most builds
+    /// ordered stand.
     #[test]
     fn the_player_bot_builds_a_base_and_an_army_through_player_commands() {
         let Some(data) = rts_core_engine::test_data::require_game("player bot") else {
@@ -505,5 +507,10 @@ mod tests {
         assert!(builds.iter().any(|s| s.command.blueprint.as_deref().is_some_and(|b| b.ends_with("b0101"))), "a factory ordered as a build");
         assert!(builds.iter().all(|s| matches!(s.command.target, engine::sim::command::CommandTarget::Ground(_))), "builds at a point");
         assert!(!mine(K::BuildFactory).is_empty(), "factory orders");
+        // It looks at the build ghost before clicking: most builds stand.
+        let structures = extractors + power + factories;
+        assert!(structures * 10 >= builds.len() * 6, "{structures} structures stand of {} builds ordered", builds.len());
+        // A scout went to look at the enemy.
+        assert!(!mine(K::Move).is_empty(), "a scout sent out");
     }
 }

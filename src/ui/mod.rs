@@ -2567,8 +2567,14 @@ impl UserVm {
 /// `--ui-lua`): translated from SupCom Lua first, as every game script is
 /// (docs/architecture/lua-bridge.md), so it sees the same dialect as FAF's.
 pub fn run_source(lua: &Lua, code: &str, name: &str) -> LuaResult<()> {
+    load_source(lua, code, name)?.call(())
+}
+
+/// [`run_source`]'s chunk, translated and loaded but not run, to be called
+/// with arguments (its `...`): the player bot's mode gets its core.
+pub fn load_source(lua: &Lua, code: &str, name: &str) -> LuaResult<LuaFunction> {
     let code = crate::engine::lua_translation::translate(code);
-    lua.load(code).set_name(name).exec()
+    lua.load(code).set_name(name).into_function()
 }
 
 /// The `CreateUnit` console command (see [`console`]).

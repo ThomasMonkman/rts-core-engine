@@ -903,7 +903,7 @@ mod tests {
         assert!(bot.headless_with_ui, "a headless bot needs the interface");
         assert_eq!(bot.player, Some(1), "a local game's bot plays army 1");
         let built_in = bot.player_bot().unwrap().expect("a bot");
-        assert_eq!((built_in.code.as_str(), built_in.seed), (rts_core_engine::ui::player_bot::BUILT_IN, 7));
+        assert_eq!((built_in.mode.as_str(), built_in.seed), (rts_core_engine::ui::player_bot::SKIRMISH, 7));
         let net = Cli::try_parse_args(["rts", "--headless", "--net-join", "127.0.0.1:16010", "--player-bot"]).unwrap();
         assert_eq!(net.player, None, "a networked game gives the army");
         let own = Cli::try_parse_args(["rts", "--player-bot", "no/such/bot.lua", "--session", "--player", "2"]).unwrap();

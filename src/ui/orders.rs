@@ -161,7 +161,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         })?;
     lua_fn!(lua, global,
         /// Build mode's left click on the ground at `position` (engine
-        /// extension for the player bot, `ui/player_bot.lua`; moho's
+        /// extension for the player bot, `ui/player_bot/core.lua`; moho's
         /// interface only builds a structure from a click): `blueprintid`
         /// for `units` (nil: the selection), snapped as the build ghost is
         /// (onto the nearest deposit for an extractor: off every deposit,
