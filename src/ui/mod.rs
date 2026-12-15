@@ -221,6 +221,19 @@ pub fn command_kind(name: &str) -> Option<crate::engine::sim::command::CommandKi
 /// The map's deposits, for `GetDepositsAroundPoint`.
 struct UiDeposits(Arc<Vec<(u8, f64, f64, f64)>>);
 
+/// The player bot's build ghosts (`__engine_placement`): the spots it asked
+/// about since the driver last took them, and the sim's answers to the
+/// last spots taken (blueprint, the spot as asked, allowed).
+#[derive(Default)]
+struct GhostChecks {
+    asked: Vec<(String, [f32; 3])>,
+    answers: Vec<(String, [f32; 3], bool)>,
+}
+
+/// Spots `__engine_placement` asks about at once (the sim checks each one
+/// with each snapshot until asked others).
+const GHOST_CHECKS_MAX: usize = 16;
+
 /// The units the interface holds a data table for (`__engine_unit_data`:
 /// selected, or looked up), and the beat their basics were last written
 /// for. A held unit's basics are written again when Lua next reads them
@@ -589,6 +602,7 @@ impl UserVm {
         lua.set_app_data(UiWorld::default());
         lua.set_app_data(HeldUnits::default());
         lua.set_app_data(DamagedUnits::default());
+        lua.set_app_data(GhostChecks::default());
         lua_fn!(&lua, global_raw,
             /// `GetUnitById`'s fallback (units.lua): a unit of the latest
             /// snapshot the interface has no data for yet, its data made now.
@@ -641,6 +655,28 @@ impl UserVm {
                 }
                 avatars.sort();
                 Ok(avatars.into_iter().map(|(_, id)| id).collect::<Vec<u32>>())
+            })?;
+        lua_fn!(&lua, global_raw,
+            /// Build mode's ghost for `bp` at `position`, snapped as a build
+            /// click snaps it: whether it shows green (the sim allows the
+            /// structure there) or red (engine extension for the player bot,
+            /// `ui/player_bot/core.lua`; a player sees the ghost's colour
+            /// before clicking). The answer arrives with a later snapshot:
+            /// nil until then, true / false once the sim has checked the
+            /// spot (until other spots are asked about).
+            #[lua(internal)]
+            __engine_placement = |lua, (bp, position): (String, LuaValue)| {
+                let Some(at) = orders::point(&position) else { return Err(LuaError::runtime("__engine_placement: expected a position {x, y, z}")) };
+                let bp = bp.to_lowercase();
+                let same = |b: &str, p: &[f32; 3]| b == bp && (p[0] - at[0]).abs() < 1e-3 && (p[2] - at[2]).abs() < 1e-3;
+                let mut checks = lua.app_data_mut::<GhostChecks>().ok_or_else(|| LuaError::runtime("no ghost checks"))?;
+                if let Some(a) = checks.answers.iter().find(|a| same(&a.0, &a.1)) {
+                    return Ok(Some(a.2));
+                }
+                if checks.asked.len() < GHOST_CHECKS_MAX && !checks.asked.iter().any(|a| same(&a.0, &a.1)) {
+                    checks.asked.push((bp, at));
+                }
+                Ok(None)
             })?;
         lua_fn!(&lua, global_raw,
             /// Other armies' units as the focus army's player sees them on the
@@ -1308,6 +1344,21 @@ impl UserVm {
     }
 
     /// The map's resource deposits (`GetDepositsAroundPoint`).
+    /// The build ghosts the interface asked about since the last call
+    /// (`__engine_placement`: blueprint, spot as asked), if any: the
+    /// renderer has the sim check them, in place of the last ones.
+    pub fn take_ghost_checks(&self) -> Vec<(String, [f32; 3])> {
+        self.lua.app_data_mut::<GhostChecks>().map(|mut c| std::mem::take(&mut c.asked)).unwrap_or_default()
+    }
+
+    /// The sim's answers to the build ghosts last taken
+    /// ([`Self::take_ghost_checks`]): blueprint, spot as asked, allowed.
+    pub fn set_ghost_answers(&self, answers: Vec<(String, [f32; 3], bool)>) {
+        if let Some(mut c) = self.lua.app_data_mut::<GhostChecks>() {
+            c.answers = answers;
+        }
+    }
+
     pub fn set_deposits(&self, deposits: Arc<Vec<(u8, f64, f64, f64)>>) {
         self.lua.set_app_data(UiDeposits(deposits));
     }

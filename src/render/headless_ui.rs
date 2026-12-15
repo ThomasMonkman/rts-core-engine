@@ -58,6 +58,7 @@ struct Driver {
     prefs: Option<std::path::PathBuf>,
     ui_lua: Option<String>,
     player_bot: Option<rts_core_engine::ui::player_bot::PlayerBot>,
+    ghosts: super::frame::GhostChecks,
     ui_tick: u64,
     selection: Vec<u32>,
     alliances: Option<Arc<Vec<(u32, u32, rts_core_engine::engine::sim::army::Alliance)>>>,
@@ -86,6 +87,7 @@ pub fn run(rx: Receiver<Snapshot>, request: SharedDebugRequest, handled: Sender<
         prefs: options.prefs,
         ui_lua: options.ui_lua,
         player_bot: options.player_bot,
+        ghosts: Default::default(),
         ui_tick: u64::MAX,
         selection: Vec::new(),
         alliances: None,
@@ -248,6 +250,11 @@ impl Driver {
                 vm.set_deposits(d.clone());
             }
             let _ = vm.refresh_held_units(&self.selection);
+            if let Some(query) = self.ghosts.beat(w, vm)
+                && let Ok(mut r) = self.request.lock()
+            {
+                r.placement = query;
+            }
 
             if vm.update_units(&w.interface_units(&self.selection)).unwrap_or(false)
                 && let Err(e) = vm.refresh_selection()
@@ -456,6 +463,7 @@ mod tests {
         assert_eq!(view, View::Observer, "the interface handed over an observer's view");
         assert!(!shown.fog, "no fog: {shown:?}");
         assert!(shown.enemy_seen > 0 && shown.enemy_unseen == 0, "army 2 shown as it is: {shown:?}");
+    }
 
     /// `--player-bot` playing army 1 against an AI for 3000 ticks (5
     /// minutes): it has built extractors, power and a factory and made
@@ -463,17 +471,18 @@ mod tests {
     /// recording: army 1's builds at points and its factory orders).
     #[test]
     fn the_player_bot_builds_a_base_and_an_army_through_player_commands() {
-        if !rts_core_engine::test_data::require_game("player bot") {
+        let Some(data) = rts_core_engine::test_data::require_game("player bot") else {
             return;
-        }
+        };
         use engine::sim::command::CommandKind as K;
         let record = std::env::temp_dir().join(format!("rts-player-bot-{}.rec", std::process::id()));
         let (mut sink, rx, request) = engine::snapshot::channel();
         let handled = sink.lockstep();
         let (orders, link) = engine::sim::input::channel();
         let path = record.clone();
+        let data = data.clone();
         let sim = std::thread::spawn(move || {
-            let mut engine = engine::Engine::new(crate::INIT_LUA_PATH, crate::FA_PATH, std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new()))).expect("engine");
+            let mut engine = data.engine();
             engine.set_snapshot_sink(sink);
             engine.set_input_link(link);
             engine.record_commands(&path).expect("recording");

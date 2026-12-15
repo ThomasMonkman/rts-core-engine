@@ -591,6 +591,60 @@ pub(crate) fn build_click_spot(world: &crate::render::world::World, vm: &rts_cor
     Some(crate::render::player::snap_to_footprint(world, ground, vm.footprint(bp).unwrap_or((1.0, 1.0))))
 }
 
+/// The interface's build-ghost checks being answered (`__engine_placement`,
+/// the player bot's look at the ghost before its build click): each
+/// blueprint and spot as asked, where build mode puts it (`None`: off every
+/// deposit, red at once), and whether the sim has answered.
+#[derive(Default)]
+pub(crate) struct GhostChecks {
+    spots: Vec<(String, [f32; 3], Option<glam::Vec3>)>,
+    open: bool,
+}
+
+impl GhostChecks {
+    /// One beat: the sim's answers to the open checks go to the interface
+    /// (once all are in, the checks close), then any it asked since take
+    /// their place. The placement query's part for them: `None` unchanged.
+    pub(crate) fn beat(&mut self, world: &crate::render::world::World, vm: &rts_core_engine::ui::UserVm) -> Option<Vec<(String, [f32; 3])>> {
+        let mut query = None;
+        if self.open {
+            let answers: Vec<(String, [f32; 3], bool)> = self
+                .spots
+                .iter()
+                .filter_map(|(bp, at, spot)| match spot {
+                    None => Some((bp.clone(), *at, false)),
+                    Some(p) => placement_exact(&world.placement, bp, *p).map(|ok| (bp.clone(), *at, ok && !off_deposit(world, vm, bp, *p))),
+                })
+                .collect();
+            if answers.len() == self.spots.len() {
+                self.open = false;
+                query = Some(Vec::new());
+            }
+            vm.set_ghost_answers(answers);
+        }
+        let asked = vm.take_ghost_checks();
+        if !asked.is_empty() {
+            self.spots = asked.into_iter().map(|(bp, at)| { let spot = build_click_spot(world, vm, &bp, glam::Vec3::from_array(at)); (bp, at, spot) }).collect();
+            self.open = true;
+            query = Some(self.query());
+        }
+        query
+    }
+
+    /// The open checks' spots, for the sim's placement query.
+    pub(crate) fn query(&self) -> Vec<(String, [f32; 3])> {
+        if !self.open {
+            return Vec::new();
+        }
+        self.spots.iter().filter_map(|(bp, _, spot)| Some((bp.clone(), spot.as_ref()?.to_array()))).collect()
+    }
+}
+
+/// The sim's verdict on exactly `bp` at `position`, if it has given one.
+fn placement_exact(answers: &[(String, [f32; 3], Option<[f32; 4]>, bool)], bp: &str, position: glam::Vec3) -> Option<bool> {
+    answers.iter().find(|a| a.0 == bp && (a.1[0] - position.x).abs() < 1e-3 && (a.1[2] - position.z).abs() < 1e-3).map(|a| a.3)
+}
+
 /// A deposit-bound structure (mass extractor, hydrocarbon plant) goes
 /// exactly on the deposit nearest the cursor, as the game's ghost snaps
 /// onto it; `None` when there's no such deposit near.
@@ -734,7 +788,9 @@ fn update_build_ghost(s: &mut RenderState) {
         },
         _ => Vec::new(),
     };
-    let query: Vec<(String, [f32; 3])> = spots.iter().map(|(bp, p)| (bp.clone(), p.to_array())).collect();
+    // The cursor's ghosts first (answers are matched by slot), then the
+    // interface's own checks.
+    let query: Vec<(String, [f32; 3])> = spots.iter().map(|(bp, p)| (bp.clone(), p.to_array())).chain(s.ghost_checks.query()).collect();
     // Who the player sees and hears as (fog of war, sound culling); a
     // window with no interface (yet) sees everything.
     let view = s.ui.as_ref().map_or(crate::engine::snapshot::View::Observer, |vm| vm.view());
@@ -1679,6 +1735,8 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         let known_span = rts_core_engine::prof_span!("beat: held units refresh");
         let _ = vm.refresh_held_units(&s.ui_selection);
         drop(known_span);
+        // (Asked of the sim with the cursor's ghost: `update_build_ghost`.)
+        let _ = s.ghost_checks.beat(&s.world, vm);
 
         {
             let _s = rts_core_engine::prof_span!("beat: selection refresh");

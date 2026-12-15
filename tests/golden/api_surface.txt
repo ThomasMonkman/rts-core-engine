@@ -1262,6 +1262,7 @@ user __engine_cue_busy native
 user __engine_filter_category luau
 user __engine_find_unit native
 user __engine_idle_units native
+user __engine_placement native
 user __engine_predict_command luau
 user __engine_refresh_unit native
 user __engine_select_by_category native

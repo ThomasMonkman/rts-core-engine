@@ -88,7 +88,7 @@ fn order(units: Option<Vec<u32>>, command: Option<String>, params: &LuaValue, cl
 }
 
 /// A position table, `{x, y, z}` or `{x = , y = , z = }`.
-fn point(params: &LuaValue) -> Option<[f32; 3]> {
+pub(crate) fn point(params: &LuaValue) -> Option<[f32; 3]> {
     let LuaValue::Table(t) = params else { return None };
     let get = |i: i64, k: &str| -> Option<f32> {
         let v = t.raw_get::<Option<f64>>(i).ok().flatten().or_else(|| t.raw_get::<Option<f64>>(k).ok().flatten())?;
