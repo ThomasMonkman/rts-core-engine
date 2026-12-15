@@ -103,23 +103,54 @@ impl std::fmt::Display for Missing {
     }
 }
 
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The folder the environment variable `var` names, if it's set.
+pub(crate) fn env_given(var: &'static str) -> Option<Given> {
+    env_path(var).map(|path| Given { path, by: var })
+}
+
+fn given_path(flag: Option<&Path>, by: &'static str, var: &'static str) -> Option<Given> {
+    flag.map(|p| Given { path: p.to_path_buf(), by }).or_else(|| env_given(var))
+}
+
 /// Finds both locations; see the module docs for the order.
 pub fn locate(overrides: &Overrides) -> Result<Install, Missing> {
-    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let given = |flag: &Option<PathBuf>, by: &'static str, var: &'static str| flag.clone().map(|path| Given { path, by }).or_else(|| env(var).map(|path| Given { path, by: var }));
-    locate_from(given(&overrides.fa, "--fa", "RTS_FA"), given(&overrides.game, "--game-dir", "RTS_GAME_DIR"), read_settings())
+    locate_from(given_path(overrides.fa.as_deref(), "--fa", "RTS_FA"), given_path(overrides.game.as_deref(), "--game-dir", "RTS_GAME_DIR"), read_settings())
+}
+
+/// Finds the Forged Alliance install folder alone, where [`locate`] would
+/// without command-line overrides.
+pub fn locate_game() -> Result<PathBuf, Missing> {
+    let given = env_given("RTS_GAME_DIR");
+    let settings = read_settings();
+    let init = locate_init_from(env_given("RTS_FA").as_ref(), settings.fa);
+    match locate_game_from(given.as_ref(), settings.game, init.as_ref().map(|(_, i)| i.as_path())) {
+        Some((_, path)) => Ok(path),
+        None => Err(Missing { game: true, game_given: given, ..Default::default() }),
+    }
+}
+
+fn locate_init_from(explicit_fa: Option<&Given>, saved: Option<PathBuf>) -> Option<(&'static str, PathBuf)> {
+    match explicit_fa {
+        // Given but wrong: say so rather than quietly using something else.
+        Some(g) => init_file(&g.path).map(|i| (g.by, i)),
+        None => fa_candidates(saved).into_iter().find_map(|(from, p)| Some((from, init_file(&p)?))),
+    }
+}
+
+fn locate_game_from(explicit_game: Option<&Given>, saved: Option<PathBuf>, init: Option<&Path>) -> Option<(&'static str, PathBuf)> {
+    match explicit_game {
+        Some(g) => is_game_dir(&g.path).then(|| (g.by, g.path.clone())),
+        None => game_candidates(saved, init).into_iter().find(|(_, p)| is_game_dir(p)),
+    }
 }
 
 fn locate_from(explicit_fa: Option<Given>, explicit_game: Option<Given>, settings: Settings) -> Result<Install, Missing> {
-    let init = match &explicit_fa {
-        // Given but wrong: say so rather than quietly using something else.
-        Some(g) => init_file(&g.path).map(|i| (g.by, i)),
-        None => fa_candidates(settings.fa).into_iter().find_map(|(from, p)| Some((from, init_file(&p)?))),
-    };
-    let game = match &explicit_game {
-        Some(g) => is_game_dir(&g.path).then(|| (g.by, g.path.clone())),
-        None => game_candidates(settings.game, init.as_ref().map(|(_, i)| i.as_path())).into_iter().find(|(_, p)| is_game_dir(p)),
-    };
+    let init = locate_init_from(explicit_fa.as_ref(), settings.fa);
+    let game = locate_game_from(explicit_game.as_ref(), settings.game, init.as_ref().map(|(_, i)| i.as_path()));
     match (init, game) {
         (Some((init_from, init)), Some((game_from, game))) => Ok(Install { init, game, init_from, game_from }),
         (init, game) => Err(Missing { fa_given: explicit_fa.filter(|_| init.is_none()), game_given: explicit_game.filter(|_| game.is_none()), fa: init.is_none(), game: game.is_none() }),
@@ -144,6 +175,12 @@ fn is_vault_dir(path: &Path) -> bool {
 /// A Forged Alliance install: has the game's unit archive.
 pub fn is_game_dir(path: &Path) -> bool {
     path.join(GAME_FILE).is_file()
+}
+
+fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
 }
 
 /// Where FAF's Lua is looked for, in order, each with what it is.
@@ -192,29 +229,67 @@ fn exe_dirs() -> Vec<PathBuf> {
 /// `~/.faforever/bin/ForgedAlliance.exe`).
 fn faf_client_dir() -> Option<PathBuf> {
     let dir = if cfg!(windows) {
-        std::env::var_os("ProgramData").map(PathBuf::from)?.join("FAForever")
+        env_path("ProgramData")?.join("FAForever")
     } else {
         home_dir()?.join(".faforever")
     };
     Some(dir).filter(|d| d.is_dir())
 }
 
+/// Reads a Windows `REG_SZ` string value as a path, or `None` if absent.
+#[cfg(windows)]
+fn reg_path(root: windows_sys::Win32::System::Registry::HKEY, subkey: &str, value: &str) -> Option<PathBuf> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let subkey = wide(subkey);
+    let value = wide(value);
+    let mut bytes: u32 = 0;
+    let status = unsafe { RegGetValueW(root, subkey.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes) };
+    if status != ERROR_SUCCESS || bytes < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+    let status = unsafe { RegGetValueW(root, subkey.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut bytes) };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let text = String::from_utf16_lossy(&buf[..len]);
+    (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
 /// Every Steam library folder (each listed in the Steam install's
-/// `steamapps/libraryfolders.vdf`), the Steam install's own first.
+/// `config/libraryfolders.vdf` or `steamapps/libraryfolders.vdf`), the Steam
+/// install's own first.
 fn steam_libraries() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
-    if cfg!(windows) {
-        roots.extend(["ProgramFiles(x86)", "ProgramFiles"].iter().filter_map(std::env::var_os).map(|p| PathBuf::from(p).join("Steam")));
-    } else if let Some(home) = home_dir() {
-        let xdg_data = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
-        roots.extend(unix_steam_roots(&home, xdg_data));
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        for (hkey, subkey, value) in [
+            (HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+            (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+            (HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+        ] {
+            if let Some(p) = reg_path(hkey, subkey, value) {
+                roots.push(p);
+            }
+        }
+        roots.extend(["ProgramFiles(x86)", "ProgramFiles"].into_iter().filter_map(env_path).map(|p| p.join("Steam")));
+    }
+    #[cfg(not(windows))]
+    if let Some(home) = home_dir() {
+        roots.extend(unix_steam_roots(&home, env_path("XDG_DATA_HOME")));
     }
     let mut libs = Vec::new();
     for root in roots.into_iter().filter(|r| r.is_dir()) {
-        let listed = std::fs::read_to_string(root.join("steamapps/libraryfolders.vdf")).map(|t| vdf_paths(&t)).unwrap_or_default();
-        for lib in std::iter::once(root).chain(listed) {
-            if !libs.contains(&lib) {
-                libs.push(lib);
+        push_unique(&mut libs, root.clone());
+        for vdf in ["config/libraryfolders.vdf", "steamapps/libraryfolders.vdf"] {
+            if let Ok(text) = std::fs::read_to_string(root.join(vdf)) {
+                for lib in vdf_paths(&text) {
+                    push_unique(&mut libs, lib);
+                }
             }
         }
     }
@@ -222,14 +297,16 @@ fn steam_libraries() -> Vec<PathBuf> {
 }
 
 /// Where Steam installs itself outside Windows: macOS's, then Linux's
-/// native (`$XDG_DATA_HOME`, `~/.local/share`; `~/.steam/steam` links
-/// there), Flatpak and Snap ones.
+/// native (`$XDG_DATA_HOME`, `~/.local/share`; `~/.steam/steam` and
+/// `~/.steam/debian-installation` on Debian/Ubuntu), Flatpak and Snap ones.
+#[cfg(any(not(windows), test))]
 fn unix_steam_roots(home: &Path, xdg_data: Option<PathBuf>) -> Vec<PathBuf> {
     let mut roots = vec![home.join("Library/Application Support/Steam")];
     roots.extend(xdg_data.map(|d| d.join("Steam")));
     roots.extend([
         home.join(".local/share/Steam"),
         home.join(".steam/steam"),
+        home.join(".steam/debian-installation"),
         home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
         home.join("snap/steam/common/.local/share/Steam"),
     ]);
@@ -246,21 +323,37 @@ fn vdf_paths(text: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// GOG installs: any "... Forged Alliance" folder in GOG's default places.
+/// GOG / Heroic installs: the Windows Registry's entries, then any "... Forged
+/// Alliance" folder in the default GOG Galaxy / offline installer folders on
+/// Windows, or in `~/GOG Games`, `~/Games/Heroic` and `~/Games` on macOS and
+/// Linux.
 fn gog_dirs() -> Vec<PathBuf> {
-    if !cfg!(windows) {
-        return vec![];
-    }
-    let mut parents = vec![PathBuf::from(r"C:\GOG Games")];
-    parents.extend(std::env::var_os("ProgramFiles(x86)").map(|p| PathBuf::from(p).join(r"GOG Galaxy\Games")));
-    let mut found: Vec<PathBuf> = parents
+    let mut found: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    let parents = {
+        use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+        // GOG's id for Supreme Commander - Forged Alliance.
+        for key in [r"SOFTWARE\WOW6432Node\GOG.com\Games\1444785261", r"SOFTWARE\GOG.com\Games\1444785261"] {
+            found.extend(reg_path(HKEY_LOCAL_MACHINE, key, "path"));
+        }
+        let sys_drive = std::env::var("SystemDrive").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "C:".to_owned());
+        let mut parents = vec![PathBuf::from(format!(r"{}\GOG Games", sys_drive.trim_end_matches(['\\', '/'])))];
+        parents.extend(["ProgramFiles(x86)", "ProgramFiles"].into_iter().filter_map(env_path).map(|p| p.join(r"GOG Galaxy\Games")));
+        parents
+    };
+    #[cfg(not(windows))]
+    let parents = home_dir()
+        .map(|h| vec![h.join("GOG Games"), h.join("Games/Heroic"), h.join("Games")])
+        .unwrap_or_default();
+    let mut scanned: Vec<PathBuf> = parents
         .iter()
         .filter_map(|p| std::fs::read_dir(p).ok())
         .flatten()
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("forged alliance")))
         .collect();
-    found.sort();
+    scanned.sort();
+    found.extend(scanned);
     found
 }
 
@@ -273,7 +366,7 @@ fn lua_string(text: &str, name: &str) -> Option<String> {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).filter(|h| !h.is_empty()).map(PathBuf::from)
+    env_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
 }
 
 /// The engine's folder name in the OS's settings and cache folders. Every
@@ -306,11 +399,11 @@ pub fn config_dir() -> Option<PathBuf> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let base = if cfg!(windows) {
-            std::env::var_os("APPDATA").map(PathBuf::from)
+            env_path("APPDATA")
         } else if cfg!(target_os = "macos") {
             home_dir().map(|h| h.join("Library/Application Support"))
         } else {
-            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| home_dir().map(|h| h.join(".config")))
+            env_path("XDG_CONFIG_HOME").or_else(|| home_dir().map(|h| h.join(".config")))
         };
         base.map(|b| app_dir_in(&b))
     })
@@ -322,11 +415,11 @@ pub fn config_dir() -> Option<PathBuf> {
 /// or `~/.cache/rts-core-engine` (`$XDG_CACHE_HOME`). Safe to delete.
 pub fn cache_dir() -> Option<PathBuf> {
     if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join(APP_DIR).join("cache"))
+        env_path("LOCALAPPDATA").map(|b| b.join(APP_DIR).join("cache"))
     } else if cfg!(target_os = "macos") {
         home_dir().map(|h| h.join("Library/Caches").join(APP_DIR))
     } else {
-        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| home_dir().map(|h| h.join(".cache"))).map(|b| b.join(APP_DIR))
+        env_path("XDG_CACHE_HOME").or_else(|| home_dir().map(|h| h.join(".cache"))).map(|b| b.join(APP_DIR))
     }
 }
 
@@ -380,7 +473,7 @@ pub fn faf_prefs_path() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
-    let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from)?;
+    let local = env_path("LOCALAPPDATA")?;
     Some(local.join("Gas Powered Games").join(GAME_FOLDER).join("Game.prefs"))
 }
 
