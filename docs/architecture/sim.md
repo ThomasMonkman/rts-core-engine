@@ -91,6 +91,14 @@ biggest bubble. Moves, shape changes (`set_collision_override`: FAF drops a bubb
 it's down) and `destroy` re-list it. Area damage, damage rings, beams and the projectile step's
 shield gather ask it, never the whole world.
 
+Area damage, beams and projectile hit tests read units from a fourth index, the reach index
+(`spatial::ReachIndex`, `EntityWorld::index_unit_reaches`). It is rebuilt at the start of the
+Weapons and Projectiles stages, when few units will move before the next motion: 4-unit cells (32
+for units of reach over 8) holding each unit's position, collision reach and army inline, so a
+query rejects most candidates without reading the entities. A unit moved, reshaped or spawned
+after the build is tested as it is now, from a short list; past 64 of those (the motion stage),
+the index is off and queries read the 32-unit grid. Either way a query finds the same units.
+
 Other indexes, all kept in id order so passes need no sort:
 
 - `units()` / `unit_indices()`: every unit; `units_of(army)`: one army's (AI brain queries such

@@ -113,6 +113,11 @@ pub fn step(lua: &Lua) -> LuaResult<()> {
     contain(lua, tick, crate::engine::api::sacrifice::tick(lua))?;
     contain(lua, tick, crate::engine::api::special_action::tick(lua))?;
     enter(Phase::Weapons);
+    // Weapons and scripts query units on beams and in blasts, and few
+    // units move until the motion stage: index them by fine cell.
+    if let Some(mut w) = lua.app_data_mut::<crate::engine::sim::entity::EntityWorld>() {
+        w.index_unit_reaches();
+    }
     contain(lua, tick, crate::engine::api::overcharge::tick(lua))?;
     contain(lua, tick, crate::engine::api::weapon::tick(lua))?;
     contain(lua, tick, crate::engine::api::beam::tick(lua))?;
@@ -162,6 +167,10 @@ pub fn step(lua: &Lua) -> LuaResult<()> {
         crate::engine::sim::fall_down::tick(&mut w, &mut m);
     }
     enter(Phase::Projectiles);
+    // Again after the motion, for the projectiles' hit tests and blasts.
+    if let Some(mut w) = lua.app_data_mut::<crate::engine::sim::entity::EntityWorld>() {
+        w.index_unit_reaches();
+    }
     contain(lua, tick, crate::engine::api::projectile::tick(lua))?;
     contain(lua, tick, crate::engine::api::unit::health_changes_tick(lua))?;
     enter(Phase::Intel);

@@ -1536,11 +1536,6 @@ fn first_unit_hit(
     use crate::engine::sim::army::Alliance;
     let Scan { ids: buf, hits } = scan;
     buf.clear();
-    world.units_reaching(from.x.min(to.x), from.z.min(to.z), from.x.max(to.x), from.z.max(to.z), buf);
-    // Every hit is kept when only the launcher and last hit are passed
-    // through (see [`UnitHits`]).
-    let keep = friends && env.skip.is_empty();
-    *hits = UnitHits { valid: keep, launcher: p.launcher, last_hit: p.last_hit, ..UnitHits::default() };
     let friendly = |other: Option<u32>| match (army, other) {
         (Some(a), Some(b)) => match env.armies {
             Some(armies) => armies.alliance(a, b) == Alliance::Ally,
@@ -1548,6 +1543,11 @@ fn first_unit_hit(
         },
         _ => false,
     };
+    world.units_on_segment(from, to, |b| !friends && friendly(Some(b)), buf);
+    // Every hit is kept when only the launcher and last hit are passed
+    // through (see [`UnitHits`]).
+    let keep = friends && env.skip.is_empty();
+    *hits = UnitHits { valid: keep, launcher: p.launcher, last_hit: p.last_hit, ..UnitHits::default() };
     let lo = FxVec3 { x: from.x.min(to.x), y: from.y.min(to.y), z: from.z.min(to.z) };
     let hi = FxVec3 { x: from.x.max(to.x), y: from.y.max(to.y), z: from.z.max(to.z) };
     let mut best: Option<(Fx, EntityId, crate::engine::sim::layer::Layer)> = None;

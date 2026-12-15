@@ -379,6 +379,28 @@ fn spatial(c: &mut Criterion) {
         c.bench_function("spatial/damage area r4 origins (2000 units)", |b| b.iter(|| black_box(w.in_shell(Indexed::Units, at, Fx::ZERO, Fx::from_num(4)))));
         c.bench_function("spatial/damage area r4 shapes (2000 units)", |b| b.iter(|| black_box(w.touching_sphere(Indexed::Units, at, Fx::from_num(4)))));
         c.bench_function("spatial/damage ring r2-4 shapes (2000 units)", |b| b.iter(|| black_box(w.touching_shell(Indexed::Units, at, Fx::from_num(2), Fx::from_num(4)))));
+        // A beam's or projectile's candidates: an 8-long diagonal segment
+        // through the clump, from the unit grid and from the per-tick reach
+        // index (and the index's build, twice a tick).
+        let (from, to) = (FxVec3::from_f64(508.0, 1.0, 508.0), FxVec3::from_f64(514.0, 0.5, 513.0));
+        let mut near = Vec::new();
+        c.bench_function("spatial/segment candidates grid (2000 units)", |b| {
+            b.iter(|| {
+                near.clear();
+                w.units_on_segment(from, to, |_| false, &mut near);
+                black_box(near.len())
+            })
+        });
+        c.bench_function("spatial/reach index build (2000 units)", |b| b.iter(|| w.index_unit_reaches()));
+        c.bench_function("spatial/segment candidates indexed (2000 units)", |b| {
+            b.iter(|| {
+                near.clear();
+                w.units_on_segment(from, to, |_| false, &mut near);
+                black_box(near.len())
+            })
+        });
+        c.bench_function("spatial/damage area r4 shapes indexed (2000 units)", |b| b.iter(|| black_box(w.touching_sphere(Indexed::Units, at, Fx::from_num(4)))));
+        w.unindex_unit_reaches();
     }
 
     // Area damage's shield pass (four per crashing plane, once per blast):

@@ -41,7 +41,7 @@ use crate::engine::sim::intel::IntelMap;
 
 use crate::engine::api::blueprints::BlueprintKind;
 use crate::engine::sim::math::{Fx, FxQuat, FxVec3};
-use crate::engine::sim::spatial::{CellRect, SpatialGrid};
+use crate::engine::sim::spatial::{CellRect, ReachIndex, SpatialGrid};
 
 pub type EntityId = u32;
 
@@ -676,7 +676,17 @@ pub struct EntityWorld {
     /// sim's results.
     #[serde(skip)]
     unit_epoch: u64,
+    /// The live units by fine cell with their positions and reaches, built
+    /// at fixed points of the tick ([`EntityWorld::index_unit_reaches`]) for
+    /// area damage and beam / projectile hit tests in a crowd. Bookkeeping
+    /// only: a query finds the same with it or without.
+    #[serde(skip)]
+    reach_index: ReachIndex,
 }
+
+/// Units above which [`EntityWorld::index_unit_reaches`] reads them in
+/// parallel (~waking rayon's ~100 µs against a few ns each).
+const REACH_INDEX_PARALLEL_MIN: usize = 8192;
 
 /// Which spatial index a query reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -765,6 +775,9 @@ impl EntityWorld {
             e.grid_cell = grid.cell_of(e.position);
             grid.insert_reaching(id, e.grid_cell, crate::engine::sim::collision::reach(&e.collision_shape()));
         }
+        if kind == EntityKind::Unit {
+            self.reach_index.changed(id);
+        }
         if kind == EntityKind::Prop {
             self.note_prop(id);
         }
@@ -831,7 +844,10 @@ impl EntityWorld {
         let r = crate::engine::sim::collision::reach(&e.collision_shape());
         let (cell, kind) = (e.grid_cell, e.kind);
         match kind {
-            EntityKind::Unit => self.unit_reach = self.unit_reach.max(r),
+            EntityKind::Unit => {
+                self.unit_reach = self.unit_reach.max(r);
+                self.reach_index.changed(id);
+            }
             EntityKind::Prop => self.prop_reach = self.prop_reach.max(r),
             _ => {}
         }
@@ -876,6 +892,7 @@ impl EntityWorld {
         self.prop_grid = SpatialGrid::new(width, height);
         self.volume_grid = SpatialGrid::new(width, height);
         self.volume_cells.clear();
+        self.reach_index.off();
         for i in 0..self.dense.len() {
             self.index_volume(i);
         }
@@ -895,7 +912,10 @@ impl EntityWorld {
     fn move_to(&mut self, i: usize, p: FxVec3) {
         match self.dense[i].kind {
             EntityKind::Prop => self.note_prop(self.dense[i].id),
-            EntityKind::Unit => self.unit_epoch += 1,
+            EntityKind::Unit => {
+                self.unit_epoch += 1;
+                self.reach_index.changed(self.dense[i].id);
+            }
             _ => {}
         }
         let e = &mut self.dense[i];
@@ -966,13 +986,21 @@ impl EntityWorld {
             Indexed::Props => self.prop_reach,
         };
         let mut ids = Vec::new();
-        // Only cells something in which can reach the sphere's box (the
-        // test below drops the rest anyway).
-        self.grid(which).for_each_reaching(center.x - r, center.z - r, center.x + r, center.z + r, reach - r, |id| ids.push(id));
+        if which == Indexed::Units && self.reach_index.is_on() {
+            // Only units whose own reach gets to the sphere's box (the test
+            // below would drop the rest).
+            self.units_reaching(center.x - r, center.z - r, center.x + r, center.z + r, &mut ids);
+        } else {
+            // Only cells something in which can reach the sphere's box (the
+            // test below drops the rest anyway).
+            self.grid(which).for_each_reaching(center.x - r, center.z - r, center.x + r, center.z + r, reach - r, |id| ids.push(id));
+        }
         let (r2, min2) = (r.saturating_mul(r), min_r.saturating_mul(min_r));
         let inner = min_r > Fx::ZERO;
         ids.retain(|&id| {
-            let Some(e) = self.get(id) else { return false };
+            // (The reach index still lists units destroyed since it was
+            // built; the grid doesn't.)
+            let Some(e) = self.get(id).filter(|e| e.in_grid()) else { return false };
             // Cheap reject first: further than any shape reaches.
             let (dx, dz) = (e.position.x - center.x, e.position.z - center.z);
             if dx.abs() > reach || dz.abs() > reach {
@@ -1025,8 +1053,56 @@ impl EntityWorld {
     /// less the cells none of whose units' own reach gets to the box
     /// ([`SpatialGrid::for_each_reaching`]). Unsorted, no exact test: every
     /// unit left out is further from the box, on X or Z, than its reach.
+    ///
+    /// From the reach index while it's on ([`EntityWorld::index_unit_reaches`]):
+    /// then only units within their own reach of the box on X and Z, though
+    /// some destroyed since the index was built (callers test
+    /// `destroyed`).
     pub fn units_reaching(&self, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx, out: &mut Vec<EntityId>) {
-        self.grid.for_each_reaching(min_x, min_z, max_x, max_z, self.unit_reach, |id| out.push(id));
+        if self.reach_index.is_on() {
+            self.reach_index.for_each_reaching(min_x, min_z, max_x, max_z, |id| out.push(id));
+            // Units moved, reshaped or spawned since: as they are now.
+            out.extend(self.reach_index.changed_ids().iter().copied().filter(|&id| self.get(id).is_some_and(|e| e.in_grid())));
+        } else {
+            self.grid.for_each_reaching(min_x, min_z, max_x, max_z, self.unit_reach, |id| out.push(id));
+        }
+    }
+
+    /// The live units whose collision shape may touch the segment `from`..
+    /// `to`: [`EntityWorld::units_reaching`] its box, or, from the reach
+    /// index, only those within their own reach of it on every axis
+    /// somewhere along it (`ReachIndex::for_each_on_segment`). Unsorted, no
+    /// exact test; may hold units destroyed since the index was built.
+    /// From the index, units of an army `skip_army` answers true for are
+    /// left out (callers still test them: the grid doesn't leave them out).
+    pub fn units_on_segment(&self, from: FxVec3, to: FxVec3, skip_army: impl Fn(u32) -> bool, out: &mut Vec<EntityId>) {
+        if self.reach_index.is_on() {
+            self.reach_index.for_each_on_segment(from, to, &skip_army, |id| out.push(id));
+            out.extend(self.reach_index.changed_ids().iter().copied().filter(|&id| self.get(id).is_some_and(|e| e.in_grid() && !e.army.is_some_and(&skip_army))));
+        } else {
+            self.units_reaching(from.x.min(to.x), from.z.min(to.z), from.x.max(to.x), from.z.max(to.z), out);
+        }
+    }
+
+    /// Rebuilds the reach index ([`EntityWorld::units_reaching`]) from every
+    /// live unit as it is now, and turns it on until too many units change
+    /// (the motion stage). Call it where queries follow and few units move.
+    pub fn index_unit_reaches(&mut self) {
+        let entry = |e: &Entity| (e.id, e.position, crate::engine::sim::collision::reach(&e.collision_shape()), e.army.unwrap_or(ReachIndex::NO_ARMY));
+        let units: Vec<(EntityId, FxVec3, Fx, u32)> = if self.unit_slots.len() >= REACH_INDEX_PARALLEL_MIN {
+            use rayon::prelude::*;
+            self.par_units().filter(|e| e.in_grid()).map(entry).collect()
+        } else {
+            self.units().filter(|e| e.in_grid()).map(entry).collect()
+        };
+        let (width, height) = self.grid.extent();
+        self.reach_index.build(width, height, &units);
+    }
+
+    /// Turns the reach index off (queries read the unit grid) until the
+    /// next [`EntityWorld::index_unit_reaches`].
+    pub fn unindex_unit_reaches(&mut self) {
+        self.reach_index.off();
     }
 
     /// Every live unit in a grid cell overlapping the XZ box (unsorted, no
@@ -2072,6 +2148,168 @@ mod tests {
             want.sort_unstable();
             assert_eq!(w.touching_sphere(Indexed::Units, center, r), want);
         }
+    }
+
+    /// The reach index gives the same area-damage gathers and the same
+    /// unit candidates (after the per-unit reach test callers apply) as
+    /// the unit grid, on random crowds: units big and small, on and off the
+    /// map, then some moved, reshaped, destroyed or spawned after the build,
+    /// and past `ReachIndex::MAX_CHANGED` changes (index off).
+    #[test]
+    fn reach_index_matches_the_grid() {
+        use crate::engine::sim::rng::SimRng;
+        let mut rng = SimRng::new(23);
+        let fx = |rng: &mut SimRng, lo: i64, span: u64| Fx::from_bits(((lo << 32) as i128 + (rng.next_u64() % (span << 32)) as i128) as i64);
+        let shape = |rng: &mut SimRng| {
+            let big = rng.next_u64() % 15 == 0;
+            let h = |rng: &mut SimRng| if big { fx(rng, 2, 25) } else { fx(rng, 0, 2) + Fx::from_num(0.1) };
+            match rng.next_u64() % 3 {
+                0 => CollisionShape::None,
+                1 => CollisionShape::Sphere { center: FxVec3 { x: fx(rng, -1, 2), y: fx(rng, 0, 1), z: fx(rng, -1, 2) }, radius: h(rng) },
+                _ => CollisionShape::Box { center: FxVec3 { x: fx(rng, -1, 2), y: fx(rng, 0, 1), z: fx(rng, -1, 2) }, half: FxVec3 { x: h(rng), y: h(rng), z: h(rng) } },
+            }
+        };
+        let turn = |rng: &mut SimRng| FxQuat::from_hpr(fx(rng, -3, 6), fx(rng, -1, 2), fx(rng, -1, 2));
+        let place = |rng: &mut SimRng| FxVec3 { x: fx(rng, -30, 320), y: fx(rng, 0, 4), z: fx(rng, -30, 320) };
+        let reach_of = |w: &EntityWorld, id: EntityId| crate::engine::sim::collision::reach(&w.get(id).unwrap().collision_shape());
+        let mut segment_hits = 0;
+        for layout in 0..40 {
+            let mut w = EntityWorld::default();
+            w.set_bounds(256, 256);
+            let mut ids = Vec::new();
+            let n = 100 + rng.next_u64() % 600;
+            // Packed into a corner in some layouts (a crowd), spread in others.
+            for _ in 0..n {
+                let mut p = place(&mut rng);
+                if layout % 2 == 0 {
+                    p.x /= Fx::from_num(8);
+                    p.z /= Fx::from_num(8);
+                }
+                let q = turn(&mut rng);
+                let army = [None, Some(0), Some(1), Some(2)][(rng.next_u64() % 4) as usize];
+                let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), army, p, q);
+                let s = shape(&mut rng);
+                w.set_base_collision(id, s);
+                ids.push(id);
+            }
+            w.index_unit_reaches();
+            assert!(w.reach_index.is_on());
+            // Changes after the build: a few, or (some layouts) too many.
+            if layout % 5 == 4 {
+                for &id in &ids[..=ReachIndex::MAX_CHANGED] {
+                    let p = place(&mut rng);
+                    w.set_position(id, p);
+                }
+            }
+            for _ in 0..rng.next_u64() % 20 {
+                let id = ids[(rng.next_u64() % ids.len() as u64) as usize];
+                match rng.next_u64() % 4 {
+                    0 => {
+                        let p = place(&mut rng);
+                        w.set_position(id, p);
+                    }
+                    1 => {
+                        let s = shape(&mut rng);
+                        w.set_base_collision(id, s);
+                    }
+                    2 => {
+                        w.destroy(id);
+                    }
+                    _ => {
+                        let p = place(&mut rng);
+                        let q = turn(&mut rng);
+                        let army = [None, Some(0), Some(1), Some(2)][(rng.next_u64() % 4) as usize];
+                        let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), army, p, q);
+                        let s = shape(&mut rng);
+                        w.set_base_collision(id, s);
+                        ids.push(id);
+                    }
+                }
+            }
+            assert_eq!(w.reach_index.is_on(), layout % 5 != 4, "layout {layout}");
+            for _ in 0..60 {
+                let c = place(&mut rng);
+                let (r, min_r) = (fx(&mut rng, 0, 12), if rng.next_u64() % 3 == 0 { fx(&mut rng, 0, 3) } else { Fx::ZERO });
+                let indexed = w.touching_shell(Indexed::Units, c, min_r, r);
+                // A box query, through the index and through the grid, after
+                // the per-unit test the callers make.
+                let (x0, z0) = (c.x, c.z);
+                let (x1, z1) = (x0 + fx(&mut rng, 0, 40), z0 + fx(&mut rng, 0, 40));
+                let near = |w: &EntityWorld, out: &mut Vec<EntityId>| {
+                    out.retain(|&id| {
+                        let e = w.get(id).unwrap();
+                        let r = reach_of(w, id);
+                        !e.destroyed && e.position.x >= x0 - r && e.position.x <= x1 + r && e.position.z >= z0 - r && e.position.z <= z1 + r
+                    });
+                    out.sort_unstable();
+                    let len = out.len();
+                    out.dedup();
+                    assert_eq!(out.len(), len, "a unit listed twice");
+                };
+                let mut from_index = Vec::new();
+                w.units_reaching(x0, z0, x1, z1, &mut from_index);
+                near(&w, &mut from_index);
+                let mut from_grid = Vec::new();
+                w.grid.for_each_reaching(x0, z0, x1, z1, w.unit_reach, |id| from_grid.push(id));
+                near(&w, &mut from_grid);
+                assert_eq!(from_index, from_grid, "layout {layout}");
+                // Every live unit's full shape test.
+                let want: Vec<EntityId> = ids
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        let e = w.get(id).unwrap();
+                        if !e.in_grid() {
+                            return false;
+                        }
+                        match e.collision_shape() {
+                            CollisionShape::None => {
+                                let d = e.position - c;
+                                let d2 = d.x.saturating_mul(d.x).saturating_add(d.y.saturating_mul(d.y)).saturating_add(d.z.saturating_mul(d.z));
+                                d2 <= r.saturating_mul(r) && (min_r == Fx::ZERO || d2 > min_r.saturating_mul(min_r))
+                            }
+                            shape => {
+                                use crate::engine::sim::collision::sphere_touches;
+                                !(min_r > Fx::ZERO && sphere_touches(c, min_r, e.position, e.orientation, &shape)) && sphere_touches(c, r, e.position, e.orientation, &shape)
+                            }
+                        }
+                    })
+                    .collect();
+                assert_eq!(indexed, want, "layout {layout}");
+                // A segment (a beam, a projectile's step): the units it
+                // hits, from the candidates and from every live unit.
+                // Short (beams, projectile steps), degenerate, or long
+                // enough that `segment_hit` saturates.
+                let to = match rng.next_u64() % 4 {
+                    0 => c,
+                    1 => place(&mut rng),
+                    _ => c + FxVec3 { x: fx(&mut rng, -40, 80), y: fx(&mut rng, -3, 6), z: fx(&mut rng, -40, 80) },
+                };
+                // As the beam and projectile tests do: the segment's box,
+                // padded by the unit's reach, holds it, then the shape test
+                // (which on a long segment can report a hit off the line).
+                let (lo, hi) = (FxVec3 { x: c.x.min(to.x), y: c.y.min(to.y), z: c.z.min(to.z) }, FxVec3 { x: c.x.max(to.x), y: c.y.max(to.y), z: c.z.max(to.z) });
+                let hit = |w: &EntityWorld, id: EntityId| {
+                    let e = w.get(id).unwrap();
+                    let (p, r) = (e.position, reach_of(w, id));
+                    e.in_grid()
+                        && p.x >= lo.x - r && p.x <= hi.x + r && p.y >= lo.y - r && p.y <= hi.y + r && p.z >= lo.z - r && p.z <= hi.z + r
+                        && crate::engine::sim::collision::segment_hit(c, to, p, e.orientation, &e.collision_shape()).is_some()
+                };
+                let mut got = Vec::new();
+                // Leaving out one army's units, as a beam leaves out its
+                // allies.
+                let skip = (rng.next_u64() % 3) as u32;
+                w.units_on_segment(c, to, |a| a == skip, &mut got);
+                got.retain(|&id| w.get(id).unwrap().army != Some(skip));
+                got.retain(|&id| hit(&w, id));
+                got.sort_unstable();
+                let want: Vec<EntityId> = ids.iter().copied().filter(|&id| hit(&w, id) && w.get(id).unwrap().army != Some(skip)).collect();
+                assert_eq!(got, want, "layout {layout}");
+                segment_hits += want.len();
+            }
+        }
+        assert!(segment_hits > 100, "{segment_hits} segment hits");
     }
 
     /// Destroying a parent detaches its current children only: one detached
