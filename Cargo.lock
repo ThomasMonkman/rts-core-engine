@@ -5059,6 +5059,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "skrifa",
  "socket2",
  "sysinfo",

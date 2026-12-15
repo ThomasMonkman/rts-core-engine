@@ -261,7 +261,7 @@ fn a_keyframe_mid_ferry_plays_on_as_the_original() {
 }
 
 /// The same check late in a big game, with sizes and times: an 8v8 of AIs
-/// on monument_valley_63 (from `RTS_VAULT` or `../faf-vault`) saved at tick 18000 (30
+/// on monument_valley_63 (ours, in `tests/vault/maps/`) saved at tick 18000 (30
 /// minutes) by default. Slow (plays the game twice): run it on purpose,
 ///
 /// ```sh
@@ -276,7 +276,9 @@ fn late_game_keyframe_plays_on_as_the_original() {
     };
     let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (at, after) = (env("KEYFRAME_AT", 18000), env("KEYFRAME_AFTER", 600));
-    let vault = rts_core_engine::test_data::try_vault_dir().expect("needs a vault with monument_valley_63: RTS_VAULT or ../faf-vault");
+    let Some(vault) = rts_core_engine::test_data::require_monument_valley_63("late-game keyframe test") else {
+        return;
+    };
     let session = engine::session::SessionConfig {
         scenario: "/maps/monument_valley_63/monument_valley_63_scenario.lua".into(),
         ai_armies: 16,
