@@ -26,9 +26,9 @@ and props are replaced.
 
     python3 dev/audit/flat_map.py [game dir] [out maps dir]
 
-Defaults: ../Supreme Commander Forged Alliance and tests/vault/maps (the
-copy in the repo, which the audit mounts: --audit-table, --audit-test and
-tests/weapon_audit.rs). Any other session can use them with
+Defaults: `RTS_GAME_DIR` (else ../Supreme Commander Forged Alliance) and
+tests/vault/maps (the copy in the repo, which the audit mounts: --audit-table,
+--audit-test and tests/weapon_audit.rs). Any other session can use them with
     cargo run --release -- --vault tests/vault --map /maps/audit_duel/audit_duel_scenario.lua
 """
 
@@ -36,6 +36,8 @@ import os
 import struct
 import sys
 from compression import zstd  # Python 3.14+
+
+from data_paths import GAME, require_game
 
 LAND = 52.0  # 2 units above the water: a shore is no sight-blocking ridge
 SEABED = 20.0
@@ -397,8 +399,7 @@ def save(m):
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    repos = os.path.normpath(os.path.join(here, '..', '..', '..'))
-    game = sys.argv[1] if len(sys.argv) > 1 else os.path.join(repos, 'Supreme Commander Forged Alliance')
+    game = require_game(sys.argv[1] if len(sys.argv) > 1 else GAME)
     maps = sys.argv[2] if len(sys.argv) > 2 else os.path.join(here, '..', '..', 'tests', 'vault', 'maps')
     with open(os.path.join(game, 'maps', 'SCMP_030', 'SCMP_030.scmap'), 'rb') as f:
         template = f.read()
