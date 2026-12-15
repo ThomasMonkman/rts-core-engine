@@ -2,9 +2,14 @@
 
 Every command runs from the repo root. The engine uses the sibling checkouts `../fa` (FAF's Lua) and
 `../Supreme Commander Forged Alliance` (the game data) when they're there. Otherwise it looks for the
-FAF client, Steam and GOG installs, or takes `--fa <DIR>` / `--game-dir <DIR>`
-([packaging.md](packaging.md)). It logs to `game.log`, and the window's **Logs** panel shows the same
-lines.
+FAF client, the FAF Lua the tests cached, and Steam and GOG installs, or takes `--fa <DIR>` /
+`--game-dir <DIR>` ([packaging.md](packaging.md)). It logs to `game.log`, and the window's **Logs**
+panel shows the same lines.
+
+Without `../fa`, an installed FAF client comes before the cached copy, so `cargo run` can play a
+different FAF version from the one the tests and goldens are pinned to. To run what the
+tests run, check out `../fa` at the pinned tag or point `--fa` / `RTS_FA` at the cached folder
+([testing.md](testing.md#game-data)).
 
 `cargo run -- --help` lists every option. A mistyped option is an error with a suggestion, never
 silently ignored.

@@ -8,10 +8,10 @@
 cargo bench                          # every bench (release build; takes a while)
 cargo bench -- scheduler             # only benches whose name contains "scheduler"
 cargo bench -- 'sim/tick'            # a group, by its name prefix
-FAF_REPO=/path/to/fa cargo bench     # FAF's Lua somewhere other than ../fa
+RTS_FA=/path/to/fa cargo bench       # a particular checkout of FAF's Lua
 ```
 
-The script and blueprint benches read FAF's Lua from `../fa` (or `FAF_REPO`), and a few read the game data beside the repo. Without them, those benches fail, naming the missing path.
+The benches find FAF's Lua and the Forged Alliance install as the tests do, and fail or skip without them the same way ([testing.md](testing.md#game-data)).
 
 Every bench function is listed in `criterion_group!` at the end of the file. Bench names start with their area (`scripts/compile Unit.lua`, `movement/...`, `sim/tick/1000 threads + sync`), and that name is what the filter matches.
 
