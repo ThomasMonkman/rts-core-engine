@@ -177,15 +177,53 @@ pub fn is_game_dir(path: &Path) -> bool {
     path.join(GAME_FILE).is_file()
 }
 
+/// Collapses the `..` components of an absolute path lexically, without the
+/// Windows `\\?\` prefix `canonicalize` adds (which Lua init scripts and
+/// `io.dir` don't expect).
+fn collapse_parents(absolute: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in absolute.components() {
+        if c == std::path::Component::ParentDir {
+            out.pop();
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
     if !list.contains(&item) {
         list.push(item);
     }
 }
 
+/// If `dir` is a linked git worktree (its `.git` is a file naming its gitdir
+/// with a `commondir` pointing at the shared git dir), returns the parent
+/// directory of the main checkout (so sibling folders like `../fa` and
+/// `../Supreme Commander Forged Alliance` are found without symlinking them
+/// into each worktree).
+fn main_checkout_parent(dir: &Path) -> Option<PathBuf> {
+    // (`join` takes an absolute path as it is.)
+    let dot_git = std::fs::read_to_string(dir.join(".git")).ok()?;
+    let gitdir = dir.join(dot_git.strip_prefix("gitdir:")?.trim());
+    let common = gitdir.join(std::fs::read_to_string(gitdir.join("commondir")).ok()?.trim());
+    let common = collapse_parents(&std::path::absolute(common).ok()?);
+    // A bare repository's shared git dir is the repository itself.
+    let repo = if common.ends_with(".git") { common.parent()? } else { &common };
+    repo.parent().map(Path::to_path_buf)
+}
+
+/// Candidate sibling paths for `folder`: beside the working directory (the
+/// crate root under `cargo test` and `cargo bench`), then beside a linked git
+/// worktree's main checkout.
+pub(crate) fn sibling_candidates(folder: &str) -> Vec<PathBuf> {
+    std::iter::once(PathBuf::from("..")).chain(main_checkout_parent(Path::new("."))).map(|parent| parent.join(folder)).collect()
+}
+
 /// Where FAF's Lua is looked for, in order, each with what it is.
 fn fa_candidates(saved: Option<PathBuf>) -> Vec<(&'static str, PathBuf)> {
-    let mut c = vec![("the development layout", PathBuf::from("../fa"))];
+    let mut c: Vec<(&'static str, PathBuf)> = sibling_candidates("fa").into_iter().map(|p| ("the development layout", p)).collect();
     c.extend(saved.map(|p| ("settings.ini", p)));
     for dir in exe_dirs() {
         c.push(("beside the program", dir.join("fa")));
@@ -202,7 +240,7 @@ fn game_candidates(saved: Option<PathBuf>, init: Option<&Path>) -> Vec<(&'static
     // as an absolute path (the dev layout's `../` is read from the working
     // directory, which a launcher can set to anything).
     let mut c: Vec<(&'static str, PathBuf)> = exe_dirs().first().and_then(|d| d.parent()).map(|p| ("the folder above the program's", p.to_path_buf())).into_iter().collect();
-    c.push(("the development layout", Path::new("..").join(GAME_FOLDER)));
+    c.extend(sibling_candidates(GAME_FOLDER).into_iter().map(|p| ("the development layout", p)));
     c.extend(saved.map(|p| ("settings.ini", p)));
     c.extend(exe_dirs().into_iter().map(|d| ("beside the program", d.join(GAME_FOLDER))));
     // The FAF client records the install it plays with in `fa_path.lua`,
@@ -736,6 +774,30 @@ mod tests {
         // Both right (a space in the path is fine): found, with what gave each.
         let found = locate_from(given(&fa, "--fa"), given(&game, "RTS_GAME_DIR"), Settings::default()).unwrap();
         assert_eq!(found, Install { init: fa.join("setup/bin/init_local_development.lua"), game, init_from: "--fa", game_from: "RTS_GAME_DIR" });
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn worktree_main_checkout_parent_resolves_relative_and_absolute_gitdir() {
+        let dir = crate::net::vault::tests::temp_dir("worktree");
+        let main_repo = dir.join("repos/rts-core-engine");
+        let git_common = main_repo.join(".git");
+        let wt_meta_rel = git_common.join("worktrees/wt-rel");
+        let wt_meta_abs = git_common.join("worktrees/wt-abs");
+        let wt_rel = main_repo.join(".claude/worktrees/wt-rel");
+        let wt_abs = dir.join("elsewhere/wt-abs");
+        for d in [&wt_meta_rel, &wt_meta_abs, &wt_rel, &wt_abs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(wt_meta_rel.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_meta_abs.join("commondir"), format!("{}\n", git_common.display())).unwrap();
+        std::fs::write(wt_rel.join(".git"), "gitdir: ../../../.git/worktrees/wt-rel\n").unwrap();
+        std::fs::write(wt_abs.join(".git"), format!("gitdir: {}\n", wt_meta_abs.display())).unwrap();
+
+        let expected = std::fs::canonicalize(dir.join("repos")).unwrap();
+        assert_eq!(main_checkout_parent(&main_repo), None, "normal repo has a .git directory, not a worktree file");
+        assert_eq!(main_checkout_parent(&wt_rel).and_then(|p| std::fs::canonicalize(p).ok()), Some(expected.clone()));
+        assert_eq!(main_checkout_parent(&wt_abs).and_then(|p| std::fs::canonicalize(p).ok()), Some(expected));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
