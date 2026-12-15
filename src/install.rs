@@ -1,30 +1,24 @@
 //! Where the files the engine runs on live: FAF's Lua (an init file that
 //! mounts it) and the Forged Alliance install (the game's data). Neither
-//! ships with the engine, so each is found at startup, first match wins:
-//!
-//! 1. `--fa` / `--game-dir`, then `RTS_FA` / `RTS_GAME_DIR`; for the game
-//!    folder, next, the folder above the executable's, when it stands in
-//!    for the game's `bin/SupremeCommander.exe`;
-//! 2. the development layout: `../fa` and `../Supreme Commander Forged
-//!    Alliance` beside the working directory;
-//! 3. the settings file (`settings.ini` in [`config_dir`]), which a folder
-//!    picked in the "not found" dialog is saved to;
-//! 4. beside the executable (or beside the `.app` on macOS): `fa/`,
-//!    `FAForever/`, `Supreme Commander Forged Alliance/`;
-//! 5. the FAF client's data folder (`%ProgramData%\FAForever` on Windows,
-//!    `~/.faforever` elsewhere): its `bin/init_faf.lua` and the game path
-//!    in its `fa_path.lua`;
-//! 6. Steam libraries (native, Flatpak and Snap Steam on Linux, as
-//!    faf-linux's `setup.sh` looks), then GOG's default folders.
+//! ships with the engine, so each is found at startup, first match wins.
+//! docs/guides/packaging.md ("Finding the game's files") lists where it
+//! looks, in order; `fa_candidates` and `game_candidates` are that list.
 //!
 //! `--fa` takes a FAF repository checkout (its `init_local_development.lua`),
 //! a FAF client data folder (its `bin/init_faf.lua`) or an init file.
-//! See docs/guides/packaging.md.
 
 use std::path::{Path, PathBuf};
 
 /// The game's folder name under Steam (and the dev layout's sibling).
 const GAME_FOLDER: &str = "Supreme Commander Forged Alliance";
+
+/// Pinned `FAForever/fa` release tag and immutable commit SHA that golden tests
+/// and development run against.
+pub const FAF_TAG: &str = "3841";
+pub const FAF_COMMIT: &str = "f643861f1a37c4f7d72d66582d7cd495c442a515";
+
+/// [`Install::init_from`] for the pinned FAF archive the tests cached.
+const CACHED_FAF: &str = "the cached FAF archive";
 
 /// Resolved locations: the init file run to build the VFS mounts, and the
 /// Forged Alliance install folder (`fa_path` in FAF's init files), each
@@ -116,7 +110,7 @@ fn given_path(flag: Option<&Path>, by: &'static str, var: &'static str) -> Optio
     flag.map(|p| Given { path: p.to_path_buf(), by }).or_else(|| env_given(var))
 }
 
-/// Finds both locations; see the module docs for the order.
+/// Finds both locations.
 pub fn locate(overrides: &Overrides) -> Result<Install, Missing> {
     locate_from(given_path(overrides.fa.as_deref(), "--fa", "RTS_FA"), given_path(overrides.game.as_deref(), "--game-dir", "RTS_GAME_DIR"), read_settings())
 }
@@ -165,6 +159,38 @@ pub fn init_file(path: &Path) -> Option<PathBuf> {
         return Some(path.to_path_buf());
     }
     INIT_FILES.iter().map(|f| path.join(f)).find(|f| f.is_file())
+}
+
+/// The init file of a loose FAF repository checkout (`lua/version.lua` plus
+/// an init file), or `None` if `dir` isn't one.
+pub(crate) fn fa_checkout_init(dir: &Path) -> Option<PathBuf> {
+    dir.join("lua/version.lua").is_file().then(|| init_file(dir)).flatten()
+}
+
+/// Where the pinned FAF Lua is cached: `fa/<tag>-<commit>` in [`cache_dir`].
+/// Only the tests download it (`test_data`); it may not be there.
+pub(crate) fn cached_fa_dir() -> Option<PathBuf> {
+    Some(cache_dir()?.join("fa").join(format!("{FAF_TAG}-{}", &FAF_COMMIT[..8])))
+}
+
+/// FAF's Lua for development (tests, benches, `--faf-compare`): its init
+/// file, and the checkout's root when it's one with loose files.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FaCheckout {
+    #[allow(dead_code)] // read by test_data::require_game once callers migrate
+    pub init: PathBuf,
+    pub root: Option<PathBuf>,
+}
+
+/// FAF's Lua on this machine, downloading nothing: only `explicit` when
+/// there is one, else the first checkout among `siblings` then `cached`.
+pub(crate) fn find_fa_checkout(explicit: Option<&Given>, siblings: &[PathBuf], cached: Option<&Path>) -> Option<FaCheckout> {
+    if let Some(given) = explicit {
+        let init = init_file(&given.path)?;
+        let root = crate::engine::repository_root(&init).filter(|d| d.join("lua/version.lua").is_file());
+        return Some(FaCheckout { init, root });
+    }
+    siblings.iter().map(PathBuf::as_path).chain(cached).find_map(|dir| Some(FaCheckout { init: fa_checkout_init(dir)?, root: Some(dir.to_path_buf()) }))
 }
 
 /// A vault-shaped folder (what `--vault` takes): has `maps/` or `mods/`.
@@ -230,6 +256,7 @@ fn fa_candidates(saved: Option<PathBuf>) -> Vec<(&'static str, PathBuf)> {
         c.push(("beside the program", dir.join("FAForever")));
     }
     c.extend(faf_client_dir().map(|p| ("the FAF client's folder", p)));
+    c.extend(cached_fa_dir().map(|p| (CACHED_FAF, p)));
     c
 }
 
@@ -613,7 +640,9 @@ fn parse_settings(text: &str) -> Settings {
     s
 }
 
-/// Saves `install` to the settings file, so the next start finds it.
+/// Saves `install` to the settings file, so the next start finds it. The
+/// tests' cached FAF archive isn't saved: a saved folder comes first, so it
+/// would hide a FAF client installed later and a newer [`FAF_TAG`].
 pub fn save(install: &Install) -> std::io::Result<PathBuf> {
     let path = settings_path().ok_or_else(|| std::io::Error::other("no settings folder"))?;
     std::fs::create_dir_all(path.parent().unwrap())?;
@@ -623,11 +652,11 @@ pub fn save(install: &Install) -> std::io::Result<PathBuf> {
         Some("init_faf.lua") => install.init.parent().and_then(Path::parent).unwrap().to_path_buf(),
         _ => install.init.clone(),
     };
+    let fa = if install.init_from == CACHED_FAF { String::new() } else { format!("fa = {}\n", fa.display()) };
     let text = format!(
         "# Where rts-core-engine finds FAF's Lua (fa) and Supreme Commander: Forged Alliance (game).\n\
          # Delete a line to search for it again at the next start.\n\
-         fa = {}\ngame = {}\n",
-        fa.display(),
+         {fa}game = {}\n",
         install.game.display()
     );
     std::fs::write(&path, text)?;
