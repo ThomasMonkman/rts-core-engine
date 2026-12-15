@@ -187,30 +187,77 @@ shows both.
 ## Player bot
 
 `--player-bot` lets a bot play this client's army through the interface, as a person would: for
-soak tests of the interface APIs, and for networked play-tests with no one at the keyboard.
+soak tests of the interface APIs, for networked play-tests with no one at the keyboard, and as a
+sparring partner.
 
 ```sh
 cargo run --release -- --player-bot --armies 2 --no-audio            # windowed, against FAF's AI
 cargo run --release -- --headless --player-bot --armies 2 --ticks 9000 --player-bot-seed 7
 cargo run --release -- --headless --player-bot my_bot.lua --ticks 3000  # your own script
+# a 1v1 against FAF's AI, to a result
+cargo run --release -- --headless --player-bot --armies 2 --map /maps/scmp_013/scmp_013_scenario.lua --victory demoralization --ticks 36000
 ```
 
-The bot (`src/ui/player_bot.lua`, built in) runs in the interface's Lua, so a headless run gets the
-interface (`--headless` with `--player-bot` is `--headless-with-ui`). It reads only what the interface
-sees (`GetArmyAvatars`, `UISelectionByCategory` / `GetSelectedUnits`, `UserUnit` methods,
-`GetEconomyTotals`, `GetDepositsAroundPoint`, the map's start spots) and acts only through player
-commands: `IssueBlueprintCommandToUnits` (factory queues), `IssueBlueprintCommandToUnit` (upgrades),
-`IssueUnitCommand` (attack-moves), and build mode's click on the ground for structures
-(`__engine_build_click`, the one engine extension: the click's own snapping, onto a deposit for an
-extractor). Its orders are recorded and cross a networked game's lockstep like anyone's.
+The bot runs in the interface's Lua, so a headless run gets the interface (`--headless` with
+`--player-bot` is `--headless-with-ui`). It is two scripts (`src/ui/player_bot/`), loaded as any
+interface script given to the engine is (`ui::load_source`):
 
-What it does, a decision pass every second of game time with at most 6 orders: the commander and
-engineers build a land factory, extractors on the nearest free deposits, power generators as energy
-runs short, more factories (and an air factory) as mass piles up; factories make engineers, then
-tanks, artillery and anti-air (air units from the air factory); with mass to spare it upgrades a land
-factory to tech 2 and extractors to tech 2. Idle army units gather at home and attack-move an enemy
-start spot in waves (6 units, growing by 2); units idle away from home go on to the next target.
-Every 30 passes the log gets a `player bot: tick ...` summary (economy, units, builds, waves).
+- **`core.lua`:** the world model, the actions, the scheduler and the bot's random numbers. It
+  returns its module.
+- **`skirmish.lua`:** the built-in mode, a sparring partner that plays to win. It is run with the
+  core as its `...`. A script given as `--player-bot FILE` replaces it and gets the core the same
+  way (`local Core = ...`).
+
+**Fair play.** It reads only what the interface shows a player:
+
+- its own units (`GetArmyAvatars`, `UISelectionByCategory` / `GetSelectedUnits`, `UserUnit` methods);
+- other armies' units and radar blips as the map and minimap show them under fog of war
+  (`__engine_sightings`: units seen now, remembered structures, blips without an army or blueprint);
+- the economy (`GetEconomyTotals`), the deposits (`GetDepositsAroundPoint`) and the map's start spots;
+- the build ghost's green or red (`__engine_placement`), answered by the sim a snapshot later, as
+  the cursor's ghost is.
+
+It acts only through player commands:
+
+- `IssueBlueprintCommandToUnits` (factory queues) and `IssueBlueprintCommandToUnit` (upgrades);
+- `IssueUnitCommand` (moves and attack-moves);
+- build mode's click on the ground for structures (`__engine_build_click`, snapped as the click is).
+
+The three `__engine_` functions are engine extensions: moho's interface has those things only as
+pictures and mouse clicks. Its orders are recorded and cross a networked game's lockstep like anyone's.
+
+**Pacing.** A decision pass runs every second of game time, with at most 8 orders. It is a
+coroutine resumed once per interface beat. It yields after each small step (about 40 units,
+sightings or threat cells looked at), so no beat runs a whole pass. Every 30 passes the log gets a
+`player bot: tick ...` summary (economy, units, what it knows of the enemy, builds, attacks) and a
+`player bot: cost` line (the bot's wall-clock time per beat: mean, worst, beats over 1 ms and over 4 ms).
+
+**What skirmish does each pass:**
+
+- **Looks.** It surveys its own units. It remembers enemy units seen, by id, with where and when:
+  mobile units for 90 s, and structures until the map stops showing them. It also remembers blips
+  briefly. From that memory it builds a threat map of 32-unit cells (land, air, anti-air and the
+  value of structures). Each unit is weighted by how recently it was seen, so the map fades.
+- **Builds.** First a land factory. Then extractors on the nearest free deposits, the commander
+  staying within 60 units of home. Power goes ahead of demand: it compares a smoothed energy
+  request with income plus the generators on their way, and caps the count by the base's size.
+  More factories come as the mass income can feed them (an air factory from the third, or once
+  enemy air is seen). It looks at the ghost of each spot before clicking. A red ghost, or a build
+  that didn't start, is left alone for a while.
+- **Makes units.** Engineers, a land scout, then tanks, artillery and anti-air. The anti-air share
+  grows with the enemy air it has seen, and the air factory makes interceptors against it, plus
+  air scouts. Once the economy carries it, it upgrades land factories and extractors to tech 2.
+- **Scouts.** It sends scouts to the enemy start spots it hasn't looked at for 2 minutes, else to
+  a random deposit.
+- **Fights.** There is no per-unit micro: orders go to the army as a whole.
+  - If fresh enemy threat is near the base or an extractor, the whole army attack-moves there.
+  - Otherwise it picks the weakest worthwhile target it knows: a cell of enemy structures,
+    preferring outlying extractors and expansions to the base, scored by value against the threat
+    about it. With nothing known, the target is the enemy start spot.
+  - It goes when its army is worth at least 300 mass and 6 units, and outweighs the target's
+    threat 1.5 to 1.
+  - It pulls back home when the threat about the army outweighs it 1.3 to 1. It then regroups for
+    45 s, unless its army grows by a third first.
 
 | Flag | Meaning | Default |
 |---|---|---|
@@ -219,8 +266,11 @@ Every 30 passes the log gets a `player bot: tick ...` summary (economy, units, b
 
 In a local game it plays army 1 unless given `--player`. In a networked game each client's bot plays
 that client's army ([networking.md](../architecture/networking.md#headless-test-games)). Not done:
-assisting and reclaiming (the interface gives those by a click on a unit), and checking the build
-ghost's green / red first (a build the sim refuses is noted and that spot left alone for 5 minutes).
+assisting and reclaiming (the interface gives those by a click on a unit).
+
+Against FAF's AI (`adaptive`) on Winter Duel (`/maps/scmp_013/scmp_013_scenario.lua`,
+`--victory demoralization`), bot seeds 1 to 6, the skirmish mode won 2 of 6 and lasted 7,500 to
+23,700 ticks. The bot before it lost all 6 by tick 4,600.
 
 ## Screenshots
 
