@@ -623,6 +623,12 @@ pub struct EntityWorld {
     /// army's units. A unit's army is set when it's spawned and never
     /// changes (capture makes a new unit).
     army_units: Vec<Vec<u32>>,
+    /// Dense indices (ascending, so in id order) of every entity but the
+    /// army-less props: the ones intel can come from. Intel's per-tick pass
+    /// reads only these, so a map's thousands of trees and rocks don't
+    /// count. A prop joins when [`EntityWorld::adopt_army`] gives it an army
+    /// (`InitIntel`), the only way one gets one.
+    intel_slots: Vec<u32>,
     /// Freed entities still in `dense` (lets `compact` skip quiet ticks).
     destroyed: usize,
     /// Entities `destroy`ed whose `OnDestroy` hasn't run yet, in the order
@@ -717,6 +723,9 @@ impl EntityWorld {
                 self.army_units[a].push(self.dense.len() as u32);
             }
             self.unit_epoch += 1;
+        }
+        if kind != EntityKind::Prop || army.is_some() {
+            self.intel_slots.push(self.dense.len() as u32);
         }
         self.dense.push(Entity {
             id,
@@ -1269,6 +1278,37 @@ impl EntityWorld {
         &self.unit_slots
     }
 
+    /// The indices into [`EntityWorld::as_slice`] of every entity intel can
+    /// come from (all but the army-less props), in id order.
+    pub fn intel_indices(&self) -> &[u32] {
+        &self.intel_slots
+    }
+
+    /// [`EntityWorld::intel_indices`] is exactly what its rule gives:
+    /// every entity but the army-less props, in id order. `army` is a
+    /// public field, so a write that bypasses [`EntityWorld::adopt_army`]
+    /// would leave a prop out; Intel's update checks this in debug builds.
+    pub fn intel_indices_match(&self) -> bool {
+        self.intel_slots.iter().copied().eq(self.dense.iter().enumerate().filter(|(_, e)| e.kind != EntityKind::Prop || e.army.is_some()).map(|(i, _)| i as u32))
+    }
+
+    /// Gives `id` `army` if it has none yet (`InitIntel` on an army-less
+    /// entity, e.g. a VizMarker or a prop), keeping
+    /// [`EntityWorld::intel_indices`] in step.
+    pub fn adopt_army(&mut self, id: EntityId, army: u32) {
+        let Some(i) = self.index(id) else { return };
+        if self.dense[i].army.is_some() {
+            return;
+        }
+        let Some(e) = self.get_mut(id) else { return };
+        e.army = Some(army);
+        if e.kind == EntityKind::Prop
+            && let Err(at) = self.intel_slots.binary_search(&(i as u32))
+        {
+            self.intel_slots.insert(at, i as u32);
+        }
+    }
+
     /// [`EntityWorld::units`], mutably.
     pub fn for_each_unit_mut(&mut self, mut f: impl FnMut(&mut Entity)) {
         self.unit_epoch += 1;
@@ -1326,8 +1366,12 @@ impl EntityWorld {
         }
         self.unit_slots.clear();
         self.army_units.iter_mut().for_each(Vec::clear);
+        self.intel_slots.clear();
         for (i, e) in self.dense.iter().enumerate() {
             self.slot[e.id as usize] = i as u32;
+            if e.kind != EntityKind::Prop || e.army.is_some() {
+                self.intel_slots.push(i as u32);
+            }
             if e.kind == EntityKind::Unit {
                 self.unit_slots.push(i as u32);
                 if let Some(a) = e.army.map(|a| a as usize) {
@@ -2166,6 +2210,37 @@ mod tests {
         let order: Vec<EntityId> = w.iter().map(|e| e.id).collect();
         assert_eq!(order, vec![0, 2, 4, 5]);
         assert!(!w.destroy(ids[1]), "a removed id stays gone");
+    }
+
+    /// Intel's sources: every entity but the army-less props, in id order;
+    /// a prop `InitIntel` gives an army joins, in its place; compaction
+    /// keeps both.
+    #[test]
+    fn intel_indices_skip_army_less_props() {
+        let mut w = EntityWorld::default();
+        let at = FxVec3::from_f64(1.0, 0.0, 1.0);
+        let prop = |w: &mut EntityWorld| w.spawn(EntityKind::Prop, BlueprintKind::Prop, String::new(), None, at, FxQuat::IDENTITY);
+        let tree = prop(&mut w);
+        let unit = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), at, FxQuat::IDENTITY);
+        let marker = w.spawn(EntityKind::Script, BlueprintKind::Mesh, String::new(), None, at, FxQuat::IDENTITY);
+        let rock = prop(&mut w);
+        let seer = prop(&mut w);
+        let ids = |w: &EntityWorld| w.intel_indices().iter().map(|&i| w.as_slice()[i as usize].id).collect::<Vec<_>>();
+        assert_eq!(ids(&w), vec![unit, marker]);
+        w.adopt_army(seer, 2);
+        w.adopt_army(marker, 2);
+        w.adopt_army(unit, 3);
+        assert_eq!(ids(&w), vec![unit, marker, seer], "the prop joins in id order");
+        assert_eq!((w.get(unit).unwrap().army, w.get(marker).unwrap().army, w.get(seer).unwrap().army), (Some(1), Some(2), Some(2)), "only an army-less entity is adopted");
+        w.destroy(tree);
+        w.destroy(rock);
+        w.finish_destroys();
+        w.compact_now();
+        assert_eq!(ids(&w), vec![unit, marker, seer], "compaction keeps them, at the new indices");
+        assert!(w.intel_indices_match());
+        let late = prop(&mut w);
+        w.get_mut(late).unwrap().army = Some(1);
+        assert!(!w.intel_indices_match(), "an army written past adopt_army is caught");
     }
 
     #[test]

@@ -353,7 +353,8 @@ fn stamp_disc(s: &Stamp, add: bool, cols: i32, rows: i32, counts: &mut [u16], co
 /// stamp, position).
 type Stamped = ((EntityId, usize), Stamp, FxVec3);
 
-/// Entities per chunk of [`IntelGrids::update`]'s gather and merge. Fixed,
+/// Intel sources (entities from [`EntityWorld::intel_indices`]) per chunk of
+/// [`IntelGrids::update`]'s gather and merge. Fixed,
 /// so the split (and the order outputs are joined in) never depends on the
 /// thread count.
 const UPDATE_CHUNK: usize = 1024;
@@ -365,8 +366,9 @@ const SCAN_CHUNK: usize = 1024;
 /// unit, so waking rayon (~100 µs) pays from a few thousand.
 #[derive(Clone, Copy)]
 struct ParallelMin {
-    /// Entities (all of them: props and projectiles too) for the gather
-    /// and merge.
+    /// Intel sources ([`EntityWorld::intel_indices`]: everything but the
+    /// army-less props, which a map has thousands of) for the gather and
+    /// merge.
     update: usize,
     /// Units for the blip scan.
     scan: usize,
@@ -394,11 +396,11 @@ impl UpdateChunk {
     }
 }
 
-/// Gathers `ents`' wanted stamps (in (entity, sensor) order: id order,
+/// Gathers the wanted stamps of `ents[i]` for each `i` in `idx` (in (entity, sensor) order: id order,
 /// intel types in sensor order), own cloak / stealth flags and active
 /// jammers into `out`. Reads only the world.
-fn gather_chunk(ents: &[Entity], jammer: &impl Fn(&Entity) -> Option<JammerSpec>, out: &mut UpdateChunk) {
-    for e in ents {
+fn gather_chunk(ents: &[Entity], idx: &[u32], jammer: &impl Fn(&Entity) -> Option<JammerSpec>, out: &mut UpdateChunk) {
+    for e in idx.iter().map(|&i| &ents[i as usize]) {
         if e.destroyed || e.fraction_complete < Fx::ONE {
             continue;
         }
@@ -663,6 +665,8 @@ impl IntelGrids {
         use rayon::prelude::*;
         self.tick += 1;
         let ents = world.as_slice();
+        let idx = world.intel_indices();
+        debug_assert!(world.intel_indices_match(), "the intel index is out of step: a prop's army was set without EntityWorld::adopt_army");
         let old = std::mem::take(&mut self.stamps);
         let mut out = UpdateChunk {
             wanted: std::mem::take(&mut self.wanted),
@@ -671,17 +675,17 @@ impl IntelGrids {
             jammers: std::mem::take(&mut self.jammers),
         };
         out.clear();
-        // (No entities: the serial path, which removes every old stamp.)
-        if ents.len() >= min.update.max(1) {
+        // (No sources: the serial path, which removes every old stamp.)
+        if idx.len() >= min.update.max(1) {
             let mut chunks = std::mem::take(&mut self.update_chunks);
-            chunks.resize_with(ents.len().div_ceil(UPDATE_CHUNK), UpdateChunk::default);
+            chunks.resize_with(idx.len().div_ceil(UPDATE_CHUNK), UpdateChunk::default);
             let n = chunks.len();
             // (Each task is a whole chunk of entities: no `with_min_len`.)
             let gather = crate::prof_span!("intel gather");
             chunks.par_iter_mut().enumerate().for_each(|(k, c)| {
                 let _s = crate::prof_span!("intel gather (worker)");
                 c.clear();
-                gather_chunk(&ents[k * UPDATE_CHUNK..((k + 1) * UPDATE_CHUNK).min(ents.len())], &jammer, c);
+                gather_chunk(ents, &idx[k * UPDATE_CHUNK..((k + 1) * UPDATE_CHUNK).min(idx.len())], &jammer, c);
             });
             drop(gather);
             let merge = crate::prof_span!("intel merge");
@@ -692,8 +696,9 @@ impl IntelGrids {
                 // the next chunk's first (the first chunk from the start,
                 // the last to the end: freed entities' stamps fall in
                 // exactly one chunk).
-                let lo = if k == 0 { 0 } else { old.partition_point(|o| o.0.0 < ents[k * UPDATE_CHUNK].id) };
-                let hi = if k + 1 == n { old.len() } else { old.partition_point(|o| o.0.0 < ents[(k + 1) * UPDATE_CHUNK].id) };
+                let first = |k: usize| ents[idx[k * UPDATE_CHUNK] as usize].id;
+                let lo = if k == 0 { 0 } else { old.partition_point(|o| o.0.0 < first(k)) };
+                let hi = if k + 1 == n { old.len() } else { old.partition_point(|o| o.0.0 < first(k + 1)) };
                 this.merge_chunk(&old[lo..hi], c);
             });
             // Serial apply: the chunks' outputs in chunk order.
@@ -710,7 +715,7 @@ impl IntelGrids {
             self.update_chunks = chunks;
         } else {
             let gather = crate::prof_span!("intel gather");
-            gather_chunk(ents, &jammer, &mut out);
+            gather_chunk(ents, idx, &jammer, &mut out);
             drop(gather);
             let merge = crate::prof_span!("intel merge");
             self.merge_chunk(&old, &mut out);
@@ -1559,7 +1564,8 @@ mod tests {
     /// ops, flags, jammers, grids, detections, changes and first
     /// sightings) is the same. Units with several sensors, cloak and
     /// jammers, entities without intel between them (uneven chunks),
-    /// moves, deaths and compaction (old stamps of freed ids at chunk
+    /// props the chunks skip and props given intel (`InitIntel`) they
+    /// don't, moves, deaths and compaction (old stamps of freed ids at chunk
     /// boundaries).
     #[test]
     fn parallel_update_matches_serial() {
@@ -1574,10 +1580,24 @@ mod tests {
             let mut ids = Vec::new();
             for i in 0..5000u32 {
                 let (x, z) = ((rng.next_u64() % 500) as f64, (rng.next_u64() % 500) as f64);
-                if rng.next_u64() % 3 == 0 {
-                    // No intel: a prop-like entity in between.
-                    w.spawn(EntityKind::Projectile, BlueprintKind::Projectile, String::new(), Some(1 + i % 4), FxVec3::from_f64(x, 0.0, z), FxQuat::IDENTITY);
-                    continue;
+                match rng.next_u64() % 6 {
+                    // No intel: an entity in between.
+                    0 => {
+                        w.spawn(EntityKind::Projectile, BlueprintKind::Projectile, String::new(), Some(1 + i % 4), FxVec3::from_f64(x, 0.0, z), FxQuat::IDENTITY);
+                        continue;
+                    }
+                    // A prop: not an intel source (the chunks skip it).
+                    1 => {
+                        let prop = w.spawn(EntityKind::Prop, BlueprintKind::Prop, String::new(), None, FxVec3::from_f64(x, 0.0, z), FxQuat::IDENTITY);
+                        // ... unless `InitIntel` gave it an army.
+                        if i % 5 == 0 {
+                            w.adopt_army(prop, 1 + i % 4);
+                            give(&mut w, prop, IntelType::Vision, 20.0);
+                            ids.push(prop);
+                        }
+                        continue;
+                    }
+                    _ => {}
                 }
                 let id = unit(&mut w, 1 + i % 4, x, z, 8.0 + (i % 7) as f64 * 5.0);
                 match i % 11 {
