@@ -16,13 +16,6 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::fmt;
 use tracing_subscriber::prelude::*;
 
-// The development layout the render tests run against (the program itself
-// finds its files with `install::locate`).
-#[cfg(test)]
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-#[cfg(test)]
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
-
 /// The Tracy layer with `--features tracy`, else nothing.
 #[cfg(feature = "tracy")]
 fn tracy_layer() -> Option<tracing_tracy::TracyLayer> {

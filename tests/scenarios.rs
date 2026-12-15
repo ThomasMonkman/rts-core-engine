@@ -6,26 +6,23 @@
 //! smoke test: a normal AI game for a while must log no Lua errors.
 //!
 //! Scenarios run with the two armies as human slots nobody plays (no AI)
-//! and no starting commanders, so only the scenario moves their units. Needs the FAF checkout (`../fa`) and game
-//! data; fails without them (`RTS_SKIP_DATA_TESTS=1` skips). Run one: `cargo test --test scenarios
-//! transport`.
+//! and no starting commanders, so only the scenario moves their units. Needs
+//! FAF's Lua and game data; fails without them (`RTS_SKIP_DATA_TESTS=1`
+//! skips). Run one: `cargo test --test scenarios transport`.
 
 use std::sync::{Arc, Mutex};
 
 use mlua::prelude::*;
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
-
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data::GameData;
 
 /// Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
-fn have_data() -> bool {
+fn game_data() -> Option<GameData> {
     rts_core_engine::test_data::require_game("scenario tests")
 }
 
-fn start(script: Option<&str>, ai: bool) -> engine::Engine {
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+fn start(data: &GameData, script: Option<&str>, ai: bool) -> engine::Engine {
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig {
         script: script.map(String::from),
         ticks: Some(0),
@@ -40,10 +37,10 @@ fn start(script: Option<&str>, ai: bool) -> engine::Engine {
 /// Runs `tests/scenarios/<name>.lua` for at most `max_ticks`; panics with the
 /// scenario's failed checks (or if it never finished).
 fn scenario(name: &str, max_ticks: u32) {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let mut engine = start(Some(&format!("tests/scenarios/{name}.lua")), false);
+    };
+    let mut engine = start(&data, Some(&format!("tests/scenarios/{name}.lua")), false);
     let result = |engine: &engine::Engine| -> Option<LuaTable> { engine.sim_lua().globals().raw_get("ScenarioResult").ok().flatten() };
     let mut ticks = 0;
     while ticks < max_ticks && !result(&engine).is_some_and(|r| r.get::<bool>("done").unwrap_or(false)) {
@@ -424,10 +421,10 @@ fn land_bodies() {
 /// tracks scroll forward together on a straight run.
 #[test]
 fn treads() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let mut engine = start(Some("tests/scenarios/treads.lua"), false);
+    };
+    let mut engine = start(&data, Some("tests/scenarios/treads.lua"), false);
     for _ in 0..200 {
         engine.tick().expect("tick");
         if engine.sim_lua().globals().raw_get::<Option<String>>("TreadTank").unwrap().is_some() {
@@ -530,11 +527,11 @@ fn flow() {
 fn formation_edges() {
     use rts_core_engine::engine::sim::command::{CommandTarget, Commands};
     use rts_core_engine::engine::sim::entity::EntityWorld;
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     for (x, z) in [(690, 470), (600, 330)] {
-        let mut engine = start(None, false);
+        let mut engine = start(&data, None, false);
         let lua = engine.sim_lua();
         lua.globals().set("FormationEdgesTarget", lua.create_sequence_from([x as f64, 0.0, z as f64]).unwrap()).unwrap();
         lua.load(engine::lua_translation::translate(&std::fs::read_to_string("tests/scenarios/formation_edges.lua").unwrap())).exec().expect("script");
@@ -896,13 +893,13 @@ fn expected_noise(message: &str) -> bool {
 #[test]
 fn ai_game_runs_clean() {
     use tracing_subscriber::prelude::*;
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     let errors = LuaErrors::default();
     let subscriber = tracing_subscriber::registry().with(errors.clone());
     tracing::subscriber::with_default(subscriber, || {
-        let mut engine = start(None, true);
+        let mut engine = start(&data, None, true);
         for _ in 0..2000 {
             engine.tick().expect("tick");
         }
@@ -927,14 +924,13 @@ fn ai_game_runs_clean() {
 #[test]
 fn campaign_operation_starts() {
     use tracing_subscriber::prelude::*;
-    let init = format!("{FA_PATH}/bin/SupComDataPath.lua");
-    if !rts_core_engine::test_data::require("campaign test", &[init.as_str(), FA_PATH]) {
+    let Some(data) = rts_core_engine::test_data::require_retail("campaign test") else {
         return;
-    }
+    };
     let errors = LuaErrors::default();
     let subscriber = tracing_subscriber::registry().with(errors.clone());
     let report = tracing::subscriber::with_default(subscriber, || {
-        let mut engine = engine::Engine::new(&init, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut engine = data.engine();
         let session = engine::session::SessionConfig {
             scenario: "/maps/X1CA_001/X1CA_001_scenario.lua".into(),
             ticks: Some(0),
@@ -1022,10 +1018,10 @@ fn ai_economy_grows(engine: &engine::Engine) {
 #[test]
 #[ignore]
 fn formation_cost() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let engine = start(None, false);
+    };
+    let engine = start(&data, None, false);
     let lua = engine.sim_lua();
     let run: LuaFunction = lua
         .load(
@@ -1188,10 +1184,10 @@ fn unit_stats() {
 /// income, spending, storage, a unit count and a score.
 #[test]
 fn scoreboard_eco_from_army_stats() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let mut engine = start(None, true);
+    };
+    let mut engine = start(&data, None, true);
     for _ in 0..600 {
         engine.tick().expect("tick");
     }
@@ -1225,11 +1221,11 @@ fn scoreboard_eco_from_army_stats() {
 /// no resources (FAF's score.lua keys this on the sim's `GetFocusArmy`).
 #[test]
 fn scoreboard_hides_enemy_eco() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     // Played as army 1 (`--player 1`), against the AI.
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: true, ai: true, human_army: Some(1), ..Default::default() };
     engine.start(&session).expect("session");
     // Keep the last Sync.Score before the beat's reset clears it.
@@ -1581,10 +1577,10 @@ fn cruiser_missiles() {
 /// (lobby option `ShareUnitCap`, FAF's default `allies`).
 #[test]
 fn defeated_players_share_their_unit_cap() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: true, ai: true, ai_armies: 4, teams: 2, victory: Some("demoralization".into()), ..Default::default() };
     engine.start(&session).expect("session");
     for _ in 0..20 {
@@ -1652,13 +1648,13 @@ fn defeated_players_share_their_unit_cap() {
 #[test]
 fn killing_a_commander_ends_the_game() {
     use tracing_subscriber::prelude::*;
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     let errors = LuaErrors::default();
     let subscriber = tracing_subscriber::registry().with(errors.clone());
     tracing::subscriber::with_default(subscriber, || {
-        let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut engine = data.engine();
         let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: true, ai: false, ai_armies: 2, teams: 2, victory: Some("demoralization".into()), ..Default::default() };
         engine.start(&session).expect("session");
         for _ in 0..20 {

@@ -1,18 +1,12 @@
 //! A game launched from FAF's lobby (`CLobby:LaunchGame`): the sim takes the
 //! lobby's options and players, gives each player the army of their slot's
 //! start spot (numbered in the scenario's army order, free spots left out) and
-//! makes the local player's army the one this client commands. Needs the FAF
-//! checkout (`../fa`) and game data; fails without them (`RTS_SKIP_DATA_TESTS=1` skips).
-
-use std::sync::{Arc, Mutex};
+//! makes the local player's army the one this client commands. Needs FAF's Lua
+//! and game data; fails without them (`RTS_SKIP_DATA_TESTS=1` skips).
 
 use mlua::prelude::*;
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
 use rts_core_engine::engine::sim::lua_data::LuaData;
-
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
 
 /// What FAF's lobby hands `LaunchGame` (flattened `gameInfo`), trimmed to
 /// the fields the launch reads: the local player in slot 3, an AI in slot 1.
@@ -39,11 +33,11 @@ return {
 
 #[test]
 fn lobby_players_get_their_slots_armies() {
-    if !rts_core_engine::test_data::require_game("lobby_launch") {
+    let Some(data) = rts_core_engine::test_data::require_game("lobby_launch") else {
         return;
-    }
+    };
     let launch = LuaData::from_lua(&Lua::new().load(LAUNCH).eval::<LuaValue>().expect("launch table"));
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut engine = data.engine();
     engine.start(&engine::session::SessionConfig { ticks: Some(0), launch: Some(launch), ..Default::default() }).expect("session");
 
     let lua = engine.sim_lua();

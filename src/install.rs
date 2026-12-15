@@ -177,7 +177,6 @@ pub(crate) fn cached_fa_dir() -> Option<PathBuf> {
 /// file, and the checkout's root when it's one with loose files.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FaCheckout {
-    #[allow(dead_code)] // read by test_data::require_game once callers migrate
     pub init: PathBuf,
     pub root: Option<PathBuf>,
 }

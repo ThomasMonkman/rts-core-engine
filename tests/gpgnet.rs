@@ -7,7 +7,7 @@
 //! what comes back: the game states in order, the host's player options,
 //! and each game's replay streamed to its replay server. The peers' lobby
 //! addresses are their real ports (the adapter would give relay ports).
-//! Needs the FAF checkout (`../fa`) and game data; fails without them
+//! Needs FAF's Lua and game data; fails without them
 //! (`RTS_SKIP_DATA_TESTS=1` skips).
 
 use std::io::{Read, Write};
@@ -17,7 +17,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use rts_core_engine::net::gpgnet::{Message, Value, decode, encode};
-use rts_core_engine::test_data::{FA_PATH, INIT_LUA_PATH};
+use rts_core_engine::test_data::GameData;
 
 const WAIT: Duration = Duration::from_secs(300);
 
@@ -100,9 +100,9 @@ impl Drop for Games {
     }
 }
 
-fn game(gpgnet: &TcpListener, replay: &TcpListener, game_id: u32, name: &str, log: &std::path::Path) -> Child {
+fn game(data: &GameData, gpgnet: &TcpListener, replay: &TcpListener, game_id: u32, name: &str, log: &std::path::Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_rts-core-engine"))
-        .args(["--headless", "--ticks", "30", "--fa", INIT_LUA_PATH, "--game-dir", FA_PATH, "--log"])
+        .args(["--headless", "--ticks", "30", "--fa", data.init_str(), "--game-dir", data.game_str(), "--log"])
         .arg(log)
         // The FAF client's own switches.
         .args(["/nobugreport", "/gpgnet", &gpgnet.local_addr().unwrap().to_string(), "/savereplay"])
@@ -126,9 +126,9 @@ fn replay_server(listener: TcpListener) -> std::thread::JoinHandle<Vec<u8>> {
 
 #[test]
 fn faf_client_hosts_and_joins_a_game() {
-    if !rts_core_engine::test_data::require_game("gpgnet") {
+    let Some(data) = rts_core_engine::test_data::require_game("gpgnet") else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("rts-gpgnet-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let listen = || TcpListener::bind("127.0.0.1:0").unwrap();
@@ -136,7 +136,7 @@ fn faf_client_hosts_and_joins_a_game() {
     let (host_port, join_port) = (free_udp_port(), free_udp_port());
     let (host_id, join_id) = (4242, 77);
 
-    let mut games = Games(vec![game(&host_gpg, &host_replay, 9001, "Host", &dir.join("host.log"))]);
+    let mut games = Games(vec![game(&data, &host_gpg, &host_replay, 9001, "Host", &dir.join("host.log"))]);
     let host_stream = replay_server(host_replay);
     let mut host = Conn::accept(&host_gpg);
     // moho's first word, then the adapter's CreateLobby [mode, port, login, id, 1].
@@ -145,7 +145,7 @@ fn faf_client_hosts_and_joins_a_game() {
     host.expect("GameState Lobby", |m| state(m, "Lobby"));
     host.send("HostGame", vec!["scmp_009".into()]);
 
-    games.0.push(game(&join_gpg, &join_replay, 9001, "Joiner", &dir.join("join.log")));
+    games.0.push(game(&data, &join_gpg, &join_replay, 9001, "Joiner", &dir.join("join.log")));
     let join_stream = replay_server(join_replay);
     let mut join = Conn::accept(&join_gpg);
     join.expect("GameState Idle", |m| state(m, "Idle"));

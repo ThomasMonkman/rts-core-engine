@@ -5,14 +5,8 @@
 //! the FAF checkout and game data; fails without them
 //! (`RTS_SKIP_DATA_TESTS=1` skips).
 
-use std::sync::{Arc, Mutex};
-
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
 use rts_core_engine::ui::UserVm;
-
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
 
 /// A vault with one sim mod and one UI-only mod.
 fn vault() -> std::path::PathBuf {
@@ -47,11 +41,11 @@ fn session_mods(engine: &engine::Engine) -> (Vec<String>, Vec<String>) {
 
 #[test]
 fn menu_model_viewer_runs_the_selected_sim_mods() {
-    if !rts_core_engine::test_data::require_game("model viewer mods") {
+    let Some(data) = rts_core_engine::test_data::require_game("model viewer mods") else {
         return;
-    }
+    };
     let vault = vault();
-    let mut engine = engine::Engine::new_with_vault(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), Some(&vault)).expect("engine");
+    let mut engine = data.engine_with_vault(Some(&vault));
     let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
     // The test's own preferences (in memory, no file): both mods and one
     // no longer installed are selected.

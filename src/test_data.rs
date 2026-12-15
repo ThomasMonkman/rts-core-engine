@@ -18,12 +18,7 @@ use crate::net::vault;
 
 /// Environment variable that turns a missing-data failure into a skip (and
 /// suppresses on-demand downloads when data isn't already present locally).
-pub const SKIP_ENV: &str = "RTS_SKIP_DATA_TESTS";
-
-/// Legacy development-layout paths kept until session tests and benches migrate
-/// to [`GameData`].
-pub const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-pub const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+const SKIP_ENV: &str = "RTS_SKIP_DATA_TESTS";
 
 /// Environment variable that disables on-demand downloads of pinned FAF Lua and
 /// test vault maps (tests still fail loudly if data isn't present locally).
@@ -91,7 +86,7 @@ fn env_flag(name: &str) -> bool {
 
 /// Whether skipping data tests was asked for (`RTS_SKIP_DATA_TESTS` set to
 /// anything but empty or `0`).
-pub fn skip_requested() -> bool {
+fn skip_requested() -> bool {
     env_flag(SKIP_ENV)
 }
 
@@ -165,26 +160,15 @@ pub fn require_fa_file(what: &str, relative: &str) -> Option<Vec<u8>> {
     or_skip(std::fs::read(&path).map_err(|e| format!("couldn't read {}: {e}", path.display())), what)
 }
 
-/// Legacy path check kept until callers migrate to the `require_*` helpers.
-pub fn require<P: AsRef<Path>>(what: &str, paths: &[P]) -> bool {
-    // A sim stage error ends a test's run rather than being passed over.
-    crate::engine::sim::tick::set_strict_stage_errors(true);
-    let missing: Vec<&Path> = paths.iter().map(AsRef::as_ref).filter(|p| !p.exists()).collect();
-    if missing.is_empty() {
-        return true;
-    }
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let list = missing.iter().map(|p| format!("{} (looked at {})", p.display(), cwd.join(p).display())).collect::<Vec<_>>().join(", ");
-    if skip_requested() {
-        eprintln!("skipping {what}: not found: {list}");
-        return false;
-    }
-    panic!("{what} needs data that isn't there: {list}. Put it there (in a git worktree, symlink it beside the worktree) or set {SKIP_ENV}=1 to skip");
-}
-
-/// Legacy game check kept until session tests and benches migrate to [`GameData`].
-pub fn require_game(what: &str) -> bool {
-    require(what, &[INIT_LUA_PATH, FA_PATH])
+/// Resolves both the Forged Alliance install and pinned FAF Lua init file,
+/// what every FAF engine session needs.
+///
+/// Checks the Forged Alliance install first so a missing game install skips
+/// (under `RTS_SKIP_DATA_TESTS=1`) or fails loudly without downloading FAF.
+pub fn require_game(what: &str) -> Option<GameData> {
+    let game = require_game_dir(what)?;
+    let fa = resolve_fa_cached(what)?;
+    Some(GameData::new(&fa.init, &game))
 }
 
 const NO_CACHE_DIR: &str = "no cache folder to download into (LOCALAPPDATA, or HOME outside Windows, isn't set)";
