@@ -394,7 +394,7 @@ fn main() -> std::process::ExitCode {
         // The run-ahead process writing the watched replay's keyframes.
         let mut run_ahead: Option<RunAhead> = None;
         loop {
-            let mut engine = match engine::Engine::new_with_vault(&init_path, &game_path, debug_ui_engine.clone(), vault.as_deref()) {
+            let mut engine = match engine::Engine::new(&init_path, &game_path, debug_ui_engine.clone(), vault.as_deref()) {
                 Ok(engine) => engine,
                 Err(e) => {
                     tracing::error!("engine init failed: {e}");

@@ -61,7 +61,7 @@ impl GameData {
     }
 
     pub fn engine_with_vault(&self, vault: Option<&Path>) -> crate::engine::Engine {
-        crate::engine::Engine::new_with_vault(&self.init, &self.game, Arc::new(Mutex::new(crate::debug_ui::DebugUiState::new())), vault).expect("engine")
+        crate::engine::Engine::new(&self.init, &self.game, Arc::new(Mutex::new(crate::debug_ui::DebugUiState::new())), vault).expect("engine")
     }
 }
 
