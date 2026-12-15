@@ -70,6 +70,9 @@ end
 local categoryCache = {}
 -- Is blueprint `bpId` in category `name`? (Looked up once.)
 function Core.Is(bpId, name)
+    -- (A unit that died since it was surveyed has no blueprint: the pass
+    -- can wait beats between its steps, longer with all seats.)
+    if bpId == nil then return false end
     local byBp = categoryCache[bpId]
     if not byBp then
         byBp = {}
@@ -122,6 +125,7 @@ end
 -- the ground; anti-air: what shoots at aircraft.
 local worthCache = {}
 function Core.Worth(bpId)
+    if bpId == nil then return { value = 0, land = 0, air = 0, antiAir = 0 } end
     local w = worthCache[bpId]
     if w then return w end
     local bp = __blueprints[bpId]
