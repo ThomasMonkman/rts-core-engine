@@ -247,17 +247,17 @@ fn engine_stats_heap_is_the_process_memory() {
 /// AI-Uveso's interface hook (`hook/lua/ui/game/gamemain.lua`) reads
 /// `Instance Counts`, `Heap` and `Frame` and formats them once a game
 /// minute; its own code, cut from the mod, runs once here and gets
-/// numbers for every `%d` (missing classes stay its 0). Skipped without
-/// the mod (`mods/AI-Uveso` in `RTS_VAULT` or `../faf-vault`).
+/// numbers for every `%d` (missing classes stay its 0).
 #[test]
 fn engine_stats_feed_ai_uvesos_report() {
-    let Some(hook) = rts_core_engine::test_data::try_vault_dir().and_then(|v| std::fs::read_to_string(v.join("mods/AI-Uveso/hook/lua/ui/game/gamemain.lua")).ok()) else {
-        eprintln!("skipped: no AI-Uveso in vault");
+    use rts_core_engine::test_data::{AI_UVESO, require_game, require_vault};
+    let Some(data) = require_game("UI tests") else {
         return;
     };
-    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else {
+    let Some(vault) = require_vault("AI-Uveso's report", &[AI_UVESO]) else {
         return;
     };
+    let hook = std::fs::read_to_string(vault.join(AI_UVESO).join("hook/lua/ui/game/gamemain.lua")).expect("AI-Uveso's interface hook");
     let mut engine = data.engine();
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");

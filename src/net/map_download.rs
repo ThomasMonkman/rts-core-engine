@@ -77,7 +77,7 @@ pub fn status(scenario: &str) -> Option<Status> {
 
 /// Downloads and unpacks `folder` into `maps_dir`, calling
 /// `progress(received, total)` as it comes; returns where it went.
-pub fn download(folder: &str, maps_dir: &Path, progress: impl FnMut(u64, Option<u64>)) -> Result<PathBuf, String> {
+fn download(folder: &str, maps_dir: &Path, progress: impl FnMut(u64, Option<u64>)) -> Result<PathBuf, String> {
     let dest = maps_dir.join(folder);
     // Already on disk (a vault folder the init file didn't mount): mount it.
     if dest.is_dir() {
