@@ -1,2 +1,5 @@
 [alias]
 watch-cranelift = ["watch", "-e", "rs", "-x", "run --profile dev-cranelift"]
+
+# Developer tasks (crates/xtask): `cargo xtask download-game-data` fetches the data the tests read.
+xtask = "run --package xtask --"

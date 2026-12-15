@@ -1,0 +1,15 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Developer tasks: `cargo xtask download-game-data` fetches the data the tests read"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Download over TLS, check SHA-256, unpack zips: nothing else.
+ureq = "3"
+sha2 = "0.11"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
