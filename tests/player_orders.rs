@@ -16,8 +16,7 @@ use rts_core_engine::engine::sim::input::{PlayerCommand, Scheduled, SimCallback}
 use rts_core_engine::engine::sim::lua_data::LuaData;
 use rts_core_engine::engine::sim::math::FxVec3;
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data;
 
 /// Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
 fn have_data() -> bool {
@@ -27,7 +26,7 @@ fn have_data() -> bool {
 /// A session with no AI; army 1 gets six tanks, army 2 one tank to shoot at.
 /// Returns (engine, army 1 tanks, army 2 tank).
 fn setup(record: Option<&std::path::Path>) -> (engine::Engine, Vec<u32>, u32) {
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut engine = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
     if let Some(p) = record {
         engine.record_commands(p).expect("record");
     }
@@ -297,7 +296,7 @@ fn default_recording_replays_from_the_file_alone() {
     let dir = std::env::temp_dir().join(format!("rts-replays-default-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let session = engine::session::SessionConfig { seed: 7, ai_armies: 2, ticks: Some(0), human_army: Some(1), ..Default::default() };
-    let new_engine = || engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let new_engine = || engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
     // Played: the human army's ACU walks off while the AI plays.
     let recorded = {
         let mut engine = new_engine();

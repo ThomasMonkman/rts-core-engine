@@ -90,8 +90,8 @@ pub(crate) mod tests {
     /// The game's `/sounds` folder (the sibling install). Fails the test
     /// without it; `None` only when skipping (`RTS_SKIP_DATA_TESTS=1`).
     pub fn sounds_dir() -> Option<std::path::PathBuf> {
-        const DIR: &str = "../Supreme Commander Forged Alliance/sounds";
-        crate::test_data::require("the game's sounds", &[DIR]).then(|| std::path::PathBuf::from(DIR))
+        let dir = crate::test_data::game_dir().join("sounds");
+        crate::test_data::require("the game's sounds", &[&dir]).then_some(dir)
     }
 
     #[test]

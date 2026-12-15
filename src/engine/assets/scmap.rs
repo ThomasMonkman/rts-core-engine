@@ -582,22 +582,22 @@ mod tests {
     /// Fails without the file (`RTS_SKIP_DATA_TESTS=1` skips).
     #[test]
     fn reads_the_minimap_colours() {
-        const MAP: &str = "../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap";
-        if !crate::test_data::require("Seton's Clutch", &[MAP]) {
+        let map = crate::test_data::game_dir().join("maps/SCMP_009/SCMP_009.scmap");
+        if !crate::test_data::require("Seton's Clutch", &[&map]) {
             return;
         }
-        let (water, colors) = read_minimap(&std::fs::read(MAP).unwrap()).unwrap();
+        let (water, colors) = read_minimap(&std::fs::read(&map).unwrap()).unwrap();
         assert_eq!(colors, MinimapColors { contour_interval: 24, deep_water: 0xff478cb5, contour: 0xff707070, shore: 0xff8cc9e0, land_start: 0xff75636b, land_end: 0xffceceb0 });
         assert_eq!(water, Some(WaterLevels { surface: 17.5, deep: 15.0, abyss: 2.5 }));
     }
 
     #[test]
     fn parses_every_stock_map_to_the_end() {
-        const DIR: &str = "../original supreme commander unpacked/maps";
-        if !crate::test_data::require("stock maps", &[DIR]) {
+        let dir = crate::test_data::game_dir().join("maps");
+        if !crate::test_data::require("stock maps", &[&dir]) {
             return;
         }
-        let dirs = std::fs::read_dir(DIR).expect("read maps");
+        let dirs = std::fs::read_dir(&dir).expect("read maps");
         let mut n = 0;
         for d in dirs.flatten() {
             let Ok(files) = std::fs::read_dir(d.path()) else { continue };
@@ -617,11 +617,11 @@ mod tests {
     /// on failure). Fails without the file (`RTS_SKIP_DATA_TESTS=1` skips).
     #[test]
     fn reads_the_sky_box() {
-        const MAP: &str = "../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap";
-        if !crate::test_data::require("SCMP_009", &[MAP]) {
+        let map = crate::test_data::game_dir().join("maps/SCMP_009/SCMP_009.scmap");
+        if !crate::test_data::require("SCMP_009", &[&map]) {
             return;
         }
-        let (_, m) = read_render(&std::fs::read(MAP).unwrap()).unwrap();
+        let (_, m) = read_render(&std::fs::read(&map).unwrap()).unwrap();
         let s = m.sky.expect("a v60 map's sky");
         println!("{s:#?}");
         assert!(s.scale > 0.0 && s.subdivisions.0 > 2 && s.subdivisions.1 > 0, "{s:?}");
@@ -630,11 +630,11 @@ mod tests {
 
     #[test]
     fn reads_wave_generators() {
-        const MAP: &str = "../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap";
-        if !crate::test_data::require("SCMP_009", &[MAP]) {
+        let map = crate::test_data::game_dir().join("maps/SCMP_009/SCMP_009.scmap");
+        if !crate::test_data::require("SCMP_009", &[&map]) {
             return;
         }
-        let (_, m) = read_render(&std::fs::read(MAP).unwrap()).unwrap();
+        let (_, m) = read_render(&std::fs::read(&map).unwrap()).unwrap();
         assert_eq!(m.wave_generators.len(), 6939);
         let w = &m.wave_generators[0];
         assert_eq!((w.texture.as_str(), w.ramp.as_str()), ("/env/common/decals/shoreline/turbulance02_albedo.dds", "/env/common/decals/shoreline/waveramptest.dds"));
@@ -649,15 +649,16 @@ mod tests {
     #[test]
     fn parses_render_data_of_stock_and_faf_maps() {
         let maps = [
-            ("../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap", "TTerrain"),
-            ("../faf-vault/maps/adaptive_monument_valley.v0005/adaptive_monument_valley.scmap", "TTerrainXP"),
-            ("../faf-vault/maps/texture_test_map.v0003/texture_test_map.scmap", "Terrain200"),
+            (crate::test_data::game_dir().join("maps/SCMP_009/SCMP_009.scmap"), "TTerrain"),
+            (crate::test_data::vault_dir().join("maps/adaptive_monument_valley.v0005/adaptive_monument_valley.scmap"), "TTerrainXP"),
+            (crate::test_data::vault_dir().join("maps/texture_test_map.v0003/texture_test_map.scmap"), "Terrain200"),
         ];
-        if !crate::test_data::require("stock and vault maps", &maps.map(|(path, _)| path)) {
+        if !crate::test_data::require("stock and vault maps", &maps.each_ref().map(|(path, _)| path)) {
             return;
         }
         for (path, shader) in maps {
-            let b = std::fs::read(path).expect("read map");
+            let b = std::fs::read(&path).expect("read map");
+            let path = path.display();
             let (t, m) = read_render(&b).unwrap_or_else(|e| panic!("{path}: {e}"));
             assert_eq!(m.shader, shader);
             assert!(!m.mask_low.is_empty() && !m.normal_map.is_empty());

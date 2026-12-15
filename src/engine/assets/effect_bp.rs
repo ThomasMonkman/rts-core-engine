@@ -591,11 +591,11 @@ EmitterBlueprint {
     /// (`RTS_SKIP_DATA_TESTS=1` skips).
     #[test]
     fn parses_every_faf_effect_blueprint() {
-        const DIR: &str = "../fa/effects/emitters";
-        if !crate::test_data::require("FAF effect blueprints", &[DIR]) {
+        let dir = crate::test_data::fa_dir().join("effects/emitters");
+        if !crate::test_data::require("FAF effect blueprints", &[&dir]) {
             return;
         }
-        let dir = std::fs::read_dir(DIR).expect("read emitters");
+        let dir = std::fs::read_dir(&dir).expect("read emitters");
         let mut n = 0;
         for f in dir.flatten() {
             let src = String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()).into_owned();

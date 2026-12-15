@@ -826,7 +826,7 @@ mod tests {
     #[test]
     #[ignore = "requires the FA install"]
     fn parses_acu_skeleton() {
-        let f = std::fs::File::open("../Supreme Commander Forged Alliance/gamedata/units.scd").unwrap();
+        let f = std::fs::File::open(crate::test_data::game_dir().join("gamedata/units.scd")).unwrap();
         let mut z = zip::ZipArchive::new(f).unwrap();
         let name = (0..z.len())
             .map(|i| z.by_index(i).unwrap().name().unwrap().into_owned())

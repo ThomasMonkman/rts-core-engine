@@ -79,8 +79,8 @@ fn actual_fa_files_translate_preserves_parseability() {
 }
 
 fn run() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fa");
-    assert!(root.exists(), "../fa checkout not found at {}", root.display());
+    let root = crate::test_data::fa_dir();
+    assert!(root.exists(), "FAF checkout not found at {}", root.display());
 
     let mut files = Vec::new();
     lua_files(&root, &mut files);
@@ -140,25 +140,29 @@ fn run() {
 /// byte-identical output over every script FAF and the base game ship (each
 /// as the pass sees it, after the passes before it).
 #[test]
-#[ignore = "requires ../fa and the unpacked base game, run explicitly"]
+#[ignore = "requires ../fa and the game install, run explicitly"]
 fn forin_token_scan_matches_full_parse() {
     std::thread::Builder::new()
         .stack_size(512 * 1024 * 1024)
         .spawn(|| {
             use super::{bitwise, forin, vararg};
-            let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let mut files = Vec::new();
-            for dir in ["../fa", "../original supreme commander unpacked"] {
-                let root = base.join(dir);
+            // FAF's checkout, then the base game: the install's gamedata/*.scd
+            // archives plus the loose scripts beside them (maps/, bin/).
+            let mut paths = Vec::new();
+            let game = crate::test_data::game_dir();
+            for root in [crate::test_data::fa_dir(), game.join("maps"), game.join("bin")] {
                 assert!(root.exists(), "{} not found", root.display());
-                lua_files(&root, &mut files);
+                lua_files(&root, &mut paths);
             }
-            files.sort();
+            paths.sort();
+            let mut files: Vec<(String, Vec<u8>)> = paths.iter().filter_map(|p| Some((p.display().to_string(), std::fs::read(p).ok()?))).collect();
+            let in_archives = crate::test_data::game_files("lua");
+            assert!(!in_archives.is_empty(), "no .lua files in {}/gamedata/*.scd", game.display());
+            files.extend(in_archives);
             let (mut wrapped, mut fallback, mut unparseable, mut mismatches) = (0, 0, 0, Vec::new());
             let version = LuaVersion::lua53().with_luau();
-            for f in &files {
-                let Ok(raw) = std::fs::read(f) else { continue };
-                let raw = String::from_utf8_lossy(&raw);
+            for (f, raw) in &files {
+                let raw = String::from_utf8_lossy(raw);
                 let pre = vararg::rewrite(&bitwise::rewrite(&prealloc::strip(&neq::rewrite(&hash_comment::rewrite(strip_bom(&raw))))));
                 // No reference for a file the full parse rejects (it leaves
                 // it unchanged; it can't compile either way).
@@ -171,7 +175,7 @@ fn forin_token_scan_matches_full_parse() {
                     None => fallback += 1,
                     Some(spans) => {
                         if forin::splice(&pre, spans) != reference {
-                            mismatches.push(f.clone());
+                            mismatches.push(f.as_str());
                         }
                     }
                 }
@@ -188,7 +192,7 @@ fn forin_token_scan_matches_full_parse() {
                 mismatches.len()
             );
             for f in mismatches.iter().take(20) {
-                println!("MISMATCH {}", f.display());
+                println!("MISMATCH {f}");
             }
             assert!(mismatches.is_empty());
         })
@@ -206,8 +210,8 @@ fn actual_fa_files_translate_preserves_line_numbers() {
     std::thread::Builder::new()
         .stack_size(512 * 1024 * 1024)
         .spawn(|| {
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fa");
-            assert!(root.exists(), "../fa checkout not found at {}", root.display());
+            let root = crate::test_data::fa_dir();
+            assert!(root.exists(), "FAF checkout not found at {}", root.display());
             let mut files = Vec::new();
             lua_files(&root, &mut files);
             files.sort();
@@ -235,7 +239,7 @@ fn actual_fa_files_translate_preserves_line_numbers() {
 #[test]
 #[ignore = "requires ../fa checkout, run explicitly"]
 fn ipairs_value_uses_in_fa() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fa");
+    let root = crate::test_data::fa_dir();
     let mut files = Vec::new();
     lua_files(&root, &mut files);
     files.sort();

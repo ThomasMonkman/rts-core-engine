@@ -104,14 +104,16 @@ mod tests {
     #[test]
     fn reads_the_real_files() {
         let cases = [
-            ("../fa/effects/mesh.fx", Look::Faf),
-            ("../original supreme commander unpacked/gamedata/effects/mesh.fx", Look::Classic),
-            ("../Supreme Commander Forged Alliance/Git-LOUD/gamedata/effects/effects/mesh.fx", Look::Loud),
+            (rts_core_engine::test_data::fa_dir().join("effects/mesh.fx"), Look::Faf),
+            (rts_core_engine::test_data::game_dir().join("Git-LOUD/gamedata/effects/effects/mesh.fx"), Look::Loud),
         ];
         for (path, look) in cases {
-            if let Ok(source) = std::fs::read(path) {
-                assert_eq!(Look::of_mesh_fx(&source), look, "{path}");
+            if let Ok(source) = std::fs::read(&path) {
+                assert_eq!(Look::of_mesh_fx(&source), look, "{}", path.display());
             }
+        }
+        if let Some(source) = rts_core_engine::test_data::game_file("effects/mesh.fx") {
+            assert_eq!(Look::of_mesh_fx(&source), Look::Classic, "effects.scd's mesh.fx");
         }
     }
 
@@ -121,11 +123,17 @@ mod tests {
     fn only_nomads_particles_take_army_colours() {
         assert!(tints_by_army(b"float FactionHue = (inData.mTex1.y - 361) / 60;"));
         assert!(!tints_by_army(b"o.color = tex2D(ParticleSampler0,inData.mTex0) * tex2D(ParticleSampler1,inData.mTex1);"));
-        let cases = [("../nomads/effects/particle.fx", true), ("../fa/effects/particle.fx", false), ("../original supreme commander unpacked/gamedata/effects/particle.fx", false)];
+        let cases = [
+            (std::path::PathBuf::from("../nomads/effects/particle.fx"), true),
+            (rts_core_engine::test_data::fa_dir().join("effects/particle.fx"), false),
+        ];
         for (path, tinted) in cases {
-            if let Ok(source) = std::fs::read(path) {
-                assert_eq!(tints_by_army(&source), tinted, "{path}");
+            if let Ok(source) = std::fs::read(&path) {
+                assert_eq!(tints_by_army(&source), tinted, "{}", path.display());
             }
+        }
+        if let Some(source) = rts_core_engine::test_data::game_file("effects/particle.fx") {
+            assert!(!tints_by_army(&source), "effects.scd's particle.fx");
         }
     }
 }

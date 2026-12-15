@@ -234,12 +234,7 @@ mod tests {
     /// Fails the test without them; `None` only when skipping
     /// (`RTS_SKIP_DATA_TESTS=1`).
     pub(crate) fn movie(name: &str) -> Option<std::path::PathBuf> {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../Supreme Commander Forged Alliance/movies").join(name);
-        // Worktrees sit three levels further down.
-        let q = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../Supreme Commander Forged Alliance/movies").join(name);
-        if q.exists() && !p.exists() {
-            return Some(q);
-        }
+        let p = crate::test_data::game_dir().join("movies").join(name);
         crate::test_data::require("FA movies", &[&p]).then_some(p)
     }
 

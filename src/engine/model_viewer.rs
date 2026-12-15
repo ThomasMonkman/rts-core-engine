@@ -80,7 +80,7 @@ mod tests {
     /// their number of rows.
     #[test]
     fn patches_the_real_menus() {
-        let faf = std::fs::read("../fa/lua/ui/menus/main.lua").ok();
+        let faf = std::fs::read(crate::test_data::fa_dir().join("lua/ui/menus/main.lua")).ok();
         for source in faf.iter() {
             let text = String::from_utf8_lossy(source);
             let out = String::from_utf8(add_menu_entry(source)).unwrap();

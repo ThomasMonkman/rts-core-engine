@@ -517,21 +517,18 @@ mod tests {
     /// pass draws names the pixel shader the table gives.
     #[test]
     fn matches_the_mounted_mesh_fx() {
-        let files = [
-            (Look::Faf, "../fa/effects/mesh.fx"),
-            (Look::Classic, "../original supreme commander unpacked/gamedata/effects/mesh.fx"),
-            (Look::Loud, "../Supreme Commander Forged Alliance/Git-LOUD/gamedata/effects/effects/mesh.fx"),
-        ];
-        if !rts_core_engine::test_data::require("the games' mesh.fx", &[files[0].1, files[1].1]) {
+        let (fa, loud) = (rts_core_engine::test_data::fa_dir().join("effects/mesh.fx"), rts_core_engine::test_data::game_dir().join("Git-LOUD/gamedata/effects/effects/mesh.fx"));
+        if !rts_core_engine::test_data::require("the games' mesh.fx", &[fa.clone(), rts_core_engine::test_data::game_archive("effects.scd")]) {
             return;
         }
+        let classic = rts_core_engine::test_data::game_file("effects/mesh.fx").expect("effects.scd has no effects/mesh.fx");
+        let mut files = vec![(Look::Faf, fa.display().to_string(), std::fs::read(&fa).unwrap_or_else(|e| panic!("{}: {e}", fa.display()))), (Look::Classic, "effects.scd:effects/mesh.fx".to_string(), classic)];
+        // (LOUD's is checked where it's on disk.)
+        if let Ok(bytes) = std::fs::read(&loud) {
+            files.push((Look::Loud, loud.display().to_string(), bytes));
+        }
         let mut wrong = Vec::new();
-        for (look, path) in files {
-            // (LOUD's is checked where it's on disk.)
-            if look == Look::Loud && !std::path::Path::new(path).exists() {
-                continue;
-            }
-            let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        for (look, path, bytes) in files {
             assert_eq!(Look::of_mesh_fx(&bytes), look, "{path}");
             let source = String::from_utf8_lossy(&bytes);
             let mut checked = 0;

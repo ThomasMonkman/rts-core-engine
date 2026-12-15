@@ -16,8 +16,7 @@ use mlua::prelude::*;
 use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data;
 
 /// Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
 fn have_data() -> bool {
@@ -25,7 +24,7 @@ fn have_data() -> bool {
 }
 
 fn start(script: Option<&str>, ai: bool) -> engine::Engine {
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut engine = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
     let session = engine::session::SessionConfig {
         script: script.map(String::from),
         ticks: Some(0),
@@ -927,14 +926,14 @@ fn ai_game_runs_clean() {
 #[test]
 fn campaign_operation_starts() {
     use tracing_subscriber::prelude::*;
-    let init = format!("{FA_PATH}/bin/SupComDataPath.lua");
-    if !rts_core_engine::test_data::require("campaign test", &[init.as_str(), FA_PATH]) {
+    let init = test_data::game_dir().join("bin/SupComDataPath.lua");
+    if !rts_core_engine::test_data::require("campaign test", &[init.clone(), test_data::game_dir()]) {
         return;
     }
     let errors = LuaErrors::default();
     let subscriber = tracing_subscriber::registry().with(errors.clone());
     let report = tracing::subscriber::with_default(subscriber, || {
-        let mut engine = engine::Engine::new(&init, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut engine = engine::Engine::new(&init, test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
         let session = engine::session::SessionConfig {
             scenario: "/maps/X1CA_001/X1CA_001_scenario.lua".into(),
             ticks: Some(0),
@@ -1229,7 +1228,7 @@ fn scoreboard_hides_enemy_eco() {
         return;
     }
     // Played as army 1 (`--player 1`), against the AI.
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut engine = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: true, ai: true, human_army: Some(1), ..Default::default() };
     engine.start(&session).expect("session");
     // Keep the last Sync.Score before the beat's reset clears it.
@@ -1584,7 +1583,7 @@ fn defeated_players_share_their_unit_cap() {
     if !have_data() {
         return;
     }
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut engine = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: true, ai: true, ai_armies: 4, teams: 2, victory: Some("demoralization".into()), ..Default::default() };
     engine.start(&session).expect("session");
     for _ in 0..20 {
@@ -1658,7 +1657,7 @@ fn killing_a_commander_ends_the_game() {
     let errors = LuaErrors::default();
     let subscriber = tracing_subscriber::registry().with(errors.clone());
     tracing::subscriber::with_default(subscriber, || {
-        let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut engine = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
         let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: true, ai: false, ai_armies: 2, teams: 2, victory: Some("demoralization".into()), ..Default::default() };
         engine.start(&session).expect("session");
         for _ in 0..20 {

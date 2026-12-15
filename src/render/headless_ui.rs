@@ -315,8 +315,9 @@ mod tests {
         let (orders, link) = engine::sim::input::channel();
         let path = record.clone();
         let sim = std::thread::spawn(move || {
-            let vault = std::path::Path::new("../faf-vault");
-            let mut engine = engine::Engine::new_with_vault(crate::INIT_LUA_PATH, crate::FA_PATH, std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new())), vault.exists().then_some(vault)).expect("engine");
+            let vault = rts_core_engine::test_data::vault_dir();
+            let vault = vault.as_path();
+            let mut engine = engine::Engine::new_with_vault(rts_core_engine::test_data::init_lua(), rts_core_engine::test_data::game_dir(), std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new())), vault.exists().then_some(vault)).expect("engine");
             engine.set_snapshot_sink(sink);
             engine.set_input_link(link);
             engine.record_commands(&path).expect("recording");

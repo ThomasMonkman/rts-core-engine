@@ -85,8 +85,8 @@ impl Drop for Engine {
 impl Engine {
     // #[instrument(skip(debug_ui))]
     pub fn new(
-        init_path: &str,
-        fa_path: &str,
+        init_path: impl AsRef<Path>,
+        fa_path: impl AsRef<Path>,
         debug_ui: Arc<Mutex<DebugUiState>>,
     ) -> LuaResult<Self> {
         Self::new_with_vault(init_path, fa_path, debug_ui, None)
@@ -95,11 +95,12 @@ impl Engine {
     /// Like [`Self::new`], also mounting a FAF vault folder's maps
     /// (`<vault>/maps/<name>` at `/maps/<name>`, as FAF's `MountMapContent`).
     pub fn new_with_vault(
-        init_path: &str,
-        fa_path: &str,
+        init_path: impl AsRef<Path>,
+        fa_path: impl AsRef<Path>,
         debug_ui: Arc<Mutex<DebugUiState>>,
         vault: Option<&Path>,
     ) -> LuaResult<Self> {
+        let (init_path, fa_path) = (&*init_path.as_ref().to_string_lossy(), &*fa_path.as_ref().to_string_lossy());
         info!("starting engine");
         let _startup = crate::prof_span!("engine startup");
 

@@ -144,13 +144,13 @@ impl Harness {
     /// by it; `None` (test skipped) without a GPU, or without the data with
     /// `RTS_SKIP_DATA_TESTS=1` (otherwise missing data fails).
     fn new(script: Option<&str>, ai: bool, map: Option<&str>) -> Option<Self> {
-        Self::new_in(script, ai, map, std::path::Path::new("../faf-vault"))
+        Self::new_in(script, ai, map, rts_core_engine::test_data::vault_dir().as_path())
     }
 
     /// [`Harness::new`] for a test whose GPU memory peaks at several
     /// harnesses' worth ([`super::gpu_budget::HEAVY_HARNESS_MB`]).
     fn heavy(script: Option<&str>, ai: bool, map: Option<&str>) -> Option<Self> {
-        Self::new_costed(script, ai, map, std::path::Path::new("../faf-vault"), super::gpu_budget::HEAVY_HARNESS_MB)
+        Self::new_costed(script, ai, map, rts_core_engine::test_data::vault_dir().as_path(), super::gpu_budget::HEAVY_HARNESS_MB)
     }
 
     /// [`Harness::new`] mounting maps from `vault` (e.g. `dev/vault`, the
@@ -168,7 +168,7 @@ impl Harness {
         }
         let gpu = super::gpu_budget::acquire(gpu_mb);
         let (device, queue, gpu_errors) = device()?;
-        let mut engine = engine::Engine::new_with_vault(crate::INIT_LUA_PATH, crate::FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), vault.exists().then_some(vault)).expect("engine");
+        let mut engine = engine::Engine::new_with_vault(rts_core_engine::test_data::init_lua(), rts_core_engine::test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new())), vault.exists().then_some(vault)).expect("engine");
         let (sink, rx, request) = crate::engine::snapshot::channel();
         engine.set_snapshot_sink(sink);
         let mut session = engine::session::SessionConfig { script: script.map(String::from), ticks: Some(0), create_initial_units: ai, ai, ai_armies: if map.is_some_and(|m| m.contains("stress")) { 0 } else { 2 }, ..Default::default() };
@@ -285,7 +285,7 @@ impl Harness {
     /// does that); tests of it read the world only (`world_frames`).
     fn next_session(&mut self, map: &str) {
         let (sink, _) = self.engine.release_renderer();
-        let mut engine = engine::Engine::new_with_vault(crate::INIT_LUA_PATH, crate::FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), Some(std::path::Path::new("../faf-vault"))).expect("engine");
+        let mut engine = engine::Engine::new_with_vault(rts_core_engine::test_data::init_lua(), rts_core_engine::test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new())), Some(rts_core_engine::test_data::vault_dir().as_path())).expect("engine");
         engine.set_snapshot_sink(sink.expect("the renderer's sink"));
         let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ai_armies: 2, scenario: map.to_owned(), ..Default::default() };
         engine.start(&session).expect("session");
@@ -486,7 +486,7 @@ fn stock_game_assets_all_load() {
 /// Fails without `../faf-vault` (`RTS_SKIP_DATA_TESTS=1` skips).
 #[test]
 fn vault_map_textures_load() {
-    if !rts_core_engine::test_data::require("vault map textures", &["../faf-vault/maps"]) {
+    if !rts_core_engine::test_data::require("vault map textures", &[rts_core_engine::test_data::vault_dir().join("maps")]) {
         return;
     }
     for map in ["/maps/adaptive_monument_valley.v0005/adaptive_monument_valley_scenario.lua", "/maps/texture_test_map.v0003/texture_test_map_scenario.lua"] {

@@ -5,8 +5,7 @@ use std::sync::{Arc, Mutex};
 use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data;
 
 #[test]
 fn boot_profile() {
@@ -18,7 +17,7 @@ fn boot_profile() {
     for i in 0..n {
         eprintln!("E1PROF ===== boot {i} =====");
         let t = std::time::Instant::now();
-        let mut e = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut e = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
         let new_t = t.elapsed();
         let session = engine::session::SessionConfig {
             script: None,

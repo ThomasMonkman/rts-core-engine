@@ -24,7 +24,7 @@ fn require_data<P: AsRef<std::path::Path>>(what: &str, paths: &[P]) -> bool {
 
 /// FAF checkout root (override with `FAF_REPO`).
 fn faf_repo() -> String {
-    std::env::var("FAF_REPO").unwrap_or_else(|_| "../fa".into())
+    std::env::var("FAF_REPO").unwrap_or_else(|_| rts_core_engine::test_data::fa_dir().to_string_lossy().into_owned())
 }
 
 /// Script pipeline: SupCom Lua -> Luau translation and bytecode compile, per
@@ -1492,11 +1492,10 @@ fn poses(c: &mut Criterion) {
     // files.
     use rts_core_engine::engine::assets::{sca, scm};
     use rts_core_engine::render_pose::{evaluate, Scratch, Skeleton};
-    let dir = std::path::Path::new("../original supreme commander unpacked/gamedata/units/URL0106");
-    if !require_data("walker pose bench", &[dir.join("URL0106_LOD0.scm"), dir.join("URL0106_Awalk01.sca")]) {
+    if !require_data("walker pose bench", &[rts_core_engine::test_data::game_archive("units.scd")]) {
         return;
     }
-    let (mesh, clip) = (std::fs::read(dir.join("URL0106_LOD0.scm")).unwrap(), std::fs::read(dir.join("URL0106_Awalk01.sca")).unwrap());
+    let (mesh, clip) = (rts_core_engine::test_data::game_file("units/URL0106/URL0106_LOD0.scm").unwrap(), rts_core_engine::test_data::game_file("units/URL0106/URL0106_Awalk01.sca").unwrap());
     let mesh = scm::read_mesh(&mesh).unwrap();
     let clip = sca::read_clip(&clip).unwrap();
     let sk = Skeleton::new(&mesh.bones);
@@ -1519,7 +1518,7 @@ fn poses(c: &mut Criterion) {
     // 1000 manipulators of other units.
     use rts_core_engine::engine::sim::manipulator::Animator;
     use rts_core_engine::engine::sim::pose;
-    let sim_sk = std::sync::Arc::new(scm::read_skeleton(&std::fs::read(dir.join("URL0106_LOD0.scm")).unwrap()).unwrap());
+    let sim_sk = std::sync::Arc::new(scm::read_skeleton(&rts_core_engine::test_data::game_file("units/URL0106/URL0106_LOD0.scm").unwrap()).unwrap());
     let walker = world.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3::default(), FxQuat::IDENTITY);
     world.get_mut(walker).unwrap().cold.skeleton = Some(sim_sk.clone());
     let mut clips = pose::Clips::default();
@@ -1597,11 +1596,11 @@ fn poses(c: &mut Criterion) {
 /// parse that skips the blobs. Needs the stock game files.
 fn map_render(c: &mut Criterion) {
     use rts_core_engine::engine::assets::scmap;
-    const MAP: &str = "../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap";
-    if !require_data("map render benches", &[MAP]) {
+    let map = rts_core_engine::test_data::game_dir().join("maps/SCMP_009/SCMP_009.scmap");
+    if !require_data("map render benches", &[&map]) {
         return;
     }
-    let b = std::fs::read(MAP).unwrap();
+    let b = std::fs::read(&map).unwrap();
     c.bench_function("scmap/read_terrain scmp_009", |bch| bch.iter(|| scmap::read_terrain(black_box(&b)).unwrap()));
     c.bench_function("scmap/read_render scmp_009", |bch| bch.iter(|| scmap::read_render(black_box(&b)).unwrap()));
 }
@@ -1611,11 +1610,10 @@ fn map_render(c: &mut Criterion) {
 /// decoded to RGBA8. Needs the stock game files.
 fn models(c: &mut Criterion) {
     use rts_core_engine::engine::assets::{dds, scm};
-    let dir = std::path::Path::new("../original supreme commander unpacked/gamedata/units/UEL0201");
-    if !require_data("model benches", &[dir.join("UEL0201_LOD0.scm"), dir.join("UEL0201_Albedo.dds")]) {
+    if !require_data("model benches", &[rts_core_engine::test_data::game_archive("units.scd")]) {
         return;
     }
-    let (mesh, albedo) = (std::fs::read(dir.join("UEL0201_LOD0.scm")).unwrap(), std::fs::read(dir.join("UEL0201_Albedo.dds")).unwrap());
+    let (mesh, albedo) = (rts_core_engine::test_data::game_file("units/UEL0201/UEL0201_LOD0.scm").unwrap(), rts_core_engine::test_data::game_file("units/UEL0201/UEL0201_Albedo.dds").unwrap());
     c.bench_function("models/read_mesh uel0201", |b| b.iter(|| scm::read_mesh(black_box(&mesh)).unwrap()));
     c.bench_function("models/dds 512 dxt1 compressed", |b| b.iter(|| dds::read(black_box(&albedo), true).unwrap()));
     c.bench_function("models/dds 512 dxt1 decoded", |b| b.iter(|| dds::read(black_box(&albedo), false).unwrap()));
@@ -1996,11 +1994,11 @@ fn transport(c: &mut Criterion) {
 /// take every tick, the steady worst case — next to 200 engineers guarding
 /// a finished unit. Needs the FAF checkout and game data.
 fn construction(c: &mut Criterion) {
-    use rts_core_engine::test_data::{FA_PATH, INIT_LUA_PATH};
+    use rts_core_engine::test_data;
     if !rts_core_engine::test_data::require_game("construction benches") {
         return;
     }
-    let mut engine = rts_core_engine::engine::Engine::new(INIT_LUA_PATH, FA_PATH, std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new()))).expect("engine");
+    let mut engine = rts_core_engine::engine::Engine::new(test_data::init_lua(), test_data::game_dir(), std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new()))).expect("engine");
     let session = rts_core_engine::engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");
     engine
@@ -2036,11 +2034,11 @@ fn construction(c: &mut Criterion) {
 /// `CAiBrain:CanBuildStructureAt` in a busy game: 400 tanks with 5 queued
 /// moves each (2000 commands) and 50 engineers with 4 queued builds each.
 fn placement(c: &mut Criterion) {
-    use rts_core_engine::test_data::{FA_PATH, INIT_LUA_PATH};
+    use rts_core_engine::test_data;
     if !rts_core_engine::test_data::require_game("placement benches") {
         return;
     }
-    let mut engine = rts_core_engine::engine::Engine::new(INIT_LUA_PATH, FA_PATH, std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new()))).expect("engine");
+    let mut engine = rts_core_engine::engine::Engine::new(test_data::init_lua(), test_data::game_dir(), std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new()))).expect("engine");
     let session = rts_core_engine::engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");
     engine
@@ -2706,12 +2704,12 @@ fn splats(c: &mut Criterion) {
 /// (`UserVm::draw_list`, every rendered frame) and a mouse move's hit test.
 /// Needs the FAF checkout and game data.
 fn interface(c: &mut Criterion) {
-    use rts_core_engine::test_data::{FA_PATH, INIT_LUA_PATH};
+    use rts_core_engine::test_data;
     use rts_core_engine::ui::controls::{Modifiers, MouseEvent};
     if !rts_core_engine::test_data::require_game("interface benches") {
         return;
     }
-    let engine = rts_core_engine::engine::Engine::new(INIT_LUA_PATH, FA_PATH, std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new()))).expect("engine");
+    let engine = rts_core_engine::engine::Engine::new(test_data::init_lua(), test_data::game_dir(), std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new()))).expect("engine");
     let vm = rts_core_engine::ui::UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
     vm.init().expect("userInit.lua");
     vm.set_screen(1920.0, 1080.0).unwrap();
@@ -2745,7 +2743,7 @@ fn movies(c: &mut Criterion) {
     use rts_core_engine::engine::assets::mpeg::{Mpeg, Planes};
     let mut g = c.benchmark_group("movies/decode frame");
     for name in ["main_menu", "Abasi"] {
-        let path = std::path::PathBuf::from(format!("../Supreme Commander Forged Alliance/movies/{name}.sfd"));
+        let path = rts_core_engine::test_data::game_dir().join(format!("movies/{name}.sfd"));
         if !require_data("movie benches", &[&path]) {
             continue;
         }
@@ -2799,7 +2797,7 @@ fn lua_interrupt(c: &mut Criterion) {
 fn audio(c: &mut Criterion) {
     use rts_core_engine::audio::engine::{AudioEngine, BLOCK, StatusBoard};
     use rts_core_engine::audio::{Command, Listener, Source, WorldSound};
-    let dir = std::path::PathBuf::from("../Supreme Commander Forged Alliance/sounds");
+    let dir = rts_core_engine::test_data::game_dir().join("sounds");
     if !require_data("audio benches", &[&dir]) {
         return;
     }

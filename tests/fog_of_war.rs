@@ -12,8 +12,7 @@ use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine::snapshot::{FogUpdate, Sighting, Snapshot};
 use rts_core_engine::engine::{self, sim};
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data;
 
 /// Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
 fn have_data() -> bool {
@@ -21,7 +20,7 @@ fn have_data() -> bool {
 }
 
 fn game(fog: &str) -> engine::Engine {
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut engine = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
     let session = engine::session::SessionConfig { script: Some("dev/scenes/fight.lua".into()), ticks: Some(0), fog_of_war: Some(fog.into()), ..Default::default() };
     engine.start(&session).expect("session");
     engine

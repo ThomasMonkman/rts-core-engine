@@ -14,8 +14,7 @@ use std::sync::{Arc, Mutex};
 use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine::{self, sim};
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data;
 
 /// Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
 fn have_data() -> bool {
@@ -35,7 +34,7 @@ fn normal_run() -> &'static String {
 /// The fight's per-tick checksums; `collect_every_tick` forces a full Lua
 /// garbage collection after each tick.
 fn run_with(collect_every_tick: bool) -> String {
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut engine = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
     let session = engine::session::SessionConfig {
         script: Some("dev/scenes/fight.lua".into()),
         ticks: Some(0),
@@ -110,7 +109,7 @@ fn garbage_collection_timing_does_not_change_an_ai_game() {
         return;
     }
     let run = |collect: bool| -> Vec<u64> {
-        let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut engine = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
         engine.start(&engine::session::SessionConfig { ticks: Some(0), ..Default::default() }).expect("session");
         (0..400)
             .map(|_| {
@@ -140,7 +139,7 @@ fn projectiles_carry_their_strategic_icon() {
     if !have_data() {
         return;
     }
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut engine = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
     engine.start(&engine::session::SessionConfig { script: Some("dev/scenes/fight.lua".into()), ticks: Some(0), ..Default::default() }).expect("session");
     let mut checked = 0;
     for _ in 0..200 {
@@ -177,7 +176,7 @@ fn a_second_session_on_the_thread_plays_the_same() {
         return;
     }
     let play = || {
-        let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut engine = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
         engine.start(&engine::session::SessionConfig { seed: 7, ticks: Some(0), ..Default::default() }).expect("session");
         (0..300).map(|_| {
             engine.tick().expect("tick");

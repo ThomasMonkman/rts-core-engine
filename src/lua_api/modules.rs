@@ -483,7 +483,8 @@ mod tests {
     /// replaces one of FAF's files would be changed, not new.
     #[test]
     fn engine_modules_are_not_in_faf() {
-        let faf = std::path::Path::new("../fa");
+        let faf = crate::test_data::fa_dir();
+        let faf = faf.as_path();
         if !crate::test_data::require("engine_modules_are_not_in_faf", &[faf.join("lua")]) {
             return;
         }

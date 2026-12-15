@@ -322,9 +322,9 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
 #[cfg(test)]
 mod tests {
     #[test]
-    #[ignore = "requires the FA install in ../Supreme Commander Forged Alliance"]
+    #[ignore = "requires the FA install"]
     fn parses_stock_map() {
-        let b = std::fs::read("../Supreme Commander Forged Alliance/maps/SCMP_009/SCMP_009.scmap").unwrap();
+        let b = std::fs::read(crate::test_data::game_dir().join("maps/SCMP_009/SCMP_009.scmap")).unwrap();
         let d = crate::engine::assets::scmap::read_terrain(&b).unwrap();
         assert_eq!((d.header.version, d.heightmap.width, d.heightmap.height), (60, 1024, 1024));
         assert_eq!(d.heightmap.samples.len(), 1025 * 1025);

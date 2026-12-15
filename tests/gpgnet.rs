@@ -17,7 +17,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use rts_core_engine::net::gpgnet::{Message, Value, decode, encode};
-use rts_core_engine::test_data::{FA_PATH, INIT_LUA_PATH};
+use rts_core_engine::test_data;
 
 const WAIT: Duration = Duration::from_secs(300);
 
@@ -102,7 +102,9 @@ impl Drop for Games {
 
 fn game(gpgnet: &TcpListener, replay: &TcpListener, game_id: u32, name: &str, log: &std::path::Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_rts-core-engine"))
-        .args(["--headless", "--ticks", "30", "--fa", INIT_LUA_PATH, "--game-dir", FA_PATH, "--log"])
+        .args(["--headless", "--ticks", "30", "--fa"])
+        .args([test_data::init_lua(), "--game-dir".into(), test_data::game_dir()])
+        .arg("--log")
         .arg(log)
         // The FAF client's own switches.
         .args(["/nobugreport", "/gpgnet", &gpgnet.local_addr().unwrap().to_string(), "/savereplay"])

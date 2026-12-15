@@ -11,6 +11,8 @@
 //!    picked in the "not found" dialog is saved to;
 //! 4. beside the executable (or beside the `.app` on macOS): `fa/`,
 //!    `FAForever/`, `Supreme Commander Forged Alliance/`;
+//! 4½. in a source checkout only, FAF's Lua at the pinned tag that
+//!    `cargo xtask download-game-data` downloads ([`game_data_dir`]);
 //! 5. the FAF client's data folder (`%ProgramData%\FAForever` on Windows,
 //!    `~/.faforever` elsewhere): its `bin/init_faf.lua` and the game path
 //!    in its `fa_path.lua`;
@@ -153,6 +155,12 @@ fn fa_candidates(saved: Option<PathBuf>) -> Vec<(&'static str, PathBuf)> {
     for dir in exe_dirs() {
         c.push(("beside the program", dir.join("fa")));
         c.push(("beside the program", dir.join("FAForever")));
+    }
+    // A source checkout's last resort before the FAF client (whose Lua
+    // follows FAF's releases): the pinned FAF Lua that
+    // `cargo xtask download-game-data` downloads.
+    if is_dev_checkout() {
+        c.extend(game_data_dir().map(|d| ("cargo xtask download-game-data", d.join(format!("fa-{}", crate::test_data::FA_TAG)))));
     }
     c.extend(faf_client_dir().map(|p| ("the FAF client's folder", p)));
     c
@@ -328,6 +336,13 @@ pub fn cache_dir() -> Option<PathBuf> {
     } else {
         std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| home_dir().map(|h| h.join(".cache"))).map(|b| b.join(APP_DIR))
     }
+}
+
+/// Where `cargo xtask download-game-data` puts what it downloads (FAF's Lua
+/// at the pinned tag, the vault items the tests read): `RTS_GAME_DATA_DIR`,
+/// else `game-data` in [`cache_dir`].
+pub fn game_data_dir() -> Option<PathBuf> {
+    std::env::var_os("RTS_GAME_DATA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| cache_dir().map(|c| c.join("game-data")))
 }
 
 /// A folder of files the engine makes for the player: `dev` in a source

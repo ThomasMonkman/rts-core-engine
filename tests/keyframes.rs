@@ -9,8 +9,7 @@ use std::sync::{Arc, Mutex};
 use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine::{self, keyframe, sim};
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data;
 
 fn have_data() -> bool {
     rts_core_engine::test_data::require_game("keyframes")
@@ -22,8 +21,8 @@ fn started() -> engine::Engine {
     started_with(None, engine::session::SessionConfig { ticks: Some(0), ..Default::default() })
 }
 
-fn started_with(vault: Option<&str>, session: engine::session::SessionConfig) -> engine::Engine {
-    let mut engine = engine::Engine::new_with_vault(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), vault.map(std::path::Path::new)).expect("engine");
+fn started_with(vault: Option<&std::path::Path>, session: engine::session::SessionConfig) -> engine::Engine {
+    let mut engine = engine::Engine::new_with_vault(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new())), vault).expect("engine");
     engine.start(&session).expect("session");
     engine
 }
@@ -266,7 +265,8 @@ fn a_keyframe_mid_ferry_plays_on_as_the_original() {
 }
 
 /// The same check late in a big game, with sizes and times: an 8v8 of AIs
-/// on monument_valley_63 (from `../faf-vault`) saved at tick 18000 (30
+/// on monument_valley_63 (ours, in `tests/vault/maps/`, on Adaptive Monument
+/// Valley's terrain; `cargo xtask download-game-data` puts both in its vault) saved at tick 18000 (30
 /// minutes) by default. Slow (plays the game twice): run it on purpose,
 ///
 /// ```sh
@@ -281,7 +281,7 @@ fn late_game_keyframe_plays_on_as_the_original() {
     }
     let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (at, after) = (env("KEYFRAME_AT", 18000), env("KEYFRAME_AFTER", 600));
-    let vault = "../faf-vault";
+    let vault = test_data::vault_dir();
     let session = engine::session::SessionConfig {
         scenario: "/maps/monument_valley_63/monument_valley_63_scenario.lua".into(),
         ai_armies: 16,
@@ -289,7 +289,7 @@ fn late_game_keyframe_plays_on_as_the_original() {
         ticks: Some(0),
         ..Default::default()
     };
-    let mut original = started_with(Some(vault), session.clone());
+    let mut original = started_with(Some(&vault), session.clone());
     to_collection_tick(&mut original, at);
     let at = tick_of(&original);
     let t = std::time::Instant::now();
@@ -301,7 +301,7 @@ fn late_game_keyframe_plays_on_as_the_original() {
     eprintln!("tick {at}: saved in {save_ms:.0} ms; heap {:.1} MB, userdata {:.2} MB, state {:.1} MB", mb(saved.heap.len()), mb(saved.userdata.len()), mb(state_bytes));
     eprintln!("largest state parts: {:?}", parts.iter().take(12).map(|(k, n)| format!("{k} {:.2} MB", mb(*n))).collect::<Vec<_>>());
 
-    let mut loaded = started_with(Some(vault), session);
+    let mut loaded = started_with(Some(&vault), session);
     let t = std::time::Instant::now();
     keyframe::load(loaded.sim_lua(), &saved).expect("load");
     eprintln!("loaded in {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
@@ -355,7 +355,7 @@ fn a_replay_resumed_from_a_keyframe_matches_one_played_straight() {
     std::fs::create_dir_all(&dir).unwrap();
     let recording = dir.join("game.rtsreplay");
     {
-        let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut engine = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
         engine.record_commands(&recording).expect("record");
         engine.start(&engine::session::SessionConfig { ticks: Some(0), ..Default::default() }).expect("session");
         for _ in 0..1000 {
@@ -364,7 +364,7 @@ fn a_replay_resumed_from_a_keyframe_matches_one_played_straight() {
     }
     // A replay engine: the recording's session, keyframes in `keyframes`.
     let replaying = |keyframes: Option<(u64, Option<u64>)>| {
-        let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut engine = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
         if let Some((every, resume)) = keyframes {
             engine.set_keyframes(dir.join("keyframes"), every, resume);
         }
@@ -403,7 +403,7 @@ fn a_windowed_engine_has_the_same_base() {
         return;
     }
     let plain = started();
-    let mut windowed = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut windowed = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
     let (sink, _snapshots, _request) = engine::snapshot::channel();
     windowed.set_snapshot_sink(sink);
     let (_orders, link) = engine::sim::input::channel();

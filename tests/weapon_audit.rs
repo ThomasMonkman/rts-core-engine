@@ -20,8 +20,7 @@
 
 use rts_core_engine::weapon_audit::{self, Case, Paths};
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data;
 const GOLDEN: &str = "tests/golden/weapon_audit.txt";
 /// The repo's test vault holding the audit map (`dev/audit/flat_map.py`).
 const VAULT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vault");
@@ -141,7 +140,8 @@ fn audit() {
         return;
     }
     let started = std::time::Instant::now();
-    let paths = Paths { init: INIT_LUA_PATH, game: FA_PATH, vault: std::path::Path::new(VAULT) };
+    let (init, game) = (test_data::init_lua().to_string_lossy().into_owned(), test_data::game_dir().to_string_lossy().into_owned());
+    let paths = Paths { init: &init, game: &game, vault: std::path::Path::new(VAULT) };
     let threads = weapon_audit::threads();
     let census = weapon_audit::census(paths, None, threads, weapon_audit::GATE_BEARINGS)
         .unwrap_or_else(|e| panic!("weapon audit: {e}"));

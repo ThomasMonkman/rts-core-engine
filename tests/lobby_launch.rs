@@ -11,8 +11,7 @@ use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
 use rts_core_engine::engine::sim::lua_data::LuaData;
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data;
 
 /// What FAF's lobby hands `LaunchGame` (flattened `gameInfo`), trimmed to
 /// the fields the launch reads: the local player in slot 3, an AI in slot 1.
@@ -43,7 +42,7 @@ fn lobby_players_get_their_slots_armies() {
         return;
     }
     let launch = LuaData::from_lua(&Lua::new().load(LAUNCH).eval::<LuaValue>().expect("launch table"));
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut engine = engine::Engine::new(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
     engine.start(&engine::session::SessionConfig { ticks: Some(0), launch: Some(launch), ..Default::default() }).expect("session");
 
     let lua = engine.sim_lua();

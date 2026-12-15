@@ -14,7 +14,7 @@ import os
 import struct
 import sys
 
-FA = "../original supreme commander unpacked/maps"
+FA = "../Supreme Commander Forged Alliance/maps"  # the game install's maps folder
 MAP = "SCMP_030"  # 4096 x 4096, the stock map with the most flat land (150 start spots)
 WATER = 17.5
 

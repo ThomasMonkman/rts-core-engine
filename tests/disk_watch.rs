@@ -17,8 +17,7 @@ use mlua::prelude::*;
 use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data;
 
 /// A vault with one sim mod: a blueprint merged into the UEF engineer and a
 /// module with a value.
@@ -60,7 +59,7 @@ fn edited_mod_files_reload_into_a_running_game() {
     let vault = vault(1234, 1);
     let replay = vault.join("game.rtsreplay");
     engine::disk_watch::enable();
-    let mut engine = engine::Engine::new_with_vault(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), Some(&vault)).expect("engine");
+    let mut engine = engine::Engine::new_with_vault(test_data::init_lua(), test_data::game_dir(), Arc::new(Mutex::new(DebugUiState::new())), Some(&vault)).expect("engine");
     engine.record_commands(&replay).expect("record");
     let session = engine::session::SessionConfig { mods: vec!["reload-test".into()], ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");
