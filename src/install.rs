@@ -193,6 +193,16 @@ pub(crate) fn find_fa_checkout(explicit: Option<&Given>, siblings: &[PathBuf], c
     siblings.iter().map(PathBuf::as_path).chain(cached).find_map(|dir| Some(FaCheckout { init: fa_checkout_init(dir)?, root: Some(dir.to_path_buf()) }))
 }
 
+/// The FAF checkout `--faf-compare` reads by default: [`find_fa_checkout`]'s,
+/// else the folder it should have been in, for the error to name.
+pub fn fa_checkout_dir() -> PathBuf {
+    let given = env_given("RTS_FA");
+    find_fa_checkout(given.as_ref(), &sibling_candidates("fa"), cached_fa_dir().as_deref())
+        .and_then(|found| found.root)
+        .or(given.map(|g| g.path))
+        .unwrap_or_else(|| PathBuf::from("../fa"))
+}
+
 /// A vault-shaped folder (what `--vault` takes): has `maps/` or `mods/`.
 fn is_vault_dir(path: &Path) -> bool {
     path.join("maps").is_dir() || path.join("mods").is_dir()

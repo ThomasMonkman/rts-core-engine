@@ -133,11 +133,11 @@ fn main() -> std::process::ExitCode {
         rts_core_engine::engine::set_vfs_dump(path.clone());
     }
     if let Some(dir) = &cli.dump_api {
-        let faf = cli.faf_compare.clone().map(|dir| dir.unwrap_or_else(|| std::env::var("FAF_REPO").unwrap_or_else(|_| "../fa".into()).into()));
+        let faf = cli.faf_compare.clone().map(|dir| dir.unwrap_or_else(install::fa_checkout_dir));
         if let Some(faf) = &faf
             && !faf.join("engine").is_dir()
         {
-            eprintln!("--faf-compare: no FAF checkout at {} (expected its `engine/` folder); pass the path or set FAF_REPO", faf.display());
+            eprintln!("--faf-compare: no FAF checkout at {} (expected its `engine/` folder); pass the path or set RTS_FA", faf.display());
             return std::process::ExitCode::FAILURE;
         }
         return match rts_core_engine::lua_api::dump::write(dir, faf.as_deref()) {

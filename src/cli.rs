@@ -414,8 +414,9 @@ pub struct Cli {
     pub precompile_dx12_shaders: Option<Vec<PathBuf>>,
 
     /// With --dump-api: also write `faf-compare.md`, comparing the API with
-    /// FAF's `/engine` annotations in this FAF checkout (default: `FAF_REPO`,
-    /// else `../fa`). Fails if the checkout isn't there.
+    /// FAF's `/engine` annotations in this FAF checkout (default: the one the
+    /// tests use, docs/guides/testing.md, without downloading it). Fails if
+    /// the checkout isn't there.
     #[arg(long, value_name = "FAF_DIR", num_args = 0..=1, requires = "dump_api")]
     pub faf_compare: Option<Option<PathBuf>>,
 
