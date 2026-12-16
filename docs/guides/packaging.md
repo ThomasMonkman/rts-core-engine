@@ -47,7 +47,11 @@ Two adjustments make any FAF install work from anywhere:
 `--fa` also takes any init file (`--init <FILE>` is the same option under the name that fits one): LOUD's (`<FA>/LOUD/bin/LoudDataPath.lua`, or a Git-LOUD
 checkout's `bin/SupComDataPath.lua`) runs LOUD instead of FAF ([running.md](running.md#loud)). Init files
 are read as moho reads them: Windows paths and wildcards in `mount_dir` work on every platform.
-Nothing finds LOUD by itself yet: a player gives `--init` (or `--fa`, or `RTS_FA`).
+`--game-type base|loud` finds the init file in the game folder instead (`base`:
+`bin/SupComDataPath.lua`, the base game's own Lua with the campaign; `loud`: `LOUD/bin/LoudDataPath.lua`,
+else `Git-LOUD/bin/SupComDataPath.lua`, with the game folder as the vault unless `--vault` is given).
+`--game-type faf` is the usual search. It can't be given with `--fa` / `--init`, and an init file it
+finds isn't saved to `settings.ini`.
 
 ### Standing in for `bin/SupremeCommander.exe` (LOUD's launcher)
 
