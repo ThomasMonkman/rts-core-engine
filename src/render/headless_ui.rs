@@ -5,7 +5,10 @@
 //! into a render-side [`World`] as a window's would (no GPU: its scene
 //! deltas are dropped), then the interface gets what a window's frame gives
 //! it: the Sync tables, the units, one beat and one frame of
-//! [`FRAME_SECONDS`]. Its orders and `SimCallback`s become player commands
+//! [`FRAME_SECONDS`]. It hands the sim its view each tick, as a window does
+//! (its focus army's side under fog of war: [`UserVm::view`]), so the next
+//! snapshots show it only what that army knows. Its orders and
+//! `SimCallback`s become player commands
 //! through [`PlayerControl`], on the window's order channel. Only then is
 //! the snapshot acknowledged, with the count of commands sent so far. The
 //! sim runs the next tick meanwhile and waits only before the one after
@@ -20,7 +23,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
-use rts_core_engine::engine::snapshot::Snapshot;
+use rts_core_engine::engine::snapshot::{SharedDebugRequest, Snapshot};
 use rts_core_engine::ui::UserVm;
 
 use super::player::PlayerControl;
@@ -44,6 +47,8 @@ pub struct Options {
 
 struct Driver {
     world: World,
+    /// What the sim's snapshots should show: the interface's view.
+    request: SharedDebugRequest,
     player: PlayerControl,
     vm: Option<UserVm>,
     booting: Option<UserVm>,
@@ -60,8 +65,9 @@ struct Driver {
 
 /// Runs the interface on the snapshots from `rx` until the sim ends (the
 /// channel closes), acknowledging each on `handled` once its commands are
-/// on `orders` (with the count of commands sent so far).
-pub fn run(rx: Receiver<Snapshot>, handled: Sender<rts_core_engine::engine::snapshot::Handled>, orders: crate::engine::sim::input::OrderSender, options: Options) {
+/// on `orders` (with the count of commands sent so far). Its view goes on
+/// `request` (the channel's, from `snapshot::channel`).
+pub fn run(rx: Receiver<Snapshot>, request: SharedDebugRequest, handled: Sender<rts_core_engine::engine::snapshot::Handled>, orders: crate::engine::sim::input::OrderSender, options: Options) {
     let sent = orders.clone();
     // The interface's units are the snapshot's as they are (a window's are
     // blended between two).
@@ -69,6 +75,7 @@ pub fn run(rx: Receiver<Snapshot>, handled: Sender<rts_core_engine::engine::snap
     world.fixed_blend = Some(1.0);
     let mut d = Driver {
         world,
+        request,
         player: PlayerControl::new(options.player, Vec::new(), Some(orders)),
         vm: None,
         booting: None,
@@ -251,6 +258,12 @@ impl Driver {
         if let Err(e) = vm.frame(FRAME_SECONDS) {
             tracing::warn!("UI frame: {e}");
         }
+        // The world as its army's player sees it (fog of war), as a
+        // window's (`frame::update_build_ghost`); until the interface is up
+        // the view is unset, which the sim takes as the client's own army.
+        if let Ok(mut r) = self.request.lock() {
+            r.view = vm.view();
+        }
         if vm.time() > 6.0
             && let Some(code) = self.ui_lua.take()
             && let Err(e) = rts_core_engine::ui::run_source(vm.lua(), &code, "=--ui-lua")
@@ -304,13 +317,16 @@ impl Driver {
 mod tests {
     use super::*;
     use rts_core_engine::engine;
+    use rts_core_engine::engine::snapshot::View;
 
-    /// One headless game of `ticks` with the interface, which sends a ping
-    /// (`--ui-lua`) once up: the sim's checksum at the end and the commands
-    /// it applied (its recording).
-    fn game(data: &rts_core_engine::test_data::GameData, ticks: u64, name: &str) -> (u64, Vec<engine::sim::input::Scheduled>) {
+    /// One headless game of `ticks` with the interface for `player` (also
+    /// the session's human army; `None`: an observer), which runs `ui_lua`
+    /// once up. `look` sees every snapshot before the interface does. The
+    /// sim's checksum at the end, the commands it applied (its recording),
+    /// and the view the interface last handed over.
+    fn game(data: &rts_core_engine::test_data::GameData, ticks: u64, name: &str, player: Option<u32>, ui_lua: Option<String>, mut look: impl FnMut(&Snapshot)) -> (u64, Vec<engine::sim::input::Scheduled>, View) {
         let record = std::env::temp_dir().join(format!("rts-headless-ui-{}-{name}.rec", std::process::id()));
-        let (mut sink, rx, _) = engine::snapshot::channel();
+        let (mut sink, rx, request) = engine::snapshot::channel();
         let handled = sink.lockstep();
         let (orders, link) = engine::sim::input::channel();
         let path = record.clone();
@@ -320,16 +336,27 @@ mod tests {
             engine.set_snapshot_sink(sink);
             engine.set_input_link(link);
             engine.record_commands(&path).expect("recording");
-            engine.start(&engine::session::SessionConfig { ticks: Some(ticks), create_initial_units: true, ai: true, ai_armies: 2, ..Default::default() }).expect("session");
+            engine.start(&engine::session::SessionConfig { ticks: Some(ticks), create_initial_units: true, ai: true, ai_armies: 2, human_army: player, ..Default::default() }).expect("session");
             engine.checksum()
         });
-        let ping = "SimCallback({Func = 'SpawnPing', Args = {Owner = 1, Type = 'alert', Location = {100, 0, 100}}})";
-        run(rx, handled, orders, Options { prefs: None, ui_lua: Some(ping.into()), player: None });
+        // Each snapshot looked at on its way to the interface.
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        let ui_request = request.clone();
+        let ui = std::thread::spawn(move || run(seen, ui_request, handled, orders, Options { prefs: None, ui_lua, player }));
+        for snap in rx {
+            look(&snap);
+            if seen_tx.send(snap).is_err() {
+                break;
+            }
+        }
+        drop(seen_tx);
+        ui.join().expect("interface thread");
         let checksum = sim.join().expect("sim thread");
         let text = std::fs::read_to_string(&record).expect("recording");
         let _ = std::fs::remove_file(&record);
         let applied = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).map(|l| engine::sim::input::decode(l).expect("replay line")).collect();
-        (checksum, applied)
+        let view = request.lock().unwrap().view;
+        (checksum, applied, view)
     }
 
     #[test]
@@ -338,13 +365,14 @@ mod tests {
             return;
         };
         let callbacks = |applied: &[engine::sim::input::Scheduled]| applied.iter().filter_map(|s| Some((s.tick, s.command.callback.as_ref()?.func.clone()))).collect::<Vec<_>>();
-        let (first, applied) = game(&data, 150, "a");
+        let ping = || Some("SimCallback({Func = 'SpawnPing', Args = {Owner = 1, Type = 'alert', Location = {100, 0, 100}}})".to_string());
+        let (first, applied, _) = game(&data, 150, "a", None, ping(), |_| {});
         let sent = callbacks(&applied);
         // `--ui-lua` runs 6 interface seconds in (one frame a tick): the
         // ping goes out with tick 60's reply, which the sim waits for only
         // after tick 61 (it ran 61 meanwhile), so it runs at 62.
         assert!(sent.contains(&(62, "SpawnPing".to_string())), "the interface's ping reached the sim: {sent:?}");
-        let (second, again) = game(&data, 150, "b");
+        let (second, again, _) = game(&data, 150, "b", None, ping(), |_| {});
         assert_eq!(callbacks(&again), sent, "the same commands on the same ticks");
         assert_eq!(second, first, "the same game");
     }
