@@ -723,13 +723,14 @@ fn update_build_ghost(s: &mut RenderState) {
         _ => Vec::new(),
     };
     let query: Vec<(String, [f32; 3])> = spots.iter().map(|(bp, p)| (bp.clone(), p.to_array())).collect();
-    // The army the player sees and hears as (fog of war, sound culling).
-    let listener = s.ui.as_ref().and_then(|vm| vm.focus_army());
+    // Who the player sees and hears as (fog of war, sound culling); a
+    // window with no interface (yet) sees everything.
+    let view = s.ui.as_ref().map_or(crate::engine::snapshot::View::Observer, |vm| vm.view());
     if let Ok(mut r) = s.request.lock() {
         if r.placement != query {
             r.placement = query;
         }
-        r.view_army = listener;
+        r.view = view;
     }
     let mut ghosts: Vec<crate::render::scene::Ghost> = spots
         .iter()

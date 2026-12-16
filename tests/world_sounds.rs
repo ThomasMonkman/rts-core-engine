@@ -55,7 +55,7 @@ fn heard_by(data: &GameData, listener: Option<u32>) -> Vec<(rts_core_engine::aud
     use sim::math::{Fx, FxVec3};
     let mut engine = fight(data);
     let (sink, rx, request) = engine::snapshot::channel();
-    request.lock().unwrap().view_army = listener;
+    request.lock().unwrap().view = engine::snapshot::View::of_focus_army(listener);
     engine.set_snapshot_sink(sink);
     let mut heard = Vec::new();
     for _ in 0..150 {

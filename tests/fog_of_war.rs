@@ -53,7 +53,7 @@ impl Texture {
 fn view(data: &GameData, fog: &str, army: Option<u32>, ticks: u32, mut check: impl FnMut(&engine::Engine, &Snapshot)) -> (engine::Engine, Texture) {
     let mut engine = game(data, fog);
     let (sink, rx, request) = engine::snapshot::channel();
-    request.lock().unwrap().view_army = army;
+    request.lock().unwrap().view = engine::snapshot::View::of_focus_army(army);
     engine.set_snapshot_sink(sink);
     let mut texture = Texture::default();
     for _ in 0..ticks {

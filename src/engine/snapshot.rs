@@ -199,7 +199,7 @@ pub struct FakeBlip {
 }
 
 /// How the viewing army knows an entity it is shown (fog of war; see
-/// [`DebugRequest::view_army`]).
+/// [`DebugRequest::view`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sighting {
     /// Seen now (or its own side's, or no fog): drawn as it is.
@@ -695,7 +695,7 @@ pub struct DebugRequest {
     /// Shift is held: the command graph shows every unit's orders, not just
     /// the selection's (moho draws the whole army's queues while Shift is
     /// down). [`DebugData::orders`] then also carries every unit of
-    /// [`Self::view_army`] with orders (every army's for observers).
+    /// [`Self::view`]'s army with orders (every army's for observers).
     pub all_orders: bool,
     pub paths: bool,
     pub weapon_ranges: bool,
@@ -703,12 +703,14 @@ pub struct DebugRequest {
     pub nav_layer: Option<u8>,
     /// Show the threat map as seen by this army (Overall threat of enemies).
     pub threat_army: Option<u32>,
-    /// The army the player sees and hears as: the UI's focus army (`None`
-    /// for observers, who see everything). While fog of war is on (the
-    /// game's `FogOfWar` option isn't `'none'`) snapshots carry only what
-    /// its side knows (see [`Sighting`], [`Snapshot::fog`]) and world
-    /// sounds it can't see are dropped, as moho's `FilterSound`.
-    pub view_army: Option<u32>,
+    /// Who the player sees and hears as: every interface driver hands over
+    /// its focus army each frame ([`View::of_focus_army`]). While fog of
+    /// war is on (the game's `FogOfWar` option isn't `'none'`) snapshots
+    /// for an army carry only what its side knows (see [`Sighting`],
+    /// [`Snapshot::fog`]) and world sounds it can't see are dropped, as
+    /// moho's `FilterSound`. Left [`View::Unset`] it fails safe: fogged for
+    /// the army this client plays.
+    pub view: View,
     /// Debug: fog of war as this army sees it, whatever the game's option
     /// and the view army: its vision / radar coverage as the grid overlay,
     /// the snapshot filtered for it, its fake jammer blips ringed.
@@ -728,6 +730,29 @@ pub struct DebugRequest {
 }
 
 pub type SharedDebugRequest = Arc<std::sync::Mutex<DebugRequest>>;
+
+/// Who a snapshot is for ([`DebugRequest::view`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    /// No one said: the army this client plays (the sim's `SetFocusArmy`
+    /// army, else its command source's), fogged like any army's view; a
+    /// client with no army (a replay, an observer seat) sees everything. A
+    /// driver that forgets to hand over its interface's view shows no more
+    /// than the player's own army knows, never the whole world.
+    #[default]
+    Unset,
+    /// Sees everything: an observer, or a debug view / test that asks to.
+    Observer,
+    /// Sees as this army (1-based).
+    Army(u32),
+}
+
+impl View {
+    /// The view of an interface focused on `army` (`None`: an observer).
+    pub fn of_focus_army(army: Option<u32>) -> Self {
+        army.map_or(View::Observer, View::Army)
+    }
+}
 
 /// Details of the selected entity.
 #[derive(Clone, Debug, Default)]
@@ -2684,7 +2709,7 @@ fn orders_visible(armies: Option<&crate::engine::sim::army::Armies>, view_army: 
 }
 
 /// Debug extras the renderer asked for (read-only over the sim).
-fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> DebugData {
+fn debug_data(lua: &mlua::Lua, req: &DebugRequest, view_army: Option<u32>, sink: &mut SnapshotSink) -> DebugData {
     use crate::engine::sim::command::{CommandTarget, Commands};
     use crate::engine::sim::weapon::{WeaponTarget, Weapons};
     let mut out = DebugData::default();
@@ -2695,7 +2720,7 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
     // observers (no view army) see everyone's. A selected enemy shows no
     // command graph, path or orders, and the interface gets no queue for it.
     let armies = lua.app_data_ref::<crate::engine::sim::army::Armies>();
-    let orders_visible = |owner: Option<u32>| orders_visible(armies.as_deref(), req.view_army, owner);
+    let orders_visible = |owner: Option<u32>| orders_visible(armies.as_deref(), view_army, owner);
     if let Some(e) = req.selected.and_then(|id| world.get(id)).filter(|e| !e.destroyed) {
         let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
         let mut sel = Selected {
@@ -2760,7 +2785,7 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
         let mut units = req.selection.clone();
         if req.all_orders {
             // Factories' rally orders too.
-            units.extend(c.busy_units().chain(c.factories_with_orders()).filter(|&id| req.view_army.is_none() || world.get(id).is_some_and(|e| e.army == req.view_army)));
+            units.extend(c.busy_units().chain(c.factories_with_orders()).filter(|&id| view_army.is_none() || world.get(id).is_some_and(|e| e.army == view_army)));
             units.sort_unstable();
             units.dedup();
         }
@@ -2783,7 +2808,7 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
             order_etas(&EtaInputs { world: &world, commands: c, build_targets: &build_targets, build_time: &build_time, builds: &builds }, &mut out.orders);
         }
         if let Ok(domain) = crate::engine::api::categories::domain(lua) {
-            out.queued_builds = queued_builds(&world, c, &domain, req.view_army, &started);
+            out.queued_builds = queued_builds(&world, c, &domain, view_army, &started);
         }
     }
     if let Some(c) = &commands {
@@ -3210,8 +3235,10 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     if request.resync {
         sink.resync();
     }
-    // Who the snapshot shows the world to (fog of war), if anyone.
-    let view = fog::view(lua, &request);
+    // Who the snapshot shows the world to (`None`: everything), and in
+    // which fog mode, if any.
+    let view_army = fog::view_army(lua, request.view);
+    let view = fog::view(lua, &request, view_army);
     let domain = crate::engine::api::categories::domain(lua).ok();
     let structure = domain.as_ref().and_then(|d| d.named.get("STRUCTURE"));
     // (Input numbering, as `player_input::tick`'s `now`: the commands
@@ -3283,7 +3310,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             snap.carriers.extend(
                 attached
                     .into_iter()
-                    .filter(|&id| world.get(id).is_some_and(|e| orders_visible(armies.as_deref(), request.view_army, e.army)))
+                    .filter(|&id| world.get(id).is_some_and(|e| orders_visible(armies.as_deref(), view_army, e.army)))
                     .filter_map(|id| crate::engine::api::transport::transported_by(world, id).map(|t| (id, t))),
             );
             if !sink.sent_props {
@@ -3439,7 +3466,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     drop(tail_span);
     snap.debug = {
         let _s = crate::prof_span!("snapshot debug + unit details");
-        debug_data(lua, &request, &mut sink)
+        debug_data(lua, &request, view_army, &mut sink)
     };
     snap.debug.draw = crate::engine::api::debug_draw::current(lua);
     fog::apply(lua, &mut sink.fog, view, &mut snap);

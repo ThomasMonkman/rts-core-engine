@@ -709,7 +709,7 @@ fn factory_rally_orders_reach_the_command_graph() {
     let expected = vec![CommandKind::Move as u8, CommandKind::Patrol as u8];
     {
         let mut r = request.lock().unwrap();
-        r.view_army = Some(1);
+        r.view = engine::snapshot::View::Army(1);
         r.selection = vec![fac];
     }
     let s = snapshot(&mut engine);
@@ -1191,7 +1191,7 @@ fn upgraded_factory_keeps_its_rally_orders() {
     engine.set_snapshot_sink(sink);
     {
         let mut r = request.lock().unwrap();
-        r.view_army = Some(1);
+        r.view = engine::snapshot::View::Army(1);
         r.selection = vec![t2_factory];
     }
     let mut detail = None;
@@ -1393,7 +1393,7 @@ fn a_silo_building_a_missile_shows_its_drain() {
     engine.set_snapshot_sink(sink);
     {
         let mut r = request.lock().unwrap();
-        r.view_army = Some(1);
+        r.view = engine::snapshot::View::Army(1);
         r.selection = vec![silo];
     }
     let mut last = None;
@@ -1431,7 +1431,7 @@ fn unselected_own_units_carry_their_economy() {
         .unwrap();
     let (sink, rx, request) = engine::snapshot::channel();
     engine.set_snapshot_sink(sink);
-    request.lock().unwrap().view_army = Some(1);
+    request.lock().unwrap().view = engine::snapshot::View::Army(1);
     let mut last = None;
     for _ in 0..5 {
         engine.tick().unwrap();
