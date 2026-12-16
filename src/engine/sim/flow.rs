@@ -71,7 +71,7 @@ struct Built {
 }
 
 thread_local! {
-    /// Each thread's search buffers for sector builds.
+    /// Each thread's search buffers for sector builds and node costs.
     static SCRATCH: std::cell::RefCell<hpa::Scratch> = std::cell::RefCell::new(hpa::Scratch::default());
 }
 
@@ -204,9 +204,14 @@ impl Field {
         let _s = crate::prof_span!("flow field (worker)");
         let open = nav.open_fn(class);
         let mut work = 0;
-        let mut scratch = hpa::Scratch::default();
-        let repaired = self.layout.as_deref().and_then(|l| h.repair_costs_to(&open, &mut scratch, self.goal, l, &self.nodes, self.graph, &mut work));
-        self.nodes = repaired.unwrap_or_else(|| h.costs_to(&open, &mut scratch, self.goal, &mut work));
+        // (Node costs are built in place, or in the thread's buffer and
+        // swapped in: no allocation once the buffers have grown.)
+        SCRATCH.with_borrow_mut(|scratch| {
+            let repaired = self.layout.as_deref().is_some_and(|l| h.repair_costs_to(&open, scratch, self.goal, l, &mut self.nodes, self.graph, &mut work));
+            if !repaired {
+                h.costs_to(&open, scratch, self.goal, &mut self.nodes, &mut work);
+            }
+        });
         self.graph = h.ver();
         self.layout = Some(h.layout());
         self.class_version = nav.class_version(class);
