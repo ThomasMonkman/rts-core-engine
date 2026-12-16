@@ -136,6 +136,32 @@ pub struct Hier {
     /// Dense node numbering: sector `s`'s nodes are `node_base[s]..`
     /// (`node_base[sectors]` = the node count). Rebuilt with the graph.
     node_base: Vec<u32>,
+    /// Bumped by a refresh that changed any sector's open cells or graph:
+    /// what's built on the graph (flow fields) is current while it holds.
+    ver: u64,
+    /// Per sector: `ver` when its open cells last changed.
+    cells_ver: Vec<u64>,
+    /// Per sector: `ver` when its nodes, edges or resolved twins last
+    /// changed (the graph elsewhere is as it was then).
+    graph_ver: Vec<u64>,
+    /// Node numbering at `ver` (made on first use), kept by what's built on
+    /// it to carry its costs over to a later graph (`repair_costs_to`).
+    #[serde(skip)]
+    layout: std::sync::OnceLock<std::sync::Arc<Layout>>,
+}
+
+/// A graph's node numbering: where each sector's nodes start, and each
+/// node's cell (by dense index).
+#[derive(Debug, Default)]
+pub struct Layout {
+    base: Vec<u32>,
+    cells: Vec<u32>,
+}
+
+/// Same nodes, edges and resolved twins (what searches over the graph read;
+/// regions and twin offsets follow from them).
+fn same_graph(a: &Sector, b: &Sector) -> bool {
+    a.twins == b.twins && a.nodes.len() == b.nodes.len() && a.nodes.iter().zip(&b.nodes).all(|(m, n)| m.cell == n.cell && m.intra == n.intra && m.inter == n.inter)
 }
 
 /// Per-thread buffers for searches over a [`Hier`].
@@ -153,7 +179,43 @@ impl Hier {
     pub fn new(w: u32, h: u32) -> Self {
         let (sw, sh) = (w.div_ceil(SECTOR), h.div_ceil(SECTOR));
         let n = (sw * sh) as usize;
-        Self { w, h, sw, sh, sectors: vec![Sector::default(); n], dirty: vec![true; n], any_dirty: true, node_base: vec![0; n + 1] }
+        Self {
+            w,
+            h,
+            sw,
+            sh,
+            sectors: vec![Sector::default(); n],
+            dirty: vec![true; n],
+            any_dirty: true,
+            node_base: vec![0; n + 1],
+            ver: 0,
+            cells_ver: vec![0; n],
+            graph_ver: vec![0; n],
+            layout: Default::default(),
+        }
+    }
+
+    /// The graph's version: unchanged, so is everything searches read.
+    pub fn ver(&self) -> u64 {
+        self.ver
+    }
+
+    /// `ver` when sector `s`'s open cells last changed.
+    pub fn cells_ver(&self, s: u32) -> u64 {
+        self.cells_ver[s as usize]
+    }
+
+    /// The current node numbering (shared until the graph changes).
+    pub fn layout(&self) -> std::sync::Arc<Layout> {
+        self.layout
+            .get_or_init(|| {
+                let mut cells = Vec::with_capacity(self.node_base.last().copied().unwrap_or(0) as usize);
+                for sector in &self.sectors {
+                    cells.extend(sector.nodes.iter().map(|n| n.cell));
+                }
+                std::sync::Arc::new(Layout { base: self.node_base.clone(), cells })
+            })
+            .clone()
     }
 
     pub fn is_fresh(&self) -> bool {
@@ -237,8 +299,17 @@ impl Hier {
         } else {
             list.iter().map(|&s| this.build_sector(s, open)).collect()
         };
+        // What changed (graph, cells), against the sectors as they were.
+        let next = self.ver + 1;
+        let mut changed = false;
+        let mut old: Vec<(usize, Sector)> = Vec::with_capacity(list.len());
         for (&s, sector) in list.iter().zip(built) {
-            self.sectors[s] = sector;
+            let was = std::mem::replace(&mut self.sectors[s], sector);
+            if was.local != self.sectors[s].local {
+                self.cells_ver[s] = next;
+                changed = true;
+            }
+            old.push((s, was));
             self.dirty[s] = false;
         }
         // Twins resolved again where they may have moved: in the rebuilt
@@ -270,7 +341,23 @@ impl Hier {
             resolve.iter().map(|&s| this.resolve_twins(s)).collect()
         };
         for (&s, t) in resolve.iter().zip(twins) {
-            self.sectors[s].twins = t;
+            let was = std::mem::replace(&mut self.sectors[s].twins, t);
+            let same = match old.binary_search_by_key(&s, |o| o.0) {
+                Ok(k) => {
+                    let mut o = std::mem::take(&mut old[k].1);
+                    o.twins = was;
+                    same_graph(&o, &self.sectors[s])
+                }
+                Err(_) => was == self.sectors[s].twins,
+            };
+            if !same {
+                self.graph_ver[s] = next;
+                changed = true;
+            }
+        }
+        if changed {
+            self.ver = next;
+            self.layout = Default::default();
         }
         self.node_base.clear();
         let mut total = 0u32;
@@ -562,6 +649,154 @@ impl Hier {
         cost
     }
 
+    /// The edges out of node `i` of sector `s`: (sector, node, cost).
+    fn edges(&self, s: usize, i: usize) -> impl Iterator<Item = (u32, u16, u32)> + '_ {
+        let sector = &self.sectors[s];
+        let node = &sector.nodes[i];
+        let t0 = node.twin0 as usize;
+        node.intra.iter().map(move |&(j, c)| (s as u32, j, c)).chain(sector.twins[t0..t0 + node.inter.len()].iter().filter(|&&t| t != NO_TWIN).map(|&(ts, ti)| (ts, ti, 10)))
+    }
+
+    /// What [`Hier::costs_to`] gives now, from what it gave on this graph
+    /// at version `since` (`old`, numbered by that graph's `layout`), redoing
+    /// only the nodes the sectors changed since then can affect. `None` when
+    /// the goal's sector changed (its seeds may have): only a whole search
+    /// will do.
+    ///
+    /// Exact, as costs are shortest distances (unique, whatever the order
+    /// of the work). Old costs are carried over, by cell in the changed
+    /// sectors. Then, in increasing old cost from the changed sectors'
+    /// nodes, a node keeps its cost only while a neighbour still kept gives
+    /// it exactly (or the goal does): costs are positive, so the neighbour
+    /// was settled first. A node that loses it passes the check on to the
+    /// neighbours it gave theirs. Every kept cost is then a real path's
+    /// length; the rest are cleared and filled in again by a Dijkstra from
+    /// the kept ones next to them and from the changed sectors' nodes (the
+    /// only ones with new or cheaper edges). An edge between two kept nodes
+    /// of unchanged sectors is unchanged and was satisfied, so when that
+    /// search ends no edge offers a cheaper cost: the costs are the
+    /// shortest. Edges run both ways at the same cost (portals pair up,
+    /// in-sector edges are added both ways), so a node's edges out are its
+    /// edges in.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repair_costs_to(&self, open: &impl Fn(u32, u32) -> bool, scratch: &mut Scratch, goal: (u32, u32), layout: &Layout, old: &[u32], since: u64, work: &mut u64) -> Option<Vec<u32>> {
+        let _s = crate::prof_span!("hpa repair costs_to");
+        let w = self.w;
+        let gs = self.sector_of(goal.0, goal.1);
+        if self.graph_ver[gs] > since || self.cells_ver[gs] > since || layout.base.len() != self.node_base.len() {
+            return None;
+        }
+        let base = &self.node_base;
+        let n = base.last().copied().unwrap_or(0) as usize;
+        let mut cost = vec![u32::MAX; n];
+        let ns = self.sectors.len();
+        let changed: Vec<usize> = (0..ns).filter(|&s| self.graph_ver[s] > since).collect();
+        // Unchanged sectors' costs as they were (runs between the changed
+        // ones are contiguous in both numberings); the changed ones' by cell.
+        let mut from = 0;
+        for &s in changed.iter().chain(std::iter::once(&ns)) {
+            let (a, b) = (base[from] as usize, base[s] as usize);
+            let oa = layout.base[from] as usize;
+            cost[a..b].copy_from_slice(&old[oa..oa + b - a]);
+            if s < ns {
+                let olds = &layout.cells[layout.base[s] as usize..layout.base[s + 1] as usize];
+                let o0 = layout.base[s] as usize;
+                for (i, node) in self.sectors[s].nodes.iter().enumerate() {
+                    if let Some(k) = olds.iter().position(|&c| c == node.cell) {
+                        cost[base[s] as usize + i] = old[o0 + k];
+                    }
+                }
+            }
+            from = s + 1;
+        }
+        // The goal sector's seeds (as `costs_to`).
+        let Scratch { dist, heap, .. } = scratch;
+        let gr = self.sector_rect(gs);
+        *work += dijkstra(gr, open, goal, dist, heap) as u64 * 8;
+        let seed: Vec<u32> = self.sectors[gs].nodes.iter().map(|nd| dist[((nd.cell / w - gr.z0) * gr.width() + nd.cell % w - gr.x0) as usize]).collect();
+        let seed_of = |s: usize, i: usize| if s == gs { seed[i] } else { u32::MAX };
+        let at = |s: u32, i: u16| (base[s as usize] + i as u32) as usize;
+        // Which costs still hold, cheapest first.
+        let mut bad = vec![false; n];
+        let mut seen = vec![false; n];
+        let mut lost: Vec<(u32, u16)> = Vec::new();
+        let mut queue: BinaryHeap<(Reverse<u32>, u32, u16)> = BinaryHeap::new();
+        for &s in &changed {
+            for i in 0..self.sectors[s].nodes.len() {
+                let k = base[s] as usize + i;
+                if cost[k] == u32::MAX {
+                    bad[k] = true;
+                    lost.push((s as u32, i as u16));
+                } else {
+                    queue.push((Reverse(cost[k]), s as u32, i as u16));
+                }
+            }
+        }
+        while let Some((Reverse(c), s, i)) = queue.pop() {
+            let k = at(s, i);
+            if seen[k] || bad[k] {
+                continue;
+            }
+            seen[k] = true;
+            *work += 8;
+            let held = seed_of(s as usize, i as usize) == c || self.edges(s as usize, i as usize).any(|(ts, ti, step)| {
+                let u = at(ts, ti);
+                !bad[u] && cost[u] != u32::MAX && cost[u] + step == c
+            });
+            if held {
+                continue;
+            }
+            bad[k] = true;
+            lost.push((s, i));
+            for (ts, ti, step) in self.edges(s as usize, i as usize) {
+                let u = at(ts, ti);
+                if !bad[u] && !seen[u] && cost[u] != u32::MAX && cost[u] == c + step {
+                    queue.push((Reverse(cost[u]), ts, ti));
+                }
+            }
+        }
+        for &(s, i) in &lost {
+            cost[at(s, i)] = u32::MAX;
+        }
+        // Filled in again from the kept costs round them, and onwards from
+        // the changed sectors' nodes.
+        for &(s, i) in &lost {
+            let mut t = seed_of(s as usize, i as usize);
+            for (ts, ti, step) in self.edges(s as usize, i as usize) {
+                let u = at(ts, ti);
+                if !bad[u] && cost[u] != u32::MAX {
+                    t = t.min(cost[u] + step);
+                }
+            }
+            if t != u32::MAX {
+                cost[at(s, i)] = t;
+                queue.push((Reverse(t), s, i));
+            }
+        }
+        for &s in &changed {
+            for i in 0..self.sectors[s].nodes.len() {
+                let k = base[s] as usize + i;
+                if !bad[k] && cost[k] != u32::MAX {
+                    queue.push((Reverse(cost[k]), s as u32, i as u16));
+                }
+            }
+        }
+        while let Some((Reverse(c), s, i)) = queue.pop() {
+            if cost[at(s, i)] < c {
+                continue;
+            }
+            *work += 8;
+            for (ts, ti, step) in self.edges(s as usize, i as usize) {
+                let (k, nc) = (at(ts, ti), c + step);
+                if nc < cost[k] {
+                    cost[k] = nc;
+                    queue.push((Reverse(nc), ts, ti));
+                }
+            }
+        }
+        Some(cost)
+    }
+
     /// In-sector costs of the sector holding `(x, z)` from `seeds` (cell,
     /// cost): `out` row-major in its rect (`u32::MAX` = unreached). Returns
     /// the cells settled.
@@ -822,5 +1057,64 @@ mod tests {
             assert_eq!(g.costs_to(&open, &mut Scratch::default(), goal, &mut a), fresh.costs_to(&open, &mut Scratch::default(), goal, &mut b), "round {round}");
             assert_eq!(a, b);
         }
+    }
+
+    /// Costs repaired across changes are what a whole search on the new
+    /// graph gives, for goals near and far from the changes, through
+    /// changes that leave the graph as it was and ones that cut it.
+    #[test]
+    fn repaired_costs_match_a_whole_search() {
+        let mut rng = crate::engine::sim::rng::SimRng::new(5);
+        let (w, h) = (160u32, 130u32);
+        let mut cells: Vec<bool> = (0..w * h).map(|_| rng.next_u64() % 100 >= 15).collect();
+        let mut g = Hier::new(w, h);
+        g.refresh(&|x: u32, z: u32| x < w && z < h && cells[(z * w + x) as usize]);
+        let goals: Vec<(u32, u32)> = (0..6).map(|_| ((rng.next_u64() % w as u64) as u32, (rng.next_u64() % h as u64) as u32)).collect();
+        fn open(cells: &[bool], w: u32, h: u32) -> impl Fn(u32, u32) -> bool + '_ {
+            move |x, z| x < w && z < h && cells[(z * w + x) as usize]
+        }
+        let mut held: Vec<(Vec<u32>, std::sync::Arc<Layout>, u64)> =
+            goals.iter().map(|&gl| (g.costs_to(&open(&cells, w, h), &mut Scratch::default(), gl, &mut 0), g.layout(), g.ver())).collect();
+        let (mut repaired, mut whole) = (0, 0);
+        for round in 0..120 {
+            // One to three small rects flipped (a wall, a structure placed
+            // or gone), sometimes a long one.
+            for _ in 0..1 + rng.next_u64() % 3 {
+                let (x0, z0) = ((rng.next_u64() % w as u64) as u32, (rng.next_u64() % h as u64) as u32);
+                let long = rng.next_u64() % 5 == 0;
+                let (dx, dz) = if long { (1 + (rng.next_u64() % 40) as u32, 1) } else { (1 + (rng.next_u64() % 4) as u32, 1 + (rng.next_u64() % 4) as u32) };
+                let r = Rect { x0, z0, x1: (x0 + dx).min(w), z1: (z0 + dz).min(h) };
+                let fill = rng.next_u64() % 2 == 0;
+                for z in r.z0..r.z1 {
+                    for x in r.x0..r.x1 {
+                        cells[(z * w + x) as usize] = fill;
+                    }
+                }
+                g.mark(r);
+            }
+            let op = open(&cells, w, h);
+            g.refresh(&op);
+            // Some goals are brought up to date only every few rounds.
+            for (k, &gl) in goals.iter().enumerate() {
+                if (round + k) % (1 + k % 3) != 0 {
+                    continue;
+                }
+                let want = g.costs_to(&op, &mut Scratch::default(), gl, &mut 0);
+                let (old, layout, since) = &held[k];
+                let got = match g.repair_costs_to(&op, &mut Scratch::default(), gl, layout, old, *since, &mut 0) {
+                    Some(c) => {
+                        repaired += 1;
+                        c
+                    }
+                    None => {
+                        whole += 1;
+                        want.clone()
+                    }
+                };
+                assert_eq!(got, want, "round {round} goal {gl:?}");
+                held[k] = (got, g.layout(), g.ver());
+            }
+        }
+        assert!(repaired > 2 * whole, "mostly repaired ({repaired} repaired, {whole} whole)");
     }
 }
