@@ -19,7 +19,7 @@ Tests have their own guide: [testing.md](testing.md).
 
 ```sh
 cargo run                                   # the main menu
-cargo run -- --game-type base               # on the base game's Lua (the campaign); also faf, loud
+cargo run -- --game-type base               # on the base game's Lua (the campaign); also faf, faf-coop, loud
 cargo run -- --session                      # straight into a skirmish: Seton's Clutch, AIs, 1x speed
 cargo run -q -- --headless --ticks 400      # 40 game seconds with no window, as fast as possible
 grep -n ERROR game.log                      # the first error
@@ -651,7 +651,7 @@ What runs differently on game code that isn't FAF's (`engine::game_code::GameCod
 
 | | FAF | LOUD | other (base game) |
 |---|---|---|---|
-| The engine's hooks (`/engine_hook`: PiP, replay timeline, 63-slot lobby, the campaign Launch button's pointer to `--game-type base`) | on | off | off |
+| The engine's hooks (`/engine_hook`: PiP, replay timeline, 63-slot lobby, the campaign Launch button's pointer to `--game-type base` / `faf-coop`) | on | off | off |
 | Option setters run when an interface starts | sound and video | all (moho's `OPTIONS_Apply`) | all |
 | `--session`: options the code's lobby defaults (`lobbyoptions.lua`, `/lua/CustomOptions`) | no | yes | yes |
 | `--session`: the AI, when the code's lobby list has no 'adaptive' | - | its first ('loud') | its first |

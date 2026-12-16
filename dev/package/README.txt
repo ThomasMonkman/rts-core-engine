@@ -69,17 +69,20 @@ one as the people you play with).
 FAF, LOUD or the base game
 --------------------------
 The program runs FAF's game code unless told otherwise. The "Play" files
-beside it start it on one of three:
+beside it start it on one of four:
 
     Play FAF          FAF's game code (the same as starting the program)
     Play Base Game    Forged Alliance's own game code. The campaign only
                       works on this one: FAF turns it off.
+    Play FAF Co-op    FAF's co-op: the campaign missions, alone or with
+                      friends, from the skirmish lobby (needs the FAF
+                      client to have started a Co-op game once)
     Play LOUD         LOUD, installed into the Forged Alliance folder as
                       LOUD's installer puts it (Forged Alliance/LOUD)
 
 They're .bat files on Windows, .command on macOS (the first time, right-click
 and choose Open, as for the app) and .sh on Linux. From a terminal it's
---game-type faf, base or loud.
+--game-type faf, faf-coop, base or loud.
 
 
 Where things are
