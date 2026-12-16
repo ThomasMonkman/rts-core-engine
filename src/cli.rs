@@ -271,6 +271,16 @@ pub struct Cli {
     #[arg(long, visible_alias = "init", value_name = "DIR|FILE")]
     pub fa: Option<PathBuf>,
 
+    /// Whose Lua to run, without naming its init file: `faf` (the default),
+    /// `base` (Forged Alliance's own, with the campaign: the game folder's
+    /// bin/SupComDataPath.lua) or `loud` (the game folder's LOUD release or
+    /// Git-LOUD checkout; also mounts the game folder as the vault for its
+    /// maps unless --vault is given). Not with --fa / --init.
+    #[arg(long, value_name = "TYPE", conflicts_with = "fa",
+          value_parser = clap::builder::TypedValueParser::map(clap::builder::PossibleValuesParser::new(rts_core_engine::install::GameType::NAMES),
+              |s: String| s.parse::<rts_core_engine::install::GameType>().expect("a listed name")))]
+    pub game_type: Option<rts_core_engine::install::GameType>,
+
     /// The Supreme Commander: Forged Alliance install folder (the one with
     /// gamedata/). Found by itself when left out (Steam, GOG, the FAF client's
     /// setting, or beside the program).

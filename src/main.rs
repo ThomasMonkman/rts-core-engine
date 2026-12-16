@@ -271,11 +271,23 @@ fn main() -> std::process::ExitCode {
     }
 
     // FAF's Lua and the game's data: found, or (windowed) asked for.
-    let overrides = install::Overrides { fa: cli.fa.clone(), game: cli.game_dir.clone() };
+    let overrides = install::Overrides { fa: cli.fa.clone(), game: cli.game_dir.clone(), game_type: cli.game_type };
     let found = match install::locate(&overrides) {
         Ok(found) => found,
         // The audit-table run is a headless machine command even without
         // the flag's pair (it prints a table; it never asks for installs).
+        // `--game-type`'s init file not in the game folder: a picker for
+        // FAF's Lua would be the wrong question, so say what's missing.
+        Err(missing) if missing.game_type.is_some() && !cli.headless && !cli.audit_table => {
+            tracing::error!("{missing}");
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Game files not found")
+                .set_description(format!("{missing}"))
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            return std::process::ExitCode::from(EXIT_START_FAILED);
+        }
         Err(missing) if cli.headless || cli.audit_table => {
             tracing::error!("{missing}");
             return std::process::ExitCode::from(EXIT_START_FAILED);
@@ -285,7 +297,12 @@ fn main() -> std::process::ExitCode {
             None => return std::process::ExitCode::from(EXIT_START_FAILED),
         },
     };
-    let vault_shown = cli.vault.as_ref().map(|v| v.display().to_string()).unwrap_or_else(|| "none".into());
+    // LOUD's dev init file mounts no maps of the base game's: the game
+    // folder as the vault does (docs/guides/running.md, "LOUD").
+    if cli.game_type == Some(install::GameType::Loud) && cli.vault.is_none() {
+        cli.vault = Some(found.game.clone());
+    }
+        let vault_shown = cli.vault.as_ref().map(|v| v.display().to_string()).unwrap_or_else(|| "none".into());
     tracing::info!(init = %found.init.display(), init_from = found.init_from, game = %found.game.display(), game_from = found.game_from, vault = %vault_shown, log = %log_path.display(), "game files");
     // A `--vault` with neither folder mounts nothing: say so here, not as a
     // map or mod that's missing later.

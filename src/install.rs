@@ -36,6 +36,54 @@ pub struct Install {
 pub struct Overrides {
     pub fa: Option<PathBuf>,
     pub game: Option<PathBuf>,
+    /// `--game-type`: whose Lua to run. `fa` wins over it.
+    pub game_type: Option<GameType>,
+}
+
+/// Whose Lua the game runs on (`--game-type`): FAF's (found as usual), or
+/// an init file inside the Forged Alliance install, the base game's own
+/// (`bin/SupComDataPath.lua`, with the campaign) or LOUD's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameType {
+    Faf,
+    Base,
+    Loud,
+}
+
+impl GameType {
+    pub const NAMES: [&'static str; 3] = ["faf", "base", "loud"];
+
+    /// Init files inside the game folder, first found wins (`Faf`: none,
+    /// it's searched for as `--fa` is).
+    fn init_files(self) -> &'static [&'static str] {
+        match self {
+            GameType::Faf => &[],
+            GameType::Base => &["bin/SupComDataPath.lua"],
+            // A LOUD release, then a Git-LOUD checkout (its README's layout).
+            GameType::Loud => &["LOUD/bin/LoudDataPath.lua", "Git-LOUD/bin/SupComDataPath.lua"],
+        }
+    }
+
+    /// [`Install::init_from`] for an init file this found.
+    fn found_by(self) -> &'static str {
+        match self {
+            GameType::Faf => "--game-type faf",
+            GameType::Base => "--game-type base",
+            GameType::Loud => "--game-type loud",
+        }
+    }
+}
+
+impl std::str::FromStr for GameType {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "faf" => Ok(GameType::Faf),
+            "base" => Ok(GameType::Base),
+            "loud" => Ok(GameType::Loud),
+            _ => Err(format!("unknown game type {s:?} (one of {})", GameType::NAMES.join(", "))),
+        }
+    }
 }
 
 /// A folder the player gave, and what gave it (`--fa`, `RTS_FA`, ...).
@@ -51,6 +99,9 @@ pub struct Given {
 #[derive(Debug, Default)]
 pub struct Missing {
     pub fa: bool,
+    /// `--game-type` and the game folder it looked in, when its init file
+    /// is what's missing.
+    pub game_type: Option<(GameType, PathBuf)>,
     pub game: bool,
     pub fa_given: Option<Given>,
     pub game_given: Option<Given>,
@@ -73,6 +124,17 @@ impl std::fmt::Display for Missing {
                 None => writeln!(f, "Supreme Commander: Forged Alliance wasn't found (a folder with {GAME_FILE}).")?,
             }
             writeln!(f, "  Give its install folder with --game-dir <DIR> (or RTS_GAME_DIR).")?;
+        }
+        if let Some((t, game)) = &self.game_type {
+            let name = GameType::NAMES[*t as usize];
+            writeln!(f, "--game-type {name}: its game code wasn't found in the Forged Alliance folder\n  {}\n", game.display())?;
+            writeln!(f, "Looked for {}.", t.init_files().join(", or "))?;
+            if *t == GameType::Loud {
+                writeln!(f, "Install LOUD into that folder (github.com/LOUD-Project), or give its init file with --init <FILE>.")?;
+            } else {
+                writeln!(f, "Give the init file with --init <FILE>, or the Forged Alliance folder with --game-dir <DIR>.")?;
+            }
+            return Ok(());
         }
         if self.fa {
             match &self.fa_given {
@@ -112,7 +174,24 @@ fn given_path(flag: Option<&Path>, by: &'static str, var: &'static str) -> Optio
 
 /// Finds both locations.
 pub fn locate(overrides: &Overrides) -> Result<Install, Missing> {
-    locate_from(given_path(overrides.fa.as_deref(), "--fa", "RTS_FA"), given_path(overrides.game.as_deref(), "--game-dir", "RTS_GAME_DIR"), read_settings())
+    let game = given_path(overrides.game.as_deref(), "--game-dir", "RTS_GAME_DIR");
+    match overrides.game_type {
+        // (The command line refuses `--game-type` with `--fa`.)
+        Some(t) if t != GameType::Faf && overrides.fa.is_none() => locate_in_game(t, game, read_settings()),
+        // `faf` is the usual search (RTS_FA included).
+        _ => locate_from(given_path(overrides.fa.as_deref(), "--fa", "RTS_FA"), game, read_settings()),
+    }
+}
+
+/// `--game-type base|loud`: the game folder first, then its init file.
+fn locate_in_game(game_type: GameType, explicit_game: Option<Given>, settings: Settings) -> Result<Install, Missing> {
+    let Some((game_from, game)) = locate_game_from(explicit_game.as_ref(), settings.game, None) else {
+        return Err(Missing { game: true, game_given: explicit_game, ..Default::default() });
+    };
+    match game_type.init_files().iter().map(|f| game.join(f)).find(|f| f.is_file()) {
+        Some(init) => Ok(Install { init, game, init_from: game_type.found_by(), game_from }),
+        None => Err(Missing { fa: true, game_type: Some((game_type, game)), ..Default::default() }),
+    }
 }
 
 /// Finds the Forged Alliance install folder alone, where [`locate`] would
@@ -147,7 +226,7 @@ fn locate_from(explicit_fa: Option<Given>, explicit_game: Option<Given>, setting
     let game = locate_game_from(explicit_game.as_ref(), settings.game, init.as_ref().map(|(_, i)| i.as_path()));
     match (init, game) {
         (Some((init_from, init)), Some((game_from, game))) => Ok(Install { init, game, init_from, game_from }),
-        (init, game) => Err(Missing { fa_given: explicit_fa.filter(|_| init.is_none()), game_given: explicit_game.filter(|_| game.is_none()), fa: init.is_none(), game: game.is_none() }),
+        (init, game) => Err(Missing { game_type: None, fa_given: explicit_fa.filter(|_| init.is_none()), game_given: explicit_game.filter(|_| game.is_none()), fa: init.is_none(), game: game.is_none() }),
     }
 }
 
@@ -665,7 +744,9 @@ pub fn save(install: &Install) -> std::io::Result<PathBuf> {
         Some("init_faf.lua") => install.init.parent().and_then(Path::parent).unwrap().to_path_buf(),
         _ => install.init.clone(),
     };
-    let fa = if install.init_from == CACHED_FAF { String::new() } else { format!("fa = {}\n", fa.display()) };
+    // A `--game-type` init isn't FAF's: keep the FAF folder saved before.
+    let fa = if install.init_from.starts_with("--game-type") { read_settings().fa } else { (install.init_from != CACHED_FAF).then_some(fa) };
+    let fa = fa.map(|fa| format!("fa = {}\n", fa.display())).unwrap_or_default();
     let text = format!(
         "# Where rts-core-engine finds FAF's Lua (fa) and Supreme Commander: Forged Alliance (game).\n\
          # Delete a line to search for it again at the next start.\n\
@@ -842,4 +923,28 @@ mod tests {
         assert_eq!(main_checkout_parent(&wt_abs).and_then(|p| std::fs::canonicalize(p).ok()), Some(expected));
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn game_type_finds_its_init_file_in_the_game_folder() {
+        let game = std::env::temp_dir().join(format!("rts-game-type-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&game);
+        for f in [GAME_FILE, "bin/SupComDataPath.lua", "Git-LOUD/bin/SupComDataPath.lua"] {
+            std::fs::create_dir_all(game.join(f).parent().unwrap()).unwrap();
+            std::fs::write(game.join(f), "").unwrap();
+        }
+        let given = || Some(Given { path: game.clone(), by: "--game-dir" });
+        let base = locate_in_game(GameType::Base, given(), Settings::default()).unwrap();
+        assert_eq!((base.init, base.init_from), (game.join("bin/SupComDataPath.lua"), "--game-type base"));
+        // A Git-LOUD checkout when there's no release.
+        assert_eq!(locate_in_game(GameType::Loud, given(), Settings::default()).unwrap().init, game.join("Git-LOUD/bin/SupComDataPath.lua"));
+        std::fs::create_dir_all(game.join("LOUD/bin")).unwrap();
+        std::fs::write(game.join("LOUD/bin/LoudDataPath.lua"), "").unwrap();
+        assert_eq!(locate_in_game(GameType::Loud, given(), Settings::default()).unwrap().init, game.join("LOUD/bin/LoudDataPath.lua"));
+        std::fs::remove_file(game.join("bin/SupComDataPath.lua")).unwrap();
+        let missing = locate_in_game(GameType::Base, given(), Settings::default()).unwrap_err();
+        assert!(missing.fa && !missing.game && matches!(missing.game_type, Some((GameType::Base, _))));
+        assert!(missing.to_string().contains("bin/SupComDataPath.lua"), "{missing}");
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
 }

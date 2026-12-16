@@ -19,6 +19,7 @@ Tests have their own guide: [testing.md](testing.md).
 
 ```sh
 cargo run                                   # the main menu
+cargo run -- --game-type base               # on the base game's Lua (the campaign); also faf, loud
 cargo run -- --session                      # straight into a skirmish: Seton's Clutch, AIs, 1x speed
 cargo run -q -- --headless --ticks 400      # 40 game seconds with no window, as fast as possible
 grep -n ERROR game.log                      # the first error
@@ -618,7 +619,10 @@ and it is launched with its own init file, given with `--init` (another name for
 folder or an init file):
 
 ```sh
-# Git-LOUD checked out as <FA>/Git-LOUD (its README's layout): its dev init file
+# the short way: LOUD found in the game folder (a release's LOUD/ or a Git-LOUD/ checkout),
+# the game folder mounted as the vault
+cargo run -- --game-type loud
+# the long way: Git-LOUD checked out as <FA>/Git-LOUD (its README's layout): its dev init file
 cargo run -- --init "<FA>/Git-LOUD/bin/SupComDataPath.lua" --game-dir "<FA>" --vault "<FA>"
 # a headless game: 8 LOUD AIs on Seton's Clutch
 cargo run -- --init "<FA>/Git-LOUD/bin/SupComDataPath.lua" --game-dir "<FA>" --vault "<FA>" \
@@ -647,7 +651,7 @@ What runs differently on game code that isn't FAF's (`engine::game_code::GameCod
 
 | | FAF | LOUD | other (base game) |
 |---|---|---|---|
-| The engine's hooks (`/engine_hook`: PiP, replay timeline, 63-slot lobby) | on | off | off |
+| The engine's hooks (`/engine_hook`: PiP, replay timeline, 63-slot lobby, the campaign Launch button's pointer to `--game-type base`) | on | off | off |
 | Option setters run when an interface starts | sound and video | all (moho's `OPTIONS_Apply`) | all |
 | `--session`: options the code's lobby defaults (`lobbyoptions.lua`, `/lua/CustomOptions`) | no | yes | yes |
 | `--session`: the AI, when the code's lobby list has no 'adaptive' | - | its first ('loud') | its first |
@@ -670,8 +674,11 @@ other army is the operation's (scripted, no AI personality), and the options are
 the difficulty.
 
 ```sh
-# the first operation, on hard, as Aeon
-cargo run -- --fa "<FA>/bin/SupComDataPath.lua" --game-dir "<FA>" \
+# the main menu on the retail Lua: Campaign there launches operations
+cargo run -- --game-type base
+# the first operation, on hard, as Aeon (--game-type base is short for
+# --fa "<FA>/bin/SupComDataPath.lua" with the game folder found as usual)
+cargo run -- --game-type base \
   --map /maps/X1CA_001/X1CA_001_scenario.lua --difficulty 3 --faction aeon
 ```
 

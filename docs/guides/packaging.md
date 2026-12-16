@@ -47,7 +47,19 @@ Two adjustments make any FAF install work from anywhere:
 `--fa` also takes any init file (`--init <FILE>` is the same option under the name that fits one): LOUD's (`<FA>/LOUD/bin/LoudDataPath.lua`, or a Git-LOUD
 checkout's `bin/SupComDataPath.lua`) runs LOUD instead of FAF ([running.md](running.md#loud)). Init files
 are read as moho reads them: Windows paths and wildcards in `mount_dir` work on every platform.
-Nothing finds LOUD by itself yet: a player gives `--init` (or `--fa`, or `RTS_FA`).
+`--game-type base|loud` finds the init file in the game folder instead (`base`:
+`bin/SupComDataPath.lua`, the base game's own Lua with the campaign; `loud`: `LOUD/bin/LoudDataPath.lua`,
+else `Git-LOUD/bin/SupComDataPath.lua`, with the game folder as the vault unless `--vault` is given).
+`--game-type faf` is the usual search. It can't be given with `--fa` / `--init`, and an init file it
+finds isn't saved to `settings.ini`. If it isn't there, a dialog (windowed) or the log (headless)
+names the files it looked for, and the program stops. Under FAF, the campaign briefing's Launch
+button (which FAF turns off) says to use `--game-type base` (an engine hook,
+`src/lua_overrides/engine_hook/lua/ui/campaign/operationbriefing.lua`).
+
+Every package holds three launch files from `dev/package/launchers/` (`.bat` on Windows, `.command`
+on macOS, `.sh` on Linux): `Play FAF`, `Play Base Game` and `Play LOUD`, each starting the program
+with its `--game-type` (extra options pass through). The macOS ones open the app beside them, else
+the installed one.
 
 ### Standing in for `bin/SupremeCommander.exe` (LOUD's launcher)
 
