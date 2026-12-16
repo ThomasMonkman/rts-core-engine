@@ -274,6 +274,32 @@ elseif scenario.type == 'campaign' then
     scenario.ArmySetup = armySetup
     ScenarioInfo = scenario
     return (humanArmy > 0) and humanArmy or 1
+elseif scenario.type == 'campaign_coop' then
+    -- A co-op operation, as FAF's co-op lobby launches one (fa-coop's
+    -- `LobbyComm.LaunchGame` hook): the players at the `Player` armies, every
+    -- other army scripted by the operation (no AI personality, so FAF's
+    -- `OnCreateArmyBrain` gives it the campaign brain), all in the scenario's
+    -- army order. One player here, at `Player1` (`--faction` picks its
+    -- faction, default UEF); the other `Player` armies are free spots, which
+    -- get no army. The options stay the lobby's defaults.
+    local faction = chosenFaction[1] or chosenFaction.default or 1
+    local players = 0
+    for _, name in ipairs(starts) do
+        local isPlayer = string.find(name, '^Player') ~= nil
+        if isPlayer then players = players + 1 end
+        if not isPlayer or players == 1 then
+            index = index + 1
+            local opts = playerOptions(name)
+            opts.Human = isPlayer
+            opts.Faction = isPlayer and faction or 1
+            opts.ArmyName, opts.ArmyIndex = name, index
+            if isPlayer then localArmy = index end
+            armySetup[name] = opts
+        end
+    end
+    scenario.ArmySetup = armySetup
+    ScenarioInfo = scenario
+    return localArmy
 end
 local count =(aiArmies > 0 and aiArmies < table.getn(starts)) and aiArmies or table.getn(starts)
 if aiChoice and launch then

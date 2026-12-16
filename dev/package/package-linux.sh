@@ -32,7 +32,7 @@ mkdir -p "$out"
 cp "$CARGO_TARGET_DIR/$profile/rts-core-engine" "$out/rts-core-engine"
 cp dev/package/README.txt "$out/README.txt"
 cp LICENSE "$out/LICENSE.txt"
-# Play FAF / LOUD / Base Game.sh: --game-type in one double-click.
+# Play FAF / FAF Co-op / LOUD / Base Game.sh: --game-type in one double-click.
 cp dev/package/launchers/linux/*.sh "$out/"
 cp dev/package/THIRD-PARTY-LICENSES.txt "$out/THIRD-PARTY-LICENSES.txt"
 dev/package/stress-tests.sh "$out/stress-tests"

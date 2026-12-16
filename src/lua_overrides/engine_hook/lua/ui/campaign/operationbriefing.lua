@@ -1,8 +1,9 @@
 
 -- Engine hook: FAF turns the briefing's Launch button off (FAF plays the
 -- campaign in co-op). The campaign runs here on the base game's own Lua
--- (`--game-type base`), so Launch says so instead of doing nothing. The
--- button is a local of CreateUI: it's caught as UIUtil makes it.
+-- (`--game-type base`), or as FAF does in co-op from the skirmish lobby
+-- (`--game-type faf-coop-campaigns`), so Launch names both instead of doing
+-- nothing. The button is a local of CreateUI: it's caught as UIUtil makes it.
 do
     local Base = CreateUI
     local RealUIUtil = UIUtil
@@ -10,9 +11,9 @@ do
 
     local function ExplainLaunch(self)
         local dialog = RealUIUtil.ShowInfoDialog(self:GetParent(),
-            "The campaign only works on the base game's own code, not FAF's.\n\n"
-            .. "To play it, start the game with \"Play Base Game\" (beside the program),\n"
-            .. "or from the command line with the flag \"--game-type base\".", "<LOC _Ok>")
+            "FAF doesn't play the campaign from this menu. There are two ways to play it:\n\n"
+            .. "The original campaign, alone: start with \"Play Base Game\" (beside the program), or the flag \"--game-type base\".\n\n"
+            .. "FAF's co-op version, alone or with friends: start with \"Play FAF Co-op\", or the flag \"--game-type faf-coop-campaigns\", then pick the mission as the map in Skirmish or a multiplayer lobby.", "<LOC _Ok>")
         dialog.Depth:Set(GetFrame(0):GetTopmostDepth() + 1)
     end
 

@@ -82,7 +82,7 @@ Copy-Item "$dxcFiles\bin\$arch\dxcompiler.dll" "$out\dxcompiler.dll"
 Copy-Item $dx12Shaders "$out\dx12-shaders.bin"
 Copy-Item "$repo\dev\package\README.txt" "$out\README.txt"
 Copy-Item "$repo\LICENSE" "$out\LICENSE.txt"
-# Play FAF / LOUD / Base Game.bat: --game-type in one double-click.
+# Play FAF / FAF Co-op / LOUD / Base Game.bat: --game-type in one double-click.
 Copy-Item "$repo\dev\package\launchers\windows\*.bat" $out
 # The notices, then DXC's (only the Windows packages ship it), with the
 # generator's LF line endings.

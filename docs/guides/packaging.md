@@ -50,14 +50,16 @@ are read as moho reads them: Windows paths and wildcards in `mount_dir` work on 
 `--game-type base|loud` finds the init file in the game folder instead (`base`:
 `bin/SupComDataPath.lua`, the base game's own Lua with the campaign; `loud`: `LOUD/bin/LoudDataPath.lua`,
 else `Git-LOUD/bin/SupComDataPath.lua`, with the game folder as the vault unless `--vault` is given).
-`--game-type faf` is the usual search. It can't be given with `--fa` / `--init`, and an init file it
+`--game-type faf-coop-campaigns` searches for FAF as usual, then runs the FAF client's `bin/init_coop.lua` beside the
+`init_faf.lua` it found (the FAF client writes it when it first starts a Co-op game): FAF's co-op mod,
+whose campaign missions are picked in the skirmish lobby. `--game-type faf` is the usual search. It can't be given with `--fa` / `--init`, and an init file it
 finds isn't saved to `settings.ini`. If it isn't there, a dialog (windowed) or the log (headless)
 names the files it looked for, and the program stops. Under FAF, the campaign briefing's Launch
-button (which FAF turns off) says to use `--game-type base` (an engine hook,
+button (which FAF turns off) says to use `--game-type base` or `faf-coop-campaigns` (an engine hook,
 `src/lua_overrides/engine_hook/lua/ui/campaign/operationbriefing.lua`).
 
-Every package holds three launch files from `dev/package/launchers/` (`.bat` on Windows, `.command`
-on macOS, `.sh` on Linux): `Play FAF`, `Play Base Game` and `Play LOUD`, each starting the program
+Every package holds four launch files from `dev/package/launchers/` (`.bat` on Windows, `.command`
+on macOS, `.sh` on Linux): `Play FAF`, `Play FAF Co-op`, `Play Base Game` and `Play LOUD`, each starting the program
 with its `--game-type` (extra options pass through). The macOS ones open the app beside them, else
 the installed one.
 

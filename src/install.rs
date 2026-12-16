@@ -40,24 +40,26 @@ pub struct Overrides {
     pub game_type: Option<GameType>,
 }
 
-/// Whose Lua the game runs on (`--game-type`): FAF's (found as usual), or
-/// an init file inside the Forged Alliance install, the base game's own
+/// Whose Lua the game runs on (`--game-type`): FAF's (found as usual), FAF's
+/// co-op (the FAF client's `bin/init_coop.lua`, beside its `init_faf.lua`),
+/// or an init file inside the Forged Alliance install, the base game's own
 /// (`bin/SupComDataPath.lua`, with the campaign) or LOUD's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameType {
     Faf,
     Base,
     Loud,
+    FafCoop,
 }
 
 impl GameType {
-    pub const NAMES: [&'static str; 3] = ["faf", "base", "loud"];
+    pub const NAMES: [&'static str; 4] = ["faf", "base", "loud", "faf-coop-campaigns"];
 
     /// Init files inside the game folder, first found wins (`Faf`: none,
-    /// it's searched for as `--fa` is).
+    /// it's searched for as `--fa` is; `FafCoop`: none, it's beside FAF's).
     fn init_files(self) -> &'static [&'static str] {
         match self {
-            GameType::Faf => &[],
+            GameType::Faf | GameType::FafCoop => &[],
             GameType::Base => &["bin/SupComDataPath.lua"],
             // A LOUD release, then a Git-LOUD checkout (its README's layout).
             GameType::Loud => &["LOUD/bin/LoudDataPath.lua", "Git-LOUD/bin/SupComDataPath.lua"],
@@ -70,6 +72,7 @@ impl GameType {
             GameType::Faf => "--game-type faf",
             GameType::Base => "--game-type base",
             GameType::Loud => "--game-type loud",
+            GameType::FafCoop => "--game-type faf-coop-campaigns",
         }
     }
 }
@@ -81,6 +84,7 @@ impl std::str::FromStr for GameType {
             "faf" => Ok(GameType::Faf),
             "base" => Ok(GameType::Base),
             "loud" => Ok(GameType::Loud),
+            "faf-coop-campaigns" => Ok(GameType::FafCoop),
             _ => Err(format!("unknown game type {s:?} (one of {})", GameType::NAMES.join(", "))),
         }
     }
@@ -112,6 +116,10 @@ pub struct Missing {
 /// since), then a FAF client data folder's.
 const INIT_FILES: [&str; 3] = ["init_local_development.lua", "setup/bin/init_local_development.lua", "bin/init_faf.lua"];
 
+/// The FAF client's co-op init file (`--game-type faf-coop-campaigns`), written into
+/// its `bin/` beside `init_faf.lua`.
+const COOP_INIT_FILE: &str = "init_coop.lua";
+
 /// The file that makes a folder a Forged Alliance install.
 const GAME_FILE: &str = "gamedata/units.scd";
 
@@ -124,6 +132,14 @@ impl std::fmt::Display for Missing {
                 None => writeln!(f, "Supreme Commander: Forged Alliance wasn't found (a folder with {GAME_FILE}).")?,
             }
             writeln!(f, "  Give its install folder with --game-dir <DIR> (or RTS_GAME_DIR).")?;
+        }
+        if let Some((t, dir)) = &self.game_type
+            && *t == GameType::FafCoop
+        {
+            writeln!(f, "--game-type faf-coop-campaigns: FAF's co-op code wasn't found: there's no {COOP_INIT_FILE} in\n  {}\n", dir.display())?;
+            writeln!(f, "The FAF client writes it into its bin/ folder (beside init_faf.lua) the first time it starts a Co-op game:")?;
+            writeln!(f, "host a Co-op game in the FAF client once, or give the init file with --init <FILE>.")?;
+            return Ok(());
         }
         if let Some((t, game)) = &self.game_type {
             let name = GameType::NAMES[*t as usize];
@@ -177,6 +193,7 @@ pub fn locate(overrides: &Overrides) -> Result<Install, Missing> {
     let game = given_path(overrides.game.as_deref(), "--game-dir", "RTS_GAME_DIR");
     match overrides.game_type {
         // (The command line refuses `--game-type` with `--fa`.)
+        Some(GameType::FafCoop) if overrides.fa.is_none() => locate_coop(env_given("RTS_FA"), game, read_settings()),
         Some(t) if t != GameType::Faf && overrides.fa.is_none() => locate_in_game(t, game, read_settings()),
         // `faf` is the usual search (RTS_FA included).
         _ => locate_from(given_path(overrides.fa.as_deref(), "--fa", "RTS_FA"), game, read_settings()),
@@ -192,6 +209,18 @@ fn locate_in_game(game_type: GameType, explicit_game: Option<Given>, settings: S
         Some(init) => Ok(Install { init, game, init_from: game_type.found_by(), game_from }),
         None => Err(Missing { fa: true, game_type: Some((game_type, game)), ..Default::default() }),
     }
+}
+
+/// `--game-type faf-coop-campaigns`: FAF found as usual, then the co-op init file
+/// beside its init file (the FAF client's `bin/`).
+fn locate_coop(explicit_fa: Option<Given>, explicit_game: Option<Given>, settings: Settings) -> Result<Install, Missing> {
+    let found = locate_from(explicit_fa, explicit_game, settings)?;
+    let dir = found.init.parent().map(Path::to_path_buf).unwrap_or_default();
+    let init = dir.join(COOP_INIT_FILE);
+    if !init.is_file() {
+        return Err(Missing { fa: true, game_type: Some((GameType::FafCoop, dir)), ..Default::default() });
+    }
+    Ok(Install { init, init_from: GameType::FafCoop.found_by(), ..found })
 }
 
 /// Finds the Forged Alliance install folder alone, where [`locate`] would
@@ -945,6 +974,27 @@ mod tests {
         assert!(missing.fa && !missing.game && matches!(missing.game_type, Some((GameType::Base, _))));
         assert!(missing.to_string().contains("bin/SupComDataPath.lua"), "{missing}");
         let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn faf_coop_finds_init_coop_beside_init_faf() {
+        let dir = std::env::temp_dir().join(format!("rts-faf-coop-campaigns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (client, game) = (dir.join("FAForever"), dir.join("game"));
+        for f in [client.join("bin/init_faf.lua"), game.join(GAME_FILE)] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "").unwrap();
+        }
+        let fa = || Some(Given { path: client.clone(), by: "RTS_FA" });
+        let game_given = || Some(Given { path: game.clone(), by: "--game-dir" });
+        let missing = locate_coop(fa(), game_given(), Settings::default()).unwrap_err();
+        assert!(missing.fa && matches!(missing.game_type, Some((GameType::FafCoop, _))));
+        assert!(missing.to_string().contains("init_coop.lua"), "{missing}");
+        std::fs::write(client.join("bin/init_coop.lua"), "").unwrap();
+        let found = locate_coop(fa(), game_given(), Settings::default()).unwrap();
+        assert_eq!((found.init, found.init_from, found.game), (client.join("bin/init_coop.lua"), "--game-type faf-coop-campaigns", game));
+        assert_eq!("faf-coop-campaigns".parse::<GameType>(), Ok(GameType::FafCoop));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
