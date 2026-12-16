@@ -1099,4 +1099,208 @@ mod tests {
         map.update(&w, 30, &[], &exact);
         assert_eq!(map.highest(1, ThreatType::Overall, 1, &enemies, start), (FxVec3::from_f64(416.0, 0.0, 800.0), Fx::from_num(10)));
     }
+
+    /// The update as it was before it walked units and memory together:
+    /// every brain re-reading every unit, its memory a map, its grids
+    /// cleared whole. The real one must match it bit for bit.
+    mod reference {
+        use super::super::*;
+        use std::collections::BTreeMap;
+
+        #[derive(Default)]
+        pub struct Reference {
+            pub cells: Vec<Vec<ThreatLevels>>,
+            pub known: Vec<Vec<Vec<ThreatLevels>>>,
+            pub memory: Vec<BTreeMap<u32, Memory>>,
+        }
+
+        impl Reference {
+            pub fn update(&mut self, map: &ThreatMap, world: &EntityWorld, now: u64, brains: &[u32], knows: &dyn Fn(u32, &Entity) -> Knowledge, fakes: &[FakeIntel]) {
+                let n = (map.cols * map.rows) as usize;
+                for grid in self.cells.iter_mut() {
+                    grid.iter_mut().for_each(|c| *c = [Fx::ZERO; THREAT_TYPES]);
+                }
+                let live = |e: &&Entity| e.kind == EntityKind::Unit && !e.destroyed && e.army.is_some() && e.unit.is_some();
+                for e in world.units().filter(live) {
+                    let (Some(army), Some(data)) = (e.army, e.unit.as_deref()) else { continue };
+                    add(grid_of(&mut self.cells, army, n), map.index_of(e.position()) as usize, &data.threat);
+                }
+                for &brain in brains {
+                    let b = brain as usize;
+                    if self.known.len() <= b {
+                        self.known.resize_with(b + 1, Vec::new);
+                        self.memory.resize_with(b + 1, Default::default);
+                    }
+                }
+                for b in 0..self.known.len() {
+                    if brains.contains(&(b as u32)) {
+                        brain(map, world, now, b as u32, &mut self.known[b], &mut self.memory[b], knows, fakes);
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn brain(map: &ThreatMap, world: &EntityWorld, now: u64, brain: u32, known_b: &mut Vec<Vec<ThreatLevels>>, memory: &mut BTreeMap<u32, Memory>, knows: &dyn Fn(u32, &Entity) -> Knowledge, fakes: &[FakeIntel]) {
+            let n = (map.cols * map.rows) as usize;
+            let live = |e: &&Entity| e.kind == EntityKind::Unit && !e.destroyed && e.army.is_some() && e.unit.is_some();
+            for grid in known_b.iter_mut() {
+                grid.iter_mut().for_each(|c| *c = [Fx::ZERO; THREAT_TYPES]);
+            }
+            let mut counted: Vec<u32> = Vec::new();
+            for e in world.units().filter(live) {
+                let (Some(army), Some(data)) = (e.army, e.unit.as_deref()) else { continue };
+                if army == brain {
+                    continue;
+                }
+                let index = map.index_of(e.position());
+                let structure = data.threat[ThreatType::Structures as usize] > Fx::ZERO;
+                match knows(brain, e) {
+                    Knowledge::Exact => {
+                        memory.remove(&e.id);
+                    }
+                    Knowledge::Detected => {
+                        memory.insert(e.id, Memory { army, cell: index, threat: data.threat, seen: Some(now), structure, jammer: None });
+                    }
+                    Knowledge::SeenStructure => {
+                        let seen = memory.get(&e.id).and_then(|m| m.seen);
+                        memory.insert(e.id, Memory { army, cell: index, threat: data.threat, seen, structure: true, jammer: None });
+                    }
+                    Knowledge::Unknown => continue,
+                }
+                counted.push(e.id);
+                add(grid_of(known_b, army, n), index as usize, &data.threat);
+            }
+            let mut believed: Vec<u32> = Vec::new();
+            for &(_, fake, jammer, at, real) in fakes.iter().filter(|f| f.0 == brain) {
+                if !real {
+                    memory.remove(&fake);
+                    continue;
+                }
+                let Some((army, data)) = world.get(jammer).and_then(|e| Some((e.army?, e.unit.as_deref()?))) else { continue };
+                let index = map.index_of(at);
+                memory.insert(fake, Memory { army, cell: index, threat: data.threat, seen: Some(now), structure: false, jammer: Some(jammer) });
+                believed.push(fake);
+                add(grid_of(known_b, army, n), index as usize, &data.threat);
+            }
+            believed.sort_unstable();
+            let mut gone: Vec<(EntityId, std::cmp::Reverse<u32>)> =
+                memory.iter().filter_map(|(&id, m)| m.jammer.filter(|_| believed.binary_search(&id).is_err()).map(|j| (j, std::cmp::Reverse(id)))).collect();
+            if !gone.is_empty() {
+                gone.sort_unstable();
+                let mut i = 0;
+                while i < gone.len() {
+                    let j = gone[i].0;
+                    let end = i + gone[i..].iter().take_while(|g| g.0 == j).count();
+                    let keep = world.get(j).filter(|e| !e.destroyed && !e.cold.killed).and_then(|e| e.unit.as_deref()?.jammer).map(|spec| 2 * spec.blips as usize);
+                    if let Some(keep) = keep {
+                        for g in &gone[(i + keep).min(end)..end] {
+                            memory.remove(&g.1.0);
+                        }
+                    }
+                    i = end;
+                }
+            }
+            memory.retain(|&id, m| {
+                if counted.binary_search(&id).is_ok() || believed.binary_search(&id).is_ok() {
+                    return true;
+                }
+                if let Some(j) = m.jammer
+                    && world.get(j).is_some_and(|e| !e.destroyed && !e.cold.killed) {
+                    m.seen = Some(now);
+                }
+                let Some(left) = m.left(now) else { return false };
+                let grid = grid_of(known_b, m.army, n);
+                for (acc, v) in grid[m.cell as usize].iter_mut().zip(m.threat.iter()) {
+                    *acc = acc.saturating_add(v.saturating_mul(left) / Fx::from_num(MEMORY_DECAY_STEPS));
+                }
+                true
+            });
+        }
+    }
+
+    /// Random games (units spawning, moving, dying, changing hands and
+    /// threat; intel and alliances changing; jammer fakes coming and going;
+    /// brains skipped; saves and loads) update exactly as the reference:
+    /// the same sums, grids and memories, and the same saved bytes.
+    #[test]
+    fn update_matches_the_reference() {
+        use crate::engine::sim::rng::SimRng;
+        use crate::engine::sim::vision::{FAKE_ID_BASE, JammerSpec};
+        for seed in 1..=12u64 {
+            let mut rng = SimRng::new(seed);
+            let mut r = |n: u64| rng.next_u64() % n;
+            let mut w = EntityWorld::default();
+            let mut map = ThreatMap::new(512, 384);
+            let mut reference = reference::Reference::default();
+            let mut ids: Vec<EntityId> = Vec::new();
+            let mut jammers: Vec<EntityId> = Vec::new();
+            for step in 0..140u64 {
+                // The world changes.
+                for _ in 0..r(12) {
+                    let kinds = ThreatKinds { structure: r(3) == 0, mass_extraction: r(4) == 0, land: r(2) == 0, air: r(5) == 0, ..Default::default() };
+                    let id = unit(&mut w, 1 + r(5) as u32, r(560) as f64 - 20.0, r(420) as f64 - 20.0, r(60) as i32, kinds);
+                    let t = &mut w.get_mut(id).unwrap().unit.as_mut().unwrap().threat;
+                    t[ThreatType::AntiAir as usize] = Fx::from_bits(r(1 << 40) as i64);
+                    if r(40) == 0 {
+                        // Big enough to saturate a sum: order matters.
+                        t[ThreatType::Overall as usize] = Fx::MAX / 3;
+                    }
+                    if r(6) == 0 {
+                        w.get_mut(id).unwrap().unit.as_mut().unwrap().jammer = Some(JammerSpec { blips: 1 + r(2) as u32, min: Fx::ZERO, max: Fx::ZERO });
+                        jammers.push(id);
+                    }
+                    ids.push(id);
+                }
+                for &id in &ids {
+                    match r(20) {
+                        0..=5 => w.set_position(id, FxVec3::from_f64(r(512) as f64, 0.0, r(384) as f64)),
+                        6 => {
+                            w.destroy(id);
+                        }
+                        7 if r(4) == 0 => w.get_mut(id).unwrap().cold.killed = true,
+                        8 if r(6) == 0 => w.get_mut(id).unwrap().army = Some(1 + r(5) as u32),
+                        9 if r(4) == 0 => w.get_mut(id).unwrap().unit.as_mut().unwrap().threat[ThreatType::Land as usize] = Fx::from_num(r(99)),
+                        _ => {}
+                    }
+                }
+                // What each brain knows changes every update; some units
+                // are known by most brains for a while.
+                let salt = r(u64::MAX);
+                let stable = step / 10;
+                let knows = move |brain: u32, e: &Entity| {
+                    let h = |x: u64| (x ^ (brain as u64) << 40 ^ (e.id as u64) << 8).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58;
+                    let v = if e.id % 3 == 0 { h(stable) } else { h(salt) };
+                    match v {
+                        0..=5 => Knowledge::Exact,
+                        6..=35 => Knowledge::Detected,
+                        36..=45 => Knowledge::SeenStructure,
+                        _ => Knowledge::Unknown,
+                    }
+                };
+                let mut fakes: Vec<FakeIntel> = Vec::new();
+                for _ in 0..r(8) {
+                    if jammers.is_empty() {
+                        break;
+                    }
+                    let j = jammers[r(jammers.len() as u64) as usize];
+                    fakes.push((1 + r(6) as u32, FAKE_ID_BASE + r(24) as u32, j, FxVec3::from_f64(r(512) as f64, 0.0, r(384) as f64), r(5) != 0));
+                }
+                let brains: Vec<u32> = (1..=6u32).filter(|_| r(8) != 0).collect();
+                let now = 30 * step;
+                // Now and then a save and load: nothing carried but the state.
+                if r(15) == 0 {
+                    let bytes = postcard::to_allocvec(&map).unwrap();
+                    map = postcard::from_bytes(&bytes).unwrap();
+                }
+                map.update_with_fakes(&w, now, &brains, &knows, &fakes);
+                reference.update(&map, &w, now, &brains, &knows, &fakes);
+                assert!(map.cells == reference.cells, "seed {seed} step {step}: cells");
+                assert!(map.known == reference.known, "seed {seed} step {step}: known");
+                let memory: Vec<std::collections::BTreeMap<u32, Memory>> = map.memory.iter().map(|m| m.0.iter().map(|e| (e.id, e.m)).collect()).collect();
+                assert_eq!(memory, reference.memory, "seed {seed} step {step}: memory");
+                assert_eq!(postcard::to_allocvec(&map.memory).unwrap(), postcard::to_allocvec(&reference.memory).unwrap(), "seed {seed} step {step}: saved memory");
+            }
+        }
+    }
 }
