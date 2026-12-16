@@ -2585,7 +2585,7 @@ fn hot_accessors(c: &mut Criterion) {
     }
     let mut map = ThreatMap::new(1024, 1024);
     let brains: Vec<u32> = (1..=8).collect();
-    map.update(&world, 0, &brains, &|_, _| Knowledge::Detected);
+    map.update(&world, 0, &brains, &|_: u32, _: &rts_core_engine::engine::sim::entity::Entity| Knowledge::Detected);
     lua.set_app_data(world);
     lua.set_app_data(armies);
     lua.set_app_data(map);

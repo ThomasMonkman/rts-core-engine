@@ -36,35 +36,66 @@ fn position(t: &LuaTable) -> LuaResult<FxVec3> {
     Ok(FxVec3::from_f64(t.raw_get(1)?, t.raw_get::<Option<f64>>(2)?.unwrap_or(0.0), t.raw_get(3)?))
 }
 
+/// What each brain knows of a unit for the map update: allied units
+/// exactly, enemy units it detects now, structures it has seen
+/// (`sim::vision`). Who detects a unit and who has seen it are read once
+/// per unit for every army (masks), alliances once per update.
+struct BrainIntel<'a> {
+    armies: &'a Armies,
+    grids: &'a crate::engine::sim::vision::IntelGrids,
+    structures: Option<&'a crate::engine::sim::category::CategorySet>,
+    /// `allied[brain]`: bit `owner` set when `brain` counts `owner` an ally.
+    allied: Vec<u64>,
+}
+
+impl crate::engine::sim::threat::Intel for BrainIntel<'_> {
+    /// (the armies detecting it, the armies that have seen it if it's a
+    /// structure)
+    type Unit = (u64, u64);
+
+    fn unit(&self, e: &crate::engine::sim::entity::Entity) -> (u64, u64) {
+        let structure = self.structures.zip(e.category_index).is_some_and(|(s, i)| s.contains(i));
+        (self.grids.detecting(e), if structure { self.grids.ever_seen_mask(e.id) } else { 0 })
+    }
+
+    fn knows(&self, brain: u32, owner: u32, e: &crate::engine::sim::entity::Entity, (detecting, seen): (u64, u64)) -> crate::engine::sim::threat::Knowledge {
+        use crate::engine::sim::threat::Knowledge;
+        let max = crate::engine::sim::army::MAX_ARMIES;
+        let ally = match self.allied.get(brain as usize) {
+            Some(m) if owner <= max => m >> owner & 1 != 0,
+            _ => self.armies.alliance(brain, owner) == Alliance::Ally,
+        };
+        if ally {
+            return Knowledge::Exact;
+        }
+        let detected = if brain <= max { detecting >> brain & 1 != 0 } else { self.grids.detect(brain, e).any() };
+        if detected {
+            return Knowledge::Detected;
+        }
+        // (`ever_seen`'s bit: armies past the last share it.)
+        if seen & 1 << brain.min(max) != 0 { Knowledge::SeenStructure } else { Knowledge::Unknown }
+    }
+}
+
 /// The map update ([`ThreatMap::update`]) with every brain's knowledge of
-/// other armies: allied units exactly, enemy units it detects now,
-/// structures it has seen (`sim::vision`); the rest from its memory.
+/// other armies ([`BrainIntel`]); the rest from its memory.
 fn update(lua: &Lua, map: &mut ThreatMap) {
     use crate::engine::sim::threat::Knowledge;
     let now = crate::engine::api::sim_time::current_tick(lua);
     let world = entity::world(lua);
     let (Some(armies), Some(grids)) = (lua.app_data_ref::<Armies>(), lua.app_data_ref::<crate::engine::sim::vision::IntelGrids>()) else {
-        map.update(&world, now, &[], &|_, _| Knowledge::Exact);
+        map.update(&world, now, &[], &|_: u32, _: &crate::engine::sim::entity::Entity| Knowledge::Exact);
         return;
     };
     let brains: Vec<u32> = armies.list.iter().map(|a| a.index).collect();
     let structures = crate::engine::api::categories::domain(lua).ok().and_then(|d| d.named.get("STRUCTURE").cloned());
-    // (Plain references: brains are updated in parallel.)
-    let (armies, grids, structures): (&Armies, &crate::engine::sim::vision::IntelGrids, Option<&_>) = (&armies, &grids, structures.as_ref());
-    let knows = |brain: u32, e: &crate::engine::sim::entity::Entity| {
-        let Some(owner) = e.army else { return Knowledge::Unknown };
-        if armies.alliance(brain, owner) == Alliance::Ally {
-            return Knowledge::Exact;
-        }
-        if grids.detect(brain, e).any() {
-            return Knowledge::Detected;
-        }
-        let structure = structures.zip(e.category_index).is_some_and(|(s, i)| s.contains(i));
-        if structure && grids.ever_seen(brain, e.id) { Knowledge::SeenStructure } else { Knowledge::Unknown }
-    };
+    let max = crate::engine::sim::army::MAX_ARMIES;
+    let top = brains.iter().copied().filter(|&b| b <= max).max().map_or(0, |b| b as usize + 1);
+    let allied = (0..top as u32).map(|b| (0..=max).filter(|&o| armies.alliance(b, o) == Alliance::Ally).fold(0u64, |m, o| m | 1 << o)).collect();
+    let intel = BrainIntel { armies: &armies, grids: &grids, structures: structures.as_ref(), allied };
     // The fakes each brain believes in, and those it knows are fake.
     let fakes: Vec<_> = grids.fakes().iter().flat_map(|f| brains.iter().filter(|&&b| f.believed_by(b) || f.known_by(b)).map(move |&b| (b, f.id, f.jammer, f.position, f.believed_by(b)))).collect();
-    map.update_with_fakes(&world, now, &brains, &knows, &fakes);
+    map.update_with_fakes(&world, now, &brains, &intel, &fakes);
 }
 
 /// Makes sure the map has had an update (queries before the first one).
