@@ -1,8 +1,9 @@
 //! Engine hot-path benchmarks. Run: `cargo bench` (or `cargo bench -- <filter>`).
 //!
 //! Only perf-relevant paths belong here: per-tick / per-unit sim code and the
-//! startup pipeline stages. Benches that need the sibling `../fa` checkout skip
-//! themselves when it is absent.
+//! startup pipeline stages. Benches that need FAF's Lua or the game install
+//! find them as the tests do (`test_data`), and fail without them
+//! (`RTS_SKIP_DATA_TESTS=1` skips).
 
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use mlua::prelude::*;
@@ -16,24 +17,13 @@ use rts_core_engine::engine::sim::math::Fx;
 use rts_core_engine::engine::sim::rng::SimRng;
 use rts_core_engine::engine::sim::terrain::Terrain;
 
-/// Benches needing data outside the repo fail without it, naming the path;
-/// `RTS_SKIP_DATA_TESTS=1` skips them instead.
-fn require_data<P: AsRef<std::path::Path>>(what: &str, paths: &[P]) -> bool {
-    rts_core_engine::test_data::require(what, paths)
-}
-
-/// FAF checkout root (override with `FAF_REPO`).
-fn faf_repo() -> String {
-    std::env::var("FAF_REPO").unwrap_or_else(|_| "../fa".into())
-}
-
 /// Script pipeline: SupCom Lua -> Luau translation and bytecode compile, per
 /// file (runs for ~8k files at startup, in parallel).
 fn scripts(c: &mut Criterion) {
-    let path = format!("{}/lua/sim/Unit.lua", faf_repo());
-    if !require_data("script benches (set FAF_REPO)", &[&path]) {
+    let Some(fa) = rts_core_engine::test_data::require_fa_dir("script benches") else {
         return;
-    }
+    };
+    let path = fa.join("lua/sim/Unit.lua");
     let src = std::fs::read_to_string(&path).expect("read Unit.lua");
     let mut g = c.benchmark_group("scripts");
     g.sample_size(20);
@@ -45,7 +35,7 @@ fn scripts(c: &mut Criterion) {
     // translation cost, as a machine with few cores pays it.
     let mut files = Vec::new();
     let mut bp_files = Vec::new();
-    let mut dirs = vec![std::path::PathBuf::from(faf_repo())];
+    let mut dirs = vec![fa];
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let p = e.path();
@@ -83,10 +73,10 @@ fn scripts(c: &mut Criterion) {
 /// commander's blueprint (one of the largest; stock FAF registers ~1000
 /// unit and projectile blueprints, plus meshes and emitters).
 fn blueprints(c: &mut Criterion) {
-    let path = format!("{}/units/UEL0001/UEL0001_unit.bp", faf_repo());
-    if !require_data("blueprint benches (set FAF_REPO)", &[&path]) {
+    let Some(fa) = rts_core_engine::test_data::require_fa_dir("blueprint benches") else {
         return;
-    }
+    };
+    let path = fa.join("units/UEL0001/UEL0001_unit.bp");
     let src = lua_translation::translate(&std::fs::read_to_string(&path).expect("read UEL0001_unit.bp"));
     let lua = Lua::new();
     api::blueprints::register(&lua).unwrap();
@@ -321,6 +311,47 @@ fn spatial(c: &mut Criterion) {
         })
     });
 
+    // `Platoon:FindClosestUnit` (no radius: the nearest match anywhere) on a
+    // 1024 map: the sort of every match it replaced, one pass over every
+    // unit (the cheap filter before the distance). Near: a sixth of the units
+    // match; far: one, across the map; absent: none (the worst case).
+    for n in [1_000, 10_000, 50_000] {
+        let mut w = EntityWorld::default();
+        w.set_bounds(1024, 1024);
+        let mut rng = SimRng::new(11);
+        for i in 0..n {
+            let (x, z) = (Fx::from_bits((rng.next_u64() % (1024 << 32)) as i64), Fx::from_bits((rng.next_u64() % (1024 << 32)) as i64));
+            let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(i % 4), FxVec3 { x, y: Fx::ZERO, z }, FxQuat::IDENTITY);
+            w.get_mut(id).unwrap().category_index = Some(i % 3);
+        }
+        let far = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(9), FxVec3::from_f64(1000.0, 0.0, 1000.0), FxQuat::IDENTITY);
+        let (cx, cz) = (Fx::from_num(30), Fx::from_num(40));
+        let cases: [(&str, &dyn Fn(&sim::entity::Entity) -> bool); 3] = [
+            ("near", &|e| e.army == Some(2) && e.category_index != Some(0)),
+            ("far", &|e| e.id == far),
+            ("absent", &|e| e.army == Some(7)),
+        ];
+        for (case, accept) in cases {
+            let mut g = c.benchmark_group(format!("platoon/find_closest {case}"));
+            g.bench_with_input(BenchmarkId::new("sorted", n), &n, |b, _| {
+                b.iter(|| {
+                    let mut found: Vec<(Fx, u32)> = w
+                        .units()
+                        .filter(|e| !e.destroyed && accept(e))
+                        .map(|e| {
+                            let (dx, dz) = (e.position().x - cx, e.position().z - cz);
+                            (dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)), e.id)
+                        })
+                        .collect();
+                    found.sort_unstable();
+                    black_box(found.first().map(|&(_, id)| id))
+                })
+            });
+            g.bench_with_input(BenchmarkId::new("one pass", n), &n, |b, _| b.iter(|| black_box(w.nearest_unit_scan(black_box(cx), cz, accept, |_| true))));
+            g.finish();
+        }
+    }
+
     // DamageArea's gather (once per area-damage impact): a radius-4 blast in
     // a dense 2000-unit clump (tank-sized boxes): origins in the sphere, as
     // before, against collision boxes touching it (moho's test).
@@ -338,6 +369,28 @@ fn spatial(c: &mut Criterion) {
         c.bench_function("spatial/damage area r4 origins (2000 units)", |b| b.iter(|| black_box(w.in_shell(Indexed::Units, at, Fx::ZERO, Fx::from_num(4)))));
         c.bench_function("spatial/damage area r4 shapes (2000 units)", |b| b.iter(|| black_box(w.touching_sphere(Indexed::Units, at, Fx::from_num(4)))));
         c.bench_function("spatial/damage ring r2-4 shapes (2000 units)", |b| b.iter(|| black_box(w.touching_shell(Indexed::Units, at, Fx::from_num(2), Fx::from_num(4)))));
+        // A beam's or projectile's candidates: an 8-long diagonal segment
+        // through the clump, from the unit grid and from the per-tick reach
+        // index (and the index's build, twice a tick).
+        let (from, to) = (FxVec3::from_f64(508.0, 1.0, 508.0), FxVec3::from_f64(514.0, 0.5, 513.0));
+        let mut near = Vec::new();
+        c.bench_function("spatial/segment candidates grid (2000 units)", |b| {
+            b.iter(|| {
+                near.clear();
+                w.units_on_segment(from, to, |_| false, &mut near);
+                black_box(near.len())
+            })
+        });
+        c.bench_function("spatial/reach index build (2000 units)", |b| b.iter(|| w.index_unit_reaches()));
+        c.bench_function("spatial/segment candidates indexed (2000 units)", |b| {
+            b.iter(|| {
+                near.clear();
+                w.units_on_segment(from, to, |_| false, &mut near);
+                black_box(near.len())
+            })
+        });
+        c.bench_function("spatial/damage area r4 shapes indexed (2000 units)", |b| b.iter(|| black_box(w.touching_sphere(Indexed::Units, at, Fx::from_num(4)))));
+        w.unindex_unit_reaches();
     }
 
     // Area damage's shield pass (four per crashing plane, once per blast):
@@ -1451,13 +1504,12 @@ fn poses(c: &mut Criterion) {
     // files.
     use rts_core_engine::engine::assets::{sca, scm};
     use rts_core_engine::render_pose::{evaluate, Scratch, Skeleton};
-    let dir = std::path::Path::new("../original supreme commander unpacked/gamedata/units/URL0106");
-    if !require_data("walker pose bench", &[dir.join("URL0106_LOD0.scm"), dir.join("URL0106_Awalk01.sca")]) {
+    let file = |name: &str| rts_core_engine::test_data::require_scd("walker pose bench", "units.scd", &format!("units/URL0106/{name}"));
+    let (Some(mesh_bytes), Some(clip_bytes)) = (file("URL0106_LOD0.scm"), file("URL0106_Awalk01.sca")) else {
         return;
-    }
-    let (mesh, clip) = (std::fs::read(dir.join("URL0106_LOD0.scm")).unwrap(), std::fs::read(dir.join("URL0106_Awalk01.sca")).unwrap());
-    let mesh = scm::read_mesh(&mesh).unwrap();
-    let clip = sca::read_clip(&clip).unwrap();
+    };
+    let mesh = scm::read_mesh(&mesh_bytes).unwrap();
+    let clip = sca::read_clip(&clip_bytes).unwrap();
     let sk = Skeleton::new(&mesh.bones);
     let binding = sk.bind(&clip);
     let ops = [
@@ -1478,7 +1530,7 @@ fn poses(c: &mut Criterion) {
     // 1000 manipulators of other units.
     use rts_core_engine::engine::sim::manipulator::Animator;
     use rts_core_engine::engine::sim::pose;
-    let sim_sk = std::sync::Arc::new(scm::read_skeleton(&std::fs::read(dir.join("URL0106_LOD0.scm")).unwrap()).unwrap());
+    let sim_sk = std::sync::Arc::new(scm::read_skeleton(&mesh_bytes).unwrap());
     let walker = world.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3::default(), FxQuat::IDENTITY);
     world.get_mut(walker).unwrap().cold.skeleton = Some(sim_sk.clone());
     let mut clips = pose::Clips::default();
@@ -1556,11 +1608,10 @@ fn poses(c: &mut Criterion) {
 /// parse that skips the blobs. Needs the stock game files.
 fn map_render(c: &mut Criterion) {
     use rts_core_engine::engine::assets::scmap;
-    const MAP: &str = "../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap";
-    if !require_data("map render benches", &[MAP]) {
+    let Some(map) = rts_core_engine::test_data::require_game_path("map render benches", "maps/SCMP_009/SCMP_009.scmap") else {
         return;
-    }
-    let b = std::fs::read(MAP).unwrap();
+    };
+    let b = std::fs::read(map).unwrap();
     c.bench_function("scmap/read_terrain scmp_009", |bch| bch.iter(|| scmap::read_terrain(black_box(&b)).unwrap()));
     c.bench_function("scmap/read_render scmp_009", |bch| bch.iter(|| scmap::read_render(black_box(&b)).unwrap()));
 }
@@ -1570,11 +1621,10 @@ fn map_render(c: &mut Criterion) {
 /// decoded to RGBA8. Needs the stock game files.
 fn models(c: &mut Criterion) {
     use rts_core_engine::engine::assets::{dds, scm};
-    let dir = std::path::Path::new("../original supreme commander unpacked/gamedata/units/UEL0201");
-    if !require_data("model benches", &[dir.join("UEL0201_LOD0.scm"), dir.join("UEL0201_Albedo.dds")]) {
+    let file = |name: &str| rts_core_engine::test_data::require_scd("model benches", "units.scd", &format!("units/UEL0201/{name}"));
+    let (Some(mesh), Some(albedo)) = (file("UEL0201_LOD0.scm"), file("UEL0201_Albedo.dds")) else {
         return;
-    }
-    let (mesh, albedo) = (std::fs::read(dir.join("UEL0201_LOD0.scm")).unwrap(), std::fs::read(dir.join("UEL0201_Albedo.dds")).unwrap());
+    };
     c.bench_function("models/read_mesh uel0201", |b| b.iter(|| scm::read_mesh(black_box(&mesh)).unwrap()));
     c.bench_function("models/dds 512 dxt1 compressed", |b| b.iter(|| dds::read(black_box(&albedo), true).unwrap()));
     c.bench_function("models/dds 512 dxt1 decoded", |b| b.iter(|| dds::read(black_box(&albedo), false).unwrap()));
@@ -1953,13 +2003,12 @@ fn transport(c: &mut Criterion) {
 /// 40 land factories guarding an air factory whose queue they
 /// can't build — each looks up its assist chain and checks what it could
 /// take every tick, the steady worst case — next to 200 engineers guarding
-/// a finished unit. Needs the FAF checkout and game data.
+/// a finished unit. Needs FAF's Lua and game data.
 fn construction(c: &mut Criterion) {
-    use rts_core_engine::test_data::{FA_PATH, INIT_LUA_PATH};
-    if !rts_core_engine::test_data::require_game("construction benches") {
+    let Some(data) = rts_core_engine::test_data::require_game("construction benches") else {
         return;
-    }
-    let mut engine = rts_core_engine::engine::Engine::new(INIT_LUA_PATH, FA_PATH, std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new()))).expect("engine");
+    };
+    let mut engine = data.engine();
     let session = rts_core_engine::engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");
     engine
@@ -1995,11 +2044,10 @@ fn construction(c: &mut Criterion) {
 /// `CAiBrain:CanBuildStructureAt` in a busy game: 400 tanks with 5 queued
 /// moves each (2000 commands) and 50 engineers with 4 queued builds each.
 fn placement(c: &mut Criterion) {
-    use rts_core_engine::test_data::{FA_PATH, INIT_LUA_PATH};
-    if !rts_core_engine::test_data::require_game("placement benches") {
+    let Some(data) = rts_core_engine::test_data::require_game("placement benches") else {
         return;
-    }
-    let mut engine = rts_core_engine::engine::Engine::new(INIT_LUA_PATH, FA_PATH, std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new()))).expect("engine");
+    };
+    let mut engine = data.engine();
     let session = rts_core_engine::engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");
     engine
@@ -2537,7 +2585,7 @@ fn hot_accessors(c: &mut Criterion) {
     }
     let mut map = ThreatMap::new(1024, 1024);
     let brains: Vec<u32> = (1..=8).collect();
-    map.update(&world, 0, &brains, &|_, _| Knowledge::Detected);
+    map.update(&world, 0, &brains, &|_: u32, _: &rts_core_engine::engine::sim::entity::Entity| Knowledge::Detected);
     lua.set_app_data(world);
     lua.set_app_data(armies);
     lua.set_app_data(map);
@@ -2663,14 +2711,13 @@ fn splats(c: &mut Criterion) {
 /// The interface's per-frame work with FAF's Unit Manager open in the
 /// skirmish lobby (~3400 drawn controls, ~6000 live): the draw list
 /// (`UserVm::draw_list`, every rendered frame) and a mouse move's hit test.
-/// Needs the FAF checkout and game data.
+/// Needs FAF's Lua and game data.
 fn interface(c: &mut Criterion) {
-    use rts_core_engine::test_data::{FA_PATH, INIT_LUA_PATH};
     use rts_core_engine::ui::controls::{Modifiers, MouseEvent};
-    if !rts_core_engine::test_data::require_game("interface benches") {
+    let Some(data) = rts_core_engine::test_data::require_game("interface benches") else {
         return;
-    }
-    let engine = rts_core_engine::engine::Engine::new(INIT_LUA_PATH, FA_PATH, std::sync::Arc::new(std::sync::Mutex::new(rts_core_engine::debug_ui::DebugUiState::new()))).expect("engine");
+    };
+    let engine = data.engine();
     let vm = rts_core_engine::ui::UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
     vm.init().expect("userInit.lua");
     vm.set_screen(1920.0, 1080.0).unwrap();
@@ -2704,10 +2751,9 @@ fn movies(c: &mut Criterion) {
     use rts_core_engine::engine::assets::mpeg::{Mpeg, Planes};
     let mut g = c.benchmark_group("movies/decode frame");
     for name in ["main_menu", "Abasi"] {
-        let path = std::path::PathBuf::from(format!("../Supreme Commander Forged Alliance/movies/{name}.sfd"));
-        if !require_data("movie benches", &[&path]) {
+        let Some(path) = rts_core_engine::test_data::require_game_path("movie benches", &format!("movies/{name}.sfd")) else {
             continue;
-        }
+        };
         let mut m = Mpeg::open_file(&path).expect("open movie");
         let mut p = Planes::default();
         g.bench_function(name, |b| {
@@ -2758,10 +2804,9 @@ fn lua_interrupt(c: &mut Criterion) {
 fn audio(c: &mut Criterion) {
     use rts_core_engine::audio::engine::{AudioEngine, BLOCK, StatusBoard};
     use rts_core_engine::audio::{Command, Listener, Source, WorldSound};
-    let dir = std::path::PathBuf::from("../Supreme Commander Forged Alliance/sounds");
-    if !require_data("audio benches", &[&dir]) {
+    let Some(dir) = rts_core_engine::test_data::require_game_path("audio benches", "sounds") else {
         return;
-    }
+    };
     let setup = || {
         let mut e = AudioEngine::new(48000, std::sync::Arc::new(StatusBoard::default()));
         e.handle(Command::SetSource(Source::Dir(dir.clone())));

@@ -271,6 +271,18 @@ pub struct Cli {
     #[arg(long, visible_alias = "init", value_name = "DIR|FILE")]
     pub fa: Option<PathBuf>,
 
+    /// Whose Lua to run, without naming its init file: `faf` (the default),
+    /// `faf-coop-campaigns` (FAF's co-op: the FAF client's bin/init_coop.lua, for the
+    /// co-op missions from the skirmish lobby), `base` (Forged Alliance's
+    /// own, with the campaign: the game folder's bin/SupComDataPath.lua) or
+    /// `loud` (the game folder's LOUD release or
+    /// Git-LOUD checkout; also mounts the game folder as the vault for its
+    /// maps unless --vault is given). Not with --fa / --init.
+    #[arg(long, value_name = "TYPE", conflicts_with = "fa",
+          value_parser = clap::builder::TypedValueParser::map(clap::builder::PossibleValuesParser::new(rts_core_engine::install::GameType::NAMES),
+              |s: String| s.parse::<rts_core_engine::install::GameType>().expect("a listed name")))]
+    pub game_type: Option<rts_core_engine::install::GameType>,
+
     /// The Supreme Commander: Forged Alliance install folder (the one with
     /// gamedata/). Found by itself when left out (Steam, GOG, the FAF client's
     /// setting, or beside the program).
@@ -383,6 +395,28 @@ pub struct Cli {
     #[arg(long)]
     pub net_bot: bool,
 
+    /// A player bot plays this client's army through the interface (its
+    /// orders are player commands, so they cross the lockstep like a
+    /// person's): the built-in one, or the interface Lua script FILE.
+    /// Needs an interface: windowed, or `--headless-with-ui` (implied with
+    /// `--headless`). See docs/guides/running.md.
+    #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = BUILT_IN_BOT)]
+    pub player_bot: Option<PathBuf>,
+
+    /// The player bot's own random seed (its choices only, never the
+    /// sim's): the same seed makes the same choices from the same game.
+    /// Default: a new one each run (logged as `player bot starting seed=`).
+    #[arg(long, value_name = "N")]
+    pub player_bot_seed: Option<u64>,
+
+    /// Dev only: `all` gives every army a player bot of its own, in one
+    /// headless interface (a local game with no AI: every army is a player
+    /// seat). Each bot sees and commands only its own army. For timing a
+    /// game of player traffic alone (record it, then time the replay). See
+    /// docs/guides/running.md.
+    #[arg(long, value_name = "all", value_parser = ["all"], requires_all = ["player_bot", "headless"], conflicts_with_all = ["player", "net_host", "net_join", "gpgnet", "replay", "load", "no_ai", "ai"])]
+    pub player_bot_seats: Option<String>,
+
     /// Write every path the virtual file system mounts (sorted, one per
     /// line) to FILE, default `vfs_dump.txt`. Off unless given.
     #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "vfs_dump.txt")]
@@ -407,9 +441,16 @@ pub struct Cli {
     #[arg(long, value_name = "DIR")]
     pub dump_api: Option<PathBuf>,
 
+    /// Windows: compile every pipeline's DX12 shaders with DXC's `dxc.exe`
+    /// into a precompiled set (`dx12-shaders.bin`, shipped beside the exe:
+    /// dev/package/package-windows.ps1), then exit.
+    #[arg(long, num_args = 2, value_names = ["DXC_EXE", "OUT"])]
+    pub precompile_dx12_shaders: Option<Vec<PathBuf>>,
+
     /// With --dump-api: also write `faf-compare.md`, comparing the API with
-    /// FAF's `/engine` annotations in this FAF checkout (default: `FAF_REPO`,
-    /// else `../fa`). Fails if the checkout isn't there.
+    /// FAF's `/engine` annotations in this FAF checkout (default: the one the
+    /// tests use, docs/guides/testing.md, without downloading it). Fails if
+    /// the checkout isn't there.
     #[arg(long, value_name = "FAF_DIR", num_args = 0..=1, requires = "dump_api")]
     pub faf_compare: Option<Option<PathBuf>>,
 
@@ -641,6 +682,9 @@ fn parse_overlay(s: &str) -> Result<Overlay, String> {
     }
 }
 
+/// `--player-bot` with no file: the built-in bot.
+const BUILT_IN_BOT: &str = "built-in";
+
 /// Options that only mean something in a game session: giving any of them
 /// skips the main menu, as `--session` does.
 const SESSION_OPTIONS: &[&str] = &[
@@ -681,9 +725,25 @@ impl Cli {
         if let Err(e) = AiChoice::parse_flag("--faction", "faction", &cli.faction) {
             return Err(Self::command().error(clap::error::ErrorKind::ValueValidation, e));
         }
+        // The player bot plays through the interface: a headless one needs it.
+        cli.headless_with_ui |= cli.headless && cli.player_bot.is_some();
         cli.headless |= cli.headless_with_ui;
         cli.session |= cli.headless || SESSION_OPTIONS.iter().any(|id| matches.value_source(id) == Some(ValueSource::CommandLine));
+        // A local game's bot plays army 1 unless given another (a networked
+        // game gives each client its own).
+        if cli.session && cli.player_bot.is_some() && cli.player_bot_seats.is_none() && cli.player.is_none() && cli.net_host.is_none() && cli.net_join.is_none() && cli.gpgnet.is_none() && cli.replay.is_none() {
+            cli.player = Some(1);
+        }
         Ok(cli)
+    }
+
+    /// `--player-bot`'s bot (its script read), if asked for.
+    pub fn player_bot(&self) -> Result<Option<rts_core_engine::ui::player_bot::PlayerBot>, String> {
+        let Some(file) = &self.player_bot else { return Ok(None) };
+        let file = Some(file.as_path()).filter(|f| f.as_os_str() != BUILT_IN_BOT);
+        let seed = self.player_bot_seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64));
+        let seats = if self.player_bot_seats.is_some() { rts_core_engine::ui::player_bot::Seats::All } else { rts_core_engine::ui::player_bot::Seats::Focus };
+        rts_core_engine::ui::player_bot::PlayerBot::load(file, seed).map(|b| Some(rts_core_engine::ui::player_bot::PlayerBot { seats, ..b })).map_err(|e| format!("--player-bot {}: {e}", file.map_or("".into(), |f| f.display().to_string())))
     }
 
     /// The Lua that opens the model viewer's windows
@@ -706,7 +766,8 @@ impl Cli {
             // Headless without --ticks: setup only.
             ticks: self.ticks.or(self.headless.then_some(0)),
             script: self.script.clone(),
-            ai: !self.no_ai && !self.model_viewer,
+            // (Every army a player bot's seat: no AI, but commanders.)
+            ai: !self.no_ai && !self.model_viewer && self.player_bot_seats.is_none(),
             create_initial_units: !self.no_ai && !self.model_viewer,
             model_viewer: self.model_viewer,
             human_army: self.player.filter(|&a| a > 0),
@@ -856,6 +917,31 @@ mod tests {
         assert!(Cli::try_parse_from(["rts", "--tick", "400"]).is_err(), "typo is an error, not ignored");
         assert!(Cli::try_parse_from(["rts", "--overlay", "nav=lava"]).is_err());
         assert!(Cli::try_parse_from(["rts", "--speed", "-2"]).is_err());
+    }
+
+    #[test]
+    fn the_player_bot_runs_in_the_interface_and_plays_army_one_locally() {
+        let bot = Cli::try_parse_args(["rts", "--headless", "--player-bot", "--player-bot-seed", "7"]).unwrap();
+        assert!(bot.headless_with_ui, "a headless bot needs the interface");
+        assert_eq!(bot.player, Some(1), "a local game's bot plays army 1");
+        let built_in = bot.player_bot().unwrap().expect("a bot");
+        assert_eq!((built_in.mode.as_str(), built_in.seed), (rts_core_engine::ui::player_bot::SKIRMISH, 7));
+        let net = Cli::try_parse_args(["rts", "--headless", "--net-join", "127.0.0.1:16010", "--player-bot"]).unwrap();
+        assert_eq!(net.player, None, "a networked game gives the army");
+        let own = Cli::try_parse_args(["rts", "--player-bot", "no/such/bot.lua", "--session", "--player", "2"]).unwrap();
+        assert_eq!(own.player, Some(2));
+        assert!(own.player_bot().is_err(), "a missing script is an error");
+        assert!(Cli::try_parse_args(["rts"]).unwrap().player_bot().unwrap().is_none());
+        // Every army a seat: no army of its own, no AI, but commanders.
+        let all = Cli::try_parse_args(["rts", "--headless", "--player-bot", "--player-bot-seats", "all"]).unwrap();
+        assert_eq!(all.player, None, "the interface is an observer");
+        assert_eq!(all.player_bot().unwrap().expect("a bot").seats, rts_core_engine::ui::player_bot::Seats::All);
+        let session = all.session();
+        assert!(!session.ai && session.create_initial_units && session.human_army.is_none());
+        assert!(Cli::try_parse_args(["rts", "--headless", "--player-bot-seats", "all"]).is_err(), "needs --player-bot");
+        assert!(Cli::try_parse_args(["rts", "--player-bot", "--player-bot-seats", "all"]).is_err(), "headless only");
+        assert!(Cli::try_parse_args(["rts", "--headless", "--player-bot", "--player-bot-seats", "all", "--net-join", "127.0.0.1:16010"]).is_err(), "local games only");
+        assert!(Cli::try_parse_args(["rts", "--headless", "--player-bot", "--player-bot-seats", "some"]).is_err());
     }
 
     #[test]

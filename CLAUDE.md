@@ -53,11 +53,10 @@ A from-scratch reimplementation of the Supreme Commander: Forged Alliance engine
 
 ## Reference folders
 
-All are siblings of this repo (go up exactly one level).
+Optional siblings of this repo (go up one level; not required to build or run tests).
 
 | Folder | When to read |
 |------|-------------|
-| `../original supreme commander unpacked/` | The original Supreme Commander files |
-| `../fa/` | FAF's code |
+| `../fa/` | FAF's code (the tests cache their own copy when it's absent: `docs/guides/testing.md`) |
 | `../FA-Binary-Patches/` | FAF's binary patches, with the `moho.h` bindings |
 | `../faf-wiki/` (clone of `FAForever/wiki-pages`, the source of wiki.faforever.com) | Game mechanics as players and modders describe them: blueprint field meanings (`Development/Modding/Blueprints.md`), Lua API notes (`LUADOC.md`, `LUAGLOBALS.md`), per-unit stats (`generated/`) |

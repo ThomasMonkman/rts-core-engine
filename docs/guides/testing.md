@@ -32,13 +32,15 @@ results. A golden failure after a profile-only change is an engine bug, never a 
 
 ## Game data
 
-Tests and benches that need data outside the repo (`../fa`, `../Supreme Commander Forged Alliance`,
-`../original supreme commander unpacked`, `../faf-vault`) **fail** when it's missing, naming the path
-(`rts_core_engine::test_data::require`). They don't pass silently. `RTS_SKIP_DATA_TESTS=1` skips
-them instead, for a machine without the data (CI does this).
+Tests and benches resolve external data through `rts_core_engine::test_data`:
 
-The paths are relative to the crate root, so in a git worktree under `.claude/worktrees/<name>/`
-they resolve inside `.claude/worktrees/`: symlink the four folders there.
+- **Forged Alliance install**: found where the engine itself looks ([packaging.md](packaging.md#finding-the-games-files-srcinstallrs)), or given with `RTS_GAME_DIR`. Base-game meshes, animations, and shaders are read directly from `gamedata/*.scd` (strictly read-only; no unpacked copy is needed).
+- **FAF's Lua (pinned tag `3841`)**: uses `RTS_FA`, then sibling `../fa` (including beside a linked worktree's main checkout), then the engine's cache folder (`<cache_dir>/fa/3841-f643861f/`, auto-fetched once on demand from GitHub and shared across worktrees; `<cache_dir>` is `%LOCALAPPDATA%\rts-core-engine\cache` on Windows, `~/Library/Caches/rts-core-engine` on macOS, `~/.cache/rts-core-engine` on Linux). The first fetch downloads about 700 MB and takes about 1.9 GB on disk; the first test that needs it waits, with a message when it starts and when it's done. The tag and commit are `FAF_TAG` and `FAF_COMMIT` in `src/install.rs`; when they change, the old version's folder stays in the cache and can be deleted. Tests never look for a FAF client install (`%ProgramData%\FAForever` / `~/.faforever`), so goldens stay pinned; they use one only if `RTS_FA` names it. FAF's Lua at any other version or commit **fails** the tests, naming what was found; `RTS_ANY_FA_VERSION=1` runs on it anyway (to test local Lua edits you've committed, say).
+- **Vault maps and mods** (`VAULT_ITEMS` in `src/test_data.rs`): use `RTS_VAULT`, then sibling `../faf-vault` (if it already has what the test needs), then `<cache_dir>/test-vault/`, filled on demand: two maps from FAF's content server, AI-Uveso v116 from its GitHub repository, and our own `monument_valley_63`, copied from `tests/vault/maps/`.
+
+Every download is checked against a SHA-256 in `src/test_data.rs` before it's unpacked. When `FAF_TAG` changes, `FAF_COMMIT` and `FAF_ARCHIVE_SHA256` change with it.
+
+Missing data **fails** loudly by default; tests don't pass silently. Set `RTS_SKIP_DATA_TESTS=1` to skip external-data tests without touching the network (CI does this), or `RTS_OFFLINE=1` to disallow on-demand downloads while still failing if data is absent locally. Linked git worktrees need no manual symlinks.
 
 ## Golden tests
 

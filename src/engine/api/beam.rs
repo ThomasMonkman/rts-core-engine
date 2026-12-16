@@ -204,11 +204,12 @@ fn trace(lua: &Lua, beam: &Beam) -> (Vec<(&'static str, EntityId, FxVec3)>, (&'s
         (Some(a), Some(b), None) => a == b,
         _ => false,
     };
-    let reach = w.unit_reach();
     let mut near = Vec::new();
-    w.unit_candidates(from.x.min(to.x) - reach, from.z.min(to.z) - reach, from.x.max(to.x) + reach, from.z.max(to.z) + reach, &mut near);
-    near.sort_unstable();
-    near.dedup();
+    w.units_on_segment(from, to, |b| allied(Some(b)), &mut near);
+    // Candidate order doesn't matter (each unit is listed once, and
+    // the hits are sorted by (distance, id) below), so no sort here: in a
+    // crowd the box holds thousands of units.
+    let (lo, hi) = (FxVec3 { x: from.x.min(to.x), y: from.y.min(to.y), z: from.z.min(to.z) }, FxVec3 { x: from.x.max(to.x), y: from.y.max(to.y), z: from.z.max(to.z) });
     let mut hits: Vec<(Fx, EntityId, &'static str)> = Vec::new();
     // Where the beam stops on each unit it hits (see `unit_stop`).
     let mut stops: Vec<(EntityId, FxVec3)> = Vec::new();
@@ -220,7 +221,15 @@ fn trace(lua: &Lua, beam: &Beam) -> (Vec<(&'static str, EntityId, FxVec3)>, (&'s
         if allied(e.army) {
             continue;
         }
-        let Some(t) = crate::engine::sim::collision::segment_hit(from, to, e.position(), e.orientation, &e.collision_shape()) else { continue };
+        // Cheap rejection first (the candidate box is padded by the largest
+        // unit's reach): the beam's box, padded by this unit's reach, must
+        // hold its origin, or `segment_hit` misses anyway.
+        let (pos, shape) = (e.position(), e.collision_shape());
+        let r = crate::engine::sim::collision::reach(&shape);
+        if pos.x < lo.x - r || pos.x > hi.x + r || pos.y < lo.y - r || pos.y > hi.y + r || pos.z < lo.z - r || pos.z > hi.z + r {
+            continue;
+        }
+        let Some(t) = crate::engine::sim::collision::segment_hit(from, to, pos, e.orientation, &shape) else { continue };
         let kind = match e.unit.as_deref().map(|u| u.layer).unwrap_or_default() {
             Layer::Air => "UnitAir",
             Layer::Sub | Layer::Seabed => "UnitUnderwater",

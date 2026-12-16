@@ -69,7 +69,7 @@ fn refresh(s: &RenderState) {
             vsync: w.is_some() && s.vsync,
         });
     }
-    let info = s.gpu.adapter.get_info();
+    let Some(info) = s.gpu.as_ref().map(|g| g.adapter.get_info()) else { return };
     let driver = [info.driver.trim(), info.driver_info.trim()].into_iter().filter(|d| !d.is_empty()).collect::<Vec<_>>().join(" ");
     let adapter = Adapter { name: info.name.trim().to_string(), backend: format!("{:?}", info.backend), kind: format!("{:?}", info.device_type), driver };
     bench_frames::set_graphics(adapter, graphics(s));

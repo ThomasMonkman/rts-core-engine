@@ -524,10 +524,10 @@ struct Scatter {
 impl Scatter {
     fn new(device: &wgpu::Device) -> Self {
         let entry = |binding, read_only| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None }, count: None };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("entity table: scatter"), entries: &[entry(0, true), entry(1, false)] });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("entity table: scatter"), source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/scatter.wgsl")).into()) });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("entity table: scatter"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("cs_scatter"), layout: Some(&pipeline_layout), module: &shader, entry_point: Some("cs_scatter"), compilation_options: Default::default(), cache: None });
+        let layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor { label: Some("entity table: scatter"), entries: &[entry(0, true), entry(1, false)] });
+        let shader = crate::render::shader_module(device, "entity table: scatter", include_str!(concat!(env!("OUT_DIR"), "/scatter.wgsl")));
+        let pipeline_layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some("entity table: scatter"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline = crate::render::compute_pipeline(device, &wgpu::ComputePipelineDescriptor { label: Some("cs_scatter"), layout: Some(&pipeline_layout), module: &shader, entry_point: Some("cs_scatter"), compilation_options: Default::default(), cache: None });
         Self { pipeline, layout }
     }
 }

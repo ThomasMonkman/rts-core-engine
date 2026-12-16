@@ -2,32 +2,32 @@
 //! stream (as the renderer sends them), are applied at their tick, checked
 //! against the sending army, and replay exactly from a recording.
 //!
-//! Needs the FAF checkout and game data, like the scenario tests (fails
+//! Needs FAF's Lua and game data, like the scenario tests (fails
 //! without them; `RTS_SKIP_DATA_TESTS=1` skips).
 
-use std::sync::{Arc, Mutex};
-
 use mlua::prelude::*;
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
 use rts_core_engine::engine::sim::command::{CommandKind, CommandTarget, Commands};
 use rts_core_engine::engine::sim::entity::EntityWorld;
 use rts_core_engine::engine::sim::input::{PlayerCommand, Scheduled, SimCallback};
 use rts_core_engine::engine::sim::lua_data::LuaData;
 use rts_core_engine::engine::sim::math::FxVec3;
-
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data::GameData;
 
 /// Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
-fn have_data() -> bool {
+fn game_data() -> Option<GameData> {
     rts_core_engine::test_data::require_game("player order tests")
+}
+
+/// [`setup_on`] the game data, unrecorded; `None` when skipping without it.
+fn setup() -> Option<(engine::Engine, Vec<u32>, u32)> {
+    Some(setup_on(&game_data()?, None))
 }
 
 /// A session with no AI; army 1 gets six tanks, army 2 one tank to shoot at.
 /// Returns (engine, army 1 tanks, army 2 tank).
-fn setup(record: Option<&std::path::Path>) -> (engine::Engine, Vec<u32>, u32) {
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+fn setup_on(data: &GameData, record: Option<&std::path::Path>) -> (engine::Engine, Vec<u32>, u32) {
+    let mut engine = data.engine();
     if let Some(p) = record {
         engine.record_commands(p).expect("record");
     }
@@ -85,10 +85,7 @@ fn move_to(army: u32, units: &[u32], x: f64, z: f64) -> PlayerCommand {
 /// platoons).
 #[test]
 fn hand_issued_multi_unit_move_is_a_plain_move() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, _) = setup(None);
+    let Some((mut engine, tanks, _)) = setup() else { return };
     let t = tick_now(&engine) + 1;
     send(&engine, t, 0, move_to(1, &tanks, 420.0, 640.0));
     engine.tick().unwrap();
@@ -103,10 +100,7 @@ fn hand_issued_multi_unit_move_is_a_plain_move() {
 
 #[test]
 fn plain_move_from_the_command_stream_arrives() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, _) = setup(None);
+    let Some((mut engine, tanks, _)) = setup() else { return };
     let t = tick_now(&engine) + 1;
     send(&engine, t, 0, move_to(1, &tanks, 420.0, 640.0));
     for _ in 0..400 {
@@ -125,10 +119,7 @@ fn plain_move_from_the_command_stream_arrives() {
 /// patrol_single).
 #[test]
 fn players_single_point_patrol_loops_back() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, _) = setup(None);
+    let Some((mut engine, tanks, _)) = setup() else { return };
     let t = tick_now(&engine) + 1;
     let start = position(&engine, tanks[0]);
     send(&engine, t, 0, PlayerCommand { kind: CommandKind::Patrol, ..move_to(1, &tanks[..1], 405.0, 580.0) });
@@ -149,10 +140,7 @@ fn players_single_point_patrol_loops_back() {
 
 #[test]
 fn commands_only_move_the_senders_units() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, enemy) = setup(None);
+    let Some((mut engine, tanks, enemy)) = setup() else { return };
     let before: Vec<(f64, f64)> = tanks.iter().map(|&id| position(&engine, id)).collect();
     let t = tick_now(&engine) + 1;
     // Army 2 tries to order army 1's tanks; army 1 tries to order army 2's.
@@ -175,10 +163,7 @@ fn commands_only_move_the_senders_units() {
 /// be dragged onto a unit.
 #[test]
 fn a_dragged_waypoint_moves_the_order() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, enemy) = setup(None);
+    let Some((mut engine, tanks, enemy)) = setup() else { return };
     let t = tick_now(&engine) + 1;
     send(&engine, t, 0, move_to(1, &tanks, 420.0, 640.0));
     engine.tick().unwrap();
@@ -205,10 +190,7 @@ fn a_dragged_waypoint_moves_the_order() {
 
 #[test]
 fn queued_orders_append_and_stop_clears() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, enemy) = setup(None);
+    let Some((mut engine, tanks, enemy)) = setup() else { return };
     let t = tick_now(&engine) + 1;
     send(&engine, t, 0, move_to(1, &tanks, 420.0, 640.0));
     let mut attack = PlayerCommand { kind: CommandKind::Attack, target: CommandTarget::Entity(enemy), queue: true, ..move_to(1, &tanks, 0.0, 0.0) };
@@ -238,10 +220,7 @@ fn queued_orders_append_and_stop_clears() {
 
 #[test]
 fn attack_order_kills_the_target() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, enemy) = setup(None);
+    let Some((mut engine, tanks, enemy)) = setup() else { return };
     let attack = PlayerCommand { kind: CommandKind::Attack, target: CommandTarget::Entity(enemy), ..move_to(1, &tanks, 0.0, 0.0) };
     send(&engine, tick_now(&engine) + 1, 0, attack);
     let alive = |e: &engine::Engine| e.sim_lua().app_data_ref::<EntityWorld>().unwrap().get(enemy).is_some_and(|x| !x.destroyed);
@@ -256,14 +235,14 @@ fn attack_order_kills_the_target() {
 
 #[test]
 fn recorded_commands_replay_to_the_same_state() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("rts-replay-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("orders.txt");
     let run = |record: Option<&std::path::Path>, replay: Option<&std::path::Path>| -> u64 {
-        let (mut engine, tanks, enemy) = setup(record);
+        let (mut engine, tanks, enemy) = setup_on(&data, record);
         if let Some(r) = replay {
             assert_eq!(engine.replay_commands(r).unwrap().0, 3);
         } else {
@@ -291,16 +270,15 @@ fn recorded_commands_replay_to_the_same_state() {
 /// a seed), so the replay ends in the same state.
 #[test]
 fn default_recording_replays_from_the_file_alone() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("rts-replays-default-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let session = engine::session::SessionConfig { seed: 7, ai_armies: 2, ticks: Some(0), human_army: Some(1), ..Default::default() };
-    let new_engine = || engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
     // Played: the human army's ACU walks off while the AI plays.
     let recorded = {
-        let mut engine = new_engine();
+        let mut engine = data.engine();
         engine.record_into(&dir);
         engine.start(&session).expect("session");
         let acu: u32 = engine.sim_lua().load("return tonumber(ArmyBrains[1]:GetListOfUnits(categories.COMMAND, false)[1]:GetEntityId())").eval().unwrap();
@@ -315,7 +293,7 @@ fn default_recording_replays_from_the_file_alone() {
     assert!(files[0].to_string_lossy().ends_with("_scmp_009.rtsreplay"), "named by time and map: {:?}", files[0]);
     // Replayed: nothing but the file.
     let replayed = {
-        let mut engine = new_engine();
+        let mut engine = data.engine();
         let (n, header) = engine.replay_commands(&files[0]).unwrap();
         assert_eq!(n, 1);
         let recorded_session = header.session.expect("the header's session");
@@ -334,10 +312,7 @@ fn default_recording_replays_from_the_file_alone() {
 /// engineer builds a structure at a point; a factory queues units.
 #[test]
 fn build_orders_from_the_command_stream() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids: mlua::Table = engine
         .sim_lua()
         .load(
@@ -375,10 +350,7 @@ fn build_orders_from_the_command_stream() {
 /// "T1 Land Factory" entry in an upgrading factory's queue).
 #[test]
 fn factory_refuses_builds_and_upgrades_it_cannot_take() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let fac: u32 = engine
         .sim_lua()
         .load("return tonumber(CreateUnitHPR('ueb0101', 'ARMY_1', 440, GetTerrainHeight(440, 640), 640, 0, 0, 0):GetEntityId())")
@@ -409,10 +381,7 @@ fn factory_refuses_builds_and_upgrades_it_cannot_take() {
 #[test]
 fn toggles_from_the_command_stream() {
     use rts_core_engine::engine::sim::input::Toggle;
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, _) = setup(None);
+    let Some((mut engine, tanks, _)) = setup() else { return };
     let t = tick_now(&engine) + 1;
     let base = PlayerCommand { kind: CommandKind::Stop, target: CommandTarget::None, queue: true, formation: None, facing: None, blueprint: None, count: 0, ..move_to(1, &tanks[..2], 0.0, 0.0) };
     send(&engine, t, 0, PlayerCommand { toggle: Some(Toggle::FireState(1)), ..base.clone() });
@@ -435,10 +404,7 @@ fn toggles_from_the_command_stream() {
 #[test]
 fn repeat_queue_from_the_command_stream() {
     use rts_core_engine::engine::sim::input::{decode, encode, Toggle};
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let fac: u32 = engine
         .sim_lua()
         .load(
@@ -477,10 +443,7 @@ fn repeat_queue_from_the_command_stream() {
 /// builds AdvancedEngineering through FAF's EnhanceTask.
 #[test]
 fn enhancement_from_the_command_stream() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _, _) = setup(None);
+    let Some((mut engine, _, _)) = setup() else { return };
     let acu: u32 = engine
         .sim_lua()
         .load(
@@ -516,10 +479,7 @@ fn enhancement_from_the_command_stream() {
 /// queue), and what it builds then heads there.
 #[test]
 fn move_order_to_a_factory_sets_its_rally_point() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let fac: u32 = engine
         .sim_lua()
         .load(
@@ -564,10 +524,7 @@ fn move_order_to_a_factory_sets_its_rally_point() {
 /// with an aggressive move there.
 #[test]
 fn factory_aggressive_move_rally_passes_to_what_it_builds() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let fac: u32 = engine
         .sim_lua()
         .load(
@@ -616,10 +573,7 @@ fn factory_aggressive_move_rally_passes_to_what_it_builds() {
 /// without touching the builds.
 #[test]
 fn factory_rally_orders_queue_and_pass_to_what_it_builds() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let fac: u32 = engine
         .sim_lua()
         .load(
@@ -729,10 +683,7 @@ fn factory_rally_orders_queue_and_pass_to_what_it_builds() {
 /// the interface (`GetCommandQueue`).
 #[test]
 fn factory_rally_orders_reach_the_command_graph() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let fac: u32 = engine.sim_lua().load("return tonumber(CreateUnitHPR('ueb0101', 'ARMY_1', 440, GetTerrainHeight(440, 640), 640, 0, 0, 0):GetEntityId())").eval().unwrap();
     let t = tick_now(&engine) + 1;
     send(&engine, t, 0, move_to(1, &[fac], 470.0, 640.0));
@@ -758,7 +709,7 @@ fn factory_rally_orders_reach_the_command_graph() {
     let expected = vec![CommandKind::Move as u8, CommandKind::Patrol as u8];
     {
         let mut r = request.lock().unwrap();
-        r.view_army = Some(1);
+        r.view = engine::snapshot::View::Army(1);
         r.selection = vec![fac];
     }
     let s = snapshot(&mut engine);
@@ -779,10 +730,7 @@ fn factory_rally_orders_reach_the_command_graph() {
 
 #[test]
 fn special_action_calls_the_units_hook() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, _) = setup(None);
+    let Some((mut engine, tanks, _)) = setup() else { return };
     engine
         .sim_lua()
         // (The tank has no `RULEUCC_SpecialAction`, without which moho
@@ -808,10 +756,7 @@ fn special_action_calls_the_units_hook() {
 #[test]
 fn build_counts_change_from_the_command_stream() {
     use rts_core_engine::engine::sim::input::Toggle;
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let fac: u32 = engine
         .sim_lua()
         .load(
@@ -853,10 +798,7 @@ fn build_counts_change_from_the_command_stream() {
 /// the queue is cleared. The others assist its build.
 #[test]
 fn a_guard_given_to_the_guarded_unit_leaves_its_orders() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids: mlua::Table = engine
         .sim_lua()
         .load(
@@ -909,10 +851,7 @@ fn a_guard_given_to_the_guarded_unit_leaves_its_orders() {
 /// the same move given again to the same units leaves their order be.
 #[test]
 fn units_refused_an_order_keep_their_queue() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, enemy) = setup(None);
+    let Some((mut engine, tanks, enemy)) = setup() else { return };
     let engineer: u32 = engine
         .sim_lua()
         .load(format!(
@@ -961,10 +900,7 @@ fn units_refused_an_order_keep_their_queue() {
 /// orders.
 #[test]
 fn orders_outside_the_playable_area_are_refused() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, _) = setup(None);
+    let Some((mut engine, tanks, _)) = setup() else { return };
     engine.sim_lua().load("SetPlayableRect(300, 500, 420, 620)").exec().unwrap();
     let current = |e: &engine::Engine, id: u32| e.sim_lua().app_data_ref::<Commands>().unwrap().current(id).map(|c| (c.kind, c.target));
     send(&engine, tick_now(&engine) + 1, 0, move_to(1, &tanks[..1], 410.0, 600.0));
@@ -1000,10 +936,7 @@ fn orders_outside_the_playable_area_are_refused() {
 /// a transport ordered onto an aircraft is refused.
 #[test]
 fn loads_a_transport_cant_carry_are_refused() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, _) = setup(None);
+    let Some((mut engine, tanks, _)) = setup() else { return };
     let ids: mlua::Table = engine
         .sim_lua()
         .load(
@@ -1048,10 +981,7 @@ fn loads_a_transport_cant_carry_are_refused() {
 /// unit keeps its orders.
 #[test]
 fn a_guard_of_a_guard_or_of_itself_is_refused() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, _) = setup(None);
+    let Some((mut engine, tanks, _)) = setup() else { return };
     let (a, b) = (tanks[0], tanks[1]);
     let guard = |units: Vec<u32>, target: u32| PlayerCommand { kind: CommandKind::Guard, units, target: CommandTarget::Entity(target), queue: false, formation: None, facing: None, blueprint: None, count: 0, army: 1, toggle: None, script: None, callback: None, category: None, retarget: None, spawn: None };
     // b moves off; a guards b.
@@ -1077,10 +1007,7 @@ fn a_guard_of_a_guard_or_of_itself_is_refused() {
 /// work on the upgrade too.
 #[test]
 fn engineers_assisting_the_acu_help_what_it_assists() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids: mlua::Table = engine
         .sim_lua()
         .load(
@@ -1128,10 +1055,7 @@ fn engineers_assisting_the_acu_help_what_it_assists() {
 /// to T3.
 #[test]
 fn queued_upgrades_carry_on_to_the_next_tier() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let mex: u32 = engine
         .sim_lua()
         .load(
@@ -1179,10 +1103,7 @@ fn queued_upgrades_carry_on_to_the_next_tier() {
 /// upgrading to T2 is given a T2 tank; the T2 factory builds it.
 #[test]
 fn units_queued_behind_a_factory_upgrade_are_built_by_the_new_factory() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let fac: u32 = engine
         .sim_lua()
         .load(
@@ -1216,10 +1137,7 @@ fn units_queued_behind_a_factory_upgrade_are_built_by_the_new_factory() {
 /// and a unit built before the upgrade keeps patrolling.
 #[test]
 fn upgraded_factory_keeps_its_rally_orders() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let fac: u32 = engine
         .sim_lua()
         .load(
@@ -1273,7 +1191,7 @@ fn upgraded_factory_keeps_its_rally_orders() {
     engine.set_snapshot_sink(sink);
     {
         let mut r = request.lock().unwrap();
-        r.view_army = Some(1);
+        r.view = engine::snapshot::View::Army(1);
         r.selection = vec![t2_factory];
     }
     let mut detail = None;
@@ -1307,10 +1225,7 @@ fn upgraded_factory_keeps_its_rally_orders() {
 /// (`GetWorkProgress`) must go with it.
 #[test]
 fn shared_build_leaves_no_progress_behind() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids: mlua::Table = engine
         .sim_lua()
         .load(
@@ -1355,10 +1270,7 @@ fn shared_build_leaves_no_progress_behind() {
 /// lane, not only the builder's.
 #[test]
 fn assisting_engineer_shows_the_targets_progress() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids: mlua::Table = engine
         .sim_lua()
         .load(
@@ -1416,10 +1328,7 @@ fn assisting_engineer_shows_the_targets_progress() {
 /// task helper copies the silo's work progress for a silo assist).
 #[test]
 fn engineer_assisting_a_silo_shows_the_missiles_progress() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids: mlua::Table = engine
         .sim_lua()
         .load(
@@ -1465,10 +1374,7 @@ fn engineer_assisting_a_silo_shows_the_missiles_progress() {
 /// second and `tacticalSiloBuildCount` 1).
 #[test]
 fn a_silo_building_a_missile_shows_its_drain() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let silo: u32 = engine
         .sim_lua()
         .load(
@@ -1487,7 +1393,7 @@ fn a_silo_building_a_missile_shows_its_drain() {
     engine.set_snapshot_sink(sink);
     {
         let mut r = request.lock().unwrap();
-        r.view_army = Some(1);
+        r.view = engine::snapshot::View::Army(1);
         r.selection = vec![silo];
     }
     let mut last = None;
@@ -1511,10 +1417,7 @@ fn a_silo_building_a_missile_shows_its_drain() {
 /// extractor's production to see its adjacency, #254); an enemy's doesn't.
 #[test]
 fn unselected_own_units_carry_their_economy() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let (own, enemy): (u32, u32) = engine
         .sim_lua()
         .load(
@@ -1528,7 +1431,7 @@ fn unselected_own_units_carry_their_economy() {
         .unwrap();
     let (sink, rx, request) = engine::snapshot::channel();
     engine.set_snapshot_sink(sink);
-    request.lock().unwrap().view_army = Some(1);
+    request.lock().unwrap().view = engine::snapshot::View::Army(1);
     let mut last = None;
     for _ in 0..5 {
         engine.tick().unwrap();
@@ -1548,10 +1451,7 @@ fn unselected_own_units_carry_their_economy() {
 /// damaged structure in the Kennel's radius, then flies home and goes idle.
 #[test]
 fn kennel_drone_repairs_what_is_near_and_comes_home() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids: mlua::Table = engine
         .sim_lua()
         .load(
@@ -1597,10 +1497,7 @@ fn kennel_drone_repairs_what_is_near_and_comes_home() {
 /// the load waits behind what the transport was doing.
 #[test]
 fn load_order_brings_the_transport() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, _) = setup(None);
+    let Some((mut engine, tanks, _)) = setup() else { return };
     let transport: u32 = engine
         .sim_lua()
         .load("return tonumber(CreateUnitHPR('uea0107', 'ARMY_1', 440, GetTerrainHeight(440, 560) + 8, 560, 0, 0, 0):GetEntityId())")
@@ -1659,10 +1556,7 @@ fn load_order_brings_the_transport() {
 /// its order done.
 #[test]
 fn detach_from_transport_bails_the_passenger_out() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, _) = setup(None);
+    let Some((mut engine, tanks, _)) = setup() else { return };
     let transport: u32 = engine
         .sim_lua()
         .load(format!(
@@ -1703,8 +1597,8 @@ fn detach_from_transport_bails_the_passenger_out() {
 
 /// Three of the tanks loaded into a T1 transport: (engine, transport,
 /// the three tanks).
-fn loaded_transport() -> (engine::Engine, u32, Vec<u32>) {
-    let (mut engine, tanks, _) = setup(None);
+fn loaded_transport() -> Option<(engine::Engine, u32, Vec<u32>)> {
+    let (mut engine, tanks, _) = setup()?;
     let cargo = tanks[..3].to_vec();
     let transport: u32 = engine
         .sim_lua()
@@ -1723,7 +1617,7 @@ fn loaded_transport() -> (engine::Engine, u32, Vec<u32>) {
         }
     }
     assert!(cargo.iter().all(|&t| aboard_of(&engine, t) == Some(transport)), "all three boarded");
-    (engine, transport, cargo)
+    Some((engine, transport, cargo))
 }
 
 fn aboard_of(engine: &engine::Engine, unit: u32) -> Option<u32> {
@@ -1758,10 +1652,7 @@ fn run_unloads(engine: &mut engine::Engine, transport: u32) {
 /// the rest stay aboard.
 #[test]
 fn unload_specific_lets_off_only_the_picked_cargo() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, transport, cargo) = loaded_transport();
+    let Some((mut engine, transport, cargo)) = loaded_transport() else { return };
     send(&engine, tick_now(&engine) + 1, 0, unload_specific(&[transport, cargo[1]], 440.0, 600.0, false));
     engine.tick().unwrap();
     engine.tick().unwrap();
@@ -1782,10 +1673,7 @@ fn unload_specific_lets_off_only_the_picked_cargo() {
 /// transport lets off everything left, as the real game does.
 #[test]
 fn unload_specific_with_no_picked_cargo_aboard_lets_off_the_rest() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, transport, cargo) = loaded_transport();
+    let Some((mut engine, transport, cargo)) = loaded_transport() else { return };
     send(&engine, tick_now(&engine) + 1, 0, unload_specific(&[transport, cargo[1]], 440.0, 600.0, false));
     let detach = PlayerCommand { kind: CommandKind::DetachFromTransport, target: CommandTarget::None, ..move_to(1, &[cargo[1]], 0.0, 0.0) };
     send(&engine, tick_now(&engine) + 3, 0, detach);
@@ -1801,10 +1689,7 @@ fn unload_specific_with_no_picked_cargo_aboard_lets_off_the_rest() {
 /// at its own point; the third stays aboard.
 #[test]
 fn queued_unload_specifics_keep_their_own_picks() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, transport, cargo) = loaded_transport();
+    let Some((mut engine, transport, cargo)) = loaded_transport() else { return };
     send(&engine, tick_now(&engine) + 1, 0, unload_specific(&[transport, cargo[0]], 440.0, 600.0, false));
     send(&engine, tick_now(&engine) + 1, 1, unload_specific(&[transport, cargo[1]], 440.0, 640.0, true));
     run_unloads(&mut engine, transport);
@@ -1832,10 +1717,7 @@ fn callback(func: &str, args: LuaData, units: &[u32]) -> PlayerCommand {
 /// their own army's units (cheats off).
 #[test]
 fn sim_callbacks_run_as_their_command_source() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, enemy) = setup(None);
+    let Some((mut engine, tanks, enemy)) = setup() else { return };
     engine.sim_lua().set_app_data(rts_core_engine::engine::api::command_source::Cheats { enabled: false, cheaters: Vec::new() });
     engine
         .sim_lua()
@@ -1891,10 +1773,7 @@ fn sim_callbacks_run_as_their_command_source() {
 
 #[test]
 fn paused_upgrade_assisted_by_engineer_advances_progress_and_completes() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids: mlua::Table = engine
         .sim_lua()
         .load(
@@ -1989,10 +1868,7 @@ fn spawn_factories(engine: &engine::Engine, factories: &[(&str, f64, f64)]) -> V
 /// and the assister's products head for the main factory's rally point.
 #[test]
 fn factory_assist_shares_the_queue_of_the_main() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids = spawn_factories(&engine, &[("ueb0101", 430.0, 620.0), ("ueb0101", 450.0, 620.0)]);
     let (main, sub) = (ids[0], ids[1]);
     let t = tick_now(&engine) + 1;
@@ -2054,10 +1930,7 @@ fn factory_assist_shares_the_queue_of_the_main() {
 /// stays at the front.
 #[test]
 fn land_factory_assisting_an_air_factory_still_builds_its_own_queue() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids = spawn_factories(&engine, &[("ueb0102", 430.0, 620.0), ("ueb0101", 460.0, 620.0)]);
     let (air, land) = (ids[0], ids[1]);
     let t = tick_now(&engine) + 1;
@@ -2093,10 +1966,7 @@ fn land_factory_assisting_an_air_factory_still_builds_its_own_queue() {
 /// joins it (before, ours took the order and the factory sat on it).
 #[test]
 fn factory_assisting_a_unit_keeps_building_and_never_repairs() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids = spawn_factories(&engine, &[("ueb0101", 430.0, 620.0), ("uel0105", 437.0, 620.0)]);
     let (factory, engineer) = (ids[0], ids[1]);
     engine.sim_lua().load(format!("local e = GetEntityById({engineer}) e:SetHealth(e, e:GetMaxHealth() / 2)")).exec().unwrap();
@@ -2125,10 +1995,7 @@ fn factory_assisting_a_unit_keeps_building_and_never_repairs() {
 /// this way: `a_guard_of_a_guard_or_of_itself_is_refused`.)
 #[test]
 fn factories_assisting_each_other_do_not_chase_queues() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids = spawn_factories(&engine, &[("ueb0101", 430.0, 640.0), ("ueb0101", 450.0, 640.0), ("ueb0101", 440.0, 660.0)]);
     let (a, b, c) = (ids[0], ids[1], ids[2]);
     let t = tick_now(&engine) + 1;
@@ -2151,10 +2018,7 @@ fn factories_assisting_each_other_do_not_chase_queues() {
 #[test]
 fn factory_assist_on_a_repeating_factory_keeps_the_loop() {
     use rts_core_engine::engine::sim::input::Toggle;
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids = spawn_factories(&engine, &[("ueb0101", 430.0, 620.0), ("ueb0101", 450.0, 620.0)]);
     let (main, sub) = (ids[0], ids[1]);
     let t = tick_now(&engine) + 1;
@@ -2183,10 +2047,7 @@ fn factory_assist_on_a_repeating_factory_keeps_the_loop() {
 /// extractor's four sides and builds them.
 #[test]
 fn ring_with_storages_caps_an_extractor() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _tanks, _) = setup(None);
+    let Some((mut engine, _tanks, _)) = setup() else { return };
     let ids: LuaTable = engine
         .sim_lua()
         .load(
@@ -2234,10 +2095,7 @@ fn ring_with_storages_caps_an_extractor() {
 /// and the tank it builds joins it and waits at the beacon.
 #[test]
 fn loads_onto_a_ferry_beacon() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, tanks, _) = setup(None);
+    let Some((mut engine, tanks, _)) = setup() else { return };
     let ids = spawn_factories(&engine, &[("ueb0101", 430.0, 620.0), ("uea0107", 410.0, 600.0), ("uea0107", 414.0, 604.0)]);
     let (factory, ferry, other) = (ids[0], ids[1], ids[2]);
     engine.sim_lua().load(format!("IssueFerry({{ GetEntityById({ferry}) }}, {{ 440, 0, 640 }}) IssueFerry({{ GetEntityById({ferry}) }}, {{ 470, 0, 660 }})")).exec().unwrap();
@@ -2287,10 +2145,7 @@ fn loads_onto_a_ferry_beacon() {
 /// Rhianne's `TargetLocation` looks where `Location` says.
 #[test]
 fn targeted_script_order_carries_its_table() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _, _) = setup(None);
+    let Some((mut engine, _, _)) = setup() else { return };
     let eye: u32 = engine
         .sim_lua()
         .load(
@@ -2330,10 +2185,7 @@ fn targeted_script_order_carries_its_table() {
 /// AggressiveMove order, `probe_script_click`).
 #[test]
 fn attack_move_button_reads_its_spot_from_the_script_order() {
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _, _) = setup(None);
+    let Some((mut engine, _, _)) = setup() else { return };
     let tank: u32 = engine
         .sim_lua()
         .load("local t = CreateUnitHPR('uel0201', 'ARMY_1', 400, GetTerrainHeight(400, 640), 640, 0, 0, 0) rawset(_G, 'TestTank', t) return tonumber(t:GetEntityId())")
@@ -2367,10 +2219,7 @@ fn attack_move_button_reads_its_spot_from_the_script_order() {
 #[test]
 fn spawn_command_makes_a_unit_only_with_cheats_on() {
     use rts_core_engine::engine::api::command_source::Cheats;
-    if !have_data() {
-        return;
-    }
-    let (mut engine, _, _) = setup(None);
+    let Some((mut engine, _, _)) = setup() else { return };
     let spawn = |army: u32| PlayerCommand { kind: CommandKind::Stop, units: Vec::new(), target: ground(400.3, 600.8), blueprint: Some("uel0201".into()), spawn: Some(army), ..move_to(1, &[], 0.0, 0.0) };
     let tanks = |engine: &engine::Engine| -> Vec<(u32, f64, f64)> {
         let w = engine.sim_lua().app_data_ref::<EntityWorld>().unwrap();
@@ -2411,10 +2260,7 @@ fn spawn_command_makes_a_unit_only_with_cheats_on() {
 /// perimeter patrols give such points, and its scouts sat on the edge).
 #[test]
 fn formation_orders_off_the_map_are_refused() {
-    if !have_data() {
-        return;
-    }
-    let (engine, tanks, _) = setup(None);
+    let Some((engine, tanks, _)) = setup() else { return };
     let queued = |engine: &engine::Engine| -> Vec<usize> {
         let c = engine.sim_lua().app_data_ref::<Commands>().unwrap();
         tanks.iter().map(|&id| c.queue(id).count()).collect()

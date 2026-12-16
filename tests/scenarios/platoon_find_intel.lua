@@ -33,5 +33,9 @@ ForkThread(function()
     WaitTicks(3)
     check(p:FindClosestUnit('Attack', 'Enemy', false, categories.AIR) == air, 'the seen interceptor without canAttack')
     check(p:FindClosestUnit('Attack', 'Enemy', true, categories.AIR) == nil, 'not with canAttack')
+    -- canAttack skips the nearer interceptor for the tank behind it.
+    check(p:FindClosestUnit('Attack', 'Enemy', false, categories.MOBILE) == air, 'the interceptor is nearest')
+    check(p:FindClosestUnit('Attack', 'Enemy', true, categories.MOBILE) == near, 'with canAttack: the tank past it')
+    check(p:CanAttackTarget('Attack', near) and not p:CanAttackTarget('Attack', air), 'CanAttackTarget by layer')
     ScenarioResult.done = true
 end)

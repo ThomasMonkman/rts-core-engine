@@ -2,9 +2,13 @@
 
 Every command runs from the repo root. The engine uses the sibling checkouts `../fa` (FAF's Lua) and
 `../Supreme Commander Forged Alliance` (the game data) when they're there. Otherwise it looks for the
-FAF client, Steam and GOG installs, or takes `--fa <DIR>` / `--game-dir <DIR>`
-([packaging.md](packaging.md)). It logs to `game.log`, and the window's **Logs** panel shows the same
-lines.
+FAF Lua the tests cached, the FAF client, and Steam and GOG installs, or takes `--fa <DIR>` /
+`--game-dir <DIR>` ([packaging.md](packaging.md)). It logs to `game.log`, and the window's **Logs**
+panel shows the same lines.
+
+Without `../fa`, the pinned copy the tests cached comes before an installed FAF client, so `cargo run`
+plays the version the tests and goldens use. Until a test has cached it, an installed FAF client is
+used, which can be another version ([testing.md](testing.md#game-data)).
 
 `cargo run -- --help` lists every option. A mistyped option is an error with a suggestion, never
 silently ignored.
@@ -15,6 +19,7 @@ Tests have their own guide: [testing.md](testing.md).
 
 ```sh
 cargo run                                   # the main menu
+cargo run -- --game-type base               # on the base game's Lua (the campaign); also faf, faf-coop-campaigns, loud
 cargo run -- --session                      # straight into a skirmish: Seton's Clutch, AIs, 1x speed
 cargo run -q -- --headless --ticks 400      # 40 game seconds with no window, as fast as possible
 grep -n ERROR game.log                      # the first error
@@ -180,6 +185,124 @@ also logs the Lua traceback and errors out of that script, and the sim carries o
 still stuck 10 s later exits with code 3, so a hung background run ends. `grep -E "sim stalled|progress" game.log`
 shows both.
 
+## Player bot
+
+`--player-bot` lets a bot play this client's army through the interface, as a person would: for
+soak tests of the interface APIs, for networked play-tests with no one at the keyboard, and as a
+sparring partner.
+
+```sh
+cargo run --release -- --player-bot --armies 2 --no-audio            # windowed, against FAF's AI
+cargo run --release -- --headless --player-bot --armies 2 --ticks 9000 --player-bot-seed 7
+cargo run --release -- --headless --player-bot my_bot.lua --ticks 3000  # your own script
+# a 1v1 against FAF's AI, to a result
+cargo run --release -- --headless --player-bot --armies 2 --map /maps/scmp_013/scmp_013_scenario.lua --victory demoralization --ticks 36000
+```
+
+The bot runs in the interface's Lua, so a headless run gets the interface (`--headless` with
+`--player-bot` is `--headless-with-ui`). It is two scripts (`src/ui/player_bot/`), loaded as any
+interface script given to the engine is (`ui::load_source`):
+
+- **`core.lua`:** the world model, the actions, the scheduler and the bot's random numbers. It
+  returns its module.
+- **`skirmish.lua`:** the built-in mode, a sparring partner that plays to win. It is run with the
+  core as its `...`. A script given as `--player-bot FILE` replaces it and gets the core the same
+  way (`local Core = ...`).
+
+**Fair play.** It reads only what the interface shows a player:
+
+- its own units (`GetArmyAvatars`, `UISelectionByCategory` / `GetSelectedUnits`, `UserUnit` methods);
+- other armies' units and radar blips as the map and minimap show them under fog of war
+  (`__engine_sightings`: units seen now, remembered structures, blips without an army or blueprint);
+- the economy (`GetEconomyTotals`), the deposits (`GetDepositsAroundPoint`) and the map's start spots;
+- the build ghost's green or red (`__engine_placement`), answered by the sim a snapshot later, as
+  the cursor's ghost is.
+
+It acts only through player commands:
+
+- `IssueBlueprintCommandToUnits` (factory queues) and `IssueBlueprintCommandToUnit` (upgrades);
+- `IssueUnitCommand` (moves and attack-moves);
+- build mode's click on the ground for structures (`__engine_build_click`, snapped as the click is).
+
+The three `__engine_` functions are engine extensions: moho's interface has those things only as
+pictures and mouse clicks. Its orders are recorded and cross a networked game's lockstep like anyone's.
+
+**Pacing.** A decision pass runs every second of game time, with at most 8 orders. It is a
+coroutine resumed once per interface beat. It yields after each small step (about 40 units,
+sightings or threat cells looked at), so no beat runs a whole pass. Every 30 passes the log gets a
+`player bot: tick ...` summary (economy, units, what it knows of the enemy, builds, attacks) and a
+`player bot: cost` line (the bot's wall-clock time per beat: mean, worst, beats over 1 ms and over 4 ms).
+
+**What skirmish does each pass:**
+
+- **Looks.** It surveys its own units. It remembers enemy units seen, by id, with where and when:
+  mobile units for 90 s, and structures until the map stops showing them. It also remembers blips
+  briefly. From that memory it builds a threat map of 32-unit cells (land, air, anti-air and the
+  value of structures). Each unit is weighted by how recently it was seen, so the map fades.
+- **Builds.** First a land factory. Then extractors on the nearest free deposits, the commander
+  staying within 60 units of home. Power goes ahead of demand: it compares a smoothed energy
+  request with income plus the generators on their way, and caps the count by the base's size.
+  More factories come as the mass income can feed them (an air factory from the third, or once
+  enemy air is seen). It looks at the ghost of each spot before clicking. A red ghost, or a build
+  that didn't start, is left alone for a while.
+- **Makes units.** Engineers, a land scout, then tanks, artillery and anti-air. The anti-air share
+  grows with the enemy air it has seen, and the air factory makes interceptors against it, plus
+  air scouts. Once the economy carries it, it upgrades land factories and extractors to tech 2.
+- **Scouts.** It sends scouts to the enemy start spots it hasn't looked at for 2 minutes, else to
+  a random deposit.
+- **Fights.** There is no per-unit micro: orders go to the army as a whole.
+  - If fresh enemy threat is near the base or an extractor, the whole army attack-moves there.
+  - Otherwise it picks the weakest worthwhile target it knows: a cell of enemy structures,
+    preferring outlying extractors and expansions to the base, scored by value against the threat
+    about it. With nothing known, the target is the enemy start spot.
+  - It goes when its army is worth at least 300 mass and 6 units, and outweighs the target's
+    threat 1.5 to 1.
+  - It pulls back home when the threat about the army outweighs it 1.3 to 1. It then regroups for
+    45 s, unless its army grows by a third first.
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `--player-bot [FILE]` | let the bot play; `FILE`: an interface Lua script to run instead of the built-in one | off |
+| `--player-bot-seed <n>` | the bot's own random seed (its choices only, never the sim's) | a new one each run, logged as `player bot starting seed=` |
+| `--player-bot-seats all` | dev only, `--headless` local games: a bot for every army (see below) | off |
+
+In a local game it plays army 1 unless given `--player`. In a networked game each client's bot plays
+that client's army ([networking.md](../architecture/networking.md#headless-test-games)). Not done:
+assisting and reclaiming (the interface gives those by a click on a unit). A headless interface sees
+the world as its army's player does (fog of war), as a window's does.
+
+**Every seat** (`--player-bot-seats all`) is for timing a game of player traffic alone: every army
+is a player seat (no AI; commanders as usual), each played by a bot of its own in one headless
+interface. Record it, then time the replay, which holds only player commands:
+
+```sh
+cargo run --release -- --headless --vault dev/vault --armies 0 --map /maps/stress_63/stress_63_scenario.lua \
+    --player-bot --player-bot-seats all --victory sandbox --ticks 18000 --record seats.rtsreplay
+cargo run --release -- --headless --replay seats.rtsreplay --ticks 18000
+```
+
+- **Each bot is its own.** Each army gets its own copy of the core and the mode (its own state;
+  its seed is `--player-bot-seed` plus the army), named `player bot (army N)` in the log.
+- **Each sees and commands only its own army.** The interface is an observer, and around each
+  seat's step the engine acts as that army (`UserVm::act_as`): the focus army, so `GetFocusArmy`,
+  the selection, `GetArmyAvatars` and the build ghosts (`__engine_placement`, kept per army) are
+  its own, and `GetEconomyTotals` is its economy. Its orders go out as that army's player commands,
+  and the sim drops any unit of another army. `__engine_sightings` reads the army's own view of
+  the others from the sim (`Snapshot::sightings`, asked for the seats that ran, so it is ready by
+  their next turn, a few ticks old): the fog of war and remembered structures by the same rules
+  as a player's map (`snapshot/fog.rs`), each army with its own memory, never the observer's world.
+- **Pacing.** Each beat runs the next 16 seats in turn (`player_bot::SEATS_PER_BEAT`), and a
+  seat's step does as much more work as the beats it waits (4 times with 63 seats), so a decision
+  pass still starts every 10 ticks at most, and takes a few turns: about one every 1 to 2 s.
+- **Log.** Every 300 ticks a `player bot seats:` line: units, seats, the seats' wall-clock ms per
+  beat (mean and worst, overall and for the last 300 beats) and the commands sent.
+- `stress_63` has no mass deposits, so its bots live on their commanders' income. Any map works
+  (`--armies 0` takes every start spot).
+
+Against FAF's AI (`adaptive`) on Winter Duel (`/maps/scmp_013/scmp_013_scenario.lua`,
+`--victory demoralization`), bot seeds 1 to 6, the skirmish mode won 2 of 6 and lasted 7,500 to
+23,700 ticks. The bot before it lost all 6 by tick 4,600.
+
 ## Screenshots
 
 **In game:** Ctrl-F (FAF's `cap_frame` key action, the console command `Dump_Frame [folder]`) saves
@@ -219,6 +342,40 @@ In the main menu (no session), `--screenshot-tick` counts interface time (10 = 1
 (physical pixels, as `--cursor`) and `ConExecute('dev_click X Y')` left-clicks there, through the
 same path as a real click (the interface first, then the world).
 `ConExecute('dev_close_second_head')` closes the second head as its window's close button does.
+
+## Losing the graphics device
+
+A driver reset loses the graphics device mid-game; the renderer then makes everything on it again
+([rendering.md](../architecture/rendering.md#a-lost-graphics-device-renderrecoveryrs)). Dev
+triggers destroy the device instead, which leaves it as a reset does, on any platform:
+
+- `RTS_DEV_LOSE_DEVICE=<tick>[,<tick>...]`: the device is lost as the world reaches each tick.
+  A tick with `:oom` (`200:oom`) loses it as a device out of video memory is lost: the next one
+  uses less (texture detail and the shadow map a step lower, for the run).
+- `ConExecute('dev_lose_device')` (from `--ui-lua`, or the interface's console): lost now
+  (`dev_lose_device oom`: as out of memory).
+- `RTS_DEV_REBUILD_FAILS=<n>[:oom]`: the first `n` tries at a new device fail, to see the pauses
+  between tries (`:oom`: each fails as out of memory, and steps the memory use down too).
+
+On Windows a real reset can be forced: `dxcap -forcetdr` from an elevated prompt (`dxcap` comes
+with the Graphics Tools optional feature) resets the driver under every running game.
+
+To check a change to the renderer's start-up or to what a scene keeps, save the same tick with and
+without losses and compare the two pictures (they differ only where the scene is animated: shields,
+particles, water):
+
+```sh
+cargo run -- --no-audio --no-ai --script dev/scenes/visual/graphics_showcase.lua --camera 410,600,60 \
+  --screenshot base.png --screenshot-tick 500
+RTS_DEV_LOSE_DEVICE=200,350 cargo run -- --no-audio --no-ai --script dev/scenes/visual/graphics_showcase.lua \
+  --camera 410,600,60 --screenshot lost.png --screenshot-tick 500
+grep -n "graphics rebuild\|device is lost" game.log
+```
+
+The log's `graphics rebuild: done ms=` is the time making the device and the empty scene took
+(`main_thread_ms=`: the part the main thread was held for), and `drawing again since_lost_ms=` how
+long the picture stood still. Add `--second-head windowed` to
+take the second head through it too.
 
 ## Replays
 
@@ -462,7 +619,10 @@ and it is launched with its own init file, given with `--init` (another name for
 folder or an init file):
 
 ```sh
-# Git-LOUD checked out as <FA>/Git-LOUD (its README's layout): its dev init file
+# the short way: LOUD found in the game folder (a release's LOUD/ or a Git-LOUD/ checkout),
+# the game folder mounted as the vault
+cargo run -- --game-type loud
+# the long way: Git-LOUD checked out as <FA>/Git-LOUD (its README's layout): its dev init file
 cargo run -- --init "<FA>/Git-LOUD/bin/SupComDataPath.lua" --game-dir "<FA>" --vault "<FA>"
 # a headless game: 8 LOUD AIs on Seton's Clutch
 cargo run -- --init "<FA>/Git-LOUD/bin/SupComDataPath.lua" --game-dir "<FA>" --vault "<FA>" \
@@ -491,7 +651,7 @@ What runs differently on game code that isn't FAF's (`engine::game_code::GameCod
 
 | | FAF | LOUD | other (base game) |
 |---|---|---|---|
-| The engine's hooks (`/engine_hook`: PiP, replay timeline, 63-slot lobby) | on | off | off |
+| The engine's hooks (`/engine_hook`: PiP, replay timeline, 63-slot lobby, the campaign Launch button's pointer to `--game-type base` / `faf-coop-campaigns`) | on | off | off |
 | Option setters run when an interface starts | sound and video | all (moho's `OPTIONS_Apply`) | all |
 | `--session`: options the code's lobby defaults (`lobbyoptions.lua`, `/lua/CustomOptions`) | no | yes | yes |
 | `--session`: the AI, when the code's lobby list has no 'adaptive' | - | its first ('loud') | its first |
@@ -514,8 +674,11 @@ other army is the operation's (scripted, no AI personality), and the options are
 the difficulty.
 
 ```sh
-# the first operation, on hard, as Aeon
-cargo run -- --fa "<FA>/bin/SupComDataPath.lua" --game-dir "<FA>" \
+# the main menu on the retail Lua: Campaign there launches operations
+cargo run -- --game-type base
+# the first operation, on hard, as Aeon (--game-type base is short for
+# --fa "<FA>/bin/SupComDataPath.lua" with the game folder found as usual)
+cargo run -- --game-type base \
   --map /maps/X1CA_001/X1CA_001_scenario.lua --difficulty 3 --faction aeon
 ```
 
@@ -525,6 +688,27 @@ after its opening. The cinematics wait on the interface (camera moves, movies), 
 run needs `--headless-with-ui` to get past them; the faction dialog and the tutorial's tasks need a
 player (or a `--script` answering them: `import('/lua/ScenarioFramework.lua').OnFactionSelect({
 Faction = 'uef' })`).
+
+### Co-op (FAF's)
+
+FAF plays the operations as co-op instead: its co-op mod's maps (`type = 'campaign_coop'`), picked
+in the skirmish lobby. `--game-type faf-coop-campaigns` runs the FAF client's `bin/init_coop.lua`
+([packaging.md](packaging.md)). A `--map` of a co-op map is set up as the co-op lobby launches
+one (fa-coop's `LobbyComm.LaunchGame` hook): you at `Player1` (`--faction`), every army that
+isn't a `Player` one scripted by the operation, the other `Player` armies left out.
+
+```sh
+cargo run -- --game-type faf-coop-campaigns --map /maps/x1ca_coop_001/x1ca_coop_001_scenario.lua
+```
+
+Without a FAF client, the same files from source: clone `FAForever/fa-coop` and
+`FAForever/faf-coop-maps`, and make a stand-in client folder with `fa_path.lua` (`fa_path`, and
+`custom_vault_path` = a folder whose `maps` is the maps checkout), `bin/init_faf.lua` (any), and
+`bin/init_coop.lua` = fa-coop's, with `locationOfRepositoryCoop` set to the fa-coop checkout and
+`locationOfRepository` to a FAF checkout written in parentheses (`= ('<path>')`: a plain quoted
+path is rewritten to the init file's own checkout). Then `RTS_FA=<that folder>`. The original
+game's operations (`SCCA_Coop_*`, 16 of them) are scmap version 53, which the decoder doesn't
+read yet.
 
 ## Model viewer
 
@@ -613,6 +797,8 @@ frame's compute") out of a frame; the log's `graphics debug switches` line names
   validation pass over their arguments. Unset, it is on except on Qualcomm's Vulkan driver (which
   draws nothing through it); DX12 always validates, it needs the pass. The log's `graphics` line
   says which (`indirect_validation=`).
+- `RTS_DX12_SHADERS=compile` (DX12): every shader compiled by DXC at run time, not taken from the
+  precompiled `dx12-shaders.bin` (below).
 
 - `--gpu-backend dx12` (Windows): another graphics API and another driver altogether (below).
 
@@ -635,7 +821,19 @@ one: it isn't in `Game.prefs` or the Video options (the device is made before th
 rts-core-engine.exe --gpu-backend dx12
 ```
 
-DX12 compiles shaders with `dxcompiler.dll` when one is beside the exe or on the `PATH` (v1.8.2502
-or later, from Microsoft's DirectXShaderCompiler releases), else with the system's old FXC, which is
-slower and may reject a shader DXC takes; `WGPU_DX12_COMPILER=fxc|dxc` forces one. See
-`docs/architecture/rendering.md`, "Device requirements", for what DX12 needs of the renderer.
+DX12 compiles shaders with the `dxcompiler.dll` beside the exe (the Windows packages ship DXC
+v1.10.2611; v1.8.2502 or later, from Microsoft's DirectXShaderCompiler releases), else with the
+system's FXC, which takes about 10 s more to start; `WGPU_DX12_COMPILER=fxc|dxc` forces one (`dxc`:
+the DLL search, `PATH` included). The `graphics` line's `dx12_compiler=` says which. A `cargo run`
+build has none beside it: copy the DLL into `target/<profile>/`.
+
+The Windows packages also ship the engine's DX12 shaders precompiled (`dx12-shaders.bin` beside the
+exe), so DX12 starts about as fast as Vulkan; the `graphics` line's `dx12_shaders=` says whether
+they're used (or why not), and a later `DX12 shaders so far` line counts the pipeline stages taken
+from the file and compiled at run time (mods' mesh shaders, anything the file doesn't match; each
+such pipeline is logged). `RTS_DX12_SHADERS=compile` compiles every shader at run time instead, as
+does `WGPU_DEBUG=1` (wgpu's debug compile). To make the file for a build of your own:
+`rts-core-engine.exe --precompile-dx12-shaders <dxc.exe> <dir>\dx12-shaders.bin`, with `dxc.exe`
+from the same DXC release (`dev/package/package-windows.ps1` does it). See
+`docs/architecture/rendering.md`, "Device requirements" and "DX12's shader compiler", for what DX12
+needs of the renderer.

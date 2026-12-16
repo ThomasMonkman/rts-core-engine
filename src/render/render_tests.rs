@@ -5,8 +5,8 @@
 //! load. GPU-independent results, so they hold on any platform; image
 //! comparisons are a later layer.
 //!
-//! Skips without a GPU adapter; fails without the game data (`../fa`, the
-//! FA install) unless `RTS_SKIP_DATA_TESTS=1`.
+//! Skips without a GPU adapter; fails without FAF's Lua or the game
+//! install unless `RTS_SKIP_DATA_TESTS=1`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use glam::Vec3;
 
 use crate::engine::snapshot::Snapshot;
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
 
 use super::scene::Scene;
@@ -144,32 +143,33 @@ impl Harness {
     /// by it; `None` (test skipped) without a GPU, or without the data with
     /// `RTS_SKIP_DATA_TESTS=1` (otherwise missing data fails).
     fn new(script: Option<&str>, ai: bool, map: Option<&str>) -> Option<Self> {
-        Self::new_in(script, ai, map, std::path::Path::new("../faf-vault"))
+        Self::new_costed(script, ai, map, None, super::gpu_budget::HARNESS_MB)
     }
 
     /// [`Harness::new`] for a test whose GPU memory peaks at several
     /// harnesses' worth ([`super::gpu_budget::HEAVY_HARNESS_MB`]).
     fn heavy(script: Option<&str>, ai: bool, map: Option<&str>) -> Option<Self> {
-        Self::new_costed(script, ai, map, std::path::Path::new("../faf-vault"), super::gpu_budget::HEAVY_HARNESS_MB)
+        Self::new_costed(script, ai, map, None, super::gpu_budget::HEAVY_HARNESS_MB)
     }
 
     /// [`Harness::new`] mounting maps from `vault` (e.g. `dev/vault`, the
     /// stress maps).
     fn new_in(script: Option<&str>, ai: bool, map: Option<&str>, vault: &std::path::Path) -> Option<Self> {
-        Self::new_costed(script, ai, map, vault, super::gpu_budget::HARNESS_MB)
+        Self::new_costed(script, ai, map, Some(vault), super::gpu_budget::HARNESS_MB)
     }
 
     /// [`Harness::new_in`] charged `gpu_mb` of the GPU test budget, waited
     /// for before the device is made (`gpu_budget.rs`).
-    fn new_costed(script: Option<&str>, ai: bool, map: Option<&str>, vault: &std::path::Path, gpu_mb: u64) -> Option<Self> {
+    fn new_costed(script: Option<&str>, ai: bool, map: Option<&str>, vault: Option<&std::path::Path>, gpu_mb: u64) -> Option<Self> {
         // Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips).
-        if !rts_core_engine::test_data::require_game("render tests") {
-            return None;
-        }
+        let data = rts_core_engine::test_data::require_game("render tests")?;
         let gpu = super::gpu_budget::acquire(gpu_mb);
         let (device, queue, gpu_errors) = device()?;
-        let mut engine = engine::Engine::new_with_vault(crate::INIT_LUA_PATH, crate::FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), vault.exists().then_some(vault)).expect("engine");
+        let mut engine = data.engine_with_vault(vault.filter(|v| v.exists()));
         let (sink, rx, request) = crate::engine::snapshot::channel();
+        // Tests see everything unless they ask for an army's view (no
+        // interface hands one over here).
+        request.lock().unwrap().view = crate::engine::snapshot::View::Observer;
         engine.set_snapshot_sink(sink);
         let mut session = engine::session::SessionConfig { script: script.map(String::from), ticks: Some(0), create_initial_units: ai, ai, ai_armies: if map.is_some_and(|m| m.contains("stress")) { 0 } else { 2 }, ..Default::default() };
         if let Some(m) = map {
@@ -284,8 +284,9 @@ impl Harness {
     /// renderer's snapshot channel. The scene isn't swapped (the presenter
     /// does that); tests of it read the world only (`world_frames`).
     fn next_session(&mut self, map: &str) {
+        let data = rts_core_engine::test_data::require_game("render tests").expect("game data");
         let (sink, _) = self.engine.release_renderer();
-        let mut engine = engine::Engine::new_with_vault(crate::INIT_LUA_PATH, crate::FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), Some(std::path::Path::new("../faf-vault"))).expect("engine");
+        let mut engine = data.engine();
         engine.set_snapshot_sink(sink.expect("the renderer's sink"));
         let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ai_armies: 2, scenario: map.to_owned(), ..Default::default() };
         engine.start(&session).expect("session");
@@ -483,14 +484,19 @@ fn stock_game_assets_all_load() {
 }
 
 /// FAF vault maps (TTerrainXP, Terrain200) load all their map textures.
-/// Fails without `../faf-vault` (`RTS_SKIP_DATA_TESTS=1` skips).
+/// Cached on demand into `<cache_dir>/test-vault/maps/` when absent locally
+/// (`RTS_SKIP_DATA_TESTS=1` skips).
 #[test]
 fn vault_map_textures_load() {
-    if !rts_core_engine::test_data::require("vault map textures", &["../faf-vault/maps"]) {
+    if rts_core_engine::test_data::require_game_dir("vault map textures").is_none() {
         return;
     }
-    for map in ["/maps/adaptive_monument_valley.v0005/adaptive_monument_valley_scenario.lua", "/maps/texture_test_map.v0003/texture_test_map_scenario.lua"] {
-        let Some(mut h) = Harness::new(None, false, Some(map)) else { return };
+    let Some(vault) = rts_core_engine::test_data::require_vault_maps("vault map textures") else {
+        return;
+    };
+    for folder in rts_core_engine::test_data::VAULT_MAPS {
+        let map = format!("/{}", rts_core_engine::test_data::vault_map_file(folder, "_scenario.lua"));
+        let Some(mut h) = Harness::new_in(None, false, Some(&map), &vault) else { return };
         h.ticks(2);
         h.settle();
         assert!(h.scene.map.is_ready(), "{map}: map textures not uploaded");
@@ -831,10 +837,10 @@ fn carrier_pairs_are_the_viewer_s_own() {
     }
     assert!(aboard(&h), "both tanks boarded");
     let pairs = |h: &Harness| h.world.latest.as_ref().map_or_else(Vec::new, |s| s.carriers.clone());
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(2);
     assert_eq!(pairs(&h), vec![own], "the enemy's cargo gives no pair");
-    h.request.lock().unwrap().view_army = None;
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Observer;
     h.ticks(2);
     assert_eq!(pairs(&h), vec![own, enemy], "an observer sees both");
 }
@@ -1736,7 +1742,7 @@ fn frame_cost_16k() {
     let Some(mut h) = Harness::new_in(Some("dev/scenes/stress/stress.lua"), false, Some("/maps/stress_16/stress_16_scenario.lua"), std::path::Path::new("dev/vault")) else { return };
     // `FRAME_COST_VIEW=<army>`: seen as that army, fog of war on (its
     // side's vision circles drawn).
-    h.request.lock().unwrap().view_army = std::env::var("FRAME_COST_VIEW").ok().and_then(|v| v.parse().ok());
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::of_focus_army(std::env::var("FRAME_COST_VIEW").ok().and_then(|v| v.parse().ok()));
     h.ticks(60);
     h.settle();
     h.ticks(2);
@@ -2880,7 +2886,7 @@ fn queued_builds_ghost_unselected() {
         )
         .exec()
         .expect("spawn");
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
     h.ticks(2);
@@ -2897,7 +2903,7 @@ fn queued_builds_ghost_unselected() {
 fn orders_draw_before_the_sim_has_them() {
     let Some(mut h) = Harness::new(None, false, None) else { return };
     let id: u32 = h.engine.sim_lua().load("return tonumber(CreateUnitHPR('uel0105', 'ARMY_1', 372, GetTerrainHeight(372, 590), 590, 0, 0, 0):GetEntityId())").eval().expect("spawn");
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
     assert_eq!(h.scene.queued_ghosts(), 0);
@@ -2978,7 +2984,7 @@ fn shift_shows_the_armys_orders() {
     {
         let mut r = h.request.lock().unwrap();
         r.selection = vec![a];
-        r.view_army = Some(1);
+        r.view = crate::engine::snapshot::View::Army(1);
     }
     h.ticks(2);
     let units = |h: &Harness| h.world.debug().map(|d| d.orders.iter().map(|(u, _)| *u).collect::<Vec<u32>>()).unwrap_or_default();
@@ -3006,7 +3012,7 @@ fn shift_shows_the_armys_orders() {
     assert!(sel.path.is_empty() && sel.orders.is_empty(), "and its path and orders in the inspector");
     let queue = |h: &Harness| h.world.debug().and_then(|d| d.units.iter().find(|u| u.id == c).map(|u| u.commands.len()));
     assert_eq!(queue(&h), Some(0), "its details come without its queue");
-    h.request.lock().unwrap().view_army = None;
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Observer;
     h.ticks(2);
     assert_eq!(units(&h), vec![c], "an observer sees every army's orders");
     assert_eq!(queue(&h), Some(1));
@@ -3526,7 +3532,7 @@ fn minimap_layers_draw_fog_rings_icons_and_outline() {
         )
         .exec()
         .expect("spawn");
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
     let map = h.scene.map_size.expect("map");
@@ -3662,7 +3668,7 @@ fn fog_follows_moving_circles_through_a_tick_binned_once() {
         )
         .exec()
         .expect("spawn");
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
     h.ticks(40);
@@ -4314,7 +4320,7 @@ fn scouted_structure_keeps_its_last_seen_look_and_icon() {
         .expect("spawn");
     let ids: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
     let factory = ids[1];
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
     let at = |h: &Harness| h.scene.frame_entities().iter().find(|e| e.id == factory).copied().expect("the factory is drawn");
@@ -4447,7 +4453,7 @@ fn fog_circles_frame() {
         )
         .exec()
         .expect("spawn");
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
     for (name, zoom) in [("fog_circles", 90.0), ("fog_circles_far", 220.0)] {
@@ -4684,6 +4690,62 @@ fn gpu_poses_match_the_cpu_evaluator_for_every_unit() {
     assert!(longest >= 100, "the longest skeleton is posed: {longest}");
 }
 
+/// The mesh passes' indirect arguments stay inside the family's run of the
+/// list whatever the counts they are made from say (`mesh_compute.wesl`
+/// `bucket_args`): an end before the start draws nothing (the subtraction
+/// would wrap to ~4e9 instances, a draw no GPU finishes: the hang seen on
+/// an Adreno X1-45), an end past the run draws the run, a run outside the
+/// order draws nothing, and a level placed after a garbled one starts at
+/// the run's end at most.
+#[test]
+fn gpu_mesh_args_are_clamped_to_their_run() {
+    use super::frame_compute::{asset, AssetRow, FamilyRow, FrameCompute, LEVELS, MESH_LISTS, NONE};
+    let Some((device, queue, errors)) = device() else { return };
+    let compute = FrameCompute::new(&device);
+    // 128 entries (5 words: one spare), one world view.
+    let (entries, words) = (128u32, 5u32);
+    // (run start, run length) per family; family 4 has two levels.
+    let runs = [[0, 10], [10, 30], [120, 20], [40, 30], [80, 40]];
+    let family = |assets: &[u32]| FamilyRow { cutoffs: [1e9; 4], assets: std::array::from_fn(|l| assets.get(l).copied().unwrap_or(assets[0])), meta: [assets.len() as u32, NONE, 0, 0], past: [1e9; 4] };
+    let families = [family(&[0]), family(&[1]), family(&[2]), family(&[3]), family(&[4, 5])];
+    let ticks: Vec<[u32; 4]> = runs.iter().map(|r| [r[0], r[1], NONE, 0]).collect();
+    let row = |family: u32, level: u32| AssetRow { index_count: 36, flags: asset::READY | level << 16, radius: 1.0, family, ..Default::default() };
+    let assets = [row(0, 0), row(1, 0), row(2, 0), row(3, 0), row(4, 0), row(4, 1)];
+    let lists = MESH_LISTS as u32 * LEVELS as u32;
+    let mut bits = vec![0u32; ((lists + 1) * words) as usize];
+    let mut counts = vec![0u32; (lists * words) as usize];
+    // List 0, level 0: the first 10 entries (family 0's run) in.
+    bits[0] = 0x3ff;
+    // Garbage counts: list 0 level 0 says 0 before word 1 (an end before
+    // family 1's start) and 5000 before word 3 (past family 4's run);
+    // list 1 level 0 says 1000 before word 2 (past family 3's run).
+    counts[3] = 5000;
+    counts[(LEVELS as u32 * words + 2) as usize] = 1000;
+    let args = compute.run_mesh_args(&device, &queue, [entries, words, 1, assets.len() as u32], &families, &ticks, &assets, &bits, &counts);
+    errors.check();
+    // (first instance, instance count) of an asset in a list.
+    let at = |list: u32, a: usize| {
+        let i = (list as usize * assets.len() + a) * 5;
+        (args[i + 4], args[i + 1])
+    };
+    assert_eq!(at(0, 0), (0, 10), "family 0, list 0: its run's 10 entries");
+    assert_eq!(at(0, 1), (10, 0), "family 1, list 0: an end before the start draws nothing");
+    assert_eq!(at(0, 2), (0, 0), "family 2: a run past the order draws nothing");
+    assert_eq!(at(1, 3), (entries + 40, 30), "family 3, list 1: an end past the run draws the run");
+    assert_eq!(at(0, 4), (80, 40), "family 4 level 0, list 0: an end past the run draws the run");
+    assert_eq!(at(0, 5), (120, 0), "family 4 level 1, list 0: placed after a garbled level, at the run's end");
+    for list in 0..MESH_LISTS as u32 {
+        for (a, row) in assets.iter().enumerate() {
+            let [start, len] = runs[row.family as usize];
+            let (first, n) = at(list, a);
+            assert!(n <= len, "list {list} asset {a}: {n} instances, the run has {len}");
+            if n > 0 {
+                assert!(first >= list * entries + start && first + n <= list * entries + start + len, "list {list} asset {a}: {first}+{n} outside the run");
+            }
+        }
+    }
+}
+
 /// What the GPU's mesh passes list for a view is what the CPU's rule says
 /// the view draws (`scene::mesh_shown`: sighting, the family's levels of
 /// detail, the frustum), each bucket in entity order; the props are among
@@ -4823,4 +4885,145 @@ fn projectile_icons_are_listed_zoomed_out() {
 fn particles_are_pooled_in_runs_freed_together() {
     let Some((device, queue, _errors)) = device() else { return };
     super::particles::Particles::check_pool(&device, &queue);
+}
+
+/// A device of the test's own to lose: its errors are counted, not a
+/// failure (every call on a lost device is one).
+fn device_to_lose() -> Option<(wgpu::Device, wgpu::Queue, Arc<std::sync::atomic::AtomicU32>)> {
+    let (_, adapter) = pollster::block_on(rts_core_engine::hardware::windowless_adapter()).ok()?;
+    let descriptor = wgpu::DeviceDescriptor {
+        label: Some("render tests: a device to lose"),
+        required_features: super::required_features(&adapter) | super::gpu_prof::features(&adapter, false),
+        required_limits: super::required_limits(&adapter),
+        ..Default::default()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).ok()?;
+    let errors = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = errors.clone();
+    device.on_uncaptured_error(Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+    }));
+    Some((device, queue, errors))
+}
+
+/// Loses `device` as a driver reset does, for this test's thread: wgpu
+/// destroys its buffers once its queue is empty.
+fn lose(device: &wgpu::Device) {
+    device.destroy();
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    super::LOST_HERE.set(true);
+}
+
+/// The crash of the report (a Windows driver reset mid-game): the GPU
+/// timing's readback was mapped when the device went, and reading it
+/// panicked ("Buffer with 'GPU timing: readback' label has been
+/// destroyed"). A lost device's readbacks are skipped.
+#[test]
+fn a_lost_devices_readbacks_are_skipped() {
+    let Some((device, queue, _errors)) = device_to_lose() else { return };
+    // A timed frame, its readback mapped.
+    let mut prof = super::gpu_prof::GpuProfiler::new(&device, &queue, false);
+    if let Some(prof) = prof.as_mut() {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        prof.begin_frame();
+        prof.start_bracket(&mut encoder);
+        prof.end_bracket(&mut encoder);
+        prof.resolve(&mut encoder);
+        queue.submit([encoder.finish()]);
+        prof.after_submit();
+    }
+    // And a plain readback, as a saved frame's.
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("test: readback"), size: 256, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("mapped"));
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    assert!(super::mapped(&buffer).is_some(), "a live device's readback is read");
+    lose(&device);
+    // wgpu's own call panics now; ours reads nothing.
+    assert!(super::guarded(|| drop(buffer.slice(..).get_mapped_range())).is_none(), "wgpu no longer panics on a lost device's mapped range: `render::mapped` may be simpler now");
+    assert!(super::mapped(&buffer).is_none());
+    if let Some(prof) = prof.as_mut() {
+        prof.collect(&device);
+        // (And the frames after it.)
+        prof.begin_frame();
+        prof.collect(&device);
+    }
+    // A background load on it gives up instead of ending the process.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let lost_device = device.clone();
+    rayon::spawn(move || {
+        super::LOST_HERE.set(true);
+        let made = super::guarded(|| {
+            use wgpu::util::DeviceExt;
+            lost_device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("test: made on a lost device"), contents: &[0; 64], usage: wgpu::BufferUsages::VERTEX })
+        });
+        super::LOST_HERE.set(false);
+        let _ = tx.send(made.is_some());
+    });
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the load came back");
+    super::LOST_HERE.set(false);
+}
+
+/// A lost device's scene is made again from nothing (`recovery.rs`): a
+/// device, an empty scene, and the sim asked to send again what it sends a
+/// scene once (`DebugRequest::resync`). The new scene draws what the lost
+/// one drew: the terrain and its textures, the props, the units.
+#[test]
+fn a_scene_made_again_draws_what_the_lost_one_drew() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local ids = {'uel0201', 'uel0202', 'uel0303', 'uel0105', 'uel0101'}
+            for i = 0, 9 do
+                local x, z = 660 + math.mod(i, 5) * 4, 360 + math.floor(i / 5) * 5
+                local u = CreateUnitHPR(ids[math.mod(i, 5) + 1], 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0.3 * i, 0)
+                u:SetFireState(1)
+            end
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(3);
+    h.settle();
+    h.ticks(1);
+    h.scene.record_all_bones = false;
+    h.scene.frozen_time = Some(0.0);
+    if let Some(c) = h.world.camera_mut() {
+        c.target = Vec3::new(668.0, 18.0, 366.0);
+        c.zoom = 55.0;
+    }
+    h.frame();
+    h.settle();
+    let (w, ht) = (480, 270);
+    let before = render_rgba(&mut h, w, ht);
+    // The device goes, and everything made on it: another, with a scene
+    // that has nothing in it.
+    let (device, queue, errors) = device().expect("a second device");
+    let mut scene = Scene::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm, 640, 480);
+    scene.fixed_alpha = Some(1.0);
+    scene.frozen_time = Some(0.0);
+    scene.set_mip_skip(TEST_MIP_SKIP);
+    drop(std::mem::replace(&mut h.scene, scene));
+    drop((std::mem::replace(&mut h.device, device), std::mem::replace(&mut h.queue, queue)));
+    drop(std::mem::replace(&mut h.gpu_errors, errors));
+    h.world.scene_started_over();
+    // A snapshot made before the sim hears of it brings only changes,
+    // which the new scene couldn't place: it isn't handed on.
+    h.ticks(1);
+    assert!(h.scene.vfs().is_none(), "the new scene was handed a snapshot of changes");
+    // The sim's next one brings everything again.
+    h.request.lock().expect("request").resync = true;
+    h.ticks(2);
+    assert!(h.scene.vfs().is_some(), "the snapshot after a resync request carries the file system");
+    assert!(!h.request.lock().expect("request").resync, "the request is taken once");
+    h.settle();
+    let after = render_rgba(&mut h, w, ht);
+    let tolerance = super::golden::Tolerance::SCENE;
+    let d = super::golden::difference(&after, &before, tolerance.off_by);
+    assert!(d.within(tolerance), "the scene made again draws another picture: {d:?}");
+    // (And it is a picture: not the empty scene's clear colour.)
+    let first = &after[..4];
+    let varied = after.chunks_exact(4).filter(|p| *p != first).count() as f64 / (after.len() / 4) as f64;
+    assert!(varied > 0.5, "the scene made again draws nothing ({varied:.2} of its pixels differ from the first)");
 }

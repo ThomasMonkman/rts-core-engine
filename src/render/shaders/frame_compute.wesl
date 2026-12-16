@@ -262,6 +262,11 @@ fn count_blocks() -> u32 {
             run += total;
         }
     }
+    // (Never past the view's part of the visible list, whatever the counts
+    // say: `mesh_compute.wesl` `bucket_args`.)
+    let cap = frame.lists.y;
+    icons = min(icons, cap);
+    run = clamp(run, icons, cap);
     draw_args[view * 4u] = 6u;
     draw_args[view * 4u + 1u] = icons;
     draw_args[view * 4u + 2u] = 0u;
@@ -284,6 +289,14 @@ fn count_before(at: u32, word: u32) -> u32 {
     return counts[at] + counts[at - within];
 }
 
+// Slot `slot` at `rank` in view `view`'s visible list, only inside the
+// view's part of it.
+fn put_visible(view: u32, rank: u32, slot: u32) {
+    if (rank < frame.lists.y) {
+        visible[view * frame.lists.y + rank] = slot;
+    }
+}
+
 @compute @workgroup_size(64) fn cs_place(@builtin(global_invocation_id) id: vec3<u32>) {
     let entry = id.x;
     if (entry >= frame.counts.y) {
@@ -297,14 +310,14 @@ fn count_before(at: u32, word: u32) -> u32 {
             let at = list_word(view, list, entry >> 5u);
             let word = bits[at];
             if ((word & bit) != 0u) {
-                visible[view * frame.lists.y + count_before(at, entry >> 5u) + countOneBits(word & (bit - 1u))] = slot;
+                put_visible(view, count_before(at, entry >> 5u) + countOneBits(word & (bit - 1u)), slot);
                 break;
             }
         }
         let at = list_word(view, BAR_LIST, entry >> 5u);
         let word = bits[at];
         if ((word & bit) != 0u) {
-            visible[view * frame.lists.y + count_before(at, entry >> 5u) + countOneBits(word & (bit - 1u))] = slot;
+            put_visible(view, count_before(at, entry >> 5u) + countOneBits(word & (bit - 1u)), slot);
         }
     }
 }

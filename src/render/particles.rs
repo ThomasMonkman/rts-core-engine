@@ -903,7 +903,7 @@ impl Particles {
             ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
             count: None,
         };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("particles: textures layout"),
             entries: &[
                 tex(0),
@@ -912,8 +912,8 @@ impl Particles {
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let shader = crate::render::shader_module(device, "particles: shader", SHADER);
+        let frame_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("particles: frame layout"),
             entries: &[
                 tex(0),
@@ -938,14 +938,14 @@ impl Particles {
                 },
             ],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("particles: pipeline layout"), bind_group_layouts: &[Some(globals), Some(&layout), Some(&frame_layout)], immediate_size: 0 });
+        let pipeline_layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some("particles: pipeline layout"), bind_group_layouts: &[Some(globals), Some(&layout), Some(&frame_layout)], immediate_size: 0 });
         let ribbon_layout = [wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x2, 3 => Float32x4, 4 => Float32x3],
         }];
         let pipeline = |label: &str, vs: &str, buffers: &[wgpu::VertexBufferLayout], fs: &str, blend: wgpu::BlendState, glow: super::globals::GlowWrite, depth_test: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), buffers, compilation_options: Default::default() },
@@ -1192,7 +1192,7 @@ impl Particles {
         let Some(vfs) = self.vfs.clone() else { return };
         self.textures.insert(path.to_owned(), Slot::Loading);
         let (tx, path, gpu) = (self.done_tx.clone(), path.to_owned(), self.gpu.clone());
-        rayon::spawn(move || {
+        super::spawn_load(move || {
             let view = super::texture_load::load(&gpu.0, &gpu.1, &vfs, &path, false, false, "particle");
             let _ = tx.send((path, view));
         });

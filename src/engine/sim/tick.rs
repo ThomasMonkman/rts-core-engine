@@ -18,7 +18,7 @@ use crate::engine::watchdog::{Phase, Watchdog};
 static STRICT_STAGE_ERRORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(test));
 
 /// Makes a stage error end the run (`true`) or be logged and passed over
-/// (`false`, the default outside tests). Process-wide; `test_data::require`
+/// (`false`, the default outside tests). Process-wide; `test_data`
 /// turns it on, so every test that loads the game stops at the first error.
 pub fn set_strict_stage_errors(strict: bool) {
     STRICT_STAGE_ERRORS.store(strict, std::sync::atomic::Ordering::Relaxed);
@@ -113,6 +113,11 @@ pub fn step(lua: &Lua) -> LuaResult<()> {
     contain(lua, tick, crate::engine::api::sacrifice::tick(lua))?;
     contain(lua, tick, crate::engine::api::special_action::tick(lua))?;
     enter(Phase::Weapons);
+    // Weapons and scripts query units on beams and in blasts, and few
+    // units move until the motion stage: index them by fine cell.
+    if let Some(mut w) = lua.app_data_mut::<crate::engine::sim::entity::EntityWorld>() {
+        w.index_unit_reaches();
+    }
     contain(lua, tick, crate::engine::api::overcharge::tick(lua))?;
     contain(lua, tick, crate::engine::api::weapon::tick(lua))?;
     contain(lua, tick, crate::engine::api::beam::tick(lua))?;
@@ -144,7 +149,8 @@ pub fn step(lua: &Lua) -> LuaResult<()> {
         let manips = lua.app_data_ref::<crate::engine::sim::manipulator::Manipulators>();
         let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
         let clips = lua.app_data_ref::<crate::engine::sim::pose::Clips>();
-        w.follow_attachments_posed(|p, b| manips.as_deref().is_some_and(|m| m.of(p.id).next().is_some()).then(|| crate::engine::sim::pose::bone_world(p, Some(b), manips.as_deref(), weapons.as_deref(), clips.as_deref()).0));
+        let (manips, weapons, clips) = (manips.as_deref(), weapons.as_deref(), clips.as_deref());
+        w.follow_attachments_posed(|p, b| manips.is_some_and(|m| m.of(p.id).next().is_some()).then(|| crate::engine::sim::pose::bone_world(p, Some(b), manips, weapons, clips).0));
     }
     // Walk cycles and engine pods follow the motion just made.
     if let (Some(mut m), Some(w)) = (lua.app_data_mut::<crate::engine::sim::manipulator::Manipulators>(), lua.app_data_ref::<crate::engine::sim::entity::EntityWorld>()) {
@@ -161,6 +167,10 @@ pub fn step(lua: &Lua) -> LuaResult<()> {
         crate::engine::sim::fall_down::tick(&mut w, &mut m);
     }
     enter(Phase::Projectiles);
+    // Again after the motion, for the projectiles' hit tests and blasts.
+    if let Some(mut w) = lua.app_data_mut::<crate::engine::sim::entity::EntityWorld>() {
+        w.index_unit_reaches();
+    }
     contain(lua, tick, crate::engine::api::projectile::tick(lua))?;
     contain(lua, tick, crate::engine::api::unit::health_changes_tick(lua))?;
     enter(Phase::Intel);

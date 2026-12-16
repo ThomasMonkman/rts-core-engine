@@ -345,8 +345,8 @@ build, and a zip on each `v*` release; see [packaging.md](packaging.md)). `cargo
   VM's, `/lua/ui/` the user VM's.
 - `undocumented.md`: the functions and callbacks with no `///` doc, per
   VM and class, so filling them in can be tracked.
-- `faf-compare.md`, only with `--faf-compare [FAF_DIR]` (default `FAF_REPO`,
-  else `../fa`; fails if it isn't a FAF checkout): what FAF declares
+- `faf-compare.md`, only with `--faf-compare [FAF_DIR]` (default: the
+  one [the tests use](testing.md#game-data), without downloading it; fails if it isn't a FAF checkout): what FAF declares
   that we don't register, what we register that FAF doesn't declare, likely
   typos (an unregistered FAF name one or two edits away), and parameter count
   differences. A report to read, not a gate. Metamethods (`__add`) aren't

@@ -2,7 +2,8 @@
 //! props for the sim ([`read_terrain`]), plus lighting, strata, decals and
 //! the texture blobs for the renderer ([`read_render`]). Versions 56 (FAF /
 //! Ozonex editor) and 60 (FA) differ only in an extra minimap float and the
-//! skybox section.
+//! skybox section. Version 53 (the original Supreme Commander's maps, e.g.
+//! FAF's co-op `SCCA_Coop_*`) differs in the marked `[v53: ...]` places.
 //!
 //! Layout (verified against stock FA maps, e.g. SCMP_009):
 //! ```text
@@ -10,23 +11,28 @@
 //! i32 previewLen  [previewLen] DDS
 //! i32 version (56 vanilla / 60 FA)
 //! i32 hmWidth  i32 hmHeight  f32 heightScale  u16[(hmWidth+1)*(hmHeight+1)]
-//! u8 0  cstr terrainShader  cstr background  cstr skyCube
-//! i32 n  n x (cstr name, cstr path)            -- environment cube maps
+//! u8 0 [v53: none]  cstr terrainShader  cstr background  cstr skyCube
+//! i32 n  n x (cstr name, cstr path)            -- environment cube maps [v53: cstr path, the default]
 //! f32 lightingMult  3f sunDir  3f ambience  3f sunColor  3f shadow  4f specular
 //! f32 bloom  3f fogColor  f32 fogStart  f32 fogEnd
 //! u8 hasWater  f32 surface  f32 deep  f32 abyss  ...rest of water settings
 //! i32 n  n x wave generator
 //! 6 x i32 minimap colours  [f32 if version > 56]
 //! 10 x (cstr albedo, f32 scale)  9 x (cstr normal, f32 scale)  i32  i32
+//!   [v53: no minimap colours; cstr tileset  i32 6  6 x (cstr albedo, cstr normal,
+//!    f32 albedo scale, f32 normal scale): strata 0-4 and the upper one, 9]
 //! i32 n  n x decal   i32 n  n x decal group   i32 w  i32 h
 //! i32 n  n x [i32 len] DDS normal map (several on 81 km maps)  [i32 len] DDS mask low  [i32 len] DDS mask high
+//!   [v53: i32 1  [i32 len] DDS mask low, no high mask (it has strata 1-4 only)]
 //! i32 n  n x [i32 len] DDS water map   3 x u8[(w/2)*(h/2)] foam/flatness/depth bias
 //! u8[w*h] terrain type codes (see /lua/TerrainTypes.lua)
 //! [skybox if version >= 60]
 //! i32 n  n x (cstr blueprint, 3f position, 3f rotX, 3f rotY, 3f rotZ, 3f scale)
 //! ```
 //! Section layout cross-checked against FAF's Neroxis map generator
-//! (`SCMapImporter`) and verified to consume stock maps exactly to EOF.
+//! (`SCMapImporter`) and verified to consume stock maps exactly to EOF; the
+//! v53 differences from the HazardX loader in the Ozonex editor (`Map.cs`),
+//! verified to consume FAF's co-op v53 maps exactly to EOF.
 //! World height of a sample = `sample * heightScale` (scale is usually 1/128).
 
 use std::io;
@@ -375,19 +381,29 @@ fn parse(bytes: &[u8], render: bool) -> io::Result<(TerrainData, Option<MapRende
 /// Parses everything; the large blobs are kept only when `render`.
 fn parse_all(bytes: &[u8], render: bool) -> io::Result<(TerrainData, MapRender)> {
     let (header, heightmap, mut r) = read_heightmap_inner(bytes)?;
-    if header.version < 56 {
-        return Err(invalid(format!("scmap version {} not supported (FA maps are 56 or 60)", header.version)));
+    // Versions 53 (the original game's) to 60; 52 and older carry a
+    // trailing i16 after the terrain types and are unchecked.
+    if header.version < 53 {
+        return Err(invalid(format!("scmap version {} not supported (53, 56 or 60)", header.version)));
     }
+    let old = header.version < 56;
     let mut m = MapRender::default();
-    r.u8()?;
+    if !old {
+        r.u8()?;
+    }
     m.shader = string(&mut r)?;
     m.background = string(&mut r)?;
     m.sky_cube = string(&mut r)?;
-    let cubemaps = r.i32()?;
-    for _ in 0..cubemaps.max(0) {
-        let name = r.cstr()?.to_string();
-        let path = r.cstr()?.to_string();
-        m.environment_cubes.push((name, path));
+    if old {
+        // One cube map: the default one (the editors name it so).
+        m.environment_cubes.push(("<default>".to_string(), string(&mut r)?));
+    } else {
+        let cubemaps = r.i32()?;
+        for _ in 0..cubemaps.max(0) {
+            let name = r.cstr()?.to_string();
+            let path = r.cstr()?.to_string();
+            m.environment_cubes.push((name, path));
+        }
     }
     let l = &mut m.lighting;
     l.multiplier = r.f32()?;
@@ -442,16 +458,35 @@ fn parse_all(bytes: &[u8], render: bool) -> io::Result<(TerrainData, MapRender)>
             });
         }
     }
-    let [contour_interval, deep_water, contour, shore, land_start, land_end] = [r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?];
-    m.minimap = MinimapColors { contour_interval, deep_water: deep_water as u32, contour: contour as u32, shore: shore as u32, land_start: land_start as u32, land_end: land_end as u32 };
-    if header.version > 56 {
-        r.take(4)?;
-    }
-    for s in m.albedo.iter_mut() {
-        *s = Stratum { path: string(&mut r)?, scale: r.f32()? };
-    }
-    for s in m.normals.iter_mut() {
-        *s = Stratum { path: string(&mut r)?, scale: r.f32()? };
+    if old {
+        // No minimap colours (left 0: the shader's own tints). A tileset name
+        // ("No Tileset"), then six strata, albedo and normals together: the
+        // lower five and the upper one; 5-8 are empty.
+        r.cstr()?;
+        let strata = r.i32()?;
+        if strata != 6 {
+            return Err(invalid(format!("scmap v{}: {strata} strata, not 6", header.version)));
+        }
+        for i in [0, 1, 2, 3, 4, 9] {
+            let (albedo, normal) = (string(&mut r)?, string(&mut r)?);
+            let [albedo_scale, normal_scale] = f32x::<2>(&mut r)?;
+            m.albedo[i] = Stratum { path: albedo, scale: albedo_scale };
+            if let Some(n) = m.normals.get_mut(i) {
+                *n = Stratum { path: normal, scale: normal_scale };
+            }
+        }
+    } else {
+        let [contour_interval, deep_water, contour, shore, land_start, land_end] = [r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?];
+        m.minimap = MinimapColors { contour_interval, deep_water: deep_water as u32, contour: contour as u32, shore: shore as u32, land_start: land_start as u32, land_end: land_end as u32 };
+        if header.version > 56 {
+            r.take(4)?;
+        }
+        for s in m.albedo.iter_mut() {
+            *s = Stratum { path: string(&mut r)?, scale: r.f32()? };
+        }
+        for s in m.normals.iter_mut() {
+            *s = Stratum { path: string(&mut r)?, scale: r.f32()? };
+        }
     }
     r.take(8)?;
     let decals = r.i32()?;
@@ -491,8 +526,13 @@ fn parse_all(bytes: &[u8], render: bool) -> io::Result<(TerrainData, MapRender)>
             m.normal_map = b;
         }
     }
+    if old {
+        r.take(4)?; // 1: one mask
+    }
     m.mask_low = blob(&mut r, render)?;
-    m.mask_high = blob(&mut r, render)?;
+    if !old {
+        m.mask_high = blob(&mut r, render)?;
+    }
     let water_maps = r.i32()?;
     for i in 0..water_maps.max(0) {
         let b = blob(&mut r, render && i == 0)?;
@@ -575,29 +615,30 @@ fn read_heightmap_inner(bytes: &[u8]) -> io::Result<(ScMapHeader, Heightmap, Rea
 mod tests {
     use super::*;
 
-    /// Every stock map parses to exactly its end. Fails without the files
-    /// (`RTS_SKIP_DATA_TESTS=1` skips).
+    /// Seton's Clutch, in the game install.
+    const SETONS: &str = "maps/SCMP_009/SCMP_009.scmap";
+
     /// Seton's Clutch's minimap settings (moho's loader, FA exe 0x8a1f87:
     /// the count, then deep water, contour, shore, land start, land end).
     /// Fails without the file (`RTS_SKIP_DATA_TESTS=1` skips).
     #[test]
     fn reads_the_minimap_colours() {
-        const MAP: &str = "../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap";
-        if !crate::test_data::require("Seton's Clutch", &[MAP]) {
+        let Some(map) = crate::test_data::require_game_path("Seton's Clutch", SETONS) else {
             return;
-        }
-        let (water, colors) = read_minimap(&std::fs::read(MAP).unwrap()).unwrap();
+        };
+        let (water, colors) = read_minimap(&std::fs::read(map).unwrap()).unwrap();
         assert_eq!(colors, MinimapColors { contour_interval: 24, deep_water: 0xff478cb5, contour: 0xff707070, shore: 0xff8cc9e0, land_start: 0xff75636b, land_end: 0xffceceb0 });
         assert_eq!(water, Some(WaterLevels { surface: 17.5, deep: 15.0, abyss: 2.5 }));
     }
 
+    /// Every stock map parses to exactly its end. Fails without the files
+    /// (`RTS_SKIP_DATA_TESTS=1` skips).
     #[test]
     fn parses_every_stock_map_to_the_end() {
-        const DIR: &str = "../original supreme commander unpacked/maps";
-        if !crate::test_data::require("stock maps", &[DIR]) {
+        let Some(maps) = crate::test_data::require_game_path("stock maps", "maps") else {
             return;
-        }
-        let dirs = std::fs::read_dir(DIR).expect("read maps");
+        };
+        let dirs = std::fs::read_dir(maps).expect("read maps");
         let mut n = 0;
         for d in dirs.flatten() {
             let Ok(files) = std::fs::read_dir(d.path()) else { continue };
@@ -610,31 +651,29 @@ mod tests {
         assert!(n > 10, "{n} maps");
     }
 
-    /// Seton's Clutch's shoreline wave generators, as the editor wrote them:
-    /// turbulence sprites on the waterline, 30-70 tick lives, one every
-    /// 4.5-5.5 s. Fails without the file (`RTS_SKIP_DATA_TESTS=1` skips).
     /// Seton's Clutch's sky dome as the file holds it (printed by the test
-    /// on failure). Fails without the file (`RTS_SKIP_DATA_TESTS=1` skips).
+    /// on failure). Fails without the game install (`RTS_SKIP_DATA_TESTS=1` skips).
     #[test]
     fn reads_the_sky_box() {
-        const MAP: &str = "../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap";
-        if !crate::test_data::require("SCMP_009", &[MAP]) {
+        let Some(map) = crate::test_data::require_game_path("Seton's Clutch", SETONS) else {
             return;
-        }
-        let (_, m) = read_render(&std::fs::read(MAP).unwrap()).unwrap();
+        };
+        let (_, m) = read_render(&std::fs::read(map).unwrap()).unwrap();
         let s = m.sky.expect("a v60 map's sky");
         println!("{s:#?}");
         assert!(s.scale > 0.0 && s.subdivisions.0 > 2 && s.subdivisions.1 > 0, "{s:?}");
         assert!(!s.cirrus_layers.is_empty() && s.cirrus_texture.ends_with(".dds"), "{s:?}");
     }
 
+    /// Seton's Clutch's shoreline wave generators, as the editor wrote them:
+    /// turbulence sprites on the waterline, 30-70 tick lives, one every
+    /// 4.5-5.5 s. Fails without the game install (`RTS_SKIP_DATA_TESTS=1` skips).
     #[test]
     fn reads_wave_generators() {
-        const MAP: &str = "../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap";
-        if !crate::test_data::require("SCMP_009", &[MAP]) {
+        let Some(map) = crate::test_data::require_game_path("Seton's Clutch", SETONS) else {
             return;
-        }
-        let (_, m) = read_render(&std::fs::read(MAP).unwrap()).unwrap();
+        };
+        let (_, m) = read_render(&std::fs::read(map).unwrap()).unwrap();
         assert_eq!(m.wave_generators.len(), 6939);
         let w = &m.wave_generators[0];
         assert_eq!((w.texture.as_str(), w.ramp.as_str()), ("/env/common/decals/shoreline/turbulance02_albedo.dds", "/env/common/decals/shoreline/waveramptest.dds"));
@@ -644,29 +683,96 @@ mod tests {
     }
 
     /// A stock FA map (v60, TTerrain) and two FAF vault maps (v56, TTerrainXP
-    /// and Terrain200) parse to exactly their end. Fails without the files
-    /// (`RTS_SKIP_DATA_TESTS=1` skips).
+    /// and Terrain200) parse to exactly their end. Fails without the game
+    /// install (`RTS_SKIP_DATA_TESTS=1` skips); the vault maps are cached on
+    /// demand when absent locally.
     #[test]
     fn parses_render_data_of_stock_and_faf_maps() {
-        let maps = [
-            ("../original supreme commander unpacked/maps/SCMP_009/SCMP_009.scmap", "TTerrain"),
-            ("../faf-vault/maps/adaptive_monument_valley.v0005/adaptive_monument_valley.scmap", "TTerrainXP"),
-            ("../faf-vault/maps/texture_test_map.v0003/texture_test_map.scmap", "Terrain200"),
-        ];
-        if !crate::test_data::require("stock and vault maps", &maps.map(|(path, _)| path)) {
+        let Some(setons) = crate::test_data::require_game_path("stock and vault maps", SETONS) else {
             return;
-        }
+        };
+        let Some(vault) = crate::test_data::require_vault_maps("stock and vault maps") else {
+            return;
+        };
+        let [xp, terrain200] = crate::test_data::VAULT_MAPS.map(|folder| vault.join(crate::test_data::vault_map_file(folder, ".scmap")));
+        let maps = [(setons, "TTerrain"), (xp, "TTerrainXP"), (terrain200, "Terrain200")];
         for (path, shader) in maps {
-            let b = std::fs::read(path).expect("read map");
-            let (t, m) = read_render(&b).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let b = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let (t, m) = read_render(&b).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             assert_eq!(m.shader, shader);
             assert!(!m.mask_low.is_empty() && !m.normal_map.is_empty());
-            eprintln!("{path}: v{} {:?} lighting {:?}", t.header.version, m.shader, m.lighting);
+            eprintln!("{}: v{} {:?} lighting {:?}", path.display(), t.header.version, m.shader, m.lighting);
             eprintln!("  albedo {:?}", m.albedo.iter().map(|s| (s.path.as_str(), s.scale)).collect::<Vec<_>>());
             eprintln!("  normals {:?}", m.normals.iter().map(|s| (s.path.as_str(), s.scale)).collect::<Vec<_>>());
             eprintln!("  water {:?}", m.water.as_ref().map(|w| (&w.ramp, w.surface_color, &w.waves)));
             eprintln!("  decals {} e.g. {:?}", m.decals.len(), m.decals.first());
             eprintln!("  blobs normal {} masks {} {} water {}", m.normal_map.len(), m.mask_low.len(), m.mask_high.len(), m.water_map.len());
         }
+    }
+
+    /// A version 53 map (the original game's layout: one cube map, six
+    /// strata with their normals, one mask), built here: parses to its end,
+    /// with the strata in their FA slots (0-4 and the upper, 9).
+    #[test]
+    fn parses_a_version_53_map() {
+        let mut b: Vec<u8> = Vec::new();
+        let i = |b: &mut Vec<u8>, v: i32| b.extend(v.to_le_bytes());
+        let f = |b: &mut Vec<u8>, n: usize| b.extend(std::iter::repeat_n(1.0f32.to_le_bytes(), n).flatten());
+        let s = |b: &mut Vec<u8>, t: &str| b.extend(t.bytes().chain([0]));
+        b.extend(b"Map\x1a");
+        i(&mut b, 2);
+        b.extend(0xBEEF_FEEDu32.to_le_bytes());
+        i(&mut b, 2);
+        f(&mut b, 2); // width, height
+        i(&mut b, 0);
+        b.extend(0i16.to_le_bytes());
+        i(&mut b, 0); // no preview
+        i(&mut b, 53);
+        i(&mut b, 2); // heightmap 2x2 cells
+        i(&mut b, 2);
+        f(&mut b, 1);
+        b.extend([0u8; 9 * 2]);
+        for t in ["TTerrain", "/bg.dds", "/sky.dds", "/cube.dds"] {
+            s(&mut b, t);
+        }
+        f(&mut b, 23); // lighting
+        b.push(1); // water
+        f(&mut b, 3 + 3 + 2 + 7 + 3 + 3 + 2);
+        s(&mut b, "/water_cube.dds");
+        s(&mut b, "/ramp.dds");
+        f(&mut b, 4);
+        for _ in 0..4 {
+            f(&mut b, 2);
+            s(&mut b, "/wave.dds");
+        }
+        i(&mut b, 0); // wave generators
+        s(&mut b, "No Tileset");
+        i(&mut b, 6);
+        for k in 0..6 {
+            s(&mut b, &format!("/albedo{k}.dds"));
+            s(&mut b, &format!("/normal{k}.dds"));
+            f(&mut b, 2);
+        }
+        i(&mut b, 0);
+        i(&mut b, 0);
+        i(&mut b, 0); // decals
+        i(&mut b, 0); // decal groups
+        i(&mut b, 2);
+        i(&mut b, 2);
+        for n in [1, 0, 1, 0, 1, 0] {
+            i(&mut b, n); // normal map count + blob, mask count + blob, water map count + blob
+        }
+        b.extend([0u8; 3]); // foam, flatness, depth bias (1x1 each)
+        b.extend([0u8; 4]); // terrain types
+        i(&mut b, 0); // props
+
+        let (t, m) = read_render(&b).unwrap();
+        assert_eq!(t.header.version, 53);
+        assert_eq!(m.environment_cubes, vec![("<default>".to_string(), "/cube.dds".to_string())]);
+        let albedo: Vec<&str> = m.albedo.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(albedo, ["/albedo0.dds", "/albedo1.dds", "/albedo2.dds", "/albedo3.dds", "/albedo4.dds", "", "", "", "", "/albedo5.dds"]);
+        assert_eq!(m.normals[4].path, "/normal4.dds");
+        assert!(m.normals[5].path.is_empty() && m.mask_high.is_empty());
+        assert_eq!(m.minimap, MinimapColors::default());
     }
 }

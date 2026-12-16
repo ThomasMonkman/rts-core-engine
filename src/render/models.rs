@@ -609,15 +609,15 @@ struct Pipelines {
 /// layouts.
 #[allow(clippy::too_many_arguments)]
 fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout, layout: &wgpu::BindGroupLayout, mesh_layout: &wgpu::BindGroupLayout, secondary_layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Pipelines {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("models: shader"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("models: pipeline layout"), bind_group_layouts: &[Some(globals), Some(layout), Some(mesh_layout)], immediate_size: 0 });
-    let build_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let shader = crate::render::shader_module(device, "models: shader", wgsl);
+    let pipeline_layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some("models: pipeline layout"), bind_group_layouts: &[Some(globals), Some(layout), Some(mesh_layout)], immediate_size: 0 });
+    let build_layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor {
         label: Some("models: build pipeline layout"),
         bind_group_layouts: &[Some(globals), Some(layout), Some(mesh_layout), Some(secondary_layout)],
         immediate_size: 0,
     });
     use super::globals::GlowWrite;
-    let blended_pipeline = |label: &str, layout: &wgpu::PipelineLayout, cull: Option<wgpu::Face>, depth_write: bool, compare: wgpu::CompareFunction, blend: wgpu::BlendState, glow: GlowWrite, (vs, fs): (&str, &str)| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let blended_pipeline = |label: &str, layout: &wgpu::PipelineLayout, cull: Option<wgpu::Face>, depth_write: bool, compare: wgpu::CompareFunction, blend: wgpu::BlendState, glow: GlowWrite, (vs, fs): (&str, &str)| crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -667,7 +667,7 @@ fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout,
     let shield_offset_pipeline = pipeline_with("models: shield offset", &pipeline_layout, None, false, wgpu::CompareFunction::LessEqual, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_shield_offset", "fs_shield"));
     // `ShieldFill`: `AlphaBlend_Disable_Write_None`, `Rasterizer_Cull_CW`
     // (front faces), `Depth_Enable` (LessEqual, writing).
-    let shield_fill_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let shield_fill_pipeline = crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
         label: Some("models: shield fill (depth only)"),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_mesh"), buffers: &VERTEX_LAYOUTS, compilation_options: Default::default() },
@@ -697,7 +697,7 @@ fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout,
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
         };
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
             label: Some("models: shield (additive)"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_mesh"), buffers: &VERTEX_LAYOUTS, compilation_options: Default::default() },
@@ -940,12 +940,12 @@ impl Models {
             ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
             count: None,
         };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("models: textures layout"),
             entries: &[tex_entry(0), tex_entry(1), wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None }, tex_entry(3), tex_entry(4)],
         });
         let sampler = model_sampler(device);
-        let secondary_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let secondary_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("models: build texture layout"),
             entries: &[tex_entry(0), wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None }],
         });
@@ -1352,7 +1352,7 @@ impl Models {
         // A far level of detail: the LOD0 mesh it belongs to.
         let base = self.assets.iter().enumerate().find_map(|(i, a)| a.as_ref().filter(|a| i as u32 != index && a.lods.iter().any(|l| l.1 == index)).map(|a| a.mesh.clone()));
         let (tx, bc, skip, gpu, shared) = (self.done_tx.clone(), self.bc, self.skip, self.gpu.clone(), self.shared.clone());
-        rayon::spawn(move || {
+        super::spawn_load(move || {
             let _ = tx.send(Done::Model(load(&gpu, &shared, &vfs, index, &asset, base.as_deref(), bc, skip, with_mesh)));
         });
         true

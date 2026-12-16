@@ -78,6 +78,8 @@ PLIST
 codesign --force --deep --sign - "$app"
 cp dev/package/README.txt "$out/README.txt"
 cp LICENSE "$out/LICENSE.txt"
+# Play FAF / FAF Co-op / LOUD / Base Game.command: --game-type in one double-click.
+cp dev/package/launchers/macos/*.command "$out/"
 cp dev/package/THIRD-PARTY-LICENSES.txt "$out/THIRD-PARTY-LICENSES.txt"
 dev/package/stress-tests.sh "$out/stress-tests"
 # No extended attributes or resource forks: ditto would store them as `._*`

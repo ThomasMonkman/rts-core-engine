@@ -76,17 +76,16 @@ mod tests {
         assert!(out.starts_with(b"-- \xa9\n") && out.len() > latin.len());
     }
 
-    /// FAF's and the base game's own main menu take the entry and keep
-    /// their number of rows.
+    /// FAF's own main menu takes the entry and keeps its number of rows.
     #[test]
     fn patches_the_real_menus() {
-        let faf = std::fs::read("../fa/lua/ui/menus/main.lua").ok();
-        for source in faf.iter() {
-            let text = String::from_utf8_lossy(source);
-            let out = String::from_utf8(add_menu_entry(source)).unwrap();
-            let rows = |s: &str| s[s.find(TABLE).unwrap()..s.find("local menuTop").unwrap()].matches("name = ").count();
-            assert!(out.contains("LaunchModelViewer()"));
-            assert_eq!(rows(&out), rows(&text));
-        }
+        let Some(source) = crate::test_data::require_fa_file("model viewer menu patch", "lua/ui/menus/main.lua") else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&source);
+        let out = String::from_utf8(add_menu_entry(&source)).unwrap();
+        let rows = |s: &str| s[s.find(TABLE).unwrap()..s.find("local menuTop").unwrap()].matches("name = ").count();
+        assert!(out.contains("LaunchModelViewer()"));
+        assert_eq!(rows(&out), rows(&text));
     }
 }

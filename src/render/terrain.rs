@@ -844,27 +844,27 @@ impl TerrainRenderer {
         entries.push(wgpu::BindGroupLayoutEntry { binding: 29, visibility: vf, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None });
         entries.push(wgpu::BindGroupLayoutEntry { binding: 30, visibility: vf, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None });
         debug_assert_eq!(entries.len() as u32, BINDINGS);
-        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("terrain: map textures layout"), entries: &entries });
-        let decal_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("decals: textures layout"), entries: &[texture_entry(0, wgpu::ShaderStages::FRAGMENT), texture_entry(1, wgpu::ShaderStages::FRAGMENT)] });
+        let texture_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor { label: Some("terrain: map textures layout"), entries: &entries });
+        let decal_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor { label: Some("decals: textures layout"), entries: &[texture_entry(0, wgpu::ShaderStages::FRAGMENT), texture_entry(1, wgpu::ShaderStages::FRAGMENT)] });
         let target_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
             count: None,
         };
-        let normal_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("terrain: normals + light targets layout"), entries: &[target_entry(0), target_entry(1)] });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("terrain: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let normal_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor { label: Some("terrain: normals + light targets layout"), entries: &[target_entry(0), target_entry(1)] });
+        let shader = crate::render::shader_module(device, "terrain: shader", SHADER);
         let terrain_vertex = wgpu::VertexBufferLayout { array_stride: 24, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3] };
         // Decals and splats are instances; their vertices come from the
         // vertex index and the height buffer.
         let decal_vertex = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<DecalInstance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Uint32x4, 4 => Float32x4] };
         let splat_vertex = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<SplatInstance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4] };
         let water_vertex = wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] };
-        let layout = |groups: &[Option<&wgpu::BindGroupLayout>]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("terrain: pipeline layout"), bind_group_layouts: groups, immediate_size: 0 });
+        let layout = |groups: &[Option<&wgpu::BindGroupLayout>]| crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some("terrain: pipeline layout"), bind_group_layouts: groups, immediate_size: 0 });
         let normals_layout = layout(&[Some(globals), Some(&texture_layout)]);
         // The water reads what's behind it: the frame so far and its depth
         // (`water2.fx`'s `RefractionSampler`).
-        let behind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let behind_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("water: the frame behind"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -904,6 +904,8 @@ impl TerrainRenderer {
         // scene pass's pipelines also carry the glow target, which terrain
         // leaves alone (but `TTerrainGlow`'s writes) and the water clears
         // (`fs_water`).
+        // The water reads its fragments' position w (`frag_rhw`).
+        let water_constants = [super::globals::frag_w(device)];
         let pipeline = |label: &str, layout: &wgpu::PipelineLayout, vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout], target: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, depth: wgpu::DepthStencilState| {
             let targets = if fs == "fs_decal_glow" {
                 // `AlphaBlend_One_One_Write_A`: the glow alone, added.
@@ -923,7 +925,7 @@ impl TerrainRenderer {
                 };
                 super::globals::scene_targets(target, blend, glow).to_vec()
             };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
                 vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), buffers, compilation_options: Default::default() },
@@ -931,7 +933,7 @@ impl TerrainRenderer {
                     module: &shader,
                     entry_point: Some(fs),
                     targets: &targets,
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions { constants: if fs == "fs_water" { &water_constants } else { &[] }, ..Default::default() },
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: Some(depth),
@@ -1031,7 +1033,7 @@ impl TerrainRenderer {
     fn start_load(&mut self, vfs: Arc<RwLock<Vfs>>, map: String, reload: bool) {
         let (tx, rx) = std::sync::mpsc::channel();
         let (gpu, bc, skip) = (self.gpu.clone(), self.bc, self.mip_skip);
-        rayon::spawn(move || {
+        super::spawn_load(move || {
             let _ = tx.send(load(&gpu, &vfs, &map, bc, skip));
         });
         self.pending = Some((rx, reload));
@@ -1690,7 +1692,7 @@ fn request_texture(script: &mut ScriptDecals, gpu: &(wgpu::Device, wgpu::Queue),
     let tx = script.loaded.get_or_insert_with(std::sync::mpsc::channel).0.clone();
     script.textures.insert(path.to_string(), DecalTexture::Loading);
     let (path, vfs, gpu) = (path.to_string(), vfs.clone(), gpu.clone());
-    rayon::spawn(move || {
+    super::spawn_load(move || {
         let _s = rts_core_engine::prof_span!("load decal texture");
         let view = vfs.as_ref().and_then(|v| super::texture_load::load(&gpu.0, &gpu.1, v, &path, false, bc, "decal"));
         let _ = tx.send((path, view));

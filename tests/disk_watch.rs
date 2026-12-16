@@ -6,19 +6,14 @@
 //! as reloaded and refused when loaded.
 //!
 //! Its own test binary: disk watching is a process-wide switch, and the
-//! other tests' game files must not be watched. Needs the FAF checkout and
+//! other tests' game files must not be watched. Needs FAF's Lua and
 //! game data (`RTS_SKIP_DATA_TESTS=1` skips).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mlua::prelude::*;
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
-
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
 
 /// A vault with one sim mod: a blueprint merged into the UEF engineer and a
 /// module with a value.
@@ -54,13 +49,13 @@ fn eval<T: FromLuaMulti>(engine: &engine::Engine, code: &str) -> T {
 
 #[test]
 fn edited_mod_files_reload_into_a_running_game() {
-    if !rts_core_engine::test_data::require_game("disk watch test") {
+    let Some(data) = rts_core_engine::test_data::require_game("disk watch test") else {
         return;
-    }
+    };
     let vault = vault(1234, 1);
     let replay = vault.join("game.rtsreplay");
     engine::disk_watch::enable();
-    let mut engine = engine::Engine::new_with_vault(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), Some(&vault)).expect("engine");
+    let mut engine = data.engine_with_vault(Some(&vault));
     engine.record_commands(&replay).expect("record");
     let session = engine::session::SessionConfig { mods: vec!["reload-test".into()], ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");

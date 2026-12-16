@@ -15,13 +15,11 @@
 //! Deterministic: seed 0, results independent of the thread count. Regenerate
 //! an intended behaviour change and review the diff:
 //!     UPDATE_GOLDEN=1 cargo test --test weapon_audit
-//! Needs the FAF checkout (`../fa`) and game data; fails without them (`RTS_SKIP_DATA_TESTS=1` skips).
+//! Needs FAF's Lua and game data; fails without them (`RTS_SKIP_DATA_TESTS=1` skips).
 //! Run one: `cargo test --test weapon_audit audit`.
 
 use rts_core_engine::weapon_audit::{self, Case, Paths};
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
 const GOLDEN: &str = "tests/golden/weapon_audit.txt";
 /// The repo's test vault holding the audit map (`dev/audit/flat_map.py`).
 const VAULT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vault");
@@ -35,10 +33,6 @@ const OUTCOMES: [&str; 8] = [
     "non-attack",
     "hit-no-damage",
 ];
-
-fn have_data() -> bool {
-    rts_core_engine::test_data::require_game("weapon audit")
-}
 
 fn outcome_totals(rows: &str) -> String {
     let mut by: std::collections::BTreeMap<&str, u32> = Default::default();
@@ -137,11 +131,11 @@ fn check_turret_slew(cases: &[Case]) {
 /// own session, compared row for row with the golden.
 #[test]
 fn audit() {
-    if !have_data() {
+    let Some(data) = rts_core_engine::test_data::require_game("weapon audit") else {
         return;
-    }
+    };
     let started = std::time::Instant::now();
-    let paths = Paths { init: INIT_LUA_PATH, game: FA_PATH, vault: std::path::Path::new(VAULT) };
+    let paths = Paths { init: data.init_str(), game: data.game_str(), vault: std::path::Path::new(VAULT) };
     let threads = weapon_audit::threads();
     let census = weapon_audit::census(paths, None, threads, weapon_audit::GATE_BEARINGS)
         .unwrap_or_else(|e| panic!("weapon audit: {e}"));

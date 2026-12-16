@@ -124,6 +124,7 @@ pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
 /// is logged with its whole cause chain.
 fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .user_agent(concat!("rts-core-engine/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
         .build()
@@ -198,7 +199,7 @@ pub fn top_folder(zip: &[u8]) -> io::Result<String> {
 /// broken download never leaves half a map or mod that FAF's init file
 /// would mount next time.
 pub fn unpack(zip: &[u8], dir: &Path, folder: &str) -> io::Result<PathBuf> {
-    let partial = unpack_partial(zip, dir, folder)?;
+    let partial = unpack_partial(zip, dir, folder, folder)?;
     let dest = dir.join(folder);
     if let Err(e) = std::fs::rename(&partial, &dest) {
         let _ = std::fs::remove_dir_all(&partial);
@@ -207,19 +208,21 @@ pub fn unpack(zip: &[u8], dir: &Path, folder: &str) -> io::Result<PathBuf> {
     Ok(dest)
 }
 
-/// [`unpack`]'s first half: unpacks into the hidden `dir/.<folder>.download`
-/// and returns it, for the caller to move into place (after moving an older
-/// copy out of the way: `net::mod_download`). Nothing is left on failure.
-pub fn unpack_partial(zip: &[u8], dir: &Path, folder: &str) -> io::Result<PathBuf> {
+/// [`unpack`]'s first half: unpacks into the hidden `dir/.<folder>.download`,
+/// without the zip's own top folder `strip`, and returns it, for the caller
+/// to check and move into place (after moving an older copy out of the way:
+/// `net::mod_download`). Nothing is left on failure.
+pub fn unpack_partial(zip: &[u8], dir: &Path, folder: &str, strip: &str) -> io::Result<PathBuf> {
     let partial = dir.join(format!(".{folder}.download"));
-    fill(zip, &partial, folder).inspect_err(|_| {
+    fill(zip, &partial, strip).inspect_err(|_| {
         let _ = std::fs::remove_dir_all(&partial);
     })?;
     Ok(partial)
 }
 
-/// Unpacks `zip` into the folder `partial` (made afresh).
-fn fill(zip: &[u8], partial: &Path, folder: &str) -> io::Result<()> {
+/// Unpacks `zip` into the folder `partial` (made afresh), stripping a leading
+/// `strip/` component when present.
+fn fill(zip: &[u8], partial: &Path, strip: &str) -> io::Result<()> {
     let mut archive = zip::ZipArchive::new(Cursor::new(zip)).map_err(io::Error::other)?;
     if partial.exists() {
         std::fs::remove_dir_all(partial)?;
@@ -234,7 +237,7 @@ fn fill(zip: &[u8], partial: &Path, folder: &str) -> io::Result<()> {
         // The zip's own folder is `dest` itself.
         let mut parts = path.components();
         let inside = match parts.next() {
-            Some(first) if first.as_os_str().to_string_lossy().eq_ignore_ascii_case(folder) => parts.as_path().to_path_buf(),
+            Some(first) if first.as_os_str().to_string_lossy().eq_ignore_ascii_case(strip) => parts.as_path().to_path_buf(),
             _ => path.clone(),
         };
         if inside.as_os_str().is_empty() {

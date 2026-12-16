@@ -440,16 +440,11 @@ mod tests {
     use super::*;
     use crate::engine::vfs::MountPoint;
 
-    /// The FA install's fonts at `/fonts`, next to the repo (or the
-    /// worktree). `None` only when skipping (`RTS_SKIP_DATA_TESTS=1`).
+    /// The FA install's fonts at `/fonts`. `None` only when skipping
+    /// (`RTS_SKIP_DATA_TESTS=1`).
     fn fonts() -> Option<Fonts> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let dirs = ["..", "../../../.."].map(|up| root.join(up).join("Supreme Commander Forged Alliance/fonts"));
-        let Some(dir) = dirs.iter().find(|d| d.join("ARIAL.TTF").exists() || d.join("arial.ttf").exists()) else {
-            crate::test_data::require("FA fonts", &[dirs[0].join("ARIAL.TTF")]);
-            return None;
-        };
-        let vfs = Vfs::new(vec![MountPoint { source: dir.clone(), mountpoint: "/fonts".into() }], vec![]).ok()?;
+        let dir = crate::test_data::require_game_path("FA fonts", "fonts")?;
+        let vfs = Vfs::new(vec![MountPoint { source: dir, mountpoint: "/fonts".into() }], vec![]).ok()?;
         Some(Fonts::new(Arc::new(RwLock::new(vfs))))
     }
 

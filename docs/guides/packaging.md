@@ -19,11 +19,11 @@ First match wins:
 |---|---|---|
 | 1 | `--fa <DIR>` / `--game-dir <DIR>`, then `RTS_FA` / `RTS_GAME_DIR` | a path given here that's wrong is an error, not skipped: nothing else is tried, and a saved pick isn't used in its place (the message names the folder, what gave it and what was expected in it) |
 | 1½ | the folder above the executable's (game folder only) | when it stands in for the game's `bin/SupremeCommander.exe` (below); an absolute path, so it wins over the dev layout's `../`, which a launcher's working directory can point anywhere |
-| 2 | `../fa`, `../Supreme Commander Forged Alliance` | the development layout, relative to the working directory (ahead of the settings, so a saved pick never redirects `cargo run`) |
-| 3 | `settings.ini` in the settings folder | written when the player picks folders in the "not found" dialog; a saved folder that's gone is skipped |
+| 2 | `../fa`, `../Supreme Commander Forged Alliance` (and beside a linked git worktree's main checkout) | the development layout, ahead of the settings, so a saved pick never redirects `cargo run` |
+| 3 | `settings.ini` in the settings folder | written when the player picks folders in the "not found" dialog; a saved folder that's gone is skipped; the test cache's FAF archive (5) is never saved |
 | 4 | beside the executable (beside the `.app` on macOS): `fa/`, `FAForever/`, `Supreme Commander Forged Alliance/` | a portable folder |
-| 5 | `%ProgramData%\FAForever` (Windows), `~/.faforever` (Linux, macOS) | the FAF client: `bin/init_faf.lua`, and the game folder from its `fa_path.lua` |
-| 6 | Steam libraries (`steamapps/libraryfolders.vdf`), then GOG's default folders | Windows, macOS and Linux Steam roots (Linux: `$XDG_DATA_HOME/Steam`, `~/.local/share/Steam`, `~/.steam/steam`, Flatpak's `~/.var/app/com.valvesoftware.Steam/.local/share/Steam`, Snap's `~/snap/steam/common/.local/share/Steam`, as faf-linux's `setup.sh` looks) |
+| 5 | in a source checkout only, the test cache's pinned FAF archive if present; then `%ProgramData%\FAForever` (Windows), `~/.faforever` (Linux, macOS) | the FAF client: `bin/init_faf.lua`, and the game folder from its `fa_path.lua` |
+| 6 | Steam libraries (`config/libraryfolders.vdf` & `steamapps/libraryfolders.vdf`), then GOG / Heroic folders | Windows: Steam & GOG Registry entries plus `%ProgramFiles(x86)%\Steam`, `%ProgramFiles%\Steam`, `%SystemDrive%\GOG Games`, `%ProgramFiles(x86)%\GOG Galaxy\Games`, `%ProgramFiles%\GOG Galaxy\Games`; macOS: `~/Library/Application Support/Steam`; Linux: `$XDG_DATA_HOME/Steam`, `~/.local/share/Steam`, `~/.steam/steam`, `~/.steam/debian-installation`, Flatpak's `~/.var/app/com.valvesoftware.Steam/.local/share/Steam`, Snap's `~/snap/steam/common/.local/share/Steam`; macOS & Linux GOG/Heroic: `~/GOG Games`, `~/Games/Heroic`, `~/Games` |
 
 A game folder must hold `gamedata/units.scd`. If something is still missing, a windowed run asks with a
 native folder picker (`rfd`) and saves the answer; a headless run logs what's missing and how to give
@@ -47,7 +47,21 @@ Two adjustments make any FAF install work from anywhere:
 `--fa` also takes any init file (`--init <FILE>` is the same option under the name that fits one): LOUD's (`<FA>/LOUD/bin/LoudDataPath.lua`, or a Git-LOUD
 checkout's `bin/SupComDataPath.lua`) runs LOUD instead of FAF ([running.md](running.md#loud)). Init files
 are read as moho reads them: Windows paths and wildcards in `mount_dir` work on every platform.
-Nothing finds LOUD by itself yet: a player gives `--init` (or `--fa`, or `RTS_FA`).
+`--game-type base|loud` finds the init file in the game folder instead (`base`:
+`bin/SupComDataPath.lua`, the base game's own Lua with the campaign; `loud`: `LOUD/bin/LoudDataPath.lua`,
+else `Git-LOUD/bin/SupComDataPath.lua`, with the game folder as the vault unless `--vault` is given).
+`--game-type faf-coop-campaigns` searches for FAF as usual, then runs the FAF client's `bin/init_coop.lua` beside the
+`init_faf.lua` it found (the FAF client writes it when it first starts a Co-op game): FAF's co-op mod,
+whose campaign missions are picked in the skirmish lobby. `--game-type faf` is the usual search. It can't be given with `--fa` / `--init`, and an init file it
+finds isn't saved to `settings.ini`. If it isn't there, a dialog (windowed) or the log (headless)
+names the files it looked for, and the program stops. Under FAF, the campaign briefing's Launch
+button (which FAF turns off) says to use `--game-type base` or `faf-coop-campaigns` (an engine hook,
+`src/lua_overrides/engine_hook/lua/ui/campaign/operationbriefing.lua`).
+
+Every package holds four launch files from `dev/package/launchers/` (`.bat` on Windows, `.command`
+on macOS, `.sh` on Linux): `Play FAF`, `Play FAF Co-op`, `Play Base Game` and `Play LOUD`, each starting the program
+with its `--game-type` (extra options pass through). The macOS ones open the app beside them, else
+the installed one.
 
 ### Standing in for `bin/SupremeCommander.exe` (LOUD's launcher)
 
@@ -81,8 +95,8 @@ Logging to a file costs nothing measurable: the file is written by `tracing_appe
 thread. Measured 2026-10-08 on Windows, dist build, a 3000-tick 4v4 AI game: 13.6-13.7 s whether the log
 went to a file or to `NUL` (3 alternating runs each), and the game wrote 7000 lines (0.9 MB).
 
-The FAF client's Lua is FAF's current release. The engine is developed against the `../fa` checkout,
-so release-only differences show up there first. Seen 2026-10-07: release `Prop.lua` reads
+The FAF client's Lua is FAF's current release. The engine is developed against a pinned tag
+([testing.md](testing.md#game-data)), so release-only differences show up there first. Seen 2026-10-07: release `Prop.lua` reads
 `Economy.ReclaimMassMax` on every prop with no `RECLAIMABLE` guard. Props without an `Economy` table
 (e.g. `massDeposit01_prop.bp`) then fail `OnCreate` 116 times on Seton's Clutch.
 
@@ -104,6 +118,11 @@ Players send `game.log` (beside the program). Besides the engine's usual lines i
   wait of 20 ms or more); `hitch: slow in the last 10 s` for sim ticks that overran their
   real-time slot and frames over 100 ms (count, worst, when); `hitch: froze` at once for a
   second or more.
+- **Every minute in a session** (`target: memory`, `diagnostics::log_memory`): `in use` with
+  the process's resident and virtual size (`virtual_mb`: on Windows the commit charge), the
+  machine's free and total RAM, the sim's and the interface's Lua heaps, and the GPU's
+  allocations (`gpu_allocated_mb`, `gpu_reserved_mb`, `gpu_allocations`: wgpu's allocator
+  report on Vulkan and DX12; on Metal the device's allocated size, no count), all in MiB.
 - **Every 10 s in a networked game**: `players:` with each player's ping (and spikes, the 99th
   percentile), their machine's top game speed and their input delay, then ours.
 
@@ -161,7 +180,29 @@ same list. The headless timing scripts (stress, headon, city, crossing) stay dev
 has 64 armies, one over the limit).
 
 - **Windows**: built with `-C target-feature=+crt-static`. Without it the exe needs the VC++
-  redistributable (`MSVCP140.dll`, `VCRUNTIME140.dll`), which a fresh PC may not have. The exe is
+  redistributable (`MSVCP140.dll`, `VCRUNTIME140.dll`), which a fresh PC may not have.
+  Beside the exe goes `dxcompiler.dll`, DXC, the shader compiler DirectX 12 then uses
+  ([rendering.md](../architecture/rendering.md): without it DX12 falls back to Windows' FXC, about
+  10 s slower to start on an RTX 2080 Ti). The script downloads Microsoft's
+  [DXC v1.10.2611](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611)
+  zip (`dxc_2026_11_26.zip`, pinned by its SHA-256; a mismatch stops the build), keeps it in
+  `target/package/dxc/` so a rebuild doesn't fetch it again, and takes the package's architecture's
+  `bin/<x64|arm64>/dxcompiler.dll` (x64 22.5 MB, 9.8 MB more in the zip; arm64 23.8 MB). Since 1.8.2505
+  DXC validates and signs with its own validator, so `dxil.dll` isn't needed. Its licence, the
+  release's `LICENSE-LLVM.txt` (University of Illinois/NCSA), is appended to the package's
+  `THIRD-PARTY-LICENSES.txt` under "Shipped beside the program": only the Windows packages ship it,
+  so the shared generator doesn't. To move to a newer DXC, change `$dxcRelease`, `$dxcUrl` and
+  `$dxcSha256` together (GitHub shows each release asset's SHA-256) and check DX12 on Windows.
+  Beside it goes `dx12-shaders.bin`: every pipeline stage the renderer makes at start-up, compiled
+  to DXIL by the same release's `dxc.exe` (`--precompile-dx12-shaders`,
+  [rendering.md](../architecture/rendering.md): the exe makes its pipelines on wgpu's noop device,
+  so no GPU is needed and CI's runners build it too). DX12 then skips DXC for them as the game
+  starts (ready in about 0.9 s instead of 3.4-3.6 s on an RTX 2080 Ti). 104 shaders, optimised as wgpu
+  compiles them, with their HLSL and debug info embedded (`-Zi -Qembed_debug`, so a PIX capture
+  shows the source): 4.9 MB, 2.6 MB more in the zip, 2 s to compile. DXC runs in the HLSL's
+  folder (`target/package/dx12-shaders.hlsl/`, kept to look at) on bare file names, so the debug
+  info names no folder of the building machine. `dxcompiler.dll` still ships: mods' mesh shaders
+  and anything the file doesn't match compile at run time. The exe is
   unsigned, so SmartScreen warns until a code-signing certificate is used. It's a console program:
   double-clicking it also opens a console window, which shows the log.
 - **macOS**: `RTS Core Engine.app` with an `Info.plist` (including `NSLocalNetworkUsageDescription`, needed

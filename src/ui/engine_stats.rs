@@ -215,6 +215,7 @@ fn megabytes(bytes: u64) -> String {
 /// `Reserved` (address space) is left out.
 /// Nothing is written while the OS doesn't report it.
 pub(super) fn update_heap(lua: &Lua) -> LuaResult<()> {
+    crate::diagnostics::UI_LUA_BYTES.store(lua.used_memory() as u64, std::sync::atomic::Ordering::Relaxed);
     let Some(bytes) = memory_stats::memory_stats().map(|m| m.physical_mem as u64) else { return Ok(()) };
     set_string(lua, Stat::HeapCommitted, bytes as f64, || megabytes(bytes))?;
     set_string(lua, Stat::HeapTotal, bytes as f64, || megabytes(bytes))?;

@@ -81,8 +81,29 @@ impl Look {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Real `mesh.fx` sources (FAF, Classic from `effects.scd`, and LOUD if
+    /// installed in the game folder). `None` only when skipping
+    /// (`RTS_SKIP_DATA_TESTS=1`).
+    pub(crate) fn real_mesh_fx(what: &str) -> Option<Vec<(Look, String, Vec<u8>)>> {
+        let game = rts_core_engine::test_data::require_game_dir(what)?;
+        let mut sources = vec![
+            (Look::Faf, "FAF's effects/mesh.fx".to_owned(), rts_core_engine::test_data::require_fa_file(what, "effects/mesh.fx")?),
+            (
+                Look::Classic,
+                format!("{}/gamedata/effects.scd:effects/mesh.fx", game.display()),
+                rts_core_engine::test_data::require_scd(what, "effects.scd", "effects/mesh.fx")?,
+            ),
+        ];
+        let loud = game.join("Git-LOUD/gamedata/effects/effects/mesh.fx");
+        if loud.is_file() {
+            let bytes = std::fs::read(&loud).unwrap_or_else(|e| panic!("{}: {e}", loud.display()));
+            sources.push((Look::Loud, loud.display().to_string(), bytes));
+        }
+        Some(sources)
+    }
 
     #[test]
     fn reads_the_look_from_mesh_fx() {
@@ -100,32 +121,34 @@ mod tests {
         assert_eq!(Look::parse("pbr"), None);
     }
 
-    /// Each game's own `mesh.fx`, where it is on disk beside the repo.
+    /// Each game's own `mesh.fx` (FAF, Classic from `effects.scd`, and LOUD if
+    /// installed in the game folder).
     #[test]
     fn reads_the_real_files() {
-        let cases = [
-            ("../fa/effects/mesh.fx", Look::Faf),
-            ("../original supreme commander unpacked/gamedata/effects/mesh.fx", Look::Classic),
-            ("../Supreme Commander Forged Alliance/Git-LOUD/gamedata/effects/effects/mesh.fx", Look::Loud),
-        ];
-        for (path, look) in cases {
-            if let Ok(source) = std::fs::read(path) {
-                assert_eq!(Look::of_mesh_fx(&source), look, "{path}");
-            }
+        let Some(sources) = real_mesh_fx("look mesh.fx") else {
+            return;
+        };
+        for (look, path, source) in sources {
+            assert_eq!(Look::of_mesh_fx(&source), look, "{path}");
         }
     }
 
     /// Nomads' `particle.fx` recolours by army; FAF's and the base game's
-    /// don't (where they are on disk beside the repo).
+    /// don't.
     #[test]
     fn only_nomads_particles_take_army_colours() {
         assert!(tints_by_army(b"float FactionHue = (inData.mTex1.y - 361) / 60;"));
         assert!(!tints_by_army(b"o.color = tex2D(ParticleSampler0,inData.mTex0) * tex2D(ParticleSampler1,inData.mTex1);"));
-        let cases = [("../nomads/effects/particle.fx", true), ("../fa/effects/particle.fx", false), ("../original supreme commander unpacked/gamedata/effects/particle.fx", false)];
-        for (path, tinted) in cases {
-            if let Ok(source) = std::fs::read(path) {
-                assert_eq!(tints_by_army(&source), tinted, "{path}");
-            }
+        if let Ok(source) = std::fs::read("../nomads/effects/particle.fx") {
+            assert!(tints_by_army(&source), "../nomads/effects/particle.fx");
         }
+        let Some(classic) = rts_core_engine::test_data::require_scd("particle.fx", "effects.scd", "effects/particle.fx") else {
+            return;
+        };
+        assert!(!tints_by_army(&classic), "gamedata/effects.scd:effects/particle.fx");
+        let Some(faf) = rts_core_engine::test_data::require_fa_file("particle.fx", "effects/particle.fx") else {
+            return;
+        };
+        assert!(!tints_by_army(&faf), "FAF's effects/particle.fx");
     }
 }

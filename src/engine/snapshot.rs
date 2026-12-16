@@ -189,6 +189,19 @@ pub fn apply_props(props: &mut Props, snap: &Snapshot) {
     }
 }
 
+/// Another army's unit as one army's player sees it (see
+/// [`Snapshot::sightings`]). A blip has no army or blueprint (`0`,
+/// `u32::MAX`); a jammer's fake is a blip with id 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatSighting {
+    pub id: u32,
+    pub army: u32,
+    /// Blueprint index (as [`EntityView::blueprint`]).
+    pub blueprint: u32,
+    pub position: [f32; 3],
+    pub sighting: Sighting,
+}
+
 /// A jammer's fake radar contact as the view army sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FakeBlip {
@@ -199,7 +212,7 @@ pub struct FakeBlip {
 }
 
 /// How the viewing army knows an entity it is shown (fog of war; see
-/// [`DebugRequest::view_army`]).
+/// [`DebugRequest::view`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sighting {
     /// Seen now (or its own side's, or no fog): drawn as it is.
@@ -695,7 +708,7 @@ pub struct DebugRequest {
     /// Shift is held: the command graph shows every unit's orders, not just
     /// the selection's (moho draws the whole army's queues while Shift is
     /// down). [`DebugData::orders`] then also carries every unit of
-    /// [`Self::view_army`] with orders (every army's for observers).
+    /// [`Self::view`]'s army with orders (every army's for observers).
     pub all_orders: bool,
     pub paths: bool,
     pub weapon_ranges: bool,
@@ -703,16 +716,23 @@ pub struct DebugRequest {
     pub nav_layer: Option<u8>,
     /// Show the threat map as seen by this army (Overall threat of enemies).
     pub threat_army: Option<u32>,
-    /// The army the player sees and hears as: the UI's focus army (`None`
-    /// for observers, who see everything). While fog of war is on (the
-    /// game's `FogOfWar` option isn't `'none'`) snapshots carry only what
-    /// its side knows (see [`Sighting`], [`Snapshot::fog`]) and world
-    /// sounds it can't see are dropped, as moho's `FilterSound`.
-    pub view_army: Option<u32>,
+    /// Who the player sees and hears as: every interface driver hands over
+    /// its focus army each frame ([`View::of_focus_army`]). While fog of
+    /// war is on (the game's `FogOfWar` option isn't `'none'`) snapshots
+    /// for an army carry only what its side knows (see [`Sighting`],
+    /// [`Snapshot::fog`]) and world sounds it can't see are dropped, as
+    /// moho's `FilterSound`. Left [`View::Unset`] it fails safe: fogged for
+    /// the army this client plays.
+    pub view: View,
     /// Debug: fog of war as this army sees it, whatever the game's option
     /// and the view army: its vision / radar coverage as the grid overlay,
     /// the snapshot filtered for it, its fake jammer blips ringed.
     pub fog_army: Option<u32>,
+    /// Armies whose players' view of the other armies' units the snapshot
+    /// carries ([`Snapshot::sightings`]): each army's own fog of war, kept
+    /// apart from [`Self::view_army`]'s. The player bot's all-seats mode
+    /// (`--player-bot-seats all`), where one interface plays every army.
+    pub sightings: Vec<u32>,
     /// Build placement under the cursor (one ghost, or a drag build's line /
     /// a template's structures): may blueprint `.0` be built at `.1`?
     /// Answered in [`Snapshot::placement`], in order (a read-only query: the
@@ -721,9 +741,36 @@ pub struct DebugRequest {
     /// The interface's economy overlay is on (`RenderOverlayEconomy`): each
     /// unit's net economy comes back in [`DebugData::unit_econ`].
     pub econ_overlay: bool,
+    /// The renderer's GPU side started over (its graphics device was lost
+    /// and made again): the next snapshot carries what only a session's
+    /// first ones do ([`Snapshot::resync`]). Taken by the sink.
+    pub resync: bool,
 }
 
 pub type SharedDebugRequest = Arc<std::sync::Mutex<DebugRequest>>;
+
+/// Who a snapshot is for ([`DebugRequest::view`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    /// No one said: the army this client plays (the sim's `SetFocusArmy`
+    /// army, else its command source's), fogged like any army's view; a
+    /// client with no army (a replay, an observer seat) sees everything. A
+    /// driver that forgets to hand over its interface's view shows no more
+    /// than the player's own army knows, never the whole world.
+    #[default]
+    Unset,
+    /// Sees everything: an observer, or a debug view / test that asks to.
+    Observer,
+    /// Sees as this army (1-based).
+    Army(u32),
+}
+
+impl View {
+    /// The view of an interface focused on `army` (`None`: an observer).
+    pub fn of_focus_army(army: Option<u32>) -> Self {
+        army.map_or(View::Observer, View::Army)
+    }
+}
 
 /// Details of the selected entity.
 #[derive(Clone, Debug, Default)]
@@ -1032,6 +1079,12 @@ pub struct Snapshot {
     /// effects) before taking it. Every engine numbers its meshes, clips
     /// and effect assets from 0 again.
     pub new_session: bool,
+    /// Asked for by [`DebugRequest::resync`]: this snapshot carries again
+    /// what the scene is otherwise sent once or as changes (the file
+    /// system, every mesh, clip and effect asset so far, the terrain, the
+    /// whole prop list, the decals, the whole fog texture), for a scene
+    /// that starts from nothing. Not a new session: the numbering goes on.
+    pub resync: bool,
     /// The sim's compiled-script cache (prewarmed), sent with `vfs`: the
     /// interface's VM shares it instead of compiling every script again.
     pub script_cache: Option<Arc<crate::engine::lua::script_cache::ScriptCache>>,
@@ -1074,6 +1127,11 @@ pub struct Snapshot {
     /// Fake radar contacts (enemy jammers) the view army believes in now:
     /// on its radar, not known fakes.
     pub fake_blips: Vec<FakeBlip>,
+    /// For each army in [`DebugRequest::sightings`]: the other armies'
+    /// units as its side knows them (fog of war, remembered structures,
+    /// radar contacts, its jammer fakes), as [`Self::entities`] would carry
+    /// them with that army as the view army.
+    pub sightings: Vec<(u32, Arc<Vec<SeatSighting>>)>,
     /// While fog of war is on: the view army's side's vision sources, in
     /// entity order. The renderer draws the clear ground as their circles,
     /// blended between snapshots as the units are (moho's vision pass), while
@@ -1212,8 +1270,13 @@ pub struct SnapshotSink {
     grid: Option<Arc<GridOverlay>>,
     /// The view army's fog of war (texture rows delivered, structures seen).
     fog: fog::FogSink,
+    /// Each [`DebugRequest::sightings`] army's own fog memory.
+    seat_fog: std::collections::BTreeMap<u32, fog::FogSink>,
     /// A snapshot saying the game is over was delivered.
     sent_game_over: bool,
+    /// [`DebugRequest::resync`] was taken, and no snapshot has gone out
+    /// since: the next is a [`Snapshot::resync`].
+    resyncing: bool,
     /// Lockstep with the consumer (`--headless-with-ui`): every snapshot is
     /// delivered (none dropped), and after each tick the sim waits for the
     /// consumer to have handled all but the latest ([`await_consumer`]).
@@ -1270,7 +1333,7 @@ pub fn channel() -> (SnapshotSink, Receiver<Snapshot>, SharedDebugRequest) {
 
 impl SnapshotSink {
     fn new(tx: SyncSender<Snapshot>, in_flight: Arc<std::sync::atomic::AtomicUsize>, request: SharedDebugRequest) -> Self {
-        SnapshotSink { in_flight, tx, tick: 0, terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, grid_key: None, grid: None, fog: Default::default(), sent_game_over: false, consumer: None }
+        SnapshotSink { in_flight, tx, tick: 0, terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, grid_key: None, grid: None, fog: Default::default(), seat_fog: Default::default(), sent_game_over: false, resyncing: false, consumer: None }
     }
 
     /// The same channel to the renderer for another session, with nothing
@@ -1288,8 +1351,27 @@ impl SnapshotSink {
         tx
     }
 
+    /// The renderer's scene started over ([`DebugRequest::resync`]): what
+    /// it was sent once, or as changes since, all goes again with the next
+    /// snapshot. What the main thread keeps (blueprints, armies, the
+    /// scenario) it still has. Presentation only: the sim isn't touched.
+    fn resync(&mut self) {
+        self.terrain_version = None;
+        self.sent_props = false;
+        self.pending_props.clear();
+        self.sent_meshes = 0;
+        self.sent_clips = 0;
+        self.sent_effect_assets = 0;
+        self.sent_decals = None;
+        self.sent_vfs = false;
+        self.grid_key = None;
+        self.fog.resend();
+        self.resyncing = true;
+    }
+
     /// A snapshot went out: one more for a consumer in lockstep to handle.
     fn delivered(&mut self) {
+        self.resyncing = false;
         if let Some(consumer) = self.consumer.as_mut() {
             consumer.sent += 1;
         }
@@ -1645,8 +1727,10 @@ pub fn manipulator_poses<'m>(
 }
 
 /// The most placement spots answered a snapshot (a drag build's longest
-/// line, `render::player::DRAG_BUILD_MAX`, with room for a template).
-const PLACEMENT_QUERIES_MAX: usize = 128;
+/// line, `render::player::DRAG_BUILD_MAX`, with room for a template; and
+/// the player bot's all-seats mode, where every seat's build ghosts are
+/// asked at once: up to 16 a seat, a few seats at a time).
+const PLACEMENT_QUERIES_MAX: usize = 512;
 
 /// Manipulators from which [`manipulator_poses`] splits across threads.
 const POSES_PARALLEL_MIN: usize = 1024;
@@ -2652,7 +2736,7 @@ fn orders_visible(armies: Option<&crate::engine::sim::army::Armies>, view_army: 
 }
 
 /// Debug extras the renderer asked for (read-only over the sim).
-fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> DebugData {
+fn debug_data(lua: &mlua::Lua, req: &DebugRequest, view_army: Option<u32>, sink: &mut SnapshotSink) -> DebugData {
     use crate::engine::sim::command::{CommandTarget, Commands};
     use crate::engine::sim::weapon::{WeaponTarget, Weapons};
     let mut out = DebugData::default();
@@ -2663,7 +2747,7 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
     // observers (no view army) see everyone's. A selected enemy shows no
     // command graph, path or orders, and the interface gets no queue for it.
     let armies = lua.app_data_ref::<crate::engine::sim::army::Armies>();
-    let orders_visible = |owner: Option<u32>| orders_visible(armies.as_deref(), req.view_army, owner);
+    let orders_visible = |owner: Option<u32>| orders_visible(armies.as_deref(), view_army, owner);
     if let Some(e) = req.selected.and_then(|id| world.get(id)).filter(|e| !e.destroyed) {
         let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
         let mut sel = Selected {
@@ -2728,7 +2812,7 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
         let mut units = req.selection.clone();
         if req.all_orders {
             // Factories' rally orders too.
-            units.extend(c.busy_units().chain(c.factories_with_orders()).filter(|&id| req.view_army.is_none() || world.get(id).is_some_and(|e| e.army == req.view_army)));
+            units.extend(c.busy_units().chain(c.factories_with_orders()).filter(|&id| view_army.is_none() || world.get(id).is_some_and(|e| e.army == view_army)));
             units.sort_unstable();
             units.dedup();
         }
@@ -2751,7 +2835,7 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
             order_etas(&EtaInputs { world: &world, commands: c, build_targets: &build_targets, build_time: &build_time, builds: &builds }, &mut out.orders);
         }
         if let Ok(domain) = crate::engine::api::categories::domain(lua) {
-            out.queued_builds = queued_builds(&world, c, &domain, req.view_army, &started);
+            out.queued_builds = queued_builds(&world, c, &domain, view_army, &started);
         }
     }
     if let Some(c) = &commands {
@@ -3129,8 +3213,13 @@ pub fn republish(lua: &mlua::Lua) {
     offer(lua, None, false);
 }
 
-/// The game is over and the renderer (if any) has been told: nothing more
-/// to send.
+/// The renderer asked for everything again ([`DebugRequest::resync`]) and
+/// hasn't had it: a sim that isn't ticking (paused, over) offers its
+/// snapshot again for that.
+pub fn resync_wanted(lua: &mlua::Lua) -> bool {
+    lua.app_data_ref::<SnapshotSink>().is_some_and(|s| s.resyncing || s.request.lock().is_ok_and(|r| r.resync))
+}
+
 /// A renderer is attached.
 fn has_sink(lua: &mlua::Lua) -> bool {
     lua.app_data_ref::<SnapshotSink>().is_some()
@@ -3169,9 +3258,14 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         return;
     }
     let head_span = crate::prof_span!("snapshot head");
-    let request = sink.request.lock().map(|r| r.clone()).unwrap_or_default();
-    // Who the snapshot shows the world to (fog of war), if anyone.
-    let view = fog::view(lua, &request);
+    let request = sink.request.lock().map(|mut r| DebugRequest { resync: std::mem::take(&mut r.resync), ..r.clone() }).unwrap_or_default();
+    if request.resync {
+        sink.resync();
+    }
+    // Who the snapshot shows the world to (`None`: everything), and in
+    // which fog mode, if any.
+    let view_army = fog::view_army(lua, request.view);
+    let view = fog::view(lua, &request, view_army);
     let domain = crate::engine::api::categories::domain(lua).ok();
     let structure = domain.as_ref().and_then(|d| d.named.get("STRUCTURE"));
     // (Input numbering, as `player_input::tick`'s `now`: the commands
@@ -3243,7 +3337,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             snap.carriers.extend(
                 attached
                     .into_iter()
-                    .filter(|&id| world.get(id).is_some_and(|e| orders_visible(armies.as_deref(), request.view_army, e.army)))
+                    .filter(|&id| world.get(id).is_some_and(|e| orders_visible(armies.as_deref(), view_army, e.army)))
                     .filter_map(|id| crate::engine::api::transport::transported_by(world, id).map(|t| (id, t))),
             );
             if !sink.sent_props {
@@ -3399,9 +3493,11 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     drop(tail_span);
     snap.debug = {
         let _s = crate::prof_span!("snapshot debug + unit details");
-        debug_data(lua, &request, &mut sink)
+        debug_data(lua, &request, view_army, &mut sink)
     };
     snap.debug.draw = crate::engine::api::debug_draw::current(lua);
+    // (Before `fog::apply` cuts the entities down to the view army's.)
+    snap.sightings = fog::sightings(lua, &mut sink.seat_fog, &request.sightings, &snap.entities);
     fog::apply(lua, &mut sink.fog, view, &mut snap);
     let tail_span = crate::prof_span!("snapshot sync");
     let (terrain_version, blueprints) = (lua.app_data_ref::<Terrain>().map(|t| t.version), snap.blueprints.is_some());
@@ -3419,6 +3515,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     snap.engine_counts.decals = lua.app_data_ref::<crate::engine::sim::presentation::Presentation>().map_or(0, |p| p.decals.len() as u32);
     snap.engine_counts.lua_threads = lua.app_data_ref::<crate::engine::sim::scheduler::Scheduler>().map_or(0, |s| s.task_count() as u32);
     snap.ticket = Some(Ticket(sink.in_flight.clone()));
+    snap.resync = sink.resyncing;
     // The whole tick, up to here (a held tick's repeats: none).
     if let Some(started) = started {
         snap.tick_ms = started.elapsed().as_secs_f32() * 1000.0;

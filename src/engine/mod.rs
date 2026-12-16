@@ -83,18 +83,11 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    /// An engine on the files `init_path` mounts, and with `vault` a FAF vault
+    /// folder's maps too (`<vault>/maps/<name>` at `/maps/<name>`, as FAF's
+    /// `MountMapContent`).
     // #[instrument(skip(debug_ui))]
     pub fn new(
-        init_path: &str,
-        fa_path: &str,
-        debug_ui: Arc<Mutex<DebugUiState>>,
-    ) -> LuaResult<Self> {
-        Self::new_with_vault(init_path, fa_path, debug_ui, None)
-    }
-
-    /// Like [`Self::new`], also mounting a FAF vault folder's maps
-    /// (`<vault>/maps/<name>` at `/maps/<name>`, as FAF's `MountMapContent`).
-    pub fn new_with_vault(
         init_path: &str,
         fa_path: &str,
         debug_ui: Arc<Mutex<DebugUiState>>,
@@ -617,6 +610,8 @@ impl Engine {
         // Ticks that took longer than their real-time slot (waiting for
         // players excluded: the lockstep logs that), for the log.
         let mut slow_ticks = crate::diagnostics::Hitches::new("sim tick");
+        // (The sim's Lua heap for the memory log line, while this runs.)
+        let _heap = crate::diagnostics::SessionHeap;
         loop {
             self.sync_net_pause(&control);
             let tick = self.sim_lua.app_data_ref::<sim::scheduler::Scheduler>().map_or(0, |s| s.tick());
@@ -637,7 +632,7 @@ impl Engine {
                     l.pump(&self.sim_lua);
                     self.sim_lua.set_app_data(l);
                 }
-                if !snapshot::game_over_delivered(&self.sim_lua) && !control.left() {
+                if (!snapshot::game_over_delivered(&self.sim_lua) || snapshot::resync_wanted(&self.sim_lua)) && !control.left() {
                     snapshot::republish(&self.sim_lua);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -651,7 +646,9 @@ impl Engine {
                 if control.paused() {
                     self.serve_save_requests();
                 }
-                if tick >= control.hold_at() {
+                // (Or a renderer that started over, asking for the world
+                // again: no tick comes to bring it.)
+                if tick >= control.hold_at() || snapshot::resync_wanted(&self.sim_lua) {
                     snapshot::republish(&self.sim_lua);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -663,6 +660,7 @@ impl Engine {
             let step_started = std::time::Instant::now();
             self.step()?;
             self.after_step()?;
+            crate::diagnostics::SIM_LUA_BYTES.store(self.sim_lua.used_memory() as u64, std::sync::atomic::Ordering::Relaxed);
             self.note_net_tick(step_started);
             // `--headless-with-ui`: the interface handles this tick first.
             snapshot::await_consumer(&self.sim_lua, || self.watchdog.beat());
@@ -1188,6 +1186,8 @@ pub(crate) const LUA_OVERRIDES: &[(&str, &[u8])] = &[
     ("/engine_hook/lua/system/debug.lua", include_bytes!("../lua_overrides/engine_hook/lua/system/debug.lua")),
     ("/engine_hook/lua/ui/game/gamemain.lua", include_bytes!("../lua_overrides/engine_hook/lua/ui/game/gamemain.lua")),
     ("/engine_hook/lua/options/options.lua", include_bytes!("../lua_overrides/engine_hook/lua/options/options.lua")),
+    // FAF's campaign Launch button: says to run on the base game's Lua.
+    ("/engine_hook/lua/ui/campaign/operationbriefing.lua", include_bytes!("../lua_overrides/engine_hook/lua/ui/campaign/operationbriefing.lua")),
 ];
 
 /// The engine's hook folder, after the init file's `hook` folders: its

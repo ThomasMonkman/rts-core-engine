@@ -2,7 +2,7 @@ cargo-features = ["codegen-backend"]
 
 [package]
 name = "rts-core-engine"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 repository = "https://github.com/ThomasMonkman/rts-core-engine"
 # Never published to crates.io (cargo-about then leaves it out of the
@@ -140,6 +140,8 @@ tracy-client-sys = { version = "=0.28.0", optional = true }
 profiling = { version = "1.0", optional = true }
 pollster = "0.4"
 zip = "9.9"
+# The tests' downloads are checked against recorded hashes (`test_data`)
+sha2 = "0.11"
 # `.zst` files in folder mounts (the audit map in tests/vault); zip already uses it
 zstd = { version = "0.14", features = ["zstdmt"] }
 rayon = "1.12"
@@ -216,14 +218,16 @@ libc = "0.2"
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # `counters`: wgpu's buffer / texture byte counts (GPU memory in the status bar).
 # `dx12`: Windows only (nothing on Linux), for `--gpu-backend dx12` and for
-# machines with no Vulkan driver (src/hardware.rs).
-wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "dx12", "wgsl", "parking_lot", "counters"] }
+# machines with no Vulkan driver (src/hardware.rs). `noop`: a device that
+# draws nothing, to make every pipeline on for `--precompile-dx12-shaders`
+# (src/render/dx12_shaders.rs).
+wgpu ={ version = "29", default-features = false, features = ["std", "vulkan", "dx12", "wgsl", "parking_lot", "counters", "noop"] }
 # The adapter's device-local heap size, the GPU tests' memory budget
 # (src/render/gpu_budget.rs); the version wgpu-hal already uses.
 ash = { version = "0.38", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.build-dependencies]
 # The exe's version resource (`build.rs`): the FAF client reads its
@@ -240,6 +244,9 @@ criterion = "0.5"
 # what the DX12 backend needs of the shaders (src/render/shader_tests.rs);
 # the version wgpu uses.
 naga = { version = "29", features = ["wgsl-in", "hlsl-out"] }
+# The noop device on every platform, for the precompiled DX12 shaders'
+# tests (src/render/dx12_shaders.rs).
+wgpu = { version = "29", default-features = false, features = ["noop"] }
 
 [[bench]]
 name = "engine"

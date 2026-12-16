@@ -656,9 +656,7 @@ mod tests {
     /// footprint, which must not show through).
     #[test]
     fn strategic_icon_decodes_with_a_transparent_border() {
-        let candidates = ["../fa", "../../../../fa"];
-        let Some(bytes) = candidates.iter().find_map(|d| std::fs::read(format!("{d}/textures/ui/common/game/strategicicons/icon_land1_directfire_rest.dds")).ok()) else {
-            eprintln!("no FAF checkout beside the repo: skipped");
+        let Some(bytes) = crate::test_data::require_fa_file("strategic icon dds", "textures/ui/common/game/strategicicons/icon_land1_directfire_rest.dds") else {
             return;
         };
         let t = read_image(&bytes).unwrap();

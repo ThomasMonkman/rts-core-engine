@@ -16,13 +16,6 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::fmt;
 use tracing_subscriber::prelude::*;
 
-// The development layout the render tests run against (the program itself
-// finds its files with `install::locate`).
-#[cfg(test)]
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-#[cfg(test)]
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
-
 /// The Tracy layer with `--features tracy`, else nothing.
 #[cfg(feature = "tracy")]
 fn tracy_layer() -> Option<tracing_tracy::TracyLayer> {
@@ -124,6 +117,13 @@ fn main() -> std::process::ExitCode {
     }
     // Before anything asks for a graphics adapter.
     rts_core_engine::hardware::choose_gpu_backend(cli.gpu_backend.and_then(|c| c.0));
+    let player_bot = match cli.player_bot() {
+        Ok(bot) => bot,
+        Err(e) => {
+            eprintln!("{e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     // Before any Lua VM: level 2's zones are chosen as functions register.
     rts_core_engine::engine::tracy::set_level(cli.tracy_level);
     if cli.enable_disk_watch {
@@ -133,11 +133,11 @@ fn main() -> std::process::ExitCode {
         rts_core_engine::engine::set_vfs_dump(path.clone());
     }
     if let Some(dir) = &cli.dump_api {
-        let faf = cli.faf_compare.clone().map(|dir| dir.unwrap_or_else(|| std::env::var("FAF_REPO").unwrap_or_else(|_| "../fa".into()).into()));
+        let faf = cli.faf_compare.clone().map(|dir| dir.unwrap_or_else(install::fa_checkout_dir));
         if let Some(faf) = &faf
             && !faf.join("engine").is_dir()
         {
-            eprintln!("--faf-compare: no FAF checkout at {} (expected its `engine/` folder); pass the path or set FAF_REPO", faf.display());
+            eprintln!("--faf-compare: no FAF checkout at {} (expected its `engine/` folder); pass the path or set RTS_FA", faf.display());
             return std::process::ExitCode::FAILURE;
         }
         return match rts_core_engine::lua_api::dump::write(dir, faf.as_deref()) {
@@ -150,6 +150,25 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         };
+    }
+    if let Some(paths) = &cli.precompile_dx12_shaders {
+        #[cfg(windows)]
+        return match render::dx12_shaders::precompile(&paths[0], &paths[1]) {
+            Ok(done) => {
+                println!("--precompile-dx12-shaders: {done}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("--precompile-dx12-shaders failed: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+        #[cfg(not(windows))]
+        {
+            let _ = paths;
+            eprintln!("--precompile-dx12-shaders: Windows builds only");
+            return std::process::ExitCode::FAILURE;
+        }
     }
     // `--bench`: a stress test's fixed session (`all`: one process per case).
     let bench = match cli.bench {
@@ -252,11 +271,23 @@ fn main() -> std::process::ExitCode {
     }
 
     // FAF's Lua and the game's data: found, or (windowed) asked for.
-    let overrides = install::Overrides { fa: cli.fa.clone(), game: cli.game_dir.clone() };
+    let overrides = install::Overrides { fa: cli.fa.clone(), game: cli.game_dir.clone(), game_type: cli.game_type };
     let found = match install::locate(&overrides) {
         Ok(found) => found,
         // The audit-table run is a headless machine command even without
         // the flag's pair (it prints a table; it never asks for installs).
+        // `--game-type`'s init file not in the game folder: a picker for
+        // FAF's Lua would be the wrong question, so say what's missing.
+        Err(missing) if missing.game_type.is_some() && !cli.headless && !cli.audit_table => {
+            tracing::error!("{missing}");
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Game files not found")
+                .set_description(format!("{missing}"))
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            return std::process::ExitCode::from(EXIT_START_FAILED);
+        }
         Err(missing) if cli.headless || cli.audit_table => {
             tracing::error!("{missing}");
             return std::process::ExitCode::from(EXIT_START_FAILED);
@@ -266,7 +297,12 @@ fn main() -> std::process::ExitCode {
             None => return std::process::ExitCode::from(EXIT_START_FAILED),
         },
     };
-    let vault_shown = cli.vault.as_ref().map(|v| v.display().to_string()).unwrap_or_else(|| "none".into());
+    // LOUD's dev init file mounts no maps of the base game's: the game
+    // folder as the vault does (docs/guides/running.md, "LOUD").
+    if cli.game_type == Some(install::GameType::Loud) && cli.vault.is_none() {
+        cli.vault = Some(found.game.clone());
+    }
+        let vault_shown = cli.vault.as_ref().map(|v| v.display().to_string()).unwrap_or_else(|| "none".into());
     tracing::info!(init = %found.init.display(), init_from = found.init_from, game = %found.game.display(), game_from = found.game_from, vault = %vault_shown, log = %log_path.display(), "game files");
     // A `--vault` with neither folder mounts nothing: say so here, not as a
     // map or mod that's missing later.
@@ -310,13 +346,15 @@ fn main() -> std::process::ExitCode {
     // with the sim (`render::headless_ui`).
     let (mut ui_link, mut ui_input) = (None, None);
     let (sink, snapshots) = if cli.headless_with_ui {
-        let (mut sink, rx, _) = engine::snapshot::channel();
+        let (mut sink, rx, request) = engine::snapshot::channel();
         let handled = sink.lockstep();
         let (orders, link) = engine::sim::input::channel();
-        (ui_link, ui_input) = (Some((rx, handled, orders)), Some(link));
+        (ui_link, ui_input) = (Some((rx, request, handled, orders)), Some(link));
         (Some(sink), None)
     } else if headless && cli.headless_snapshots {
-        let (sink, rx, _) = engine::snapshot::channel();
+        // Nobody looks: built whole, as an observer's (its cost unfogged).
+        let (sink, rx, request) = engine::snapshot::channel();
+        request.lock().expect("debug request").view = engine::snapshot::View::Observer;
         std::thread::spawn(move || rx.into_iter().for_each(drop));
         (Some(sink), None)
     } else if headless {
@@ -382,7 +420,7 @@ fn main() -> std::process::ExitCode {
         // The run-ahead process writing the watched replay's keyframes.
         let mut run_ahead: Option<RunAhead> = None;
         loop {
-            let mut engine = match engine::Engine::new_with_vault(&init_path, &game_path, debug_ui_engine.clone(), vault.as_deref()) {
+            let mut engine = match engine::Engine::new(&init_path, &game_path, debug_ui_engine.clone(), vault.as_deref()) {
                 Ok(engine) => engine,
                 Err(e) => {
                     tracing::error!("engine init failed: {e}");
@@ -573,14 +611,14 @@ fn main() -> std::process::ExitCode {
     };
 
     // `--headless-with-ui`: the sim on its thread, the interface on this one.
-    if let Some((rx, handled, orders)) = ui_link {
+    if let Some((rx, request, handled, orders)) = ui_link {
         let sim = std::thread::Builder::new().name("sim".into()).spawn(move || {
             engine::tracy::name_thread("sim");
             run_engine()
         }).expect("sim thread");
         engine::tracy::name_thread("interface");
-        let options = render::headless_ui::Options { prefs: cli.prefs.clone(), ui_lua: cli.ui_lua.clone(), player: cli.player.filter(|&a| a > 0) };
-        render::headless_ui::run(rx, handled, orders, options);
+        let options = render::headless_ui::Options { prefs: cli.prefs.clone(), ui_lua: cli.ui_lua.clone(), player: cli.player.filter(|&a| a > 0), player_bot: player_bot.clone() };
+        render::headless_ui::run(rx, request, handled, orders, options);
         let ok = sim.join().unwrap_or(false);
         close_gpgnet();
         return if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
@@ -648,6 +686,7 @@ fn main() -> std::process::ExitCode {
         player: cli.player.filter(|&a| a > 0),
         select: cli.select.clone(),
         ui_lua: cli.ui_lua.clone(),
+        player_bot,
         startup_lua: cli.viewer_lua(),
         replay: cli.replay.clone(),
         front_end,

@@ -83,12 +83,12 @@ impl MinimapGpu {
         let read = wgpu::BufferBindingType::Storage { read_only: true };
         let mut entries = vec![buffer(0, wgpu::ShaderStages::VERTEX_FRAGMENT, wgpu::BufferBindingType::Uniform, false)];
         entries.extend([2, 3, 4, 5, 12, 13, 14].map(|b| buffer(b, fragment, read, false)));
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("minimap: layout"), entries: &entries });
-        let group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("minimap: ring group layout"), entries: &[buffer(0, fragment, wgpu::BufferBindingType::Uniform, true)] });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("minimap: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor { label: Some("minimap: layout"), entries: &entries });
+        let group_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor { label: Some("minimap: ring group layout"), entries: &[buffer(0, fragment, wgpu::BufferBindingType::Uniform, true)] });
+        let shader = crate::render::shader_module(device, "minimap: shader", SHADER);
         let pipeline = |label: &str, vs: &str, fs: &str, groups: &[Option<&wgpu::BindGroupLayout>]| {
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: groups, immediate_size: 0 });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let pl = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: groups, immediate_size: 0 });
+            crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },

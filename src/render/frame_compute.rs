@@ -258,7 +258,7 @@ pub struct FrameParams<'a> {
 /// the assets.
 pub fn mesh_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     let entry = |binding| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None };
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("models: instances, lists, bone palette, assets"), entries: &[0, 1, 2, 3].map(entry) })
+    crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor { label: Some("models: instances, lists, bone palette, assets"), entries: &[0, 1, 2, 3].map(entry) })
 }
 
 fn storage(device: &wgpu::Device, label: &str, bytes: u64, extra: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -465,9 +465,9 @@ impl Programs {
         let uniform = wgpu::BufferBindingType::Uniform;
         let read = wgpu::BufferBindingType::Storage { read_only: true };
         let write = wgpu::BufferBindingType::Storage { read_only: false };
-        let reads = |label: &str, n: u32| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &(0..n).map(|b| entry(b, compute, read, false)).collect::<Vec<_>>() });
-        let writes = |label: &str, n: u32| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &(0..n).map(|b| entry(b, compute, write, false)).collect::<Vec<_>>() });
-        let shared_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("frame compute: frame + views"), entries: &[entry(0, compute, uniform, false), entry(1, compute, uniform, false)] });
+        let reads = |label: &str, n: u32| crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &(0..n).map(|b| entry(b, compute, read, false)).collect::<Vec<_>>() });
+        let writes = |label: &str, n: u32| crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &(0..n).map(|b| entry(b, compute, write, false)).collect::<Vec<_>>() });
+        let shared_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor { label: Some("frame compute: frame + views"), entries: &[entry(0, compute, uniform, false), entry(1, compute, uniform, false)] });
         let table_layout = reads("frame compute: entity table", 9);
         let out_layout = writes("frame compute: outputs", 5);
         let mesh_table_layout = reads("frame compute: mesh order + tables", 6);
@@ -476,12 +476,12 @@ impl Programs {
         let pose_out_layout = writes("frame compute: bone palette", 1);
         let mut icon_entries = vec![entry(0, vertex, uniform, false), entry(1, vertex, uniform, true)];
         icon_entries.extend((2..=11).map(|b| entry(b, vertex, read, false)));
-        let icon_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("strategic icons: entity table"), entries: &icon_entries });
+        let icon_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor { label: Some("strategic icons: entity table"), entries: &icon_entries });
         let mesh_layout = mesh_layout(device);
         let pipelines = |label: &str, source: &str, table: &wgpu::BindGroupLayout, out: &wgpu::BindGroupLayout, entries: &[&'static str]| -> Vec<wgpu::ComputePipeline> {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&shared_layout), Some(table), Some(out)], immediate_size: 0 });
-            entries.iter().map(|entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: Some(&layout), module: &shader, entry_point: Some(entry), compilation_options: Default::default(), cache: None })).collect()
+            let shader = crate::render::shader_module(device, label, source);
+            let layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&shared_layout), Some(table), Some(out)], immediate_size: 0 });
+            entries.iter().map(|entry| crate::render::compute_pipeline(device, &wgpu::ComputePipelineDescriptor { label: Some(entry), layout: Some(&layout), module: &shader, entry_point: Some(entry), compilation_options: Default::default(), cache: None })).collect()
         };
         let five = |v: Vec<wgpu::ComputePipeline>| -> [wgpu::ComputePipeline; 5] { v.try_into().expect("five entry points") };
         let entity_pipelines = five(pipelines("frame compute", SHADER, &table_layout, &out_layout, &["cs_blend", "cs_classify", "cs_count_blocks", "cs_count", "cs_place"]));
@@ -927,10 +927,12 @@ impl FrameCompute {
                 pass.dispatch_workgroups(n, 1, 1);
             }
         }
-        if self.meshes == 0 || self.world_views == 0 {
+        if self.world_views == 0 {
             return;
         }
-        // The meshes' lists, then the bones of what they show.
+        // The meshes' lists, then the bones of what they show. (With no
+        // entry in the order too: the arguments are then written all zero,
+        // never left from a frame with another asset table.)
         pass.set_bind_group(1, &binds.mesh_table[now], &[]);
         pass.set_bind_group(2, &binds.mesh_out, &[]);
         let lists = self.world_views * (MESH_LISTS * LEVELS) as u32;
@@ -941,7 +943,7 @@ impl FrameCompute {
                 pass.dispatch_workgroups(n, 1, 1);
             }
         }
-        if self.bones > 0 {
+        if self.bones > 0 && self.meshes > 0 {
             pass.set_bind_group(1, &binds.pose_table[now], &[]);
             pass.set_bind_group(2, &binds.pose_out, &[]);
             pass.set_pipeline(&self.pose_pipeline);
@@ -1056,6 +1058,47 @@ impl FrameCompute {
                 })
             })
             .collect()
+    }
+
+    /// Runs `cs_mesh_args` alone over tables and counts the test gives
+    /// (`meshes`: the frame's `meshes`: entries, words, world views,
+    /// assets), and reads back the indirect arguments: per view's list and
+    /// asset, five words.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_mesh_args(&self, device: &wgpu::Device, queue: &wgpu::Queue, meshes: [u32; 4], families: &[FamilyRow], ticks: &[[u32; 4]], assets: &[AssetRow], bits: &[u32], counts: &[u32]) -> Vec<u32> {
+        use wgpu::util::DeviceExt;
+        let frame = FrameUniform { meshes, tables: [families.len() as u32, 0, 0, 0], ..Zeroable::zeroed() };
+        queue.write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
+        let init = |label: &str, bytes: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage: wgpu::BufferUsages::STORAGE });
+        let blank = |label: &str, bytes: u64| storage(device, label, bytes, wgpu::BufferUsages::empty());
+        let args_bytes = u64::from(meshes[2]) * MESH_LISTS as u64 * u64::from(meshes[3]) * ARGS_BYTES;
+        let (rows, order, instances) = (blank("test: rows", 80), blank("test: order", 4), blank("test: instances", INSTANCE_BYTES));
+        let (families, ticks, assets) = (init("test: families", bytemuck::cast_slice(families)), init("test: ticks", bytemuck::cast_slice(ticks)), init("test: assets", bytemuck::cast_slice(assets)));
+        let (bits, counts) = (init("test: bits", bytemuck::cast_slice(bits)), init("test: counts", bytemuck::cast_slice(counts)));
+        let (visible, args) = (blank("test: visible", u64::from(meshes[2]) * MESH_LISTS as u64 * u64::from(meshes[0]) * 8), blank("test: args", args_bytes));
+        let group = |layout: &wgpu::BindGroupLayout, buffers: &[&wgpu::Buffer]| {
+            let entries: Vec<wgpu::BindGroupEntry> = buffers.iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
+            device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("test: mesh args"), layout, entries: &entries })
+        };
+        let shared = group(&self.shared_layout, &[&self.frame, &self.views]);
+        let table = group(&self.mesh_table_layout, &[&rows, &order, &families, &ticks, &assets, &instances]);
+        let out = group(&self.mesh_out_layout, &[&bits, &counts, &visible, &args]);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("test: mesh args") });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("test: mesh args"), timestamp_writes: None });
+            pass.set_bind_group(0, &shared, &[]);
+            pass.set_bind_group(1, &table, &[]);
+            pass.set_bind_group(2, &out, &[]);
+            pass.set_pipeline(&self.mesh_pipelines[4]);
+            pass.dispatch_workgroups(meshes[3].div_ceil(64), 1, 1);
+        }
+        let read = device.create_buffer(&wgpu::BufferDescriptor { label: Some("test: mesh args readback"), size: args_bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        encoder.copy_buffer_to_buffer(&args, 0, &read, 0, args_bytes);
+        queue.submit([encoder.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        bytemuck::pod_collect_to_vec(&read.slice(..).get_mapped_range())
     }
 
     /// Runs the passes and reads back each slot's instance (its bits and
