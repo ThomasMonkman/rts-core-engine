@@ -2123,6 +2123,14 @@ impl UserVm {
         u32::try_from(army).ok().filter(|&a| a > 0)
     }
 
+    /// What the sim's snapshots should show this interface
+    /// ([`crate::engine::snapshot::DebugRequest::view`]): its focus army's
+    /// side under fog of war, everything for an observer. Every interface
+    /// driver hands it over each frame (a window, `--headless-with-ui`).
+    pub fn view(&self) -> crate::engine::snapshot::View {
+        crate::engine::snapshot::View::of_focus_army(self.focus_army())
+    }
+
     /// Head 0's screen size in pixels (its root frame spans it).
     pub fn set_screen(&self, w: f32, h: f32) -> LuaResult<()> {
         controls::set_screen(&self.lua, 0, w, h)

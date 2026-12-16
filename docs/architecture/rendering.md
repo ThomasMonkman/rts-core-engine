@@ -685,9 +685,12 @@ sends those from the profile when an interface (front end or game) starts.
 ## Fog of war
 
 The player sees the game as the **view army**: the interface's focus army
-(`UserVm::focus_army`, copied each frame into `DebugRequest::view_army`;
+(`UserVm::view`, handed over each frame into `DebugRequest::view` by every
+interface driver: the window's frame loop and `--headless-with-ui`;
 observers have none and see everything; `--overlay fog=<army>` forces a view
-for debugging). While the game's `FogOfWar` option isn't `'none'`, each
+for debugging). A view nobody set (`View::Unset`) fails safe: the sim shows
+the client's own army's view (its `GetFocusArmy`), so a driver that forgets
+to hand one over never shows the whole world; only `View::Observer` does. While the game's `FogOfWar` option isn't `'none'`, each
 snapshot is cut down at publish time (`engine/snapshot/fog.rs`, read-only
 over the sim's intel grids) to what that army's side knows:
 

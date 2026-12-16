@@ -146,8 +146,8 @@ docs/research/verifying-against-the-binary.md, Confirmed): while fog of war is o
 game's `FogOfWar` option isn't `'none'`), world sounds and ambient loops
 at a spot the listener army's side can't see are dropped when the
 snapshot is published (`SoundSight` in `engine/snapshot/fog.rs`). The
-listener is the UI's focus army (`DebugRequest::view_army`, set each
-frame by the renderer; the fog of war's view army, `engine/snapshot/fog.rs`); observers hear everything. Vision decides, water
+listener is the UI's focus army (`DebugRequest::view`, set each
+frame by every interface driver; the fog of war's view army, `engine/snapshot/fog.rs`); observers hear everything. Vision decides, water
 vision for units on the Sub / Seabed layers; omni and radar don't count.
 Moho checks a loop once when it starts; ours are re-listed each snapshot,
 so a loop that leaves vision stops.

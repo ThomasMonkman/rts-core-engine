@@ -1,7 +1,8 @@
 //! The player's fog of war: what a snapshot shows the view army's side.
 //!
 //! With fog of war on (`ScenarioInfo.Options.FogOfWar` isn't `'none'`) and
-//! a view army (the UI's focus army; observers have none), each snapshot is
+//! a view army (the UI's focus army; observers have none; a view nobody set
+//! is the client's own army: [`View::Unset`]), each snapshot is
 //! cut down to what that army's side knows, from the sim's intel grids
 //! (`sim::vision`), read-only at publish time:
 //! - its own and allied entities as they are;
@@ -21,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{DebugRequest, EntityView, FogUpdate, GroundSplat, Sighting, Snapshot, ViewKind, VisionSource};
+use super::{DebugRequest, EntityView, View, FogUpdate, GroundSplat, Sighting, Snapshot, ViewKind, VisionSource};
 use crate::engine::sim::army::{Alliance, Armies};
 use crate::engine::sim::entity::EntityWorld;
 use crate::engine::sim::layer::Layer;
@@ -85,11 +86,24 @@ pub(super) fn game_mode(lua: &mlua::Lua) -> FogMode {
     FogMode::parse(option().ok().flatten().as_deref())
 }
 
+/// The army a snapshot is seen as (`None`: everything). [`View::Unset`] is
+/// the client's own focus army (the local command source's, or the sim's
+/// `SetFocusArmy`), so a driver that never says shows only what that army
+/// knows; a client with no army is an observer.
+pub(super) fn view_army(lua: &mlua::Lua, view: View) -> Option<u32> {
+    match view {
+        View::Observer => None,
+        View::Army(army) => Some(army),
+        View::Unset => lua.app_data_ref::<crate::engine::api::army::FocusArmy>().and_then(|f| u32::try_from(f.0).ok()).filter(|&a| a > 0),
+    }
+}
+
 /// Who the snapshot is for and in which mode: the debug fog army (fog
-/// forced on), else the view army while the game has fog. `None`: no fog.
-pub(super) fn view(lua: &mlua::Lua, request: &DebugRequest) -> Option<(u32, FogMode)> {
+/// forced on), else the view army ([`view_army`]) while the game has fog.
+/// `None`: no fog.
+pub(super) fn view(lua: &mlua::Lua, request: &DebugRequest, view_army: Option<u32>) -> Option<(u32, FogMode)> {
     let mode = game_mode(lua);
-    match (request.fog_army, request.view_army) {
+    match (request.fog_army, view_army) {
         (Some(army), _) => Some((army, if mode == FogMode::None { FogMode::Explored } else { mode })),
         (None, Some(army)) if mode != FogMode::None => Some((army, mode)),
         _ => None,

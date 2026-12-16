@@ -167,6 +167,9 @@ impl Harness {
         let (device, queue, gpu_errors) = device()?;
         let mut engine = data.engine_with_vault(vault.filter(|v| v.exists()));
         let (sink, rx, request) = crate::engine::snapshot::channel();
+        // Tests see everything unless they ask for an army's view (no
+        // interface hands one over here).
+        request.lock().unwrap().view = crate::engine::snapshot::View::Observer;
         engine.set_snapshot_sink(sink);
         let mut session = engine::session::SessionConfig { script: script.map(String::from), ticks: Some(0), create_initial_units: ai, ai, ai_armies: if map.is_some_and(|m| m.contains("stress")) { 0 } else { 2 }, ..Default::default() };
         if let Some(m) = map {
@@ -834,10 +837,10 @@ fn carrier_pairs_are_the_viewer_s_own() {
     }
     assert!(aboard(&h), "both tanks boarded");
     let pairs = |h: &Harness| h.world.latest.as_ref().map_or_else(Vec::new, |s| s.carriers.clone());
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(2);
     assert_eq!(pairs(&h), vec![own], "the enemy's cargo gives no pair");
-    h.request.lock().unwrap().view_army = None;
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Observer;
     h.ticks(2);
     assert_eq!(pairs(&h), vec![own, enemy], "an observer sees both");
 }
@@ -1739,7 +1742,7 @@ fn frame_cost_16k() {
     let Some(mut h) = Harness::new_in(Some("dev/scenes/stress/stress.lua"), false, Some("/maps/stress_16/stress_16_scenario.lua"), std::path::Path::new("dev/vault")) else { return };
     // `FRAME_COST_VIEW=<army>`: seen as that army, fog of war on (its
     // side's vision circles drawn).
-    h.request.lock().unwrap().view_army = std::env::var("FRAME_COST_VIEW").ok().and_then(|v| v.parse().ok());
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::of_focus_army(std::env::var("FRAME_COST_VIEW").ok().and_then(|v| v.parse().ok()));
     h.ticks(60);
     h.settle();
     h.ticks(2);
@@ -2883,7 +2886,7 @@ fn queued_builds_ghost_unselected() {
         )
         .exec()
         .expect("spawn");
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
     h.ticks(2);
@@ -2900,7 +2903,7 @@ fn queued_builds_ghost_unselected() {
 fn orders_draw_before_the_sim_has_them() {
     let Some(mut h) = Harness::new(None, false, None) else { return };
     let id: u32 = h.engine.sim_lua().load("return tonumber(CreateUnitHPR('uel0105', 'ARMY_1', 372, GetTerrainHeight(372, 590), 590, 0, 0, 0):GetEntityId())").eval().expect("spawn");
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
     assert_eq!(h.scene.queued_ghosts(), 0);
@@ -2981,7 +2984,7 @@ fn shift_shows_the_armys_orders() {
     {
         let mut r = h.request.lock().unwrap();
         r.selection = vec![a];
-        r.view_army = Some(1);
+        r.view = crate::engine::snapshot::View::Army(1);
     }
     h.ticks(2);
     let units = |h: &Harness| h.world.debug().map(|d| d.orders.iter().map(|(u, _)| *u).collect::<Vec<u32>>()).unwrap_or_default();
@@ -3009,7 +3012,7 @@ fn shift_shows_the_armys_orders() {
     assert!(sel.path.is_empty() && sel.orders.is_empty(), "and its path and orders in the inspector");
     let queue = |h: &Harness| h.world.debug().and_then(|d| d.units.iter().find(|u| u.id == c).map(|u| u.commands.len()));
     assert_eq!(queue(&h), Some(0), "its details come without its queue");
-    h.request.lock().unwrap().view_army = None;
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Observer;
     h.ticks(2);
     assert_eq!(units(&h), vec![c], "an observer sees every army's orders");
     assert_eq!(queue(&h), Some(1));
@@ -3529,7 +3532,7 @@ fn minimap_layers_draw_fog_rings_icons_and_outline() {
         )
         .exec()
         .expect("spawn");
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
     let map = h.scene.map_size.expect("map");
@@ -3665,7 +3668,7 @@ fn fog_follows_moving_circles_through_a_tick_binned_once() {
         )
         .exec()
         .expect("spawn");
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
     h.ticks(40);
@@ -4317,7 +4320,7 @@ fn scouted_structure_keeps_its_last_seen_look_and_icon() {
         .expect("spawn");
     let ids: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
     let factory = ids[1];
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
     let at = |h: &Harness| h.scene.frame_entities().iter().find(|e| e.id == factory).copied().expect("the factory is drawn");
@@ -4450,7 +4453,7 @@ fn fog_circles_frame() {
         )
         .exec()
         .expect("spawn");
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
     for (name, zoom) in [("fog_circles", 90.0), ("fog_circles_far", 220.0)] {

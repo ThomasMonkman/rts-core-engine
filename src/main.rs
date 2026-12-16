@@ -322,13 +322,15 @@ fn main() -> std::process::ExitCode {
     // with the sim (`render::headless_ui`).
     let (mut ui_link, mut ui_input) = (None, None);
     let (sink, snapshots) = if cli.headless_with_ui {
-        let (mut sink, rx, _) = engine::snapshot::channel();
+        let (mut sink, rx, request) = engine::snapshot::channel();
         let handled = sink.lockstep();
         let (orders, link) = engine::sim::input::channel();
-        (ui_link, ui_input) = (Some((rx, handled, orders)), Some(link));
+        (ui_link, ui_input) = (Some((rx, request, handled, orders)), Some(link));
         (Some(sink), None)
     } else if headless && cli.headless_snapshots {
-        let (sink, rx, _) = engine::snapshot::channel();
+        // Nobody looks: built whole, as an observer's (its cost unfogged).
+        let (sink, rx, request) = engine::snapshot::channel();
+        request.lock().expect("debug request").view = engine::snapshot::View::Observer;
         std::thread::spawn(move || rx.into_iter().for_each(drop));
         (Some(sink), None)
     } else if headless {
@@ -585,14 +587,14 @@ fn main() -> std::process::ExitCode {
     };
 
     // `--headless-with-ui`: the sim on its thread, the interface on this one.
-    if let Some((rx, handled, orders)) = ui_link {
+    if let Some((rx, request, handled, orders)) = ui_link {
         let sim = std::thread::Builder::new().name("sim".into()).spawn(move || {
             engine::tracy::name_thread("sim");
             run_engine()
         }).expect("sim thread");
         engine::tracy::name_thread("interface");
         let options = render::headless_ui::Options { prefs: cli.prefs.clone(), ui_lua: cli.ui_lua.clone(), player: cli.player.filter(|&a| a > 0) };
-        render::headless_ui::run(rx, handled, orders, options);
+        render::headless_ui::run(rx, request, handled, orders, options);
         let ok = sim.join().unwrap_or(false);
         close_gpgnet();
         return if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
