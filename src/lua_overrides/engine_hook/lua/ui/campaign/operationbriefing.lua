@@ -11,8 +11,8 @@ do
     local function ExplainLaunch(self)
         local dialog = RealUIUtil.ShowInfoDialog(self:GetParent(),
             "The campaign only works on the base game's own code, not FAF's.\n\n"
-            .. "Start it with \"Play Base Game\" (beside the program), or with\n"
-            .. "--game-type base, to play it.", "<LOC _Ok>")
+            .. "To play it, start the game with \"Play Base Game\" (beside the program),\n"
+            .. "or from the command line with the flag \"--game-type base\".", "<LOC _Ok>")
         dialog.Depth:Set(GetFrame(0):GetTopmostDepth() + 1)
     end
 
