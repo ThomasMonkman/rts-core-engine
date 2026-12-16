@@ -88,7 +88,7 @@ fn order(units: Option<Vec<u32>>, command: Option<String>, params: &LuaValue, cl
 }
 
 /// A position table, `{x, y, z}` or `{x = , y = , z = }`.
-fn point(params: &LuaValue) -> Option<[f32; 3]> {
+pub(crate) fn point(params: &LuaValue) -> Option<[f32; 3]> {
     let LuaValue::Table(t) = params else { return None };
     let get = |i: i64, k: &str| -> Option<f32> {
         let v = t.raw_get::<Option<f64>>(i).ok().flatten().or_else(|| t.raw_get::<Option<f64>>(k).ok().flatten())?;
@@ -157,6 +157,23 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     lua_fn!(lua, global,
         IssueBlueprintCommandToUnit = |lua, (unit, command, blueprintid, count, clear): (Loose<Obj<moho::UserUnit>>, Option<String>, Option<String>, Option<f64>, Option<bool>)| {
             push(lua, build(Some(one(&unit)), command, blueprintid, count, clear));
+            Ok(())
+        })?;
+    lua_fn!(lua, global,
+        /// Build mode's left click on the ground at `position` (engine
+        /// extension for the player bot, `ui/player_bot/core.lua`; moho's
+        /// interface only builds a structure from a click): `blueprintid`
+        /// for `units` (nil: the selection), snapped as the build ghost is
+        /// (onto the nearest deposit for an extractor: off every deposit,
+        /// no order), queued unless `clear`.
+        #[lua(internal)]
+        __engine_build_click = |lua, (units, blueprintid, position, clear): (Units, String, LuaValue, Option<bool>)| {
+            let units = match listed(&units) {
+                Some(u) => u,
+                None => selection(lua)?,
+            };
+            let Some(position) = point(&position) else { return Err(LuaError::runtime("__engine_build_click: expected a position {x, y, z}")) };
+            push(lua, UiOrder { command: crate::ui::BUILD_CLICK.into(), units: Some(units), blueprint: Some(blueprintid), count: 1, clear: clear.unwrap_or(false), position: Some(position), ..Default::default() });
             Ok(())
         })?;
     lua_fn!(lua, global,

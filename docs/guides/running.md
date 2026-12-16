@@ -184,6 +184,124 @@ also logs the Lua traceback and errors out of that script, and the sim carries o
 still stuck 10 s later exits with code 3, so a hung background run ends. `grep -E "sim stalled|progress" game.log`
 shows both.
 
+## Player bot
+
+`--player-bot` lets a bot play this client's army through the interface, as a person would: for
+soak tests of the interface APIs, for networked play-tests with no one at the keyboard, and as a
+sparring partner.
+
+```sh
+cargo run --release -- --player-bot --armies 2 --no-audio            # windowed, against FAF's AI
+cargo run --release -- --headless --player-bot --armies 2 --ticks 9000 --player-bot-seed 7
+cargo run --release -- --headless --player-bot my_bot.lua --ticks 3000  # your own script
+# a 1v1 against FAF's AI, to a result
+cargo run --release -- --headless --player-bot --armies 2 --map /maps/scmp_013/scmp_013_scenario.lua --victory demoralization --ticks 36000
+```
+
+The bot runs in the interface's Lua, so a headless run gets the interface (`--headless` with
+`--player-bot` is `--headless-with-ui`). It is two scripts (`src/ui/player_bot/`), loaded as any
+interface script given to the engine is (`ui::load_source`):
+
+- **`core.lua`:** the world model, the actions, the scheduler and the bot's random numbers. It
+  returns its module.
+- **`skirmish.lua`:** the built-in mode, a sparring partner that plays to win. It is run with the
+  core as its `...`. A script given as `--player-bot FILE` replaces it and gets the core the same
+  way (`local Core = ...`).
+
+**Fair play.** It reads only what the interface shows a player:
+
+- its own units (`GetArmyAvatars`, `UISelectionByCategory` / `GetSelectedUnits`, `UserUnit` methods);
+- other armies' units and radar blips as the map and minimap show them under fog of war
+  (`__engine_sightings`: units seen now, remembered structures, blips without an army or blueprint);
+- the economy (`GetEconomyTotals`), the deposits (`GetDepositsAroundPoint`) and the map's start spots;
+- the build ghost's green or red (`__engine_placement`), answered by the sim a snapshot later, as
+  the cursor's ghost is.
+
+It acts only through player commands:
+
+- `IssueBlueprintCommandToUnits` (factory queues) and `IssueBlueprintCommandToUnit` (upgrades);
+- `IssueUnitCommand` (moves and attack-moves);
+- build mode's click on the ground for structures (`__engine_build_click`, snapped as the click is).
+
+The three `__engine_` functions are engine extensions: moho's interface has those things only as
+pictures and mouse clicks. Its orders are recorded and cross a networked game's lockstep like anyone's.
+
+**Pacing.** A decision pass runs every second of game time, with at most 8 orders. It is a
+coroutine resumed once per interface beat. It yields after each small step (about 40 units,
+sightings or threat cells looked at), so no beat runs a whole pass. Every 30 passes the log gets a
+`player bot: tick ...` summary (economy, units, what it knows of the enemy, builds, attacks) and a
+`player bot: cost` line (the bot's wall-clock time per beat: mean, worst, beats over 1 ms and over 4 ms).
+
+**What skirmish does each pass:**
+
+- **Looks.** It surveys its own units. It remembers enemy units seen, by id, with where and when:
+  mobile units for 90 s, and structures until the map stops showing them. It also remembers blips
+  briefly. From that memory it builds a threat map of 32-unit cells (land, air, anti-air and the
+  value of structures). Each unit is weighted by how recently it was seen, so the map fades.
+- **Builds.** First a land factory. Then extractors on the nearest free deposits, the commander
+  staying within 60 units of home. Power goes ahead of demand: it compares a smoothed energy
+  request with income plus the generators on their way, and caps the count by the base's size.
+  More factories come as the mass income can feed them (an air factory from the third, or once
+  enemy air is seen). It looks at the ghost of each spot before clicking. A red ghost, or a build
+  that didn't start, is left alone for a while.
+- **Makes units.** Engineers, a land scout, then tanks, artillery and anti-air. The anti-air share
+  grows with the enemy air it has seen, and the air factory makes interceptors against it, plus
+  air scouts. Once the economy carries it, it upgrades land factories and extractors to tech 2.
+- **Scouts.** It sends scouts to the enemy start spots it hasn't looked at for 2 minutes, else to
+  a random deposit.
+- **Fights.** There is no per-unit micro: orders go to the army as a whole.
+  - If fresh enemy threat is near the base or an extractor, the whole army attack-moves there.
+  - Otherwise it picks the weakest worthwhile target it knows: a cell of enemy structures,
+    preferring outlying extractors and expansions to the base, scored by value against the threat
+    about it. With nothing known, the target is the enemy start spot.
+  - It goes when its army is worth at least 300 mass and 6 units, and outweighs the target's
+    threat 1.5 to 1.
+  - It pulls back home when the threat about the army outweighs it 1.3 to 1. It then regroups for
+    45 s, unless its army grows by a third first.
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `--player-bot [FILE]` | let the bot play; `FILE`: an interface Lua script to run instead of the built-in one | off |
+| `--player-bot-seed <n>` | the bot's own random seed (its choices only, never the sim's) | a new one each run, logged as `player bot starting seed=` |
+| `--player-bot-seats all` | dev only, `--headless` local games: a bot for every army (see below) | off |
+
+In a local game it plays army 1 unless given `--player`. In a networked game each client's bot plays
+that client's army ([networking.md](../architecture/networking.md#headless-test-games)). Not done:
+assisting and reclaiming (the interface gives those by a click on a unit). A headless interface sees
+the world as its army's player does (fog of war), as a window's does.
+
+**Every seat** (`--player-bot-seats all`) is for timing a game of player traffic alone: every army
+is a player seat (no AI; commanders as usual), each played by a bot of its own in one headless
+interface. Record it, then time the replay, which holds only player commands:
+
+```sh
+cargo run --release -- --headless --vault dev/vault --armies 0 --map /maps/stress_63/stress_63_scenario.lua \
+    --player-bot --player-bot-seats all --victory sandbox --ticks 18000 --record seats.rtsreplay
+cargo run --release -- --headless --replay seats.rtsreplay --ticks 18000
+```
+
+- **Each bot is its own.** Each army gets its own copy of the core and the mode (its own state;
+  its seed is `--player-bot-seed` plus the army), named `player bot (army N)` in the log.
+- **Each sees and commands only its own army.** The interface is an observer, and around each
+  seat's step the engine acts as that army (`UserVm::act_as`): the focus army, so `GetFocusArmy`,
+  the selection, `GetArmyAvatars` and the build ghosts (`__engine_placement`, kept per army) are
+  its own, and `GetEconomyTotals` is its economy. Its orders go out as that army's player commands,
+  and the sim drops any unit of another army. `__engine_sightings` reads the army's own view of
+  the others from the sim (`Snapshot::sightings`, asked for the seats that ran, so it is ready by
+  their next turn, a few ticks old): the fog of war and remembered structures by the same rules
+  as a player's map (`snapshot/fog.rs`), each army with its own memory, never the observer's world.
+- **Pacing.** Each beat runs the next 16 seats in turn (`player_bot::SEATS_PER_BEAT`), and a
+  seat's step does as much more work as the beats it waits (4 times with 63 seats), so a decision
+  pass still starts every 10 ticks at most, and takes a few turns: about one every 1 to 2 s.
+- **Log.** Every 300 ticks a `player bot seats:` line: units, seats, the seats' wall-clock ms per
+  beat (mean and worst, overall and for the last 300 beats) and the commands sent.
+- `stress_63` has no mass deposits, so its bots live on their commanders' income. Any map works
+  (`--armies 0` takes every start spot).
+
+Against FAF's AI (`adaptive`) on Winter Duel (`/maps/scmp_013/scmp_013_scenario.lua`,
+`--victory demoralization`), bot seeds 1 to 6, the skirmish mode won 2 of 6 and lasted 7,500 to
+23,700 ticks. The bot before it lost all 6 by tick 4,600.
+
 ## Screenshots
 
 **In game:** Ctrl-F (FAF's `cap_frame` key action, the console command `Dump_Frame [folder]`) saves

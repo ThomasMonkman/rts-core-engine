@@ -26,6 +26,7 @@ pub mod movie;
 pub mod net_lobby;
 pub mod orders;
 pub mod overlays;
+pub mod player_bot;
 pub mod prefs;
 pub mod replay;
 pub mod selection;
@@ -159,6 +160,11 @@ pub struct UiOrder {
     pub position: Option<[f32; 3]>,
 }
 
+/// [`UiOrder::command`] of a build mode click at a ground point
+/// (`__engine_build_click`, the player bot's): its `blueprint` at
+/// `position`, snapped as build mode's ghost is, for `units`.
+pub const BUILD_CLICK: &str = "BuildClick";
+
 /// A unit the `CreateUnit` console command asks the sim to make (with
 /// cheats on).
 #[derive(Clone, Debug, PartialEq)]
@@ -214,6 +220,30 @@ pub fn command_kind(name: &str) -> Option<crate::engine::sim::command::CommandKi
 
 /// The map's deposits, for `GetDepositsAroundPoint`.
 struct UiDeposits(Arc<Vec<(u8, f64, f64, f64)>>);
+
+/// The player bot's build ghosts (`__engine_placement`), by the focus army
+/// that asked (each seat of `--player-bot-seats all` has its own): the
+/// spots it asked about since the driver last took them, and the sim's
+/// answers to the last spots taken (blueprint, the spot as asked, allowed).
+#[derive(Default)]
+struct GhostChecks(std::collections::BTreeMap<i64, ArmyGhostChecks>);
+
+#[derive(Default)]
+struct ArmyGhostChecks {
+    asked: Vec<(String, [f32; 3])>,
+    answers: Vec<(String, [f32; 3], bool)>,
+}
+
+/// `--player-bot-seats all`: each seat army's view of the other armies'
+/// units, from the sim (`Snapshot::sightings`), for `__engine_sightings`
+/// while the interface acts as that army. Present only in that mode: the
+/// interface is then an observer, and its world shows every unit.
+#[derive(Default)]
+struct SeatSightings(std::collections::BTreeMap<u32, Arc<Vec<crate::engine::snapshot::SeatSighting>>>);
+
+/// Spots `__engine_placement` asks about at once (the sim checks each one
+/// with each snapshot until asked others).
+const GHOST_CHECKS_MAX: usize = 16;
 
 /// The units the interface holds a data table for (`__engine_unit_data`:
 /// selected, or looked up), and the beat their basics were last written
@@ -583,6 +613,7 @@ impl UserVm {
         lua.set_app_data(UiWorld::default());
         lua.set_app_data(HeldUnits::default());
         lua.set_app_data(DamagedUnits::default());
+        lua.set_app_data(GhostChecks::default());
         lua_fn!(&lua, global_raw,
             /// `GetUnitById`'s fallback (units.lua): a unit of the latest
             /// snapshot the interface has no data for yet, its data made now.
@@ -636,6 +667,94 @@ impl UserVm {
                 avatars.sort();
                 Ok(avatars.into_iter().map(|(_, id)| id).collect::<Vec<u32>>())
             })?;
+        lua_fn!(&lua, global_raw,
+            /// Build mode's ghost for `bp` at `position`, snapped as a build
+            /// click snaps it: whether it shows green (the sim allows the
+            /// structure there) or red (engine extension for the player bot,
+            /// `ui/player_bot/core.lua`; a player sees the ghost's colour
+            /// before clicking). The answer arrives with a later snapshot:
+            /// nil until then, true / false once the sim has checked the
+            /// spot (until other spots are asked about).
+            #[lua(internal)]
+            __engine_placement = |lua, (bp, position): (String, LuaValue)| {
+                let Some(at) = orders::point(&position) else { return Err(LuaError::runtime("__engine_placement: expected a position {x, y, z}")) };
+                let bp = bp.to_lowercase();
+                let same = |b: &str, p: &[f32; 3]| b == bp && (p[0] - at[0]).abs() < 1e-3 && (p[2] - at[2]).abs() < 1e-3;
+                let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
+                let mut all = lua.app_data_mut::<GhostChecks>().ok_or_else(|| LuaError::runtime("no ghost checks"))?;
+                let checks = all.0.entry(focus).or_default();
+                if let Some(a) = checks.answers.iter().find(|a| same(&a.0, &a.1)) {
+                    return Ok(Some(a.2));
+                }
+                if checks.asked.len() < GHOST_CHECKS_MAX && !checks.asked.iter().any(|a| same(&a.0, &a.1)) {
+                    checks.asked.push((bp, at));
+                }
+                Ok(None)
+            })?;
+        lua_fn!(&lua, global_raw,
+            /// Other armies' units as the focus army's player sees them on the
+            /// map and the minimap, fog of war and all (engine extension for the
+            /// player bot, `ui/player_bot/core.lua`; moho's interface shows them
+            /// only as pictures): `{id, army, bp, x, z, sighting}` for a unit
+            /// seen now (`'seen'`), one seen before and on radar now
+            /// (`'identified'`) and a structure as last seen (`'remembered'`);
+            /// a radar contact or a jammer's fake is `{x, z, sighting = 'blip'}`
+            /// only. In id order, then the fakes; empty for an observer.
+            #[lua(internal)]
+            __engine_sightings = |lua, ()| {
+                use crate::engine::snapshot::Sighting;
+                let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
+                let world = lua.app_data_ref::<UiWorld>().map(|w| w.clone()).unwrap_or_default();
+                let out = lua.create_table()?;
+                if focus < 1 {
+                    return Ok(out);
+                }
+                let name = |s: Sighting| match s {
+                    Sighting::Blip => "blip",
+                    Sighting::Seen => "seen",
+                    Sighting::Remembered => "remembered",
+                    Sighting::Identified => "identified",
+                };
+                // All seats: the army's own view from the sim (none yet:
+                // nothing), never the observer's world.
+                let seat = lua.app_data_ref::<SeatSightings>().map(|s| s.0.get(&(focus as u32)).cloned().unwrap_or_default());
+                if let Some(seen) = seat {
+                    for v in seen.iter() {
+                        let t = lua.create_table_with_capacity(0, 6)?;
+                        t.raw_set("x", v.position[0])?;
+                        t.raw_set("z", v.position[2])?;
+                        t.raw_set("sighting", name(v.sighting))?;
+                        if v.sighting != Sighting::Blip {
+                            t.raw_set("id", v.id.to_string())?;
+                            t.raw_set("army", v.army)?;
+                            t.raw_set("bp", &*world.name(v.blueprint))?;
+                        }
+                        out.raw_push(t)?;
+                    }
+                    return Ok(out);
+                }
+                for e in world.entities().iter().filter(|e| e.kind.is_unit() && e.army != 0 && i64::from(e.army) != focus) {
+                    let p = world.position(e);
+                    let t = lua.create_table_with_capacity(0, 6)?;
+                    t.raw_set("x", p[0])?;
+                    t.raw_set("z", p[2])?;
+                    t.raw_set("sighting", name(e.sighting))?;
+                    if e.sighting != Sighting::Blip {
+                        t.raw_set("id", e.id.to_string())?;
+                        t.raw_set("army", e.army)?;
+                        t.raw_set("bp", &*world.name(e.blueprint))?;
+                    }
+                    out.raw_push(t)?;
+                }
+                for f in world.latest.as_ref().map_or(&[][..], |s| s.fake_blips.as_slice()) {
+                    let t = lua.create_table_with_capacity(0, 3)?;
+                    t.raw_set("x", f.position[0])?;
+                    t.raw_set("z", f.position[2])?;
+                    t.raw_set("sighting", "blip")?;
+                    out.raw_push(t)?;
+                }
+                Ok(out)
+            })?;
         lua_fn!(&lua, global,
             /// As the sim's (`api::deposits::around`), over the deposits the
             /// engine handed over.
@@ -643,6 +762,12 @@ impl UserVm {
                 let all = lua.app_data_ref::<UiDeposits>().map(|d| d.0.clone()).unwrap_or_default();
                 crate::engine::api::deposits::around(lua, &all, x, z, radius, kind.unwrap_or(0))
             })?;
+        lua_fn!(&lua, global_raw,
+            /// Whether unit `id` has orders in the latest snapshot, nil before
+            /// the first (`UserUnit:IsIdle`, units.lua: any unit, selected or
+            /// not).
+            #[lua(internal)]
+            __engine_unit_busy = |lua, id: u32| Ok(lua.app_data_ref::<UiWorld>().and_then(|w| w.latest.is_some().then(|| w.busy().binary_search(&id).is_ok()))))?;
         lua_fn!(&lua, global_raw,
             /// The focus army's idle, finished units (no orders) whose blueprint
             /// is in `category` (`GetIdleEngineers` / `GetIdleFactories`, user_api.rs).
@@ -878,29 +1003,7 @@ impl UserVm {
             sharing.raw_set(e.army, e.resource_sharing)?;
         }
         if let Some(e) = economy.iter().find(|e| e.army == shown) {
-            let t = self.lua.create_table()?;
-            // To four decimals: the sim's fixed-point numbers are a hair off
-            // the decimals moho's floats hold (a commander's 0.1 mass a tick
-            // is 0.100006), and FAF compares them with exact thresholds: its
-            // economy panel warns of overflow when income x 10 x 100 is over
-            // 100, which the real game's lone commander at full storage
-            // doesn't reach (`probe_ui_blend`: no yellow bar at 650 / 650, +1).
-            let clean = |v: f32| (f64::from(v) * 1e4).round() / 1e4;
-            for (key, i) in [("stored", 0), ("maxStorage", 1), ("income", 2), ("lastUseRequested", 3), ("lastUseActual", 4)] {
-                let v = self.lua.create_table()?;
-                v.raw_set("MASS", clean(e.mass[i]))?;
-                v.raw_set("ENERGY", clean(e.energy[i]))?;
-                t.raw_set(key, v)?;
-            }
-            // Reclaim: FAF's panel shows the running total and its rate,
-            // and takes the previous beat's rate back out of the income
-            // ("generated" income): moho's income, like the sim's, includes
-            // what was reclaimed, a tick late.
-            let reclaimed = self.lua.create_table()?;
-            reclaimed.raw_set("MASS", clean(e.mass[5]))?;
-            reclaimed.raw_set("ENERGY", clean(e.energy[5]))?;
-            t.raw_set("reclaimed", reclaimed)?;
-            g.raw_set("__engine_economy", t)?;
+            g.raw_set("__engine_economy", self.economy_table(e)?)?;
         }
         let import: LuaFunction = g.get("import")?;
         let gamemain: LuaTable = import.call(callbacks::Gamemain::PATH)?;
@@ -1250,6 +1353,79 @@ impl UserVm {
     }
 
     /// The map's resource deposits (`GetDepositsAroundPoint`).
+    /// The build ghosts the interface asked about since the last call
+    /// (`__engine_placement`: blueprint, spot as asked), if any: the
+    /// renderer has the sim check them, in place of the last ones.
+    /// `army`'s (the focus army that asked; -1 an observer).
+    pub fn take_ghost_checks(&self, army: i64) -> Vec<(String, [f32; 3])> {
+        self.lua.app_data_mut::<GhostChecks>().and_then(|mut c| c.0.get_mut(&army).map(|c| std::mem::take(&mut c.asked))).unwrap_or_default()
+    }
+
+    /// The sim's answers to `army`'s build ghosts last taken
+    /// ([`Self::take_ghost_checks`]): blueprint, spot as asked, allowed.
+    pub fn set_ghost_answers(&self, army: i64, answers: Vec<(String, [f32; 3], bool)>) {
+        if let Some(mut c) = self.lua.app_data_mut::<GhostChecks>() {
+            c.0.entry(army).or_default().answers = answers;
+        }
+    }
+
+    /// `--player-bot-seats all`: `__engine_sightings` reads each seat
+    /// army's own view ([`Self::set_seat_sightings`]) from now on, never the
+    /// interface's (an observer's) world.
+    pub fn enable_seat_sightings(&self) {
+        self.lua.set_app_data(SeatSightings::default());
+    }
+
+    /// `army`'s latest view of the other armies' units, from the sim.
+    pub fn set_seat_sightings(&self, army: u32, seen: Arc<Vec<crate::engine::snapshot::SeatSighting>>) {
+        if let Some(mut s) = self.lua.app_data_mut::<SeatSightings>() {
+            s.0.insert(army, seen);
+        }
+    }
+
+    /// `--player-bot-seats all`: the interface acts as `army` (-1: back to
+    /// the observer) for one seat's step: the focus and own army, so
+    /// `GetFocusArmy`, the selection, `GetArmyAvatars`, the ghost checks
+    /// and `__engine_sightings` are that army's, and `GetEconomyTotals`
+    /// its economy (from `economy`). Nothing of FAF's interface is told
+    /// (no focus-change callbacks): only the seat's own script runs
+    /// meanwhile.
+    pub fn act_as(&self, army: i64, economy: &[crate::engine::snapshot::ArmyEconomy]) -> LuaResult<()> {
+        self.set_focus_army(army)?;
+        let shown = if army >= 1 { army as u32 } else { 1 };
+        if let Some(e) = economy.iter().find(|e| e.army == shown) {
+            self.lua.globals().raw_set("__engine_economy", self.economy_table(e)?)?;
+        }
+        Ok(())
+    }
+
+    /// `GetEconomyTotals`' table for one army's economy.
+    fn economy_table(&self, e: &crate::engine::snapshot::ArmyEconomy) -> LuaResult<LuaTable> {
+        let t = self.lua.create_table()?;
+        // To four decimals: the sim's fixed-point numbers are a hair off
+        // the decimals moho's floats hold (a commander's 0.1 mass a tick
+        // is 0.100006), and FAF compares them with exact thresholds: its
+        // economy panel warns of overflow when income x 10 x 100 is over
+        // 100, which the real game's lone commander at full storage
+        // doesn't reach (`probe_ui_blend`: no yellow bar at 650 / 650, +1).
+        let clean = |v: f32| (f64::from(v) * 1e4).round() / 1e4;
+        for (key, i) in [("stored", 0), ("maxStorage", 1), ("income", 2), ("lastUseRequested", 3), ("lastUseActual", 4)] {
+            let v = self.lua.create_table()?;
+            v.raw_set("MASS", clean(e.mass[i]))?;
+            v.raw_set("ENERGY", clean(e.energy[i]))?;
+            t.raw_set(key, v)?;
+        }
+        // Reclaim: FAF's panel shows the running total and its rate,
+        // and takes the previous beat's rate back out of the income
+        // ("generated" income): moho's income, like the sim's, includes
+        // what was reclaimed, a tick late.
+        let reclaimed = self.lua.create_table()?;
+        reclaimed.raw_set("MASS", clean(e.mass[5]))?;
+        reclaimed.raw_set("ENERGY", clean(e.energy[5]))?;
+        t.raw_set("reclaimed", reclaimed)?;
+        Ok(t)
+    }
+
     pub fn set_deposits(&self, deposits: Arc<Vec<(u8, f64, f64, f64)>>) {
         self.lua.set_app_data(UiDeposits(deposits));
     }
@@ -2458,8 +2634,14 @@ impl UserVm {
 /// `--ui-lua`): translated from SupCom Lua first, as every game script is
 /// (docs/architecture/lua-bridge.md), so it sees the same dialect as FAF's.
 pub fn run_source(lua: &Lua, code: &str, name: &str) -> LuaResult<()> {
+    load_source(lua, code, name)?.call(())
+}
+
+/// [`run_source`]'s chunk, translated and loaded but not run, to be called
+/// with arguments (its `...`): the player bot's mode gets its core.
+pub fn load_source(lua: &Lua, code: &str, name: &str) -> LuaResult<LuaFunction> {
     let code = crate::engine::lua_translation::translate(code);
-    lua.load(code).set_name(name).exec()
+    lua.load(code).set_name(name).into_function()
 }
 
 /// The `CreateUnit` console command (see [`console`]).

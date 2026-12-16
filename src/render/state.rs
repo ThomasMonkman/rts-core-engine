@@ -159,6 +159,13 @@ pub struct RenderState {
     pub pending_select: Vec<u32>,
     /// `--ui-lua`: run in the interface with the start-up selection.
     pub pending_ui_lua: Option<String>,
+    /// `--player-bot`, and whether it is still to start in this game's
+    /// interface (each game launched starts it again).
+    pub player_bot: Option<rts_core_engine::ui::player_bot::PlayerBot>,
+    pub player_bot_pending: bool,
+    /// The interface's build-ghost checks (`__engine_placement`), asked
+    /// of the sim beside the cursor's ghost.
+    pub ghost_checks: crate::render::frame::GhostChecks,
     /// Lua run in the game's interface as soon as it exists, not after
     /// its opening seconds as `pending_ui_lua` is (the model viewer's
     /// windows: `--model-viewer`, `LaunchModelViewer`).
@@ -685,6 +692,9 @@ impl RenderState {
             minimap: Default::default(),
             pending_select: options.select,
             pending_ui_lua: options.ui_lua,
+            player_bot_pending: options.player_bot.is_some(),
+            player_bot: options.player_bot,
+            ghost_checks: Default::default(),
             startup_ui_lua: options.startup_lua,
             replay: options.replay.is_some(),
             timeline: options.replay.as_deref().and_then(read_timeline),

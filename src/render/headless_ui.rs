@@ -25,6 +25,7 @@ use std::sync::mpsc::{Receiver, Sender};
 
 use rts_core_engine::engine::snapshot::{SharedDebugRequest, Snapshot};
 use rts_core_engine::ui::UserVm;
+use rts_core_engine::ui::player_bot::{PlayerBot, SEATS_PER_BEAT, Seats};
 
 use super::player::PlayerControl;
 use super::world::World;
@@ -43,6 +44,8 @@ pub struct Options {
     pub ui_lua: Option<String>,
     /// `--player`.
     pub player: Option<u32>,
+    /// `--player-bot`: started when `ui_lua` would run.
+    pub player_bot: Option<rts_core_engine::ui::player_bot::PlayerBot>,
 }
 
 struct Driver {
@@ -55,12 +58,16 @@ struct Driver {
     failed: bool,
     prefs: Option<std::path::PathBuf>,
     ui_lua: Option<String>,
+    player_bot: Option<rts_core_engine::ui::player_bot::PlayerBot>,
+    ghosts: super::frame::GhostChecks,
     ui_tick: u64,
     selection: Vec<u32>,
     alliances: Option<Arc<Vec<(u32, u32, rts_core_engine::engine::sim::army::Alliance)>>>,
     army_display: Option<Arc<Vec<rts_core_engine::engine::snapshot::ArmyDisplay>>>,
     custom_names: Option<Arc<Vec<(u32, String)>>>,
     game_over_told: bool,
+    /// `--player-bot-seats all`: the seats, once started.
+    seats: Option<SeatRunner>,
 }
 
 /// Runs the interface on the snapshots from `rx` until the sim ends (the
@@ -82,12 +89,15 @@ pub fn run(rx: Receiver<Snapshot>, request: SharedDebugRequest, handled: Sender<
         failed: false,
         prefs: options.prefs,
         ui_lua: options.ui_lua,
+        player_bot: options.player_bot,
+        ghosts: Default::default(),
         ui_tick: u64::MAX,
         selection: Vec::new(),
         alliances: None,
         army_display: None,
         custom_names: None,
         game_over_told: false,
+        seats: None,
     };
     // `World::receive` takes what's waiting on a channel: one snapshot at a
     // time, handed on through this one.
@@ -238,12 +248,19 @@ impl Driver {
             }
             self.selection = self.player.selection.clone();
         }
-        if w.tick != self.ui_tick {
+        let beat = w.tick != self.ui_tick;
+        if beat {
             vm.set_world(w.ui_world());
             if let Some(d) = &w.deposits {
                 vm.set_deposits(d.clone());
             }
             let _ = vm.refresh_held_units(&self.selection);
+            if self.seats.is_none()
+                && let Ok(mut r) = self.request.lock()
+                && let Some(query) = self.ghosts.beat(w, vm, self.player.player.map_or(-1, i64::from))
+            {
+                r.placement = query;
+            }
 
             if vm.update_units(&w.interface_units(&self.selection)).unwrap_or(false)
                 && let Err(e) = vm.refresh_selection()
@@ -270,45 +287,187 @@ impl Driver {
         {
             tracing::warn!(target: "lua", "--ui-lua failed: {e}");
         }
+        if vm.time() > 6.0
+            && let Some(bot) = self.player_bot.take_if(|b| b.seats == Seats::Focus)
+            && let Err(e) = bot.start(vm.lua())
+        {
+            tracing::warn!(target: "lua", "--player-bot failed: {e}");
+        }
         // What a window does with them (`frame::update_ui`).
-        let orders = match vm.take_orders() {
-            Ok(o) => o,
-            Err(e) => {
-                tracing::warn!("UI orders: {e}");
-                return;
+        issue_orders(&mut self.player, w, vm);
+        if let Some(bot) = self.player_bot.take_if(|b| b.seats == Seats::All && vm.time() > 6.0) {
+            self.seats = Some(SeatRunner::start(bot, w, vm));
+        }
+        if beat && let Some(seats) = &mut self.seats {
+            seats.beat(&mut self.world, &mut self.player, vm, &self.request);
+        }
+    }
+}
+
+/// The interface's orders since they were last taken, as player commands
+/// of `player`'s army (what a window does with them, `frame::update_ui`),
+/// then the interface told of each (moho's `OnCommandIssued`).
+fn issue_orders(player: &mut PlayerControl, w: &World, vm: &UserVm) {
+    let orders = match vm.take_orders() {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::warn!("UI orders: {e}");
+            return;
+        }
+    };
+    for o in orders {
+        if let Some(spawn) = o.spawn {
+            tracing::info!(sim_tick = w.sim_tick, blueprint = %spawn.blueprint, army = spawn.army, "interface CreateUnit");
+            player.spawn_ui(spawn);
+            continue;
+        }
+        if let Some(callback) = o.callback {
+            tracing::info!(sim_tick = w.sim_tick, func = %callback.func, "interface SimCallback");
+            player.sim_callback_ui(o.units.unwrap_or_default(), callback);
+            continue;
+        }
+        if let Some(t) = o.toggle {
+            player.toggle_ui(w, o.units.as_deref(), t);
+            continue;
+        }
+        if let Some(script) = o.script {
+            player.script_ui(w, o.units.as_deref(), script, crate::engine::sim::command::CommandTarget::None, !o.clear);
+            continue;
+        }
+        if o.command == "UNITCOMMAND_Dock" {
+            player.issue_dock(w, o.units.as_deref(), !o.clear);
+            continue;
+        }
+        if o.command == rts_core_engine::ui::BUILD_CLICK {
+            if let (Some(bp), Some(at)) = (o.blueprint.as_deref(), o.position)
+                && let Some(spot) = super::frame::build_click_spot(w, vm, bp, glam::Vec3::from_array(at))
+            {
+                player.issue_builds_for(w, o.units.as_deref().unwrap_or(&[]), &[(bp.to_lowercase(), spot)], !o.clear);
             }
-        };
-        for o in orders {
-            if let Some(spawn) = o.spawn {
-                tracing::info!(sim_tick = w.sim_tick, blueprint = %spawn.blueprint, army = spawn.army, "interface CreateUnit");
-                self.player.spawn_ui(spawn);
+            continue;
+        }
+        match rts_core_engine::ui::command_kind(&o.command) {
+            Some(kind) => {
+                use rts_core_engine::engine::sim::command::CommandKind as K;
+                let queue = if matches!(kind, K::BuildFactory | K::Upgrade) { !o.clear } else { false };
+                player.issue_ui(w, o.units.as_deref(), kind, o.blueprint.as_deref(), o.count, queue, o.position);
+            }
+            None => tracing::debug!(command = o.command, "interface order not supported yet"),
+        }
+    }
+    // The interface hears every order given (moho's OnCommandIssued), as
+    // a window's does (`frame.rs`).
+    for o in std::mem::take(&mut player.issued) {
+        if let Err(e) = vm.command_issued(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.script.as_ref()) {
+            tracing::warn!("UI OnCommandIssued: {e}");
+            if !o.queue {
+                let _ = vm.end_command_mode(true);
+            }
+        }
+    }
+}
+
+/// `--player-bot-seats all` (a local game): a bot for every army, in this
+/// one interface, which is otherwise an observer. Each beat runs the next
+/// [`SEATS_PER_BEAT`] seats in turn (each seat's step scaled to match,
+/// `player_bot::step_scale`), the interface acting as each seat's army
+/// around its step (`UserVm::act_as`): its units, selection, economy, build
+/// ghosts and view of the other armies (`Snapshot::sightings`, asked of the
+/// sim for the seats that ran, so ready by their next turn) are that
+/// army's, and its orders are player commands of that army only.
+struct SeatRunner {
+    armies: Vec<u32>,
+    next: usize,
+    ghosts: std::collections::BTreeMap<u32, super::frame::GhostChecks>,
+    cost: SeatCost,
+}
+
+/// The seats' wall-clock cost on the interface's thread, logged every
+/// [`SEAT_LOG_TICKS`] (`player bot seats:` lines).
+#[derive(Default)]
+struct SeatCost {
+    beats: u64,
+    sum: f64,
+    max: f64,
+    window_beats: u64,
+    window_sum: f64,
+    window_max: f64,
+    orders: u64,
+}
+
+/// Ticks between the seats' cost lines in the log.
+const SEAT_LOG_TICKS: u64 = 300;
+
+impl SeatRunner {
+    /// A seat for each army that isn't civilian, each started.
+    fn start(bot: PlayerBot, w: &World, vm: &UserVm) -> Self {
+        let armies: Vec<u32> = w.armies.as_deref().map_or(Vec::new(), |a| a.iter().filter(|a| !a.civilian).map(|a| a.index).collect());
+        let scale = rts_core_engine::ui::player_bot::step_scale(armies.len());
+        tracing::info!(seed = bot.seed, seats = armies.len(), per_beat = SEATS_PER_BEAT, step_scale = scale, "player bot starting (all seats)");
+        vm.enable_seat_sightings();
+        for &army in &armies {
+            if let Err(e) = bot.start_seat(vm.lua(), army, scale) {
+                tracing::warn!(target: "lua", army, "--player-bot seat failed: {e}");
+            }
+        }
+        SeatRunner { ghosts: armies.iter().map(|&a| (a, Default::default())).collect(), armies, next: 0, cost: SeatCost::default() }
+    }
+
+    /// One beat: the sim's answers in (views, ghosts), the next seats run,
+    /// then what to ask of the sim for them.
+    fn beat(&mut self, world: &mut World, player: &mut PlayerControl, vm: &UserVm, request: &SharedDebugRequest) {
+        let started = std::time::Instant::now();
+        for (army, seen) in world.sightings.drain(..) {
+            vm.set_seat_sightings(army, seen);
+        }
+        let w: &World = world;
+        // Every seat's build ghosts, whether its turn or not: answers in,
+        // new checks out (the sim answers all seats' at once).
+        let mut placement = Vec::new();
+        for (&army, g) in &mut self.ghosts {
+            g.beat(w, vm, army.into());
+            placement.extend(g.query());
+        }
+        let n = self.armies.len().min(SEATS_PER_BEAT);
+        let turn: Vec<u32> = (0..n).map(|i| self.armies[(self.next + i) % self.armies.len()]).collect();
+        self.next = (self.next + n) % self.armies.len().max(1);
+        let sent = player.orders_sent();
+        for &army in &turn {
+            if let Err(e) = vm.act_as(army.into(), &w.economy) {
+                tracing::warn!("player bot seat {army}: {e}");
                 continue;
             }
-            if let Some(callback) = o.callback {
-                tracing::info!(sim_tick = w.sim_tick, func = %callback.func, "interface SimCallback");
-                self.player.sim_callback_ui(o.units.unwrap_or_default(), callback);
-                continue;
+            player.player = Some(army);
+            if let Err(e) = rts_core_engine::ui::player_bot::seat_beat(vm.lua(), army) {
+                tracing::warn!(target: "lua", "player bot seat {army}: {e}");
             }
-            if let Some(t) = o.toggle {
-                self.player.toggle_ui(w, o.units.as_deref(), t);
-                continue;
-            }
-            if let Some(script) = o.script {
-                self.player.script_ui(w, o.units.as_deref(), script, crate::engine::sim::command::CommandTarget::None, !o.clear);
-                continue;
-            }
-            if o.command == "UNITCOMMAND_Dock" {
-                self.player.issue_dock(w, o.units.as_deref(), !o.clear);
-                continue;
-            }
-            match rts_core_engine::ui::command_kind(&o.command) {
-                Some(kind) => {
-                    use rts_core_engine::engine::sim::command::CommandKind as K;
-                    let queue = if matches!(kind, K::BuildFactory | K::Upgrade) { !o.clear } else { false };
-                    self.player.issue_ui(w, o.units.as_deref(), kind, o.blueprint.as_deref(), o.count, queue, o.position);
-                }
-                None => tracing::debug!(command = o.command, "interface order not supported yet"),
-            }
+            issue_orders(player, w, vm);
+        }
+        player.player = None;
+        if let Err(e) = vm.act_as(-1, &w.economy) {
+            tracing::warn!("player bot seats: back to the observer: {e}");
+        }
+        if let Ok(mut r) = request.lock()
+        {
+            r.placement = placement;
+            r.sightings = turn;
+        }
+        let c = &mut self.cost;
+        c.orders += player.orders_sent() - sent;
+        let dt = started.elapsed().as_secs_f64() * 1000.0;
+        c.beats += 1;
+        c.sum += dt;
+        c.max = c.max.max(dt);
+        c.window_beats += 1;
+        c.window_sum += dt;
+        c.window_max = c.window_max.max(dt);
+        if w.sim_tick.is_multiple_of(SEAT_LOG_TICKS) {
+            let units = w.latest.as_ref().map_or(0, |s| s.engine_counts.units);
+            tracing::info!(
+                "player bot seats: tick {} units {} | {} seats, {} a beat | beat ms mean {:.3} max {:.3} (last {} beats: mean {:.3} max {:.3}) | orders {}",
+                w.sim_tick, units, self.armies.len(), n, c.sum / c.beats as f64, c.max, c.window_beats, c.window_sum / c.window_beats.max(1) as f64, c.window_max, c.orders
+            );
+            (c.window_beats, c.window_sum, c.window_max) = (0, 0.0, 0.0);
         }
     }
 }
@@ -342,7 +501,7 @@ mod tests {
         // Each snapshot looked at on its way to the interface.
         let (seen_tx, seen) = std::sync::mpsc::channel();
         let ui_request = request.clone();
-        let ui = std::thread::spawn(move || run(seen, ui_request, handled, orders, Options { prefs: None, ui_lua, player }));
+        let ui = std::thread::spawn(move || run(seen, ui_request, handled, orders, Options { prefs: None, ui_lua, player, player_bot: None }));
         for snap in rx {
             look(&snap);
             if seen_tx.send(snap).is_err() {
@@ -428,5 +587,100 @@ mod tests {
         assert_eq!(view, View::Observer, "the interface handed over an observer's view");
         assert!(!shown.fog, "no fog: {shown:?}");
         assert!(shown.enemy_seen > 0 && shown.enemy_unseen == 0, "army 2 shown as it is: {shown:?}");
+    }
+
+    /// `--player-bot` playing army 1 against an AI for 3000 ticks (5
+    /// minutes): it has built extractors, power and a factory and made
+    /// units (the sim's count), and all of it came as player commands (the
+    /// recording: army 1's builds at points, its factory orders and a
+    /// scout's move); with the build ghost looked at first, most builds
+    /// ordered stand.
+    #[test]
+    fn the_player_bot_builds_a_base_and_an_army_through_player_commands() {
+        let Some(data) = rts_core_engine::test_data::require_game("player bot") else {
+            return;
+        };
+        use engine::sim::command::CommandKind as K;
+        let record = std::env::temp_dir().join(format!("rts-player-bot-{}.rec", std::process::id()));
+        let (mut sink, rx, request) = engine::snapshot::channel();
+        let handled = sink.lockstep();
+        let (orders, link) = engine::sim::input::channel();
+        let path = record.clone();
+        let data = data.clone();
+        let sim = std::thread::spawn(move || {
+            let mut engine = data.engine();
+            engine.set_snapshot_sink(sink);
+            engine.set_input_link(link);
+            engine.record_commands(&path).expect("recording");
+            let session = engine::session::SessionConfig { ticks: Some(3000), create_initial_units: true, ai: true, ai_armies: 2, human_army: Some(1), ..Default::default() };
+            engine.start(&session).expect("session");
+            let count = "local b = ArmyBrains[1] local function n(c) return table.getn(b:GetListOfUnits(c, false)) end \
+                return n(categories.MASSEXTRACTION), n(categories.ENERGYPRODUCTION * categories.STRUCTURE), n(categories.FACTORY * categories.STRUCTURE), n(categories.MOBILE - categories.COMMAND)";
+            engine.sim_lua().load(count).eval::<(usize, usize, usize, usize)>().expect("army 1's units")
+        });
+        let bot = rts_core_engine::ui::player_bot::PlayerBot::load(None, 1).expect("built-in bot");
+        run(rx, request, handled, orders, Options { prefs: None, ui_lua: None, player: Some(1), player_bot: Some(bot) });
+        let (extractors, power, factories, mobile) = sim.join().expect("sim thread");
+        let text = std::fs::read_to_string(&record).expect("recording");
+        let _ = std::fs::remove_file(&record);
+        let applied: Vec<engine::sim::input::Scheduled> = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).map(|l| engine::sim::input::decode(l).expect("replay line")).collect();
+        assert!(extractors >= 3 && power >= 1 && factories >= 1 && mobile >= 4, "army 1 built a base and units: {extractors} extractors, {power} power, {factories} factories, {mobile} mobile units");
+        let mine = |kind: K| applied.iter().filter(|s| s.command.army == 1 && s.command.kind == kind).collect::<Vec<_>>();
+        let builds = mine(K::BuildMobile);
+        assert!(builds.iter().any(|s| s.command.blueprint.as_deref().is_some_and(|b| b.ends_with("b1103"))), "extractors ordered as builds");
+        assert!(builds.iter().any(|s| s.command.blueprint.as_deref().is_some_and(|b| b.ends_with("b0101"))), "a factory ordered as a build");
+        assert!(builds.iter().all(|s| matches!(s.command.target, engine::sim::command::CommandTarget::Ground(_))), "builds at a point");
+        assert!(!mine(K::BuildFactory).is_empty(), "factory orders");
+        // It looks at the build ghost before clicking: most builds stand.
+        let structures = extractors + power + factories;
+        assert!(structures * 10 >= builds.len() * 6, "{structures} structures stand of {} builds ordered", builds.len());
+        // A scout went to look at the enemy.
+        assert!(!mine(K::Move).is_empty(), "a scout sent out");
+    }
+
+    /// `--player-bot-seats all` on a 4-army game with no AI: every army's
+    /// bot built (the sim's counts), every army gave commands, and each
+    /// recorded command carries its own army's units only (checked against
+    /// the units alive at the end).
+    #[test]
+    fn every_seat_plays_its_own_army_and_the_recording_says_whose() {
+        let Some(data) = rts_core_engine::test_data::require_game("player bot seats") else {
+            return;
+        };
+        let record = std::env::temp_dir().join(format!("rts-player-bot-seats-{}.rec", std::process::id()));
+        let (mut sink, rx, request) = engine::snapshot::channel();
+        let handled = sink.lockstep();
+        let (orders, link) = engine::sim::input::channel();
+        let path = record.clone();
+        let sim = std::thread::spawn(move || {
+            let mut engine = data.engine();
+            engine.set_snapshot_sink(sink);
+            engine.set_input_link(link);
+            engine.record_commands(&path).expect("recording");
+            let session = engine::session::SessionConfig { ticks: Some(2000), create_initial_units: true, ai: false, ai_armies: 4, ..Default::default() };
+            engine.start(&session).expect("session");
+            let units = "local out = {} for i = 1, 4 do for _, u in ArmyBrains[i]:GetListOfUnits(categories.ALLUNITS, false) do                 table.insert(out, {tonumber(u:GetEntityId()), i, EntityCategoryContains(categories.STRUCTURE, u) and 1 or 0}) end end return out";
+            engine.sim_lua().load(units).eval::<Vec<Vec<u32>>>().expect("the armies' units").into_iter().map(|u| (u[0], u[1], u[2])).collect::<Vec<_>>()
+        });
+        let bot = rts_core_engine::ui::player_bot::PlayerBot { seats: Seats::All, ..PlayerBot::load(None, 1).expect("built-in bot") };
+        run(rx, request, handled, orders, Options { prefs: None, ui_lua: None, player: None, player_bot: Some(bot) });
+        let units = sim.join().expect("sim thread");
+        let text = std::fs::read_to_string(&record).expect("recording");
+        let _ = std::fs::remove_file(&record);
+        let applied: Vec<engine::sim::input::Scheduled> = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).map(|l| engine::sim::input::decode(l).expect("replay line")).collect();
+        let army_of: std::collections::BTreeMap<u32, u32> = units.iter().map(|&(id, army, _)| (id, army)).collect();
+        for army in 1..=4 {
+            let given = applied.iter().filter(|s| s.command.army == army).count();
+            let structures = units.iter().filter(|u| u.1 == army && u.2 == 1).count();
+            assert!(given >= 5 && structures >= 3, "army {army}'s bot played: {given} commands, {structures} structures");
+        }
+        assert!(applied.iter().all(|s| (1..=4).contains(&s.command.army)), "only the four seats gave commands");
+        for s in &applied {
+            for id in &s.command.units {
+                if let Some(&owner) = army_of.get(id) {
+                    assert_eq!(owner, s.command.army, "unit {id} in a command of army {} at tick {}", s.command.army, s.tick);
+                }
+            }
+        }
     }
 }

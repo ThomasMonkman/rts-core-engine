@@ -151,6 +151,11 @@ like any other input, and recorded in replays ([sim.md](sim.md)).
   once: a deposit-bound structure (extractor, hydrocarbon plant) off every deposit is red and isn't
   ordered (`frame.rs` `off_deposit`).
 
+The player bot (`--player-bot`, `ui::player_bot`) is interface Lua too, and plays only through the
+above ([running.md](../guides/running.md#player-bot)). It looks at its build ghosts with
+`__engine_placement`: the renderer (`frame.rs` `GhostChecks`, windowed and headless) adds the spots it
+asks about to the placement query after the cursor's own, and hands the answers back a beat later.
+
 The engine also calls FAF's user-layer hooks, as moho does: `commandmode.OnCommandIssued` for every
 order, `gamemain.OnPause` / `OnResume`, `gamemain.OnQueueChanged`, `commandgraph.OnCommandGraphShow`,
 `uimain.OnApplicationResize`. Callbacks moho makes that we don't yet: #3.

@@ -1254,6 +1254,7 @@ user __disc_count native
 user __disc_open native
 user __disc_poll native
 user __engine_avatars native
+user __engine_build_click native
 user __engine_camera_busy luau
 user __engine_check_queue luau
 user __engine_controls native
@@ -1261,11 +1262,14 @@ user __engine_cue_busy native
 user __engine_filter_category luau
 user __engine_find_unit native
 user __engine_idle_units native
+user __engine_placement native
 user __engine_predict_command luau
 user __engine_refresh_unit native
 user __engine_select_by_category native
+user __engine_sightings native
 user __engine_toggle_ping_grid luau
 user __engine_unit luau
+user __engine_unit_busy native
 user __engine_unit_setting native
 user __engine_units_beat luau
 user __engine_wld_provider native

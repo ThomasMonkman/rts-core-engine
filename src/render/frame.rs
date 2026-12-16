@@ -579,12 +579,79 @@ const GHOST_BLOCKED: [f32; 3] = [216.0 / 255.0, 0.0, 0.0];
 /// How near the cursor a deposit pulls an extractor onto it (world units).
 const DEPOSIT_SNAP: f32 = 3.0;
 
+/// Where build mode's click on the ground at `ground` puts `bp`, as its
+/// ghost shows it: a deposit-bound structure on the deposit it snaps to
+/// (`None` off every deposit: no order), anything else on the footprint
+/// grid. The player bot's build clicks (`__engine_build_click`) land here
+/// too, windowed and headless.
+pub(crate) fn build_click_spot(world: &crate::render::world::World, vm: &rts_core_engine::ui::UserVm, bp: &str, ground: glam::Vec3) -> Option<glam::Vec3> {
+    if vm.deposit_restriction(bp).ok().flatten().is_some() {
+        return deposit_spot(world, vm, bp, ground);
+    }
+    Some(crate::render::player::snap_to_footprint(world, ground, vm.footprint(bp).unwrap_or((1.0, 1.0))))
+}
+
+/// The interface's build-ghost checks being answered (`__engine_placement`,
+/// the player bot's look at the ghost before its build click): each
+/// blueprint and spot as asked, where build mode puts it (`None`: off every
+/// deposit, red at once), and whether the sim has answered.
+#[derive(Default)]
+pub(crate) struct GhostChecks {
+    spots: Vec<(String, [f32; 3], Option<glam::Vec3>)>,
+    open: bool,
+}
+
+impl GhostChecks {
+    /// One beat: the sim's answers to the open checks go to the interface
+    /// (once all are in, the checks close), then any it asked since take
+    /// their place. The placement query's part for them: `None` unchanged.
+    /// `army`: whose checks (the focus army that asked; -1 an observer).
+    pub(crate) fn beat(&mut self, world: &crate::render::world::World, vm: &rts_core_engine::ui::UserVm, army: i64) -> Option<Vec<(String, [f32; 3])>> {
+        let mut query = None;
+        if self.open {
+            let answers: Vec<(String, [f32; 3], bool)> = self
+                .spots
+                .iter()
+                .filter_map(|(bp, at, spot)| match spot {
+                    None => Some((bp.clone(), *at, false)),
+                    Some(p) => placement_exact(&world.placement, bp, *p).map(|ok| (bp.clone(), *at, ok && !off_deposit(world, vm, bp, *p))),
+                })
+                .collect();
+            if answers.len() == self.spots.len() {
+                self.open = false;
+                query = Some(Vec::new());
+            }
+            vm.set_ghost_answers(army, answers);
+        }
+        let asked = vm.take_ghost_checks(army);
+        if !asked.is_empty() {
+            self.spots = asked.into_iter().map(|(bp, at)| { let spot = build_click_spot(world, vm, &bp, glam::Vec3::from_array(at)); (bp, at, spot) }).collect();
+            self.open = true;
+            query = Some(self.query());
+        }
+        query
+    }
+
+    /// The open checks' spots, for the sim's placement query.
+    pub(crate) fn query(&self) -> Vec<(String, [f32; 3])> {
+        if !self.open {
+            return Vec::new();
+        }
+        self.spots.iter().filter_map(|(bp, _, spot)| Some((bp.clone(), spot.as_ref()?.to_array()))).collect()
+    }
+}
+
+/// The sim's verdict on exactly `bp` at `position`, if it has given one.
+fn placement_exact(answers: &[(String, [f32; 3], Option<[f32; 4]>, bool)], bp: &str, position: glam::Vec3) -> Option<bool> {
+    answers.iter().find(|a| a.0 == bp && (a.1[0] - position.x).abs() < 1e-3 && (a.1[2] - position.z).abs() < 1e-3).map(|a| a.3)
+}
+
 /// A deposit-bound structure (mass extractor, hydrocarbon plant) goes
 /// exactly on the deposit nearest the cursor, as the game's ghost snaps
 /// onto it; `None` when there's no such deposit near.
-fn deposit_spot(s: &RenderState, vm: &rts_core_engine::ui::UserVm, bp: &str, ground: glam::Vec3) -> Option<glam::Vec3> {
+fn deposit_spot(world: &crate::render::world::World, vm: &rts_core_engine::ui::UserVm, bp: &str, ground: glam::Vec3) -> Option<glam::Vec3> {
     let kind = vm.deposit_restriction(bp).ok().flatten()?;
-    let deposits = s.world.deposits.as_ref()?;
+    let deposits = world.deposits.as_ref()?;
     let (x, z) = deposits
         .iter()
         .filter(|d| d.0 == kind)
@@ -595,7 +662,7 @@ fn deposit_spot(s: &RenderState, vm: &rts_core_engine::ui::UserVm, bp: &str, gro
         // 2), halves to even: `Deposit::cells`), which is where the sim
         // lets it stand; a deposit at a whole number takes the even cell.
         .map(|(x, z, size)| ((x - size / 2.0).round_ties_even() + size / 2.0, (z - size / 2.0).round_ties_even() + size / 2.0))?;
-    Some(glam::Vec3::new(x, s.world.height_at(x, z), z))
+    Some(glam::Vec3::new(x, world.height_at(x, z), z))
 }
 
 /// Whether `bp` is deposit-bound and `at` puts it on no deposit of its
@@ -604,12 +671,12 @@ fn deposit_spot(s: &RenderState, vm: &rts_core_engine::ui::UserVm, bp: &str, gro
 /// hold one another), tested here from the map's deposits so a click off a
 /// deposit is refused at once rather than after the sim's answer for that
 /// spot arrives (an answer for another spot was being reused).
-fn off_deposit(s: &RenderState, vm: &rts_core_engine::ui::UserVm, bp: &str, at: glam::Vec3) -> bool {
+fn off_deposit(world: &crate::render::world::World, vm: &rts_core_engine::ui::UserVm, bp: &str, at: glam::Vec3) -> bool {
     let Some(kind) = vm.deposit_restriction(bp).ok().flatten() else { return false };
     let (fx, fz) = vm.footprint(bp).unwrap_or((1.0, 1.0));
     let (x0, z0) = ((at.x - fx / 2.0).round_ties_even(), (at.z - fz / 2.0).round_ties_even());
     let (x1, z1) = (x0 + fx.round(), z0 + fz.round());
-    !s.world.deposits.as_ref().is_some_and(|deposits| {
+    !world.deposits.as_ref().is_some_and(|deposits| {
         deposits.iter().filter(|d| d.0 == kind).any(|&(_, x, z, size)| {
             let (x, z, size) = (x as f32, z as f32, size as f32);
             let (dx0, dz0) = ((x - size / 2.0).round_ties_even(), (z - size / 2.0).round_ties_even());
@@ -639,7 +706,7 @@ fn update_command_drag(s: &mut RenderState) {
             }
             (None, Some(bp)) => s.world.ground_at(px, py).map(|g| {
                 let spot = match &s.ui {
-                    Some(vm) => deposit_spot(s, vm, bp, g).unwrap_or_else(|| crate::render::player::snap_to_footprint(&s.world, g, vm.footprint(bp).unwrap_or((1.0, 1.0)))),
+                    Some(vm) => deposit_spot(&s.world, vm, bp, g).unwrap_or_else(|| crate::render::player::snap_to_footprint(&s.world, g, vm.footprint(bp).unwrap_or((1.0, 1.0)))),
                     None => g,
                 };
                 (ground_target(spot), spot)
@@ -685,7 +752,7 @@ fn ground_target(p: glam::Vec3) -> CommandTarget {
 fn end_command_drag(s: &mut RenderState, at: (f64, f64)) {
     let Some(drag) = s.command_drag.take() else { return };
     s.frame_input.command_drag = None;
-    let allowed = |bp: &str, p: glam::Vec3| placement_answer(&s.world.placement, 0, bp, p).0 && !s.ui.as_ref().is_some_and(|vm| off_deposit(s, vm, bp, p));
+    let allowed = |bp: &str, p: glam::Vec3| placement_answer(&s.world.placement, 0, bp, p).0 && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, p));
     if let Some((target, p)) = drag.to.filter(|_| drag.moved)
         && drag.marker.blueprint.as_deref().is_none_or(|bp| allowed(bp, p)) {
         s.player.retarget(&s.world, drag.owner, drag.marker.command, target);
@@ -716,13 +783,15 @@ fn update_build_ghost(s: &mut RenderState) {
             Ok(Some((mode, _))) if mode == "build" && !builds.is_empty() => builds,
             Ok(Some((mode, name))) if mode == "build" => {
                 let fp = vm.footprint(&name).unwrap_or((1.0, 1.0));
-                s.world.ground_at(cx as f32, cy as f32).map(|g| (name.to_lowercase(), deposit_spot(s, vm, &name, g).unwrap_or_else(|| crate::render::player::snap_to_footprint(&s.world, g, fp)))).into_iter().collect()
+                s.world.ground_at(cx as f32, cy as f32).map(|g| (name.to_lowercase(), deposit_spot(&s.world, vm, &name, g).unwrap_or_else(|| crate::render::player::snap_to_footprint(&s.world, g, fp)))).into_iter().collect()
             }
             _ => Vec::new(),
         },
         _ => Vec::new(),
     };
-    let query: Vec<(String, [f32; 3])> = spots.iter().map(|(bp, p)| (bp.clone(), p.to_array())).collect();
+    // The cursor's ghosts first (answers are matched by slot), then the
+    // interface's own checks.
+    let query: Vec<(String, [f32; 3])> = spots.iter().map(|(bp, p)| (bp.clone(), p.to_array())).chain(s.ghost_checks.query()).collect();
     // Who the player sees and hears as (fog of war, sound culling); a
     // window with no interface (yet) sees everything.
     let view = s.ui.as_ref().map_or(crate::engine::snapshot::View::Observer, |vm| vm.view());
@@ -738,7 +807,7 @@ fn update_build_ghost(s: &mut RenderState) {
         .filter_map(|(i, (bp, position))| {
             let blueprint = s.world.blueprints.as_ref()?.iter().position(|b| b == bp)? as u32;
             let (ok, site) = placement_answer(&s.world.placement, i, bp, *position);
-            let ok = ok && !s.ui.as_ref().is_some_and(|vm| off_deposit(s, vm, bp, *position));
+            let ok = ok && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, *position));
             Some(crate::render::scene::Ghost { blueprint, position: *position, color: if ok { GHOST_OK } else { GHOST_BLOCKED }, site })
         })
         .collect();
@@ -769,7 +838,7 @@ fn placeable(s: &RenderState, builds: Vec<(String, glam::Vec3)>) -> Vec<(String,
     builds
         .into_iter()
         .enumerate()
-        .filter(|(i, (bp, p))| placement_answer(&s.world.placement, *i, bp, *p).0 && !s.ui.as_ref().is_some_and(|vm| off_deposit(s, vm, bp, *p)))
+        .filter(|(i, (bp, p))| placement_answer(&s.world.placement, *i, bp, *p).0 && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, *p)))
         .map(|(_, b)| b)
         .collect()
 }
@@ -1319,6 +1388,8 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         if let Some(code) = std::env::var("RTS_GAME_UI_LUA").ok().and_then(|p| std::fs::read_to_string(p).ok()) {
             s.pending_ui_lua = Some(code);
         }
+        // `--player-bot` plays every game launched (not a replay: `s.replay`).
+        s.player_bot_pending = s.player_bot.is_some();
         // The model viewer's panel, once its game's interface is up.
         if matches!(launched, rts_core_engine::engine::session::Launch::Viewer { .. }) {
             s.startup_ui_lua = Some("import('/lua/ui/game/modelviewer.lua').Create()".into());
@@ -1584,6 +1655,14 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             && let Err(e) = rts_core_engine::ui::run_source(vm.lua(), &code, "=--ui-lua") {
             tracing::warn!(target: "lua", "--ui-lua failed: {e}");
         }
+        if !s.front_end && !s.replay && s.player_bot_pending {
+            s.player_bot_pending = false;
+            if let Some(bot) = &s.player_bot
+                && let Err(e) = bot.start(vm.lua())
+            {
+                tracing::warn!(target: "lua", "--player-bot failed: {e}");
+            }
+        }
     }
     // Orders given from the panels.
     match vm.take_orders() {
@@ -1609,6 +1688,16 @@ fn update_ui(s: &mut RenderState, dt: f32) {
                 // `IssueDockCommand`: the interface picks the platform.
                 if o.command == "UNITCOMMAND_Dock" {
                     s.player.issue_dock(&s.world, o.units.as_deref(), !o.clear);
+                    continue;
+                }
+                // The player bot's build click (`__engine_build_click`):
+                // build mode's left click at that ground point.
+                if o.command == rts_core_engine::ui::BUILD_CLICK {
+                    if let (Some(bp), Some(at)) = (o.blueprint.as_deref(), o.position)
+                        && let Some(spot) = build_click_spot(&s.world, vm, bp, glam::Vec3::from_array(at))
+                    {
+                        s.player.issue_builds_for(&s.world, o.units.as_deref().unwrap_or(&[]), &[(bp.to_lowercase(), spot)], !o.clear);
+                    }
                     continue;
                 }
                 match rts_core_engine::ui::command_kind(&o.command) {
@@ -1647,6 +1736,8 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         let known_span = rts_core_engine::prof_span!("beat: held units refresh");
         let _ = vm.refresh_held_units(&s.ui_selection);
         drop(known_span);
+        // (Asked of the sim with the cursor's ghost: `update_build_ghost`.)
+        let _ = s.ghost_checks.beat(&s.world, vm, vm.focus_army().map_or(-1, i64::from));
 
         {
             let _s = rts_core_engine::prof_span!("beat: selection refresh");
@@ -2308,7 +2399,7 @@ pub fn render_frame(s: &mut RenderState) {
                         // start on a spot the sim refuses).
                         if mode == "build" && matches!(ev, crate::render::player::Event::LeftDown(..)) && vm.build_template().ok().flatten().is_none() && vm.drag_buildable(&name).unwrap_or(false) {
                             let fp = vm.footprint(&name).unwrap_or((1.0, 1.0));
-                            s.build_drag = s.world.ground_at(x as f32, y as f32).map(|g| deposit_spot(s, vm, &name, g).unwrap_or_else(|| crate::render::player::snap_to_footprint(&s.world, g, fp)));
+                            s.build_drag = s.world.ground_at(x as f32, y as f32).map(|g| deposit_spot(&s.world, vm, &name, g).unwrap_or_else(|| crate::render::player::snap_to_footprint(&s.world, g, fp)));
                             if s.build_drag.is_some() {
                                 continue;
                             }
@@ -2329,7 +2420,7 @@ pub fn render_frame(s: &mut RenderState) {
                         // An extractor goes on the deposit its ghost snapped
                         // to; off every deposit it isn't ordered at all.
                         if mode == "build" && vm.deposit_restriction(&name).ok().flatten().is_some() {
-                            if let Some(at) = s.world.ground_at(x as f32, y as f32).and_then(|g| deposit_spot(s, vm, &name, g)) {
+                            if let Some(at) = s.world.ground_at(x as f32, y as f32).and_then(|g| deposit_spot(&s.world, vm, &name, g)) {
                                 s.player.issue_builds(&s.world, &[(name.to_lowercase(), at)], mods.shift);
                             }
                             continue;
