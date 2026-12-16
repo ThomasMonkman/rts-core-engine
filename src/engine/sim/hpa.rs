@@ -1174,6 +1174,118 @@ mod tests {
         out
     }
 
+    /// `costs_to` as it was before the flat edges and the radix heap:
+    /// a binary heap of (cost, sector, node) over `Node::intra` and
+    /// `Sector::twins`. What the new one must match bit for bit.
+    fn costs_to_reference(g: &Hier, open: &impl Fn(u32, u32) -> bool, goal: (u32, u32), work: &mut u64) -> Vec<u32> {
+        let w = g.w;
+        let (mut dist, mut heap) = (Vec::new(), BinaryHeap::new());
+        let gs = g.sector_of(goal.0, goal.1);
+        let gr = g.sector_rect(gs);
+        *work += dijkstra(gr, open, goal, &mut dist, &mut heap) as u64 * 8;
+        let at = |cell: u32| dist[((cell / w - gr.z0) * gr.width() + cell % w - gr.x0) as usize];
+        let base = &g.node_base;
+        let mut cost = vec![u32::MAX; base.last().copied().unwrap_or(0) as usize];
+        let mut queue: BinaryHeap<(Reverse<u32>, u32, u16)> = BinaryHeap::new();
+        for (i, n) in g.sectors[gs].nodes.iter().enumerate() {
+            let c = at(n.cell);
+            if c != u32::MAX {
+                cost[base[gs] as usize + i] = c;
+                queue.push((Reverse(c), gs as u32, i as u16));
+            }
+        }
+        while let Some((Reverse(c), s, i)) = queue.pop() {
+            if cost[base[s as usize] as usize + i as usize] < c {
+                continue;
+            }
+            *work += 8;
+            let (sector, node) = (&g.sectors[s as usize], &g.sectors[s as usize].nodes[i as usize]);
+            let t0 = node.twin0 as usize;
+            let twins = sector.twins[t0..t0 + node.inter.len()].iter().filter(|&&t| t != NO_TWIN).map(|&(ts, ti)| (ts, ti, 10));
+            for (ts, ti, step) in node.intra.iter().map(|&(j, c)| (s, j, c)).chain(twins) {
+                let nc = c + step;
+                let k = (base[ts as usize] + ti as u32) as usize;
+                if nc < cost[k] {
+                    cost[k] = nc;
+                    queue.push((Reverse(nc), ts, ti));
+                }
+            }
+        }
+        cost
+    }
+
+    /// The radix heap pops every key in order, whatever order equal and
+    /// mixed keys were pushed in, across clears.
+    #[test]
+    fn radix_heap_pops_in_key_order() {
+        let mut rng = crate::engine::sim::rng::SimRng::new(3);
+        let mut q = RadixHeap::default();
+        for round in 0..20 {
+            q.clear();
+            let mut want: Vec<(u32, u32)> = Vec::new();
+            let mut last = 0u32;
+            let mut popped = Vec::new();
+            for v in 0..2000u32 {
+                // Interleaved like a Dijkstra: pushes at or above the last pop.
+                let key = last + (rng.next_u64() % if round % 2 == 0 { 30 } else { 100_000 }) as u32;
+                q.push(key, v);
+                want.push((key, v));
+                if rng.next_u64() % 3 == 0 {
+                    let (k, _) = q.pop().expect("pushed");
+                    assert!(k >= last);
+                    last = k;
+                    popped.push(k);
+                }
+            }
+            while let Some((k, _)) = q.pop() {
+                assert!(k >= last);
+                last = k;
+                popped.push(k);
+            }
+            assert_eq!(popped.len(), want.len());
+        }
+    }
+
+    /// `costs_to` over the flat edges with the radix heap gives exactly
+    /// the costs (and work) of the binary-heap search over the sectors, on
+    /// grids from open to mostly closed, through partial rebuilds.
+    #[test]
+    fn costs_to_matches_the_reference_search() {
+        let mut rng = crate::engine::sim::rng::SimRng::new(13);
+        for density in [0u64, 10, 25, 45] {
+            let (w, h) = (150u32, 110u32);
+            let mut cells: Vec<bool> = (0..w * h).map(|_| rng.next_u64() % 100 >= density).collect();
+            let mut g = Hier::new(w, h);
+            g.refresh(&|x: u32, z: u32| x < w && z < h && cells[(z * w + x) as usize]);
+            let mut scratch = Scratch::default();
+            let mut out = Vec::new();
+            for round in 0..15 {
+                for _ in 0..1 + rng.next_u64() % 3 {
+                    let (x0, z0) = ((rng.next_u64() % w as u64) as u32, (rng.next_u64() % h as u64) as u32);
+                    let (dx, dz) = if rng.next_u64() % 4 == 0 { (1 + (rng.next_u64() % 50) as u32, 1) } else { (1 + (rng.next_u64() % 5) as u32, 1 + (rng.next_u64() % 5) as u32) };
+                    let r = Rect { x0, z0, x1: (x0 + dx).min(w), z1: (z0 + dz).min(h) };
+                    let fill = rng.next_u64() % 2 == 0;
+                    for z in r.z0..r.z1 {
+                        for x in r.x0..r.x1 {
+                            cells[(z * w + x) as usize] = fill;
+                        }
+                    }
+                    g.mark(r);
+                }
+                let open = |x: u32, z: u32| x < w && z < h && cells[(z * w + x) as usize];
+                g.refresh(&open);
+                for _ in 0..4 {
+                    let goal = ((rng.next_u64() % w as u64) as u32, (rng.next_u64() % h as u64) as u32);
+                    let (mut a, mut b) = (0, 0);
+                    // (One scratch and output reused throughout, as in play.)
+                    g.costs_to(&open, &mut scratch, goal, &mut out, &mut a);
+                    assert_eq!(out, costs_to_reference(&g, &open, goal, &mut b), "density {density} round {round} goal {goal:?}");
+                    assert_eq!(a, b);
+                }
+            }
+        }
+    }
+
     /// Every in-sector edge is the exact shortest in-sector cost (a full
     /// Dijkstra over the grid), on grids from open to mostly closed, with
     /// sectors cut short by the map edge.
