@@ -272,7 +272,7 @@ pub struct Cli {
     pub fa: Option<PathBuf>,
 
     /// Whose Lua to run, without naming its init file: `faf` (the default),
-    /// `faf-coop` (FAF's co-op: the FAF client's bin/init_coop.lua, for the
+    /// `faf-coop-campaigns` (FAF's co-op: the FAF client's bin/init_coop.lua, for the
     /// co-op missions from the skirmish lobby), `base` (Forged Alliance's
     /// own, with the campaign: the game folder's bin/SupComDataPath.lua) or
     /// `loud` (the game folder's LOUD release or

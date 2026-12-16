@@ -82,7 +82,7 @@ beside it start it on one of four:
 
 They're .bat files on Windows, .command on macOS (the first time, right-click
 and choose Open, as for the app) and .sh on Linux. From a terminal it's
---game-type faf, faf-coop, base or loud.
+--game-type faf, faf-coop-campaigns, base or loud.
 
 
 Where things are

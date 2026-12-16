@@ -53,7 +53,7 @@ pub enum GameType {
 }
 
 impl GameType {
-    pub const NAMES: [&'static str; 4] = ["faf", "base", "loud", "faf-coop"];
+    pub const NAMES: [&'static str; 4] = ["faf", "base", "loud", "faf-coop-campaigns"];
 
     /// Init files inside the game folder, first found wins (`Faf`: none,
     /// it's searched for as `--fa` is; `FafCoop`: none, it's beside FAF's).
@@ -72,7 +72,7 @@ impl GameType {
             GameType::Faf => "--game-type faf",
             GameType::Base => "--game-type base",
             GameType::Loud => "--game-type loud",
-            GameType::FafCoop => "--game-type faf-coop",
+            GameType::FafCoop => "--game-type faf-coop-campaigns",
         }
     }
 }
@@ -84,7 +84,7 @@ impl std::str::FromStr for GameType {
             "faf" => Ok(GameType::Faf),
             "base" => Ok(GameType::Base),
             "loud" => Ok(GameType::Loud),
-            "faf-coop" => Ok(GameType::FafCoop),
+            "faf-coop-campaigns" => Ok(GameType::FafCoop),
             _ => Err(format!("unknown game type {s:?} (one of {})", GameType::NAMES.join(", "))),
         }
     }
@@ -116,7 +116,7 @@ pub struct Missing {
 /// since), then a FAF client data folder's.
 const INIT_FILES: [&str; 3] = ["init_local_development.lua", "setup/bin/init_local_development.lua", "bin/init_faf.lua"];
 
-/// The FAF client's co-op init file (`--game-type faf-coop`), written into
+/// The FAF client's co-op init file (`--game-type faf-coop-campaigns`), written into
 /// its `bin/` beside `init_faf.lua`.
 const COOP_INIT_FILE: &str = "init_coop.lua";
 
@@ -136,7 +136,7 @@ impl std::fmt::Display for Missing {
         if let Some((t, dir)) = &self.game_type
             && *t == GameType::FafCoop
         {
-            writeln!(f, "--game-type faf-coop: FAF's co-op code wasn't found: there's no {COOP_INIT_FILE} in\n  {}\n", dir.display())?;
+            writeln!(f, "--game-type faf-coop-campaigns: FAF's co-op code wasn't found: there's no {COOP_INIT_FILE} in\n  {}\n", dir.display())?;
             writeln!(f, "The FAF client writes it into its bin/ folder (beside init_faf.lua) the first time it starts a Co-op game:")?;
             writeln!(f, "host a Co-op game in the FAF client once, or give the init file with --init <FILE>.")?;
             return Ok(());
@@ -211,7 +211,7 @@ fn locate_in_game(game_type: GameType, explicit_game: Option<Given>, settings: S
     }
 }
 
-/// `--game-type faf-coop`: FAF found as usual, then the co-op init file
+/// `--game-type faf-coop-campaigns`: FAF found as usual, then the co-op init file
 /// beside its init file (the FAF client's `bin/`).
 fn locate_coop(explicit_fa: Option<Given>, explicit_game: Option<Given>, settings: Settings) -> Result<Install, Missing> {
     let found = locate_from(explicit_fa, explicit_game, settings)?;
@@ -978,7 +978,7 @@ mod tests {
 
     #[test]
     fn faf_coop_finds_init_coop_beside_init_faf() {
-        let dir = std::env::temp_dir().join(format!("rts-faf-coop-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rts-faf-coop-campaigns-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (client, game) = (dir.join("FAForever"), dir.join("game"));
         for f in [client.join("bin/init_faf.lua"), game.join(GAME_FILE)] {
@@ -992,8 +992,8 @@ mod tests {
         assert!(missing.to_string().contains("init_coop.lua"), "{missing}");
         std::fs::write(client.join("bin/init_coop.lua"), "").unwrap();
         let found = locate_coop(fa(), game_given(), Settings::default()).unwrap();
-        assert_eq!((found.init, found.init_from, found.game), (client.join("bin/init_coop.lua"), "--game-type faf-coop", game));
-        assert_eq!("faf-coop".parse::<GameType>(), Ok(GameType::FafCoop));
+        assert_eq!((found.init, found.init_from, found.game), (client.join("bin/init_coop.lua"), "--game-type faf-coop-campaigns", game));
+        assert_eq!("faf-coop-campaigns".parse::<GameType>(), Ok(GameType::FafCoop));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

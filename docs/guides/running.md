@@ -19,7 +19,7 @@ Tests have their own guide: [testing.md](testing.md).
 
 ```sh
 cargo run                                   # the main menu
-cargo run -- --game-type base               # on the base game's Lua (the campaign); also faf, faf-coop, loud
+cargo run -- --game-type base               # on the base game's Lua (the campaign); also faf, faf-coop-campaigns, loud
 cargo run -- --session                      # straight into a skirmish: Seton's Clutch, AIs, 1x speed
 cargo run -q -- --headless --ticks 400      # 40 game seconds with no window, as fast as possible
 grep -n ERROR game.log                      # the first error
@@ -651,7 +651,7 @@ What runs differently on game code that isn't FAF's (`engine::game_code::GameCod
 
 | | FAF | LOUD | other (base game) |
 |---|---|---|---|
-| The engine's hooks (`/engine_hook`: PiP, replay timeline, 63-slot lobby, the campaign Launch button's pointer to `--game-type base` / `faf-coop`) | on | off | off |
+| The engine's hooks (`/engine_hook`: PiP, replay timeline, 63-slot lobby, the campaign Launch button's pointer to `--game-type base` / `faf-coop-campaigns`) | on | off | off |
 | Option setters run when an interface starts | sound and video | all (moho's `OPTIONS_Apply`) | all |
 | `--session`: options the code's lobby defaults (`lobbyoptions.lua`, `/lua/CustomOptions`) | no | yes | yes |
 | `--session`: the AI, when the code's lobby list has no 'adaptive' | - | its first ('loud') | its first |
@@ -692,13 +692,13 @@ Faction = 'uef' })`).
 ### Co-op (FAF's)
 
 FAF plays the operations as co-op instead: its co-op mod's maps (`type = 'campaign_coop'`), picked
-in the skirmish lobby. `--game-type faf-coop` runs the FAF client's `bin/init_coop.lua`
+in the skirmish lobby. `--game-type faf-coop-campaigns` runs the FAF client's `bin/init_coop.lua`
 ([packaging.md](packaging.md)). A `--map` of a co-op map is set up as the co-op lobby launches
 one (fa-coop's `LobbyComm.LaunchGame` hook): you at `Player1` (`--faction`), every army that
 isn't a `Player` one scripted by the operation, the other `Player` armies left out.
 
 ```sh
-cargo run -- --game-type faf-coop --map /maps/x1ca_coop_001/x1ca_coop_001_scenario.lua
+cargo run -- --game-type faf-coop-campaigns --map /maps/x1ca_coop_001/x1ca_coop_001_scenario.lua
 ```
 
 Without a FAF client, the same files from source: clone `FAForever/fa-coop` and
