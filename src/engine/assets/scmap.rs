@@ -2,7 +2,8 @@
 //! props for the sim ([`read_terrain`]), plus lighting, strata, decals and
 //! the texture blobs for the renderer ([`read_render`]). Versions 56 (FAF /
 //! Ozonex editor) and 60 (FA) differ only in an extra minimap float and the
-//! skybox section.
+//! skybox section. Version 53 (the original Supreme Commander's maps, e.g.
+//! FAF's co-op `SCCA_Coop_*`) differs in the marked `[v53: ...]` places.
 //!
 //! Layout (verified against stock FA maps, e.g. SCMP_009):
 //! ```text
@@ -10,23 +11,28 @@
 //! i32 previewLen  [previewLen] DDS
 //! i32 version (56 vanilla / 60 FA)
 //! i32 hmWidth  i32 hmHeight  f32 heightScale  u16[(hmWidth+1)*(hmHeight+1)]
-//! u8 0  cstr terrainShader  cstr background  cstr skyCube
-//! i32 n  n x (cstr name, cstr path)            -- environment cube maps
+//! u8 0 [v53: none]  cstr terrainShader  cstr background  cstr skyCube
+//! i32 n  n x (cstr name, cstr path)            -- environment cube maps [v53: cstr path, the default]
 //! f32 lightingMult  3f sunDir  3f ambience  3f sunColor  3f shadow  4f specular
 //! f32 bloom  3f fogColor  f32 fogStart  f32 fogEnd
 //! u8 hasWater  f32 surface  f32 deep  f32 abyss  ...rest of water settings
 //! i32 n  n x wave generator
 //! 6 x i32 minimap colours  [f32 if version > 56]
 //! 10 x (cstr albedo, f32 scale)  9 x (cstr normal, f32 scale)  i32  i32
+//!   [v53: no minimap colours; cstr tileset  i32 6  6 x (cstr albedo, cstr normal,
+//!    f32 albedo scale, f32 normal scale): strata 0-4 and the upper one, 9]
 //! i32 n  n x decal   i32 n  n x decal group   i32 w  i32 h
 //! i32 n  n x [i32 len] DDS normal map (several on 81 km maps)  [i32 len] DDS mask low  [i32 len] DDS mask high
+//!   [v53: i32 1  [i32 len] DDS mask low, no high mask (it has strata 1-4 only)]
 //! i32 n  n x [i32 len] DDS water map   3 x u8[(w/2)*(h/2)] foam/flatness/depth bias
 //! u8[w*h] terrain type codes (see /lua/TerrainTypes.lua)
 //! [skybox if version >= 60]
 //! i32 n  n x (cstr blueprint, 3f position, 3f rotX, 3f rotY, 3f rotZ, 3f scale)
 //! ```
 //! Section layout cross-checked against FAF's Neroxis map generator
-//! (`SCMapImporter`) and verified to consume stock maps exactly to EOF.
+//! (`SCMapImporter`) and verified to consume stock maps exactly to EOF; the
+//! v53 differences from the HazardX loader in the Ozonex editor (`Map.cs`),
+//! verified to consume FAF's co-op v53 maps exactly to EOF.
 //! World height of a sample = `sample * heightScale` (scale is usually 1/128).
 
 use std::io;
@@ -375,19 +381,29 @@ fn parse(bytes: &[u8], render: bool) -> io::Result<(TerrainData, Option<MapRende
 /// Parses everything; the large blobs are kept only when `render`.
 fn parse_all(bytes: &[u8], render: bool) -> io::Result<(TerrainData, MapRender)> {
     let (header, heightmap, mut r) = read_heightmap_inner(bytes)?;
-    if header.version < 56 {
-        return Err(invalid(format!("scmap version {} not supported (FA maps are 56 or 60)", header.version)));
+    // Versions 53 (the original game's) to 60; 52 and older carry a
+    // trailing i16 after the terrain types and are unchecked.
+    if header.version < 53 {
+        return Err(invalid(format!("scmap version {} not supported (53, 56 or 60)", header.version)));
     }
+    let old = header.version < 56;
     let mut m = MapRender::default();
-    r.u8()?;
+    if !old {
+        r.u8()?;
+    }
     m.shader = string(&mut r)?;
     m.background = string(&mut r)?;
     m.sky_cube = string(&mut r)?;
-    let cubemaps = r.i32()?;
-    for _ in 0..cubemaps.max(0) {
-        let name = r.cstr()?.to_string();
-        let path = r.cstr()?.to_string();
-        m.environment_cubes.push((name, path));
+    if old {
+        // One cube map: the default one (the editors name it so).
+        m.environment_cubes.push(("<default>".to_string(), string(&mut r)?));
+    } else {
+        let cubemaps = r.i32()?;
+        for _ in 0..cubemaps.max(0) {
+            let name = r.cstr()?.to_string();
+            let path = r.cstr()?.to_string();
+            m.environment_cubes.push((name, path));
+        }
     }
     let l = &mut m.lighting;
     l.multiplier = r.f32()?;
@@ -442,16 +458,35 @@ fn parse_all(bytes: &[u8], render: bool) -> io::Result<(TerrainData, MapRender)>
             });
         }
     }
-    let [contour_interval, deep_water, contour, shore, land_start, land_end] = [r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?];
-    m.minimap = MinimapColors { contour_interval, deep_water: deep_water as u32, contour: contour as u32, shore: shore as u32, land_start: land_start as u32, land_end: land_end as u32 };
-    if header.version > 56 {
-        r.take(4)?;
-    }
-    for s in m.albedo.iter_mut() {
-        *s = Stratum { path: string(&mut r)?, scale: r.f32()? };
-    }
-    for s in m.normals.iter_mut() {
-        *s = Stratum { path: string(&mut r)?, scale: r.f32()? };
+    if old {
+        // No minimap colours (left 0: the shader's own tints). A tileset name
+        // ("No Tileset"), then six strata, albedo and normals together: the
+        // lower five and the upper one; 5-8 are empty.
+        r.cstr()?;
+        let strata = r.i32()?;
+        if strata != 6 {
+            return Err(invalid(format!("scmap v{}: {strata} strata, not 6", header.version)));
+        }
+        for i in [0, 1, 2, 3, 4, 9] {
+            let (albedo, normal) = (string(&mut r)?, string(&mut r)?);
+            let [albedo_scale, normal_scale] = f32x::<2>(&mut r)?;
+            m.albedo[i] = Stratum { path: albedo, scale: albedo_scale };
+            if let Some(n) = m.normals.get_mut(i) {
+                *n = Stratum { path: normal, scale: normal_scale };
+            }
+        }
+    } else {
+        let [contour_interval, deep_water, contour, shore, land_start, land_end] = [r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?];
+        m.minimap = MinimapColors { contour_interval, deep_water: deep_water as u32, contour: contour as u32, shore: shore as u32, land_start: land_start as u32, land_end: land_end as u32 };
+        if header.version > 56 {
+            r.take(4)?;
+        }
+        for s in m.albedo.iter_mut() {
+            *s = Stratum { path: string(&mut r)?, scale: r.f32()? };
+        }
+        for s in m.normals.iter_mut() {
+            *s = Stratum { path: string(&mut r)?, scale: r.f32()? };
+        }
     }
     r.take(8)?;
     let decals = r.i32()?;
@@ -491,8 +526,13 @@ fn parse_all(bytes: &[u8], render: bool) -> io::Result<(TerrainData, MapRender)>
             m.normal_map = b;
         }
     }
+    if old {
+        r.take(4)?; // 1: one mask
+    }
     m.mask_low = blob(&mut r, render)?;
-    m.mask_high = blob(&mut r, render)?;
+    if !old {
+        m.mask_high = blob(&mut r, render)?;
+    }
     let water_maps = r.i32()?;
     for i in 0..water_maps.max(0) {
         let b = blob(&mut r, render && i == 0)?;
@@ -668,5 +708,71 @@ mod tests {
             eprintln!("  decals {} e.g. {:?}", m.decals.len(), m.decals.first());
             eprintln!("  blobs normal {} masks {} {} water {}", m.normal_map.len(), m.mask_low.len(), m.mask_high.len(), m.water_map.len());
         }
+    }
+
+    /// A version 53 map (the original game's layout: one cube map, six
+    /// strata with their normals, one mask), built here: parses to its end,
+    /// with the strata in their FA slots (0-4 and the upper, 9).
+    #[test]
+    fn parses_a_version_53_map() {
+        let mut b: Vec<u8> = Vec::new();
+        let i = |b: &mut Vec<u8>, v: i32| b.extend(v.to_le_bytes());
+        let f = |b: &mut Vec<u8>, n: usize| b.extend(std::iter::repeat_n(1.0f32.to_le_bytes(), n).flatten());
+        let s = |b: &mut Vec<u8>, t: &str| b.extend(t.bytes().chain([0]));
+        b.extend(b"Map\x1a");
+        i(&mut b, 2);
+        b.extend(0xBEEF_FEEDu32.to_le_bytes());
+        i(&mut b, 2);
+        f(&mut b, 2); // width, height
+        i(&mut b, 0);
+        b.extend(0i16.to_le_bytes());
+        i(&mut b, 0); // no preview
+        i(&mut b, 53);
+        i(&mut b, 2); // heightmap 2x2 cells
+        i(&mut b, 2);
+        f(&mut b, 1);
+        b.extend([0u8; 9 * 2]);
+        for t in ["TTerrain", "/bg.dds", "/sky.dds", "/cube.dds"] {
+            s(&mut b, t);
+        }
+        f(&mut b, 23); // lighting
+        b.push(1); // water
+        f(&mut b, 3 + 3 + 2 + 7 + 3 + 3 + 2);
+        s(&mut b, "/water_cube.dds");
+        s(&mut b, "/ramp.dds");
+        f(&mut b, 4);
+        for _ in 0..4 {
+            f(&mut b, 2);
+            s(&mut b, "/wave.dds");
+        }
+        i(&mut b, 0); // wave generators
+        s(&mut b, "No Tileset");
+        i(&mut b, 6);
+        for k in 0..6 {
+            s(&mut b, &format!("/albedo{k}.dds"));
+            s(&mut b, &format!("/normal{k}.dds"));
+            f(&mut b, 2);
+        }
+        i(&mut b, 0);
+        i(&mut b, 0);
+        i(&mut b, 0); // decals
+        i(&mut b, 0); // decal groups
+        i(&mut b, 2);
+        i(&mut b, 2);
+        for n in [1, 0, 1, 0, 1, 0] {
+            i(&mut b, n); // normal map count + blob, mask count + blob, water map count + blob
+        }
+        b.extend([0u8; 3]); // foam, flatness, depth bias (1x1 each)
+        b.extend([0u8; 4]); // terrain types
+        i(&mut b, 0); // props
+
+        let (t, m) = read_render(&b).unwrap();
+        assert_eq!(t.header.version, 53);
+        assert_eq!(m.environment_cubes, vec![("<default>".to_string(), "/cube.dds".to_string())]);
+        let albedo: Vec<&str> = m.albedo.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(albedo, ["/albedo0.dds", "/albedo1.dds", "/albedo2.dds", "/albedo3.dds", "/albedo4.dds", "", "", "", "", "/albedo5.dds"]);
+        assert_eq!(m.normals[4].path, "/normal4.dds");
+        assert!(m.normals[5].path.is_empty() && m.mask_high.is_empty());
+        assert_eq!(m.minimap, MinimapColors::default());
     }
 }
