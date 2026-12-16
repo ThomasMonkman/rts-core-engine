@@ -444,15 +444,27 @@ impl NavGrid {
     /// (only sectors that changed are rebuilt; a new class builds all of
     /// its own). Call before searching; the search itself only reads.
     pub fn refresh(&mut self) {
-        for c in 0..self.classes.len() {
-            let class = NavClass(c as u8);
-            if self.ready & class.bit() == 0 {
-                continue;
-            }
-            let mut h = self.hier[c].take().unwrap_or_else(|| crate::engine::sim::hpa::Hier::new(self.width, self.height));
+        use rayon::prelude::*;
+        // Each class's graph is refreshed from its own open cells only, so
+        // stale classes refresh in parallel (each gives the same graph
+        // whichever thread runs it).
+        let mut graphs: Vec<(usize, crate::engine::sim::hpa::Hier)> = (0..self.classes.len())
+            .filter(|&c| self.ready & NavClass(c as u8).bit() != 0)
+            .map(|c| (c, self.hier[c].take().unwrap_or_else(|| crate::engine::sim::hpa::Hier::new(self.width, self.height))))
+            .collect();
+        let stale = graphs.iter().filter(|(_, h)| !h.is_fresh()).count();
+        let this = &*self;
+        let run = |(c, h): &mut (usize, crate::engine::sim::hpa::Hier)| {
             // Spanned only when there is work (this runs every tick).
-            let _s = (!h.is_fresh()).then(|| crate::prof_span!("nav refresh class", class = %self.classes[c].name));
-            h.refresh(&self.open_at(class));
+            let _s = (!h.is_fresh()).then(|| crate::prof_span!("nav refresh class", class = %this.classes[*c].name));
+            h.refresh(&this.open_at(NavClass(*c as u8)));
+        };
+        if stale > 1 {
+            graphs.par_iter_mut().for_each(run);
+        } else {
+            graphs.iter_mut().for_each(run);
+        }
+        for (c, h) in graphs {
             self.hier[c] = Some(h);
         }
     }
