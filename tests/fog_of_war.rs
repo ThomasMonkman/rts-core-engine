@@ -2,17 +2,20 @@
 //! on, a view army's snapshots carry only what its side knows (enemies seen
 //! now, radar blips, remembered structures) and a fog texture whose
 //! incremental row updates add up to the sim's current grids; with `'none'`
-//! (or no view army) everything is there. Runs the default skirmish (two AI
+//! (or no view army) everything is there; a view nobody set is the client's
+//! own army's. Runs the default skirmish (two AI
 //! armies) plus `dev/scenes/fight.lua`. Needs FAF's Lua and game data; fails
 //! without them (`RTS_SKIP_DATA_TESTS=1` skips).
 
-use rts_core_engine::engine::snapshot::{FogUpdate, Sighting, Snapshot};
+use rts_core_engine::engine::snapshot::{FogUpdate, Sighting, Snapshot, View};
 use rts_core_engine::engine::{self, sim};
 use rts_core_engine::test_data::GameData;
 
-fn game(data: &GameData, fog: &str) -> engine::Engine {
+/// The fight with fog option `fog`, this client playing `human_army`
+/// (`None`: an observer).
+fn game(data: &GameData, fog: &str, human_army: Option<u32>) -> engine::Engine {
     let mut engine = data.engine();
-    let session = engine::session::SessionConfig { script: Some("dev/scenes/fight.lua".into()), ticks: Some(0), fog_of_war: Some(fog.into()), ..Default::default() };
+    let session = engine::session::SessionConfig { script: Some("dev/scenes/fight.lua".into()), ticks: Some(0), fog_of_war: Some(fog.into()), human_army, ..Default::default() };
     engine.start(&session).expect("session");
     engine
 }
@@ -47,13 +50,18 @@ impl Texture {
     }
 }
 
-/// Runs `ticks` ticks viewing as `army`, checking every snapshot with
-/// `check` (against the sim as it is when the snapshot was made), and
-/// returns the fog texture the updates built.
-fn view(data: &GameData, fog: &str, army: Option<u32>, ticks: u32, mut check: impl FnMut(&engine::Engine, &Snapshot)) -> (engine::Engine, Texture) {
-    let mut engine = game(data, fog);
+/// Runs `ticks` ticks viewing as `army` (`None`: an observer), checking
+/// every snapshot with `check` (against the sim as it is when the snapshot
+/// was made), and returns the fog texture the updates built.
+fn view(data: &GameData, fog: &str, army: Option<u32>, ticks: u32, check: impl FnMut(&engine::Engine, &Snapshot)) -> (engine::Engine, Texture) {
+    seen_as(data, fog, None, View::of_focus_army(army), ticks, check)
+}
+
+/// [`view`] with the view as `view` says, this client playing `human_army`.
+fn seen_as(data: &GameData, fog: &str, human_army: Option<u32>, view: View, ticks: u32, mut check: impl FnMut(&engine::Engine, &Snapshot)) -> (engine::Engine, Texture) {
+    let mut engine = game(data, fog, human_army);
     let (sink, rx, request) = engine::snapshot::channel();
-    request.lock().unwrap().view = engine::snapshot::View::of_focus_army(army);
+    request.lock().unwrap().view = view;
     engine.set_snapshot_sink(sink);
     let mut texture = Texture::default();
     for _ in 0..ticks {
@@ -133,6 +141,31 @@ fn none_and_observers_see_everything() {
         drop(engine);
         assert!(!texture.on, "{fog} {army:?}: fog off");
     }
+}
+
+/// A view no interface handed over fails safe: the client's own army's
+/// (here army 1's: the same snapshots as viewing as army 1, enemies it
+/// can't see left out), not everything; a client with no army (an
+/// observer) still sees everything.
+#[test]
+fn an_unset_view_is_the_clients_own_army() {
+    let Some(data) = rts_core_engine::test_data::require_game("fog_of_war") else {
+        return;
+    };
+    let shown = |human_army: Option<u32>, view: View| {
+        let mut shown = Vec::new();
+        let (_, texture) = seen_as(&data, "explored", human_army, view, 150, |_, snap| shown.push(snap.entities.iter().map(|v| (v.id, v.sighting)).collect::<Vec<_>>()));
+        (shown, texture.on)
+    };
+    let (unset, fogged) = shown(Some(1), View::Unset);
+    let (army, _) = shown(Some(1), View::Army(1));
+    assert!(fogged, "fog of war on");
+    assert!(unset == army, "the same snapshots as army 1's view");
+    let (observer_client, fogged) = shown(None, View::Unset);
+    let (observer, _) = shown(None, View::Observer);
+    assert!(!fogged, "an observer client: no fog");
+    assert!(observer_client == observer, "an observer client sees everything");
+    assert!(observer.last().map(Vec::len) > unset.last().map(Vec::len), "army 1 sees less than an observer");
 }
 
 /// 'unexplored': the texture starts black away from army 1's side, and its

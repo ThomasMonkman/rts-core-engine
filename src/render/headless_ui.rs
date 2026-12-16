@@ -317,7 +317,7 @@ impl Driver {
 mod tests {
     use super::*;
     use rts_core_engine::engine;
-    use rts_core_engine::engine::snapshot::View;
+    use rts_core_engine::engine::snapshot::{Sighting, View};
 
     /// One headless game of `ticks` with the interface for `player` (also
     /// the session's human army; `None`: an observer), which runs `ui_lua`
@@ -375,5 +375,58 @@ mod tests {
         let (second, again, _) = game(&data, 150, "b", None, ping(), |_| {});
         assert_eq!(callbacks(&again), sent, "the same commands on the same ticks");
         assert_eq!(second, first, "the same game");
+    }
+
+    /// What a game's snapshots showed of army 2 (an enemy of army 1, its
+    /// base across the map): its entities shown as seen, those shown any
+    /// other way (blips, remembered structures), and whether a fog texture
+    /// came.
+    #[derive(Debug, Default)]
+    struct Shown {
+        enemy_seen: usize,
+        enemy_unseen: usize,
+        fog: bool,
+    }
+
+    fn shown(data: &rts_core_engine::test_data::GameData, player: Option<u32>, name: &str) -> (Shown, View) {
+        let mut shown = Shown::default();
+        let (_, _, view) = game(data, 80, name, player, None, |snap| {
+            for v in snap.entities.iter().filter(|v| v.army == 2) {
+                if v.sighting == Sighting::Seen {
+                    shown.enemy_seen += 1;
+                } else {
+                    shown.enemy_unseen += 1;
+                }
+            }
+            shown.fog |= matches!(snap.fog, Some(engine::snapshot::FogUpdate::Grid { .. }));
+        });
+        (shown, view)
+    }
+
+    /// The interface plays army 1: it hands the sim army 1's view, and its
+    /// snapshots never show army 2's units, which army 1 can't see yet
+    /// (only blips or remembered structures could come).
+    #[test]
+    fn a_players_interface_sees_through_its_armys_fog() {
+        let Some(data) = rts_core_engine::test_data::require_game("headless interface") else {
+            return;
+        };
+        let (shown, view) = shown(&data, Some(1), "army");
+        assert_eq!(view, View::Army(1), "the interface handed over its army's view");
+        assert!(shown.fog, "fog of war on: {shown:?}");
+        assert_eq!(shown.enemy_seen, 0, "no enemy unit army 1 can't see: {shown:?}");
+    }
+
+    /// An observer's interface hands over an observer's view and sees every
+    /// army as it is.
+    #[test]
+    fn an_observers_interface_sees_everything() {
+        let Some(data) = rts_core_engine::test_data::require_game("headless interface") else {
+            return;
+        };
+        let (shown, view) = shown(&data, None, "observer");
+        assert_eq!(view, View::Observer, "the interface handed over an observer's view");
+        assert!(!shown.fog, "no fog: {shown:?}");
+        assert!(shown.enemy_seen > 0 && shown.enemy_unseen == 0, "army 2 shown as it is: {shown:?}");
     }
 }
