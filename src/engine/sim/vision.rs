@@ -1080,6 +1080,12 @@ impl IntelGrids {
         self.seen_ever.get(&unit).is_some_and(|m| m.0 & (1 << army.min(MAX_ARMIES)) != 0)
     }
 
+    /// The armies (up to [`MAX_ARMIES`]) that have had eyes on `unit`:
+    /// `ever_seen(army, unit)` for every army at once.
+    pub fn ever_seen_mask(&self, unit: EntityId) -> u64 {
+        self.seen_ever.get(&unit).map_or(0, |m| m.0)
+    }
+
     /// Whether `army` has ever seen `unit` optically (`IsSeenEver`).
     pub fn ever_seen_optically(&self, army: u32, unit: EntityId) -> bool {
         self.seen_ever.get(&unit).is_some_and(|m| m.1 & (1 << army.min(MAX_ARMIES)) != 0)
@@ -1123,6 +1129,15 @@ impl IntelGrids {
             out
         };
         [share(seen), share(radar), share(sonar), share(omni)]
+    }
+
+    /// The armies `a` (up to [`MAX_ARMIES`]) for which `detect(a, e).any()`:
+    /// what each army knows of `e` from one lookup per sensor (sharing
+    /// included). Stealth that a sight would override doesn't matter here:
+    /// a seen unit is detected anyway.
+    pub fn detecting(&self, e: &crate::engine::sim::entity::Entity) -> u64 {
+        let [seen, radar, sonar, omni] = self.masks(e);
+        seen | radar | sonar | omni
     }
 
     /// The enemy armies detecting unit `e` now (its own side doesn't count),
@@ -1388,6 +1403,7 @@ mod tests {
                 let m = g.masks(e);
                 assert_eq!(m[0] >> a & 1 == 1 && a != owner, expect, "unit {} army {a}", e.id);
                 assert_eq!([m[1] >> a & 1 == 1, m[2] >> a & 1 == 1, m[3] >> a & 1 == 1], [d.radar, d.sonar, d.omni], "unit {} army {a}", e.id);
+                assert_eq!(g.detecting(e) >> a & 1 == 1, d.any(), "unit {} army {a}", e.id);
                 if expect {
                     assert!(g.ever_seen(a, e.id));
                 }
@@ -1420,6 +1436,10 @@ mod tests {
         assert!(!g.detection(3, p, Layer::Sub).radar, "radar doesn't see under water");
         assert!(g.detection(3, FxVec3::from_f64(205.0, 0.0, 200.0), Layer::Air).seen);
         assert!(!g.detection(1, p, Layer::Land).any(), "enemies get nothing");
+        unit(&mut w, 1, 60.0, 50.0, 0.0);
+        unit(&mut w, 4, 210.0, 200.0, 0.0);
+        g.update(&w, |_| None);
+        assert_detecting_matches(&g, &w);
     }
 
     /// Vision explores for good (radar doesn't), allies share it, and the
@@ -1459,6 +1479,15 @@ mod tests {
         assert!(row.iter().all(|&l| l == UNEXPLORED), "enemies get nothing");
     }
 
+    /// `detecting` answers as `detect(a, e).any()` for every unit and army.
+    fn assert_detecting_matches(g: &IntelGrids, w: &EntityWorld) {
+        for e in w.iter().filter(|e| e.unit.is_some()) {
+            for a in 0..=4u32 {
+                assert_eq!(g.detecting(e) >> a & 1 == 1, g.detect(a, e).any(), "unit {} army {a}", e.id);
+            }
+        }
+    }
+
     fn give(w: &mut EntityWorld, id: EntityId, t: IntelType, radius: f64) {
         w.get_mut(id).unwrap().cold.intel.insert(t, IntelState { enabled: true, radius: Fx::from_num(radius) });
     }
@@ -1480,6 +1509,7 @@ mod tests {
         assert!(g.ever_seen(1, ghost) && !g.ever_seen_optically(1, ghost), "sighted, never seen");
         assert!(g.changes.iter().any(|c| c.unit == ghost && c.recon == Recon::Omni && c.on), "Omni on");
         assert!(!g.changes.iter().any(|c| c.unit == ghost && c.recon == Recon::LosNow), "no LOSNow under omni");
+        assert_detecting_matches(&g, &w);
     }
 
     #[test]
@@ -1501,6 +1531,8 @@ mod tests {
         let g2 = grids(&w2);
         assert!(g2.detect(1, w2.get(hidden).unwrap()).seen, "stealth doesn't stop vision");
         assert!(g2.detect(1, w2.get(hidden).unwrap()).radar, "and a seen unit reads on radar (probe_re2_misc ST)");
+        assert_detecting_matches(&g, &w2);
+        assert_detecting_matches(&g2, &w2);
     }
 
     /// probe_intel_jam: a jammer's `JammerBlips` fakes sit 0..radius from
