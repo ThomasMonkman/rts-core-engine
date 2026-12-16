@@ -651,7 +651,7 @@ What runs differently on game code that isn't FAF's (`engine::game_code::GameCod
 
 | | FAF | LOUD | other (base game) |
 |---|---|---|---|
-| The engine's hooks (`/engine_hook`: PiP, replay timeline, 63-slot lobby) | on | off | off |
+| The engine's hooks (`/engine_hook`: PiP, replay timeline, 63-slot lobby, the campaign Launch button's pointer to `--game-type base`) | on | off | off |
 | Option setters run when an interface starts | sound and video | all (moho's `OPTIONS_Apply`) | all |
 | `--session`: options the code's lobby defaults (`lobbyoptions.lua`, `/lua/CustomOptions`) | no | yes | yes |
 | `--session`: the AI, when the code's lobby list has no 'adaptive' | - | its first ('loud') | its first |

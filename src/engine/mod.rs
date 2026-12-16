@@ -1186,6 +1186,8 @@ pub(crate) const LUA_OVERRIDES: &[(&str, &[u8])] = &[
     ("/engine_hook/lua/system/debug.lua", include_bytes!("../lua_overrides/engine_hook/lua/system/debug.lua")),
     ("/engine_hook/lua/ui/game/gamemain.lua", include_bytes!("../lua_overrides/engine_hook/lua/ui/game/gamemain.lua")),
     ("/engine_hook/lua/options/options.lua", include_bytes!("../lua_overrides/engine_hook/lua/options/options.lua")),
+    // FAF's campaign Launch button: says to run on the base game's Lua.
+    ("/engine_hook/lua/ui/campaign/operationbriefing.lua", include_bytes!("../lua_overrides/engine_hook/lua/ui/campaign/operationbriefing.lua")),
 ];
 
 /// The engine's hook folder, after the init file's `hook` folders: its

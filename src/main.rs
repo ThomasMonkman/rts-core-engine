@@ -277,8 +277,18 @@ fn main() -> std::process::ExitCode {
         // The audit-table run is a headless machine command even without
         // the flag's pair (it prints a table; it never asks for installs).
         // `--game-type`'s init file not in the game folder: a picker for
-        // FAF's Lua would be the wrong question.
-        Err(missing) if cli.headless || cli.audit_table || missing.game_type.is_some() => {
+        // FAF's Lua would be the wrong question, so say what's missing.
+        Err(missing) if missing.game_type.is_some() && !cli.headless && !cli.audit_table => {
+            tracing::error!("{missing}");
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Game files not found")
+                .set_description(format!("{missing}"))
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            return std::process::ExitCode::from(EXIT_START_FAILED);
+        }
+        Err(missing) if cli.headless || cli.audit_table => {
             tracing::error!("{missing}");
             return std::process::ExitCode::from(EXIT_START_FAILED);
         }

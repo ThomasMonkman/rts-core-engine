@@ -99,9 +99,9 @@ pub struct Given {
 #[derive(Debug, Default)]
 pub struct Missing {
     pub fa: bool,
-    /// The init files `--game-type` looked for in the game folder, when
-    /// they're what's missing.
-    pub game_type: Option<GameType>,
+    /// `--game-type` and the game folder it looked in, when its init file
+    /// is what's missing.
+    pub game_type: Option<(GameType, PathBuf)>,
     pub game: bool,
     pub fa_given: Option<Given>,
     pub game_given: Option<Given>,
@@ -125,10 +125,18 @@ impl std::fmt::Display for Missing {
             }
             writeln!(f, "  Give its install folder with --game-dir <DIR> (or RTS_GAME_DIR).")?;
         }
-        if let (true, Some(t)) = (self.fa, self.game_type) {
-            writeln!(f, "--game-type {}: the game folder has none of {}.", GameType::NAMES[t as usize], t.init_files().join(", "))?;
-            writeln!(f, "  Give the init file with --init <FILE> instead.")?;
-        } else if self.fa {
+        if let Some((t, game)) = &self.game_type {
+            let name = GameType::NAMES[*t as usize];
+            writeln!(f, "--game-type {name}: its game code wasn't found in the Forged Alliance folder\n  {}\n", game.display())?;
+            writeln!(f, "Looked for {}.", t.init_files().join(", or "))?;
+            if *t == GameType::Loud {
+                writeln!(f, "Install LOUD into that folder (github.com/LOUD-Project), or give its init file with --init <FILE>.")?;
+            } else {
+                writeln!(f, "Give the init file with --init <FILE>, or the Forged Alliance folder with --game-dir <DIR>.")?;
+            }
+            return Ok(());
+        }
+        if self.fa {
             match &self.fa_given {
                 Some(g) if !g.path.exists() => writeln!(f, "FAF's Lua wasn't found: {} (given with {}) doesn't exist.", g.path.display(), g.by)?,
                 Some(g) => {
@@ -167,11 +175,11 @@ fn given_path(flag: Option<&Path>, by: &'static str, var: &'static str) -> Optio
 /// Finds both locations.
 pub fn locate(overrides: &Overrides) -> Result<Install, Missing> {
     let game = given_path(overrides.game.as_deref(), "--game-dir", "RTS_GAME_DIR");
-    match (overrides.fa.as_deref(), overrides.game_type) {
-        (None, Some(t)) if t != GameType::Faf => locate_in_game(t, game, read_settings()),
-        // `faf` searches as usual, but not with RTS_FA's other Lua.
-        (None, Some(_)) => locate_from(None, game, read_settings()),
-        (fa, _) => locate_from(given_path(fa, "--fa", "RTS_FA"), game, read_settings()),
+    match overrides.game_type {
+        // (The command line refuses `--game-type` with `--fa`.)
+        Some(t) if t != GameType::Faf && overrides.fa.is_none() => locate_in_game(t, game, read_settings()),
+        // `faf` is the usual search (RTS_FA included).
+        _ => locate_from(given_path(overrides.fa.as_deref(), "--fa", "RTS_FA"), game, read_settings()),
     }
 }
 
@@ -182,7 +190,7 @@ fn locate_in_game(game_type: GameType, explicit_game: Option<Given>, settings: S
     };
     match game_type.init_files().iter().map(|f| game.join(f)).find(|f| f.is_file()) {
         Some(init) => Ok(Install { init, game, init_from: game_type.found_by(), game_from }),
-        None => Err(Missing { fa: true, game_type: Some(game_type), ..Default::default() }),
+        None => Err(Missing { fa: true, game_type: Some((game_type, game)), ..Default::default() }),
     }
 }
 
@@ -934,7 +942,7 @@ mod tests {
         assert_eq!(locate_in_game(GameType::Loud, given(), Settings::default()).unwrap().init, game.join("LOUD/bin/LoudDataPath.lua"));
         std::fs::remove_file(game.join("bin/SupComDataPath.lua")).unwrap();
         let missing = locate_in_game(GameType::Base, given(), Settings::default()).unwrap_err();
-        assert!(missing.fa && !missing.game && missing.game_type == Some(GameType::Base));
+        assert!(missing.fa && !missing.game && matches!(missing.game_type, Some((GameType::Base, _))));
         assert!(missing.to_string().contains("bin/SupComDataPath.lua"), "{missing}");
         let _ = std::fs::remove_dir_all(&game);
     }
