@@ -321,12 +321,14 @@ fn recorded_commands_replay_to_the_same_state() {
     let run = |record: Option<&std::path::Path>, replay: Option<&std::path::Path>| -> u64 {
         let (mut engine, tanks, enemy) = setup_on(&data, record);
         if let Some(r) = replay {
-            assert_eq!(engine.replay_commands(r).unwrap().0, 3);
+            assert_eq!(engine.replay_commands(r).unwrap().0, 4);
         } else {
             let t = tick_now(&engine);
             send(&engine, t + 1, 0, move_to(1, &tanks[..3], 420.0, 640.0));
             send(&engine, t + 20, 1, PlayerCommand { kind: CommandKind::Attack, target: CommandTarget::Entity(enemy), ..move_to(1, &tanks[3..], 0.0, 0.0) });
             send(&engine, t + 25, 2, PlayerCommand { kind: CommandKind::Patrol, queue: true, ..move_to(1, &tanks[..3], 400.0, 600.0) });
+            // A formation placed with the held right button, queued.
+            send(&engine, t + 30, 3, PlayerCommand { kind: CommandKind::FormMove, queue: true, formation: Some("GrowthFormation".into()), facing: Some(-135), ..move_to(1, &tanks[..3], 380.0, 560.0) });
         }
         for _ in 0..300 {
             engine.tick().unwrap();
@@ -335,7 +337,7 @@ fn recorded_commands_replay_to_the_same_state() {
     };
     let recorded = run(Some(&file), None);
     let text = std::fs::read_to_string(&file).unwrap();
-    assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 3, "recording:\n{text}");
+    assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 4, "recording:\n{text}");
     assert!(text.starts_with("# rts-core-engine replay 1\n# build "), "a header naming the build: {text}");
     let replayed = run(None, Some(&file));
     assert_eq!(recorded, replayed, "replay diverged; recording:\n{text}");
@@ -2402,4 +2404,124 @@ fn formation_orders_off_the_map_are_refused() {
     assert_eq!(queued(&engine), vec![0; tanks.len()], "a patrol too");
     lua.load("IssueFormMove(probe_tanks, {400, 0, 600}, 'AttackFormation', 0)").exec().unwrap();
     assert_eq!(queued(&engine), vec![1; tanks.len()], "on the map: queued");
+}
+
+/// The interface's Lua state, for the formation preview (FAF's
+/// `formations.lua` run on its `UserUnit`s).
+fn preview_vm(engine: &engine::Engine) -> rts_core_engine::ui::UserVm {
+    let vm = rts_core_engine::ui::UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
+    vm.init().expect("userInit.lua");
+    vm
+}
+
+/// `units` as the interface gets them from a snapshot (f32 positions),
+/// told to `vm`; returned as the preview takes them.
+fn show_units(engine: &engine::Engine, vm: &rts_core_engine::ui::UserVm, units: &[u32]) -> Vec<(u32, [f32; 3], f32)> {
+    use rts_core_engine::ui::UnitInfo;
+    let w = engine.sim_lua().app_data_ref::<EntityWorld>().unwrap();
+    let infos: Vec<UnitInfo> = units
+        .iter()
+        .map(|&id| {
+            let e = w.get(id).unwrap();
+            let (x, y, z) = e.position().to_f64();
+            UnitInfo { id, blueprint: e.cold.blueprint_id.as_str().into(), army: 1, health: 1.0, max_health: 1.0, build_rate: 0.0, build: 1.0, position: [x as f32, y as f32, z as f32], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }
+        })
+        .collect();
+    let facings: Vec<f32> = units.iter().map(|&id| w.get(id).unwrap().orientation.heading().to_num::<f32>()).collect();
+    drop(w);
+    vm.update_units(&infos).expect("units");
+    infos.iter().zip(facings).map(|(u, f)| (u.id, u.position, f)).collect()
+}
+
+/// A formation placed with the held right button lays out, slot for slot,
+/// what its preview drew: the preview runs `formations.lua` in the
+/// interface's state through the sim's own step and places it with the
+/// sim's function at the order's whole-degree facing (`FormMove` with the
+/// formation and facing, as the renderer sends it on release). For a group
+/// of identical tanks and for a mixed one (footprints 1 and 3, an air pair
+/// laid out apart), in both formations and at several facings.
+#[test]
+fn held_formation_move_lays_out_what_the_preview_showed() {
+    use rts_core_engine::engine::api::formation::place;
+    let Some(data) = game_data() else { return };
+    for blueprints in [&["uel0201"; 6][..], &["uel0201", "uel0201", "uel0201", "uel0201", "uel0303", "uel0303", "xsl0401", "uea0101", "uea0101"][..]] {
+        let mut engine = data.engine();
+        engine.start(&engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() }).expect("session");
+        let list = blueprints.iter().map(|b| format!("'{b}'")).collect::<Vec<_>>().join(", ");
+        let ids: LuaTable = engine
+            .sim_lua()
+            .load(format!(
+                r#"
+                local ids = {{}}
+                for i, bp in ipairs({{ {list} }}) do
+                    local x, z = 380 + math.mod(i, 4) * 7, 560 + math.floor(i / 4) * 7
+                    table.insert(ids, tonumber(CreateUnitHPR(bp, 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0):GetEntityId()))
+                end
+                return ids
+                "#
+            ))
+            .eval()
+            .expect("spawn");
+        let ids: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
+        engine.tick().unwrap();
+        let vm = preview_vm(&engine);
+        let air = blueprints.contains(&"uea0101");
+        let mut seq = 0;
+        for formation in ["AttackFormation", "GrowthFormation"] {
+            for facing in [0, 37, -120, 180] {
+                // What the preview draws (`render::formation_preview::slots`),
+                // from where the units are as the order is given.
+                let units = show_units(&engine, &vm, &ids);
+                // (A new point each time: the same order again to the same
+                // point is one moho leaves alone, `command::refuses`.)
+                let target = FxVec3::from_f64(420.25 + f64::from(seq) * 3.0, 0.0, 640.5);
+                let groups = vm.formation_layout(formation, &units).expect("layout").expect("a formation");
+                assert_eq!(groups.len(), if air { 2 } else { 1 }, "surface and air laid out apart");
+                let mut shown: Vec<(u32, _, _)> = place(&groups, target, Some(f64::from(facing))).into_iter().flat_map(|g| g.slots).map(|s| (s.unit, s.dx, s.dz)).collect();
+                shown.sort_unstable_by_key(|s| s.0);
+                assert_eq!(shown.len(), ids.len(), "every unit has a slot");
+                // The order the release gives (the sim runs it a tick later; the units barely move meanwhile).
+                let t = tick_now(&engine) + 1;
+                send(&engine, t, seq, PlayerCommand { kind: CommandKind::FormMove, target: CommandTarget::Ground(target), formation: Some(formation.into()), facing: Some(facing), ..move_to(1, &ids, 0.0, 0.0) });
+                seq += 1;
+                engine.tick().unwrap();
+                engine.tick().unwrap();
+                let c = engine.sim_lua().app_data_ref::<Commands>().unwrap();
+                let cmd = c.current(ids[0]).expect("a formation move");
+                assert_eq!(cmd.kind, CommandKind::FormMove);
+                let laid: Vec<(u32, _, _)> = cmd.formation.iter().map(|s| (s.unit, s.dx, s.dz)).collect();
+                assert_eq!(laid, shown, "{formation} at {facing} degrees: the sim's slots are the preview's ({blueprints:?})");
+            }
+        }
+    }
+}
+
+/// The two formations give the same tanks a wide, shallow front
+/// (`AttackFormation`) and a narrower, deeper block (`GrowthFormation`),
+/// turned to the facing given.
+#[test]
+fn attack_formation_is_wider_and_growth_deeper() {
+    use rts_core_engine::engine::api::formation::place;
+    let Some((engine, _, _)) = setup() else { return };
+    let more: LuaTable = engine
+        .sim_lua()
+        .load("local ids = {} for i = 0, 15 do table.insert(ids, tonumber(CreateUnitHPR('uel0201', 'ARMY_1', 350 + math.mod(i, 4) * 4, 0, 520 + math.floor(i / 4) * 4, 0, 0, 0):GetEntityId())) end return ids")
+        .eval()
+        .unwrap();
+    let ids: Vec<u32> = more.sequence_values::<u32>().map(Result::unwrap).collect();
+    let vm = preview_vm(&engine);
+    let units = show_units(&engine, &vm, &ids);
+    let extent = |name: &str, facing: f64| {
+        let groups = vm.formation_layout(name, &units).unwrap().unwrap();
+        let slots: Vec<(f64, f64)> = place(&groups, FxVec3::from_f64(0.0, 0.0, 0.0), Some(facing)).into_iter().flat_map(|g| g.slots).map(|s| (s.dx.to_num::<f64>(), s.dz.to_num::<f64>())).collect();
+        let span = |f: &dyn Fn(&(f64, f64)) -> f64| slots.iter().map(f).fold(f64::MIN, f64::max) - slots.iter().map(f).fold(f64::MAX, f64::min);
+        (span(&|s| s.0), span(&|s| s.1))
+    };
+    // Facing south (+z): width along x, depth along z.
+    let (attack_w, attack_d) = extent("AttackFormation", 0.0);
+    let (growth_w, growth_d) = extent("GrowthFormation", 0.0);
+    assert!(attack_w > attack_d && attack_w > growth_w && growth_d > attack_d, "attack {attack_w:.1} x {attack_d:.1}, growth {growth_w:.1} x {growth_d:.1}");
+    // Facing east: the same front runs along z.
+    let (w, d) = extent("AttackFormation", 90.0);
+    assert!((w - attack_d).abs() < 0.01 && (d - attack_w).abs() < 0.01, "turned: {w:.2} x {d:.2}");
 }

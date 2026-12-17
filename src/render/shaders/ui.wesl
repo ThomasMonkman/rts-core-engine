@@ -45,6 +45,12 @@ fn strategic_icon(i: VOut) -> vec4<f32> {
     return result(vec4<f32>(rgb, texel.a * i.color.a));
 }
 
+// A strategic icon the CPU places as a quad (`ui::IconQuad`: the formation
+// preview's icons).
+@fragment fn fs_strategic(i: VOut) -> @location(0) vec4<f32> {
+    return strategic_icon(i);
+}
+
 // The strategic icons' fragment stage: their quads come from the entity
 // table (`icons.wesl` `vs_icon`, an instance per icon of a view's visible
 // list), the projectiles' among them.

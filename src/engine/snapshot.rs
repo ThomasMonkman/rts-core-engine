@@ -1015,6 +1015,9 @@ pub struct Snapshot {
     /// Each blueprint's assist range for its placement ghost:
     /// `AI.GuardScanRadius` when `AI.ShowAssistRangeOnSelect`, else 0.
     pub blueprint_assist_range: Option<Arc<Vec<f32>>>,
+    /// Each blueprint's `Physics.Elevation` (same index; 0 when unset):
+    /// how high above the surface the formation preview shows it.
+    pub blueprint_elevation: Option<Arc<Vec<f32>>>,
     /// The answers to [`DebugRequest::placement`], in its order: each query,
     /// the skirt there (world XZ `x0, z0, x1, z1`, if the blueprint has one)
     /// and whether the structure may be built there.
@@ -2221,6 +2224,18 @@ fn blueprint_assist_range(lua: &mlua::Lua, ids: &[String]) -> Vec<f32> {
         .collect()
 }
 
+/// Each blueprint's `Physics.Elevation` (see [`Snapshot::blueprint_elevation`]).
+fn blueprint_elevation(lua: &mlua::Lua, ids: &[String]) -> Vec<f32> {
+    use mlua::prelude::*;
+    let bps: Option<LuaTable> = lua.globals().raw_get("__blueprints").ok().flatten();
+    ids.iter()
+        .map(|id| {
+            let physics = bps.as_ref().and_then(|b| b.raw_get::<Option<LuaTable>>(id.as_str()).ok().flatten()).and_then(|bp| bp.raw_get::<Option<LuaTable>>("Physics").ok().flatten());
+            physics.and_then(|p| p.raw_get::<Option<f64>>("Elevation").ok().flatten()).unwrap_or(0.0) as f32
+        })
+        .collect()
+}
+
 /// Each blueprint's overlay ranges (see [`Snapshot::blueprint_ranges`]):
 /// weapons by `RangeCategory` (`UWRC_<kind>`, min and max radius; a weapon
 /// shows its `EffectiveRadius` when it has one, as moho's unit sync and range
@@ -3385,6 +3400,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             snap.blueprint_skirts = Some(Arc::new(ids.iter().map(|id| crate::engine::api::build::skirt_of(lua, id).ok().flatten()).collect()));
             snap.blueprint_ranges = Some(Arc::new(blueprint_ranges(lua, &ids)));
             snap.blueprint_assist_range = Some(Arc::new(blueprint_assist_range(lua, &ids)));
+            snap.blueprint_elevation = Some(Arc::new(blueprint_elevation(lua, &ids)));
             snap.blueprints = Some(Arc::new(ids));
         }
         snap.deposits = lua.app_data_ref::<crate::engine::sim::deposit::Deposits>().map(|d| Arc::new(crate::engine::api::deposits::list(&d)));

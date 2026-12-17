@@ -177,6 +177,7 @@ pub mod debug_lines;
 pub mod dx12_shaders;
 #[cfg(target_os = "macos")]
 mod drawables;
+pub mod formation_preview;
 pub mod frame;
 pub mod frame_compute;
 pub mod globals;

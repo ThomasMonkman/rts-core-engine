@@ -847,8 +847,10 @@ fn carrier_pairs_are_the_viewer_s_own() {
 
 /// Selection and right-click orders on a real scene: a box selects the six
 /// tanks (the observer gets the army with most units in the box), a
-/// double-click selects every tank of that type on screen, a right drag sends
-/// a formation move facing the drag, a right click on the enemy sends an attack.
+/// double-click selects every tank of that type on screen, a quick right drag
+/// sends a plain move, the held right button places a formation (turned by
+/// the mouse, switched by a left click, queued with Shift, attack-moving
+/// with Alt), a right click on the enemy sends an attack.
 #[test]
 fn box_select_and_right_click_orders() {
     use super::player::{Event, Mods, PlayerControl};
@@ -903,26 +905,82 @@ fn box_select_and_right_click_orders() {
     p.handle(&mut h.world, Event::LeftUp(tx_, ty_), none, None);
     assert_eq!(p.selection, ids, "double-click: every uel0201 of army 1 on screen");
 
-    // Right drag from open ground eastwards: a plain move (the sim ignores
-    // the formation fields for hand-issued orders; kept for replay format
-    // stability, still sent with the drag's facing).
+    // A quick right drag from open ground: a plain move to the press, no
+    // formation (the preview never showed).
     let (ax, ay) = at(&h, 386.0, 596.0);
     let (bx, by) = at(&h, 392.0, 596.0);
     p.handle(&mut h.world, Event::RightDown(ax, ay), none, None);
+    assert!(p.formation_preview().is_none(), "no preview before the button is held");
     p.handle(&mut h.world, Event::RightUp(bx, by), none, None);
     let c = rx.try_recv().expect("a move order");
     assert_eq!((c.army, c.kind, c.units.clone(), c.queue), (1, CommandKind::Move, ids.clone(), false));
-    assert_eq!(c.formation.as_deref(), Some("AttackFormation"));
-    let facing = c.facing.expect("drag sets the facing");
-    assert!((facing - 90).abs() <= 3, "facing {facing}");
+    assert_eq!((c.formation.as_deref(), c.facing), (None, None));
     let CommandTarget::Ground(g) = c.target else { panic!("ground target") };
     let (gx, _, gz) = g.to_f64();
     assert!((gx - 386.0).abs() < 1.5 && (gz - 596.0).abs() < 1.5, "target where the drag started: ({gx:.1}, {gz:.1})");
 
-    // Shift + right click on the enemy tank: a queued attack.
+    // Held: the formation preview shows round the press, facing away from
+    // the tanks (centre 394, 582: about -30 degrees); dragging east turns
+    // it east; letting go is a formation move in the shown formation.
+    p.handle(&mut h.world, Event::RightDown(ax, ay), none, None);
+    p.age_right_press(super::player::FORMATION_PREVIEW_DELAY);
+    let shown = p.formation_preview().expect("the preview shows once held");
+    assert_eq!((shown.formation, shown.units.iter().map(|u| u.0).collect::<Vec<_>>()), ("AttackFormation", ids.clone()));
+    assert!((shown.facing + 30).abs() <= 3, "away from the tanks: {}", shown.facing);
+    p.handle(&mut h.world, Event::Move(bx, by), none, None);
+    let turned = p.formation_preview().unwrap().facing;
+    assert!((turned - 90).abs() <= 3, "turned to the cursor: {turned}");
+    p.handle(&mut h.world, Event::RightUp(bx, by), none, None);
+    assert!(p.formation_preview().is_none(), "gone on release");
+    let c = rx.try_recv().expect("a formation move");
+    assert_eq!((c.kind, c.units.clone(), c.queue, c.formation.as_deref(), c.facing), (CommandKind::FormMove, ids.clone(), false, Some("AttackFormation"), Some(turned)));
+    assert_eq!(c.target, CommandTarget::Ground(g), "at the press point");
+    assert!(rx.try_recv().is_err(), "one order per release");
+
+    // A left click while held switches formation and shows it at once (no
+    // selection change); it's kept for the next drag. Shift queues it.
+    let shift = Mods { shift: true, ..Mods::default() };
+    p.handle(&mut h.world, Event::RightDown(ax, ay), shift, None);
+    assert!(p.formation_preview().is_none());
+    p.handle(&mut h.world, Event::LeftDown(bx, by), shift, None);
+    p.handle(&mut h.world, Event::LeftUp(bx, by), shift, None);
+    assert_eq!(p.selection, ids, "the left click selects nothing");
+    assert_eq!(p.formation_preview().map(|r| r.formation), Some("GrowthFormation"));
+    p.handle(&mut h.world, Event::RightUp(ax, ay), shift, None);
+    let c = rx.try_recv().expect("a queued formation move");
+    assert_eq!((c.kind, c.queue, c.formation.as_deref()), (CommandKind::FormMove, true, Some("GrowthFormation")));
+    assert!((c.facing.unwrap() + 30).abs() <= 3, "not turned: {:?}", c.facing);
+    assert_eq!(p.formation_name(), "GrowthFormation", "kept");
+    p.handle(&mut h.world, Event::RightDown(ax, ay), none, None);
+    p.handle(&mut h.world, Event::LeftDown(bx, by), none, None);
+    p.handle(&mut h.world, Event::RightUp(ax, ay), none, None);
+    assert_eq!(rx.try_recv().expect("formation move").formation.as_deref(), Some("AttackFormation"), "cycles back");
+
+    // Alt + held: a formation attack-move.
+    let alt = Mods { alt: true, ..Mods::default() };
+    p.handle(&mut h.world, Event::RightDown(ax, ay), alt, None);
+    p.age_right_press(super::player::FORMATION_PREVIEW_DELAY);
+    p.handle(&mut h.world, Event::RightUp(ax, ay), alt, None);
+    let c = rx.try_recv().expect("an attack-move");
+    assert_eq!((c.kind, c.formation.as_deref()), (CommandKind::FormAggressiveMove, Some("AttackFormation")));
+
+    // An armed order is cancelled by the right press: no drag, no order.
+    p.handle(&mut h.world, Event::Key(winit::keyboard::KeyCode::KeyT), none, None);
+    p.handle(&mut h.world, Event::RightDown(ax, ay), none, None);
+    assert!(!p.right_held());
+    p.handle(&mut h.world, Event::RightUp(ax, ay), none, None);
+    assert!(rx.try_recv().is_err(), "the cancelling click orders nothing");
+
+    // Held over the enemy tank: still an attack, never a formation.
     let e = h.scene.frame_entities().iter().find(|e| e.id == enemy).unwrap().position;
     let (ex, ey) = at(&h, e[0], e[2]);
-    let shift = Mods { shift: true, ..Mods::default() };
+    p.handle(&mut h.world, Event::RightDown(ex, ey), none, None);
+    p.age_right_press(super::player::FORMATION_PREVIEW_DELAY);
+    p.handle(&mut h.world, Event::RightUp(ex, ey), none, None);
+    let c = rx.try_recv().expect("an attack order");
+    assert_eq!((c.kind, c.target, c.formation), (CommandKind::Attack, CommandTarget::Entity(enemy), None));
+
+    // Shift + right click on the enemy tank: a queued attack.
     p.handle(&mut h.world, Event::RightDown(ex, ey), shift, None);
     p.handle(&mut h.world, Event::RightUp(ex, ey), shift, None);
     let c = rx.try_recv().expect("an attack order");
@@ -2417,6 +2475,120 @@ fn build_placement_ghost() {
             enc.write_header().unwrap().write_image_data(&rgba).unwrap();
         }
     }
+}
+
+/// The held right button's formation preview (moho's `UnitFormationPreview`):
+/// zoomed in, each unit's mesh at its slot as a yellow `UnitPlace` ghost
+/// raised by its `SizeY` (an aircraft's by its `Physics.Elevation` too);
+/// zoomed out past the meshes' last LOD, each unit's `_over` strategic icon
+/// in its army's colour instead. `FORMATION_PNG=<dir>` saves the frames.
+#[test]
+fn formation_preview_ghosts_then_icons() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let ids: mlua::Table = h
+        .engine
+        .sim_lua()
+        .load(
+            r#"
+            local ids = {}
+            for i, bp in {'uel0201', 'uel0201', 'uel0103', 'uea0102'} do
+                local x, z = 380 + i * 3, 580
+                table.insert(ids, tonumber(CreateUnitHPR(bp, 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0):GetEntityId()))
+            end
+            return ids
+            "#,
+        )
+        .eval()
+        .expect("spawn");
+    let ids: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
+    h.ticks(3);
+    h.scene.record_all_bones = false;
+    // A row 20 south of the units, facing east.
+    let slots: Vec<(u32, [f32; 2])> = ids.iter().enumerate().map(|(i, &id)| (id, [384.0 + i as f32 * 4.0, 600.0])).collect();
+    let look = |h: &mut Harness, zoom: f32| {
+        if let Some(c) = h.world.camera_mut() {
+            c.target = Vec3::new(390.0, h.scene.height_at(390.0, 600.0), 600.0);
+            c.zoom = zoom;
+        }
+        h.frame();
+    };
+    let save = |h: &mut Harness, name: &str| {
+        if let Ok(dir) = std::env::var("FORMATION_PNG") {
+            let (w, ht) = (640, 360);
+            let rgba = render_rgba(h, w, ht);
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(std::path::Path::new(&dir).join(format!("formation_{name}.png"))).unwrap()), w, ht);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+        }
+    };
+    // Zoomed in: a ghost each, no icon.
+    look(&mut h, 30.0);
+    let (ghosts, icons) = h.world.formation_marks(&slots, 90);
+    assert_eq!((ghosts.len(), icons.len()), (4, 0), "{ghosts:?} {icons:?}");
+    let elevation = h.world.blueprint_elevation.clone().expect("elevations sent");
+    for (g, &(id, [x, z])) in ghosts.iter().zip(&slots) {
+        let e = h.world.entity(id).unwrap();
+        assert_eq!((g.blueprint, g.facing), (e.blueprint, 90));
+        let lift = 2.0 * e.half[1] + elevation[e.blueprint as usize];
+        assert!(lift > 0.0 && (g.position - Vec3::new(x, h.world.surface_at(x, z) + lift, z)).length() < 1e-4, "{g:?}");
+    }
+    let plane = h.world.entity(ids[3]).unwrap();
+    assert!(elevation[plane.blueprint as usize] > 5.0 && ghosts[3].position.y > ghosts[0].position.y + 5.0, "the interceptor's ghost at its flying height");
+    h.input.formation_ghosts = ghosts;
+    h.settle();
+    assert_eq!(h.scene.formation_ghosts(), 4, "every ghost's mesh drawn");
+    save(&mut h, "ghosts");
+    // A unit that died shows nothing.
+    assert_eq!(h.world.formation_marks(&[(u32::MAX - 1, [384.0, 600.0])], 0).0.len(), 0);
+    // Zoomed out past the meshes: the icons, each unit's `_over` texture in
+    // the army's colour, centred where its slot is on screen.
+    look(&mut h, 600.0);
+    let (ghosts, icons) = h.world.formation_marks(&slots, 90);
+    assert_eq!((ghosts.len(), icons.len()), (0, 4), "{ghosts:?} {icons:?}");
+    let army = h.world.army_rgb[0];
+    for q in &icons {
+        assert!(q.texture.starts_with("/textures/ui/common/game/strategicicons/") && q.texture.ends_with("_over.dds"), "{q:?}");
+        assert_eq!((q.color, q.uv), (army, [0.0, 0.0, 1.0, 1.0]));
+        assert!(q.rect[2] - q.rect[0] >= 8.0 && q.rect[0].fract() == 0.0, "{q:?}");
+    }
+    assert!(icons[0].rect[0] < icons[1].rect[0], "left to right as the slots are");
+    // Drawn with the strategic icons' shader: the grey fill in the army's
+    // colour.
+    h.input.formation_ghosts = ghosts;
+    h.frame();
+    assert_eq!(h.scene.formation_ghosts(), 0);
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut ui = h.icon_renderer();
+    let (w, ht) = (h.world.head_views(0)[0].rect[2] as u32, h.world.head_views(0)[0].rect[3] as u32);
+    ui.icon_quads = icons.clone();
+    h.scene.sync_icons(&h.device, &h.queue, &mut ui);
+    ui.prepare(&h.device, &h.queue, &[&[rts_core_engine::ui::controls::DrawItem::Quad { rect: [0.0, 0.0, w as f32, ht as f32], texture: None, uv: [0.0, 0.0, 1.0, 1.0], color: [0.0, 0.0, 0.0, 1.0], tiled: false }]], super::ui::WorldIcons { at: 1, views: 0 }, [w as f32, ht as f32]);
+    let target = h.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("formation icon test"),
+        size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &super::ui::target_view_formats(format),
+    });
+    let view = target.create_view(&Default::default());
+    let mut enc = h.device.create_command_encoder(&Default::default());
+    ui.draw(&h.device, &mut enc, &target, None);
+    h.queue.submit([enc.finish()]);
+    let data = texture_levels(&h, &view).remove(0);
+    let want = army.map(|c| (c * 255.0).round() as u8);
+    for q in &icons {
+        let [l, t, r, b] = q.rect.map(|v| v as u32);
+        let tinted = (l..r).flat_map(|x| (t..b).map(move |y| (x, y))).filter(|&(x, y)| {
+            let i = ((y * w + x) * 4) as usize;
+            [data[i + 2], data[i + 1], data[i]].iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 1)
+        });
+        assert!(tinted.count() > 8, "the icon's fill in the army's colour {want:?}: {q:?}");
+    }
+    save(&mut h, "icons_world");
 }
 
 /// Units under construction wear FAF's `<mesh>_build` blueprint and draw

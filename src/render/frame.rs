@@ -2273,6 +2273,12 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
 fn update_ghosts(s: &mut RenderState) {
     let _s = rts_core_engine::prof_span!("build ghost");
     update_build_ghost(s);
+    // The formation preview: the units' ghosts (and icons, zoomed out) at
+    // their slots, as this frame's cameras see them.
+    (s.frame_input.formation_ghosts, s.frame_input.formation_icons) = match s.formation_preview.facing() {
+        Some(facing) => s.world.formation_marks(&s.formation_preview.slots, facing),
+        None => Default::default(),
+    };
     s.frame_input.interface_meshes = s.ui.as_ref().map(|vm| vm.interface_meshes()).unwrap_or_default();
 }
 
@@ -2478,6 +2484,13 @@ pub fn render_frame(s: &mut RenderState) {
             // world ends there too).
             // Right click on a waypoint that converts moves into a patrol:
             // the routes go out as patrols on release.
+            // A left click while the right button is held switches the
+            // formation being placed (moho's world view takes it before
+            // anything else).
+            if matches!(ev, crate::render::player::Event::LeftDown(..)) && s.player.right_held() {
+                s.player.handle(&mut s.world, ev, mods, s.input.cursor);
+                continue;
+            }
             match ev {
                 crate::render::player::Event::RightDown(..) if s.patrol_convert.is_some() => {
                     s.patrol_converting = true;
@@ -2694,6 +2707,24 @@ pub fn render_frame(s: &mut RenderState) {
             }
         }
         adopt_interface_selection(s);
+        // The held right button's formation preview: laid out by the
+        // interface's own `formations.lua` (none without the interface).
+        {
+            // (Turned by where the cursor is, whoever had its moves.)
+            if let Some(at) = s.input.cursor {
+                s.player.aim_drag(&s.world, at);
+            }
+            let request = s.player.formation_preview();
+            let ui = &s.ui;
+            s.formation_preview.update(request, |name, units| match ui.as_ref().map(|vm| vm.formation_layout(name, units)) {
+                Some(Ok(groups)) => groups,
+                Some(Err(e)) => {
+                    tracing::warn!("formation preview: {e}");
+                    None
+                }
+                None => None,
+            });
+        }
         // Console commands the interface's key map handed the engine.
         let console = s.ui.as_ref().and_then(|vm| vm.take_console().ok()).unwrap_or_default();
         for line in console {

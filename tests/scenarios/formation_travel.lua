@@ -11,13 +11,16 @@ local function ground(x, z) return GetTerrainHeight(x, z) end
 -- its 21 wide half way, dev/probes probe_landform): half way it's wider
 -- than it started and a few rows deep, not a ball or a column; then
 -- everyone arrives (the target is by the plateau's edge, so the final
--- layout folds in).
+-- layout folds in). They face east, the way they go, as the probe's did:
+-- facing elsewhere, moho turns their layout before giving out the slots
+-- (`sim::formation::assign`), so a clump taller than wide would start out
+-- deeper than wide.
 ForkThread(function()
     WaitTicks(2)
     local units = {}
     for i = 0, 15 do
         local x, z = 372 + math.mod(i * 7, 9), 592 + math.mod(i * 5, 13)
-        table.insert(units, CreateUnitHPR('uel0201', 'ARMY_1', x, ground(x, z), z, 0, 0, 0))
+        table.insert(units, CreateUnitHPR('uel0201', 'ARMY_1', x, ground(x, z), z, 0, math.pi / 2, 0))
     end
     for _, u in units do IssueStop({u}) end
     local cmd = IssueFormMove(units, {436, 0, 598}, 'AttackFormation')

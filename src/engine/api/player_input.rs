@@ -6,10 +6,12 @@
 //! client it arrived from, never its own say) may command that army
 //! (`OkayToMessWithArmy`: the army's players, else cheats). Entity targets
 //! must exist. Then it acts like the matching `Issue*` call: the units' orders are cleared unless it is
-//! queued. A hand-issued move is a plain `Move` to the target for every
-//! unit (FAF's UI only ever sends `RULEUCC_Move`): units beeline, they
-//! never form up. Formations come only from sim-side callers (platoons,
-//! `IssueFormMove` and friends).
+//! queued. A right click's move is a plain `Move` to the target for every
+//! unit: units beeline, they never form up. A move placed with the held
+//! right button is a `FormMove` (`FormAggressiveMove` with Alt) carrying
+//! its formation and facing, laid out as `IssueFormMove` lays it out
+//! (`api::formation`), as moho's interface sends it once its formation
+//! preview shows (MohoEngine.dll 0x103e92b6).
 
 use mlua::prelude::*;
 
@@ -133,7 +135,7 @@ fn allowed(kind: CommandKind) -> bool {
     use CommandKind as K;
     matches!(
         kind,
-        K::Stop | K::Move | K::Attack | K::AggressiveMove | K::Patrol | K::Guard | K::Reclaim | K::Repair | K::Capture | K::Dive
+        K::Stop | K::Move | K::FormMove | K::Attack | K::AggressiveMove | K::FormAggressiveMove | K::Patrol | K::Guard | K::Reclaim | K::Repair | K::Capture | K::Dive
             | K::BuildFactory | K::BuildMobile | K::Upgrade | K::Nuke | K::Tactical | K::Teleport | K::Ferry | K::OverCharge
             | K::TransportLoadUnits | K::TransportReverseLoadUnits | K::TransportUnloadUnits | K::TransportUnloadSpecificUnits | K::DetachFromTransport
             | K::BuildSiloTactical | K::BuildSiloNuke | K::Script | K::SpecialAction
@@ -297,14 +299,20 @@ pub fn apply(lua: &Lua, c: &PlayerCommand) -> LuaResult<()> {
     // Shift is held): it goes on the structure's factory command queue, for
     // the units it finishes, leaving its own queue (builds) alone.
     let units = match (c.kind, target) {
-        (CommandKind::Move | CommandKind::AggressiveMove | CommandKind::Patrol, CommandTarget::Ground(_)) => {
+        (CommandKind::Move | CommandKind::FormMove | CommandKind::AggressiveMove | CommandKind::FormAggressiveMove | CommandKind::Patrol, CommandTarget::Ground(_)) => {
             let (structures, movers): (Vec<EntityId>, Vec<EntityId>) = {
                 let w = entity::world(lua);
                 units.into_iter().partition(|&u| w.get(u).and_then(|e| e.unit.as_deref()).is_some_and(|d| d.motion_params.kind == crate::engine::sim::movement::MotionKind::None))
             };
             if !structures.is_empty() {
+                // (A factory's rally takes no formation.)
+                let kind = match c.kind {
+                    CommandKind::FormMove => CommandKind::Move,
+                    CommandKind::FormAggressiveMove => CommandKind::AggressiveMove,
+                    k => k,
+                };
                 let mut q = lua.app_data_mut::<Commands>().expect("Commands not in app_data");
-                let id = q.issue_factory(&structures, c.kind, target, !c.queue);
+                let id = q.issue_factory(&structures, kind, target, !c.queue);
                 if c.kind == CommandKind::Patrol
                     && let Some(cmd) = q.get_mut(id) {
                     cmd.patrol_home = true;
@@ -408,6 +416,13 @@ fn finish(lua: &Lua, c: &PlayerCommand, units: &[EntityId], target: CommandTarge
                     Err(e) => tracing::warn!(error = %e, "bad unload-specific category; unloading everything"),
                 },
             }
+        }
+        // A formation placed with the held right button (moho's
+        // `SSTICommandIssueData::SetFormation`: the formation, its facing
+        // and a scale the interface always leaves at 1): laid out by
+        // `formations.lua` as `IssueFormMove` lays it out.
+        CommandKind::FormMove | CommandKind::FormAggressiveMove if matches!(target, CommandTarget::Ground(_)) => {
+            crate::engine::api::command::issue_formation(lua, units, c.kind, target, c.formation.as_deref(), c.facing.map(f64::from))?;
         }
         kind => {
             let handle = issue(lua, units, kind, target, None, 0);

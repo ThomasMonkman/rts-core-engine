@@ -4,9 +4,10 @@
 //! `{x, z, categoryFilter, row, rotate}` in formation units (x across, z
 //! forward, back rows negative). The engine scales them by the group's
 //! largest footprint + 2 (per the comment in `CalculateSizes`), turns them to
-//! the formation's heading around the target and gives each slot, in list
-//! order, the nearest still-unassigned unit its filter accepts (inferred:
-//! the real assignment rule isn't documented). Units left without a slot
+//! the formation's heading around the target and gives each slot a unit as
+//! moho does ([`assign`]: matched by offsets from the group's centre, the
+//! units' layout turned to the new facing, front slots first), so a formed
+//! group keeps its places under a new order. Units left without a slot
 //! head for the target itself. The group's speed is 0.85 x its slowest
 //! unit's (MohoEngine.dll 0x10155bb0: the minimum of `MaxSpeed` x 0.85 over
 //! the members).
@@ -52,6 +53,8 @@ pub struct Member {
     pub position: FxVec3,
     pub category: Option<u32>,
     pub max_speed: Fx,
+    /// The way it faces (radians, 0 = +z): its body's heading.
+    pub facing: Fx,
 }
 
 /// Heading (radians, 0 = +z) from the group's centre towards `target`; 0
@@ -66,24 +69,111 @@ pub fn heading_towards(members: &[Member], target: FxVec3) -> Fx {
     if dx == Fx::ZERO && dz == Fx::ZERO { Fx::ZERO } else { atan2(dx, dz) }
 }
 
+/// Within this of the formation's facing (radians, 0.6 pi: MohoEngine.dll
+/// 0x1076c890) the members' layout is turned to it before they're matched
+/// to slots; a bigger turn matches them where they stand.
+fn layout_turn_limit() -> Fx {
+    Fx::PI * 3 / 5
+}
+
+/// `a` wrapped into -pi..pi.
+fn wrap_pi(a: Fx) -> Fx {
+    let two_pi = Fx::PI * 2;
+    if a > Fx::PI {
+        a - two_pi
+    } else if a < -Fx::PI {
+        a + two_pi
+    } else {
+        a
+    }
+}
+
 /// Slots for `members` (any order) heading `heading`, scaled by `scale`,
-/// as formation group `group`.
-pub fn assign(target: FxVec3, heading: Fx, scale: Fx, slots: &[RawSlot], members: &[Member], group: u8) -> Vec<FormationSlot> {
+/// as formation group `group`: each slot's offset from the target.
+///
+/// Who takes which slot follows moho's formation instance
+/// (MohoEngine.dll 0x10155700, static read), so a formed group keeps its
+/// places when it's given a new facing or a nearby point:
+/// - Members and slots are matched by their offsets from their own centres
+///   (the members' mean position, the slots' mean offset), not by where
+///   they stand against the target, so a short move doesn't make the back
+///   row take the front slots.
+/// - The members' offsets are first turned by the formation's heading less
+///   the way they face on average (the mean of their facing vectors,
+///   0x101571ea..0x10157259, 0x101573bb..0x101574f0), when that is under
+///   [`layout_turn_limit`]: a group turned by 90 degrees keeps its rows. A
+///   bigger turn (a reversal) matches them as they stand, so the back row
+///   becomes the front instead of the group passing through itself.
+/// - Slots are filled one at a time, each taking the nearest member its
+///   filter accepts (first in id order on a tie), in order of their
+///   distance from a point ahead of the first slot by the formation's
+///   larger side (FAF's list coordinates, the side from the turned slots'
+///   bounds, 0x10155f48..0x10155fd8, sorted by 0x101603b0): the front
+///   centre first, then out and back. Ties keep FAF's list order.
+pub fn assign(heading: Fx, scale: Fx, slots: &[RawSlot], members: &[Member], group: u8) -> Vec<FormationSlot> {
     let speed_cap = members.iter().map(|m| m.max_speed).min().unwrap_or(Fx::ZERO).saturating_mul(speed_factor());
+    if slots.is_empty() || members.is_empty() {
+        return members.iter().map(|m| FormationSlot { unit: m.id, dx: Fx::ZERO, dz: Fx::ZERO, speed_cap, lx: Fx::ZERO, lz: Fx::ZERO, rotate: false, group }).collect();
+    }
     let (s, c) = sin_cos(heading);
-    // Formation +z is the heading; +x is to its right.
+    // Each slot's offset from the target: formation +z is the heading, +x
+    // its right. (Formation units x scale, as listed.)
+    let placed: Vec<(Fx, Fx, Fx, Fx)> = slots
+        .iter()
+        .map(|slot| {
+            let (x, z) = (slot.x.saturating_mul(scale), slot.z.saturating_mul(scale));
+            let (dx, dz) = if slot.rotate { (x * c + z * s, z * c - x * s) } else { (x, z) };
+            (x, z, dx, dz)
+        })
+        .collect();
+    let mean = |n: usize, sum: (Fx, Fx)| {
+        let n = Fx::from_num(n as i32);
+        (sum.0 / n, sum.1 / n)
+    };
+    let slot_centre = mean(slots.len(), placed.iter().fold((Fx::ZERO, Fx::ZERO), |(x, z), p| (x.saturating_add(p.2), z.saturating_add(p.3))));
+    let centre = mean(members.len(), members.iter().fold((Fx::ZERO, Fx::ZERO), |(x, z), m| (x.saturating_add(m.position.x), z.saturating_add(m.position.z))));
+    // The members' layout turned from the way they face to the heading.
+    let facing = members.iter().fold((Fx::ZERO, Fx::ZERO), |(x, z), m| {
+        let (fs, fc) = sin_cos(m.facing);
+        (x + fs, z + fc)
+    });
+    let turn = wrap_pi(heading - atan2(facing.0, facing.1));
+    let turn = (turn.abs() < layout_turn_limit()).then(|| sin_cos(turn));
+    let offsets: Vec<(Fx, Fx)> = members
+        .iter()
+        .map(|m| {
+            let (x, z) = (m.position.x - centre.0, m.position.z - centre.1);
+            match turn {
+                Some((ts, tc)) => (x * tc + z * ts, z * tc - x * ts),
+                None => (x, z),
+            }
+        })
+        .collect();
+    // Fill order: nearest first to a point ahead of the first slot.
+    let (lo, hi) = placed.iter().fold(((Fx::MAX, Fx::MAX), (Fx::MIN, Fx::MIN)), |(lo, hi), p| ((lo.0.min(p.2), lo.1.min(p.3)), (hi.0.max(p.2), hi.1.max(p.3))));
+    let side = (hi.0.saturating_sub(lo.0)).max(hi.1.saturating_sub(lo.1));
+    let (ax, az) = (slots[0].x, slots[0].z.saturating_add(side));
+    let mut order: Vec<(Fx, usize)> = slots
+        .iter()
+        .enumerate()
+        .map(|(i, slot)| {
+            let (ex, ez) = (slot.x.saturating_sub(ax), slot.z.saturating_sub(az));
+            (ex.saturating_mul(ex).saturating_add(ez.saturating_mul(ez)), i)
+        })
+        .collect();
+    order.sort_unstable();
     let mut taken = vec![false; members.len()];
     let mut out = Vec::with_capacity(members.len());
-    for slot in slots {
-        let (x, z) = (slot.x.saturating_mul(scale), slot.z.saturating_mul(scale));
-        let (dx, dz) = if slot.rotate { (x * c + z * s, z * c - x * s) } else { (x, z) };
-        let at = (target.x + dx, target.z + dz);
+    for (_, i) in order {
+        let (slot, &(x, z, dx, dz)) = (&slots[i], &placed[i]);
+        let at = (dx - slot_centre.0, dz - slot_centre.1);
         let best = members
             .iter()
+            .zip(&offsets)
             .enumerate()
-            .filter(|&(i, m)| !taken[i] && slot.filter.as_ref().is_none_or(|f| m.category.is_some_and(|c| f.contains(c))))
-            .map(|(i, m)| {
-                let (ex, ez) = (m.position.x - at.0, m.position.z - at.1);
+            .filter(|&(i, (m, _))| !taken[i] && slot.filter.as_ref().is_none_or(|f| m.category.is_some_and(|c| f.contains(c))))
+            .map(|(i, (m, o))| {
+                let (ex, ez) = (o.0 - at.0, o.1 - at.1);
                 (ex.saturating_mul(ex).saturating_add(ez.saturating_mul(ez)), m.id, i)
             })
             .min_by_key(|&(d, id, _)| (d, id));
@@ -447,7 +537,7 @@ mod tests {
     use super::*;
 
     fn member(id: EntityId, x: f64, z: f64, speed: f64) -> Member {
-        Member { id, position: FxVec3::from_f64(x, 0.0, z), category: Some(0), max_speed: Fx::from_num(speed) }
+        Member { id, position: FxVec3::from_f64(x, 0.0, z), category: Some(0), max_speed: Fx::from_num(speed), facing: Fx::ZERO }
     }
 
     fn slot(x: f64, z: f64) -> RawSlot {
@@ -458,10 +548,14 @@ mod tests {
     fn a_row_faces_the_heading_and_keeps_units_on_their_side() {
         let target = FxVec3::from_f64(100.0, 0.0, 100.0);
         // Two units side by side heading +x (east): heading pi/2.
-        let members = [member(1, 0.0, 95.0, 3.0), member(2, 0.0, 105.0, 2.0)];
+        let mut members = [member(1, 0.0, 95.0, 3.0), member(2, 0.0, 105.0, 2.0)];
         let h = heading_towards(&members, target);
+        // (Facing that way already: their layout isn't turned.)
+        for m in &mut members {
+            m.facing = h;
+        }
         assert!((h.to_num::<f64>() - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
-        let out = assign(target, h, Fx::from_num(3), &[slot(-1.0, 0.0), slot(1.0, 0.0)], &members, 0);
+        let out = assign(h, Fx::from_num(3), &[slot(-1.0, 0.0), slot(1.0, 0.0)], &members, 0);
         // Heading east, the formation's right (+x) is south (-z).
         let s1 = out.iter().find(|s| s.unit == 1).unwrap();
         let s2 = out.iter().find(|s| s.unit == 2).unwrap();
@@ -479,9 +573,152 @@ mod tests {
         b.category = Some(1);
         let c = member(3, 1.0, 0.0, 3.0);
         let slots = [RawSlot { filter: Some(only_cat1), ..slot(0.0, 0.0) }];
-        let out = assign(FxVec3::default(), Fx::ZERO, Fx::ONE, &slots, &[a, b, c], 0);
+        let out = assign(Fx::ZERO, Fx::ONE, &slots, &[a, b, c], 0);
         assert_eq!(out.len(), 3, "everyone gets an entry");
         assert_eq!(out.iter().map(|s| s.unit).collect::<Vec<_>>(), vec![1, 2, 3], "sorted by unit");
+    }
+
+    /// FAF's block of `cols` x `rows` (`BlockBuilderLand`'s order: centre
+    /// out, alternating sides, front row first, back rows negative).
+    fn block(cols: usize, rows: usize) -> Vec<RawSlot> {
+        let mut out = Vec::new();
+        for r in 0..rows {
+            for col in 1..=cols {
+                let x = (col as f64 / 2.0).ceil() - 0.5;
+                out.push(slot(if col % 2 == 1 { -x } else { x }, -(r as f64)));
+            }
+        }
+        out
+    }
+
+    /// `members` standing on the slots `assign` gives them at `target`
+    /// facing `heading`, facing it: a formed group.
+    fn formed(members: &[Member], slots: &[RawSlot], target: FxVec3, heading: Fx) -> Vec<Member> {
+        let placed = assign(heading, Fx::from_num(3), slots, members, 0);
+        members
+            .iter()
+            .map(|m| {
+                let s = placed.iter().find(|s| s.unit == m.id).unwrap();
+                Member { position: FxVec3 { x: target.x + s.dx, y: Fx::ZERO, z: target.z + s.dz }, facing: heading, ..*m }
+            })
+            .collect()
+    }
+
+    /// For `members` given a formation order to `target` facing `heading`:
+    /// how many pairs of their straight paths to their slots cross, and the
+    /// longest path.
+    fn reorder(members: &[Member], slots: &[RawSlot], target: FxVec3, heading: Fx) -> (usize, f64) {
+        let now = assign(heading, Fx::from_num(3), slots, members, 0);
+        let paths: Vec<((f64, f64), (f64, f64))> = members
+            .iter()
+            .map(|m| {
+                let s = now.iter().find(|s| s.unit == m.id).unwrap();
+                ((m.position.x.to_num(), m.position.z.to_num()), ((target.x + s.dx).to_num(), (target.z + s.dz).to_num()))
+            })
+            .collect();
+        let cross = |a: ((f64, f64), (f64, f64)), b: ((f64, f64), (f64, f64))| {
+            let side = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0);
+            let (d1, d2) = (side(a.0, a.1, b.0), side(a.0, a.1, b.1));
+            let (d3, d4) = (side(b.0, b.1, a.0), side(b.0, b.1, a.1));
+            d1 * d2 < -1e-9 && d3 * d4 < -1e-9
+        };
+        let mut crossings = 0;
+        for i in 0..paths.len() {
+            for j in i + 1..paths.len() {
+                crossings += usize::from(cross(paths[i], paths[j]));
+            }
+        }
+        let longest = paths.iter().map(|(a, b)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt()).fold(0.0, f64::max);
+        (crossings, longest)
+    }
+
+    /// Each member's place in the formation (`lx`, `lz`) under an order.
+    fn places(members: &[Member], slots: &[RawSlot], heading: Fx) -> Vec<(EntityId, Fx, Fx)> {
+        assign(heading, Fx::from_num(3), slots, members, 0).iter().map(|s| (s.unit, s.lx, s.lz)).collect()
+    }
+
+    /// A formed group given a new facing or a nearby point keeps every
+    /// member in its place in the formation (moho turns the members' layout
+    /// to the new facing and matches offsets from the centres); moved, the
+    /// whole block shifts, no two paths crossing.
+    #[test]
+    fn a_formed_group_keeps_its_places_under_a_new_order() {
+        let slots = block(4, 3);
+        let members: Vec<Member> = (0..12).map(|i| member(10 + i, f64::from(i as i32 % 5) * 7.0, f64::from(i as i32 / 5) * 9.0, 3.0)).collect();
+        let t0 = FxVec3::from_f64(200.0, 0.0, 300.0);
+        let h0 = Fx::from_num(0.3);
+        let group = formed(&members, &slots, t0, h0);
+        let base = places(&group, &slots, h0);
+        for (degrees, (mx, mz)) in [(0.0, (0.0, 4.0)), (0.0, (2.0, -3.0)), (30.0, (0.0, 0.0)), (30.0, (5.0, 6.0)), (-45.0, (3.0, 0.0)), (90.0, (0.0, 0.0)), (-90.0, (1.0, 2.0)), (100.0, (0.0, 3.0))] {
+            let h = h0 + from_deg(degrees);
+            let t = FxVec3::from_f64(200.0 + mx, 0.0, 300.0 + mz);
+            assert_eq!(places(&group, &slots, h), base, "turned {degrees} degrees, moved {mx}, {mz}: every member keeps its place");
+            // (Straight paths of a turn about a point may cross; a move's don't.)
+            if degrees == 0.0 {
+                let (crossings, longest) = reorder(&group, &slots, t, h);
+                assert_eq!(crossings, 0, "moved {mx}, {mz}: no paths cross");
+                assert!((longest - (mx * mx + mz * mz).sqrt()).abs() < 1e-6, "moved {mx}, {mz}: everyone moves as far ({longest})");
+            }
+        }
+    }
+
+    fn from_deg(d: f64) -> Fx {
+        Fx::from_num(d.to_radians())
+    }
+
+    /// Turned round (past 0.6 pi), the members are matched where they stand:
+    /// the back row becomes the front and nobody walks through the group.
+    #[test]
+    fn a_reversed_group_matches_where_it_stands() {
+        let slots = block(4, 3);
+        let members: Vec<Member> = (0..12).map(|i| member(1 + i, f64::from(i as i32), 0.0, 3.0)).collect();
+        let t0 = FxVec3::from_f64(100.0, 0.0, 100.0);
+        let group = formed(&members, &slots, t0, Fx::ZERO);
+        let back_row: Vec<EntityId> = places(&group, &slots, Fx::ZERO).into_iter().filter(|p| p.2 < Fx::from_num(-5)).map(|p| p.0).collect();
+        let h = from_deg(180.0);
+        let (crossings, longest) = reorder(&group, &slots, t0, h);
+        assert_eq!(crossings, 0, "no paths cross");
+        // The block is symmetric about its centre, which pivots round the
+        // target (its front): everyone shifts 2 rows the same way.
+        assert!((longest - 6.0).abs() < 1e-6, "{longest}");
+        let now = assign(h, Fx::from_num(3), &slots, &group, 0);
+        for (m, s) in group.iter().zip(&now) {
+            let (dx, dz) = ((t0.x + s.dx - m.position.x).to_num::<f64>(), (t0.z + s.dz - m.position.z).to_num::<f64>());
+            assert!(dx.abs() < 1e-6 && (dz - 6.0).abs() < 1e-6, "{} moves {dx}, {dz}", m.id);
+        }
+        let mut front: Vec<EntityId> = places(&group, &slots, h).into_iter().filter(|p| p.2 == Fx::ZERO).map(|p| p.0).collect();
+        front.sort_unstable();
+        let mut back = back_row;
+        back.sort_unstable();
+        assert_eq!(front, back, "the old back row is the new front");
+    }
+
+    /// Big and small units in slots their filters keep apart (FAF's
+    /// category groups) keep their places under a turn too.
+    #[test]
+    fn mixed_sizes_keep_their_places() {
+        let small = CategorySet::from_indices(4, [0]);
+        let big = CategorySet::from_indices(4, [1]);
+        let mut slots = block(4, 2);
+        for s in &mut slots {
+            s.filter = Some(small.clone());
+        }
+        // Two big ones in a row of their own behind, wider apart.
+        slots.push(RawSlot { filter: Some(big.clone()), ..slot(-1.0, -2.5) });
+        slots.push(RawSlot { filter: Some(big.clone()), ..slot(1.0, -2.5) });
+        let mut members: Vec<Member> = (0..10).map(|i| member(1 + i, f64::from(i as i32) * 3.0, f64::from((i % 3) as i32) * 5.0, 3.0)).collect();
+        members[3].category = Some(1);
+        members[7].category = Some(1);
+        let t0 = FxVec3::from_f64(50.0, 0.0, 50.0);
+        let h0 = from_deg(-20.0);
+        let group = formed(&members, &slots, t0, h0);
+        let base = places(&group, &slots, h0);
+        assert!(base.iter().filter(|p| p.0 == 4 || p.0 == 8).all(|p| p.2 < Fx::from_num(-7)), "big ones at the back: {base:?}");
+        for degrees in [25.0, 60.0, -80.0] {
+            assert_eq!(places(&group, &slots, h0 + from_deg(degrees)), base, "turned {degrees}");
+        }
+        let (crossings, _) = reorder(&group, &slots, FxVec3::from_f64(53.0, 0.0, 47.0), h0);
+        assert_eq!(crossings, 0, "moved: no paths cross");
     }
 
     fn travelling(units: &[(f64, f64)], target: (f64, f64)) -> (crate::engine::sim::entity::EntityWorld, crate::engine::sim::command::Commands, crate::engine::sim::command::CommandId, Vec<EntityId>) {
@@ -496,7 +733,7 @@ mod tests {
         let cmd = c.issue(&ids, CommandKind::FormMove, CommandTarget::Ground(t), None, 0);
         let members: Vec<Member> = ids.iter().zip(units).map(|(&id, &(x, z))| member(id, x, z, 2.0)).collect();
         let h = heading_towards(&members, t);
-        let slots = assign(t, h, Fx::from_num(3), &[slot(-1.0, 0.0), slot(1.0, 0.0)], &members, 0);
+        let slots = assign(h, Fx::from_num(3), &[slot(-1.0, 0.0), slot(1.0, 0.0)], &members, 0);
         c.set_formation(cmd, slots);
         c.set_travel(cmd, vec![Travel::new(t, h, Fx::from_num(2), true)]);
         (w, c, cmd, ids)
