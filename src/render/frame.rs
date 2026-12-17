@@ -1676,6 +1676,10 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             .or_else(|| s.world.camera().map(|c| c.target))
             .map(Into::into),
     });
+    // (The interface may have selected since the events.)
+    if let Ok(Some(ids)) = vm.take_selection_request() {
+        s.player.selection = ids;
+    }
     // The selection the interface shows: units' data, then FAF's
     // OnSelectionChanged when it changed. Selected units lost (killed, gone
     // from sight) leave `GetSelectedUnits` at once, but the callback for
@@ -1704,7 +1708,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         s.ui_selection = s.player.selection.clone();
     }
     // Selections the interface made (FAF's SelectUnits: idle engineers,
-    // selection hotkeys, ...).
+    // selection hotkeys, ...), OnSelectionChanged's own included.
     if let Ok(Some(ids)) = vm.take_selection_request() {
         s.player.selection = ids;
     }
@@ -1840,6 +1844,11 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             tracing::warn!("UI frame: {e}");
         }
     }
+    // Selected in this beat or frame (a user thread): the player's at once,
+    // so the next frame's clicks order these units.
+    if let Ok(Some(ids)) = vm.take_selection_request() {
+        s.player.selection = ids;
+    }
     // The interface (its minimap expanded into the map image and the
     // markers for what the GPU draws on it); the strategic icons go under
     // it from the entity table (`frame_compute.rs`).
@@ -1917,6 +1926,46 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     }
     drop(draw_list_span);
     s.ui_items = items;
+}
+
+/// The interface's pending selection (FAF's `SelectUnits`, which is
+/// synchronous for its Lua) becomes the player's, so a click or key after it
+/// acts on it, not on the one before (#279: a group key then a right click
+/// in one frame ordered the previous selection).
+fn adopt_interface_selection(s: &mut RenderState) {
+    if let Some(vm) = &s.ui {
+        adopt_selection(vm, &mut s.player.selection);
+    }
+}
+
+/// [`adopt_interface_selection`]'s step: `selection` becomes the
+/// interface's pending one, if it has one.
+fn adopt_selection(vm: &rts_core_engine::ui::UserVm, selection: &mut Vec<u32>) {
+    if let Ok(Some(ids)) = vm.take_selection_request() {
+        *selection = ids;
+    }
+}
+
+/// The player's own selection change (a click, a box) told to the
+/// interface at once: FAF's `OnSelectionChanged`, and `GetSelectedUnits()`
+/// for a hotkey's order later in the same frame (#279). As in
+/// [`update_ui`], never held back ([`SelectionPacing`] is for the engine's
+/// own re-runs), but its cost counts towards their pacing.
+fn tell_interface_selection(s: &mut RenderState) {
+    let Some(vm) = &s.ui else { return };
+    if s.player.selection == s.ui_selection {
+        return;
+    }
+    let _s = rts_core_engine::prof_span!("interface selection");
+    let started = std::time::Instant::now();
+    let _ = vm.update_units(&s.world.interface_units(&s.player.selection));
+    if let Err(e) = vm.set_selection(&s.player.selection) {
+        tracing::warn!("UI selection: {e}");
+    }
+    s.ui_selection_pacing.ran(started.elapsed());
+    s.ui_selection = s.player.selection.clone();
+    // (`OnSelectionChanged` may itself select.)
+    adopt_interface_selection(s);
 }
 
 /// Pacing of the selection callbacks the engine makes on its own: FAF's
@@ -2410,6 +2459,10 @@ pub fn render_frame(s: &mut RenderState) {
         }
         s.player.prune(&s.world);
         for (ev, mods) in std::mem::take(&mut s.input.events) {
+            // One selection, in the order things happen (#279): what the
+            // interface selected (a control group or idle-engineer key just
+            // before, a user thread) is the selection this event acts on.
+            adopt_interface_selection(s);
             // The interface sees mouse input first; what it takes doesn't
             // reach the scene. Releases reach both (a drag that began in the
             // world ends there too).
@@ -2623,8 +2676,14 @@ pub fn render_frame(s: &mut RenderState) {
                     continue;
                 }
             }
+            // (Moves and the wheel never select: no copy for them.)
+            let before = (!matches!(ev, crate::render::player::Event::Move(..) | crate::render::player::Event::Wheel(..))).then(|| s.player.selection.clone());
             s.player.handle(&mut s.world, ev, mods, s.input.cursor);
+            if before.is_some_and(|b| b != s.player.selection) {
+                tell_interface_selection(s);
+            }
         }
+        adopt_interface_selection(s);
         // Console commands the interface's key map handed the engine.
         let console = s.ui.as_ref().and_then(|vm| vm.take_console().ok()).unwrap_or_default();
         for line in console {
@@ -2919,6 +2978,73 @@ mod key_name_tests {
         assert_eq!(vk_key_name(0x39), Some("9"));
         assert_eq!(vk_key_name(0x70), None, "F1: not a writing key");
         assert_eq!(faf_key_name(K::F1), Some("F1"), "named the same on every layout");
+    }
+}
+
+#[cfg(test)]
+mod selection_order_tests {
+    use crate::render::player::{Event, Mods, PlayerControl};
+    use crate::render::world::World;
+    use rts_core_engine::engine::snapshot::{EntityView, Sighting, ViewKind};
+    use rts_core_engine::ui::{UiWorld, UnitInfo, UserVm};
+
+    /// #279: one selection in event order. A group key selects tank 2 from
+    /// the interface (`SelectUnits`) and a right click follows in the same
+    /// frame: the frame's loop takes the interface's selection before the
+    /// click, so the move goes to tank 2, not to tank 1 selected before.
+    /// Then the player selects by clicking while a request is pending: the
+    /// request is stale and dropped, and `GetSelectedUnits()` (a hotkey's
+    /// order) sees the click's selection at once.
+    #[test]
+    fn a_right_click_orders_the_selection_the_interface_just_made() {
+        let Some(data) = rts_core_engine::test_data::require_game("selection order test") else { return };
+        let engine = data.engine();
+        let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
+        vm.init().expect("userInit.lua");
+        // The game interface (FAF's `OnSelectionChanged` reads its state):
+        // a map and an army, as a session has.
+        use rts_core_engine::engine::sync::SyncValue as V;
+        let s = |x: &str| V::Str(x.into());
+        let size = V::Table(vec![(V::Num(1.0), V::Num(1024.0)), (V::Num(2.0), V::Num(1024.0))]);
+        vm.set_scenario(&V::Table(vec![(s("name"), s("Test Map")), (s("type"), s("skirmish")), (s("size"), size), (s("Options"), V::Table(vec![(s("Victory"), s("sandbox"))]))])).unwrap();
+        vm.set_armies(&[rts_core_engine::engine::snapshot::ArmyInfo { index: 1, name: "ARMY_1".into(), nickname: "Player".into(), faction: 1, human: true, civilian: false }]).unwrap();
+        vm.set_focus_army(1).unwrap();
+        vm.start_hud().expect("game interface");
+        let info = |id| UnitInfo { id, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [10.0, 0.0, 10.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
+        let units = [info(1), info(2)];
+        vm.update_units(&units).unwrap();
+        vm.set_world(UiWorld::from_units(units.to_vec()));
+        // The world: both tanks, and a minimap to right click on (an
+        // order at the ground it shows, with no terrain to pick).
+        let tank = |id, x| EntityView { id, kind: ViewKind::Unit, army: 1, position: [x, 0.0, 10.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let mut w = World::new(640, 480);
+        let map = (1024.0, 1024.0);
+        w.map_size = Some(map);
+        w.blueprint_caps = Some(std::sync::Arc::new(vec![crate::engine::snapshot::caps::MOVE]));
+        w.blueprint_order_categories = Some(std::sync::Arc::new(vec![0]));
+        w.set_entities(vec![tank(1, 10.0), tank(2, 20.0)]);
+        let mut camera = crate::render::minimap::MinimapCamera::default();
+        camera.fit([200.0, 200.0], map);
+        w.minimap = Some(crate::render::minimap::MinimapPointer { rect: [400.0, 0.0, 600.0, 200.0], camera, map });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut p = PlayerControl::new(Some(1), vec![1], Some(tx.into()));
+        vm.set_selection(&[1]).unwrap();
+
+        vm.lua().load("SelectUnits({ GetUnitById(2) })").exec().unwrap();
+        for ev in [Event::RightDown(450.0, 150.0), Event::RightUp(450.0, 150.0)] {
+            super::adopt_selection(&vm, &mut p.selection);
+            p.handle(&mut w, ev, Mods::default(), None);
+        }
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].units, vec![2], "the move goes to the unit the interface selected");
+
+        // A request pending, then the player's click selects tank 1.
+        vm.lua().load("SelectUnits({ GetUnitById(2) })").exec().unwrap();
+        vm.set_selection(&[1]).unwrap();
+        assert_eq!(vm.take_selection_request().unwrap(), None, "the stale request is dropped");
+        let seen: u32 = vm.lua().load("return GetSelectedUnits()[1]:GetEntityId()").eval().unwrap();
+        assert_eq!(seen, 1, "the interface sees the click's selection at once");
     }
 }
 

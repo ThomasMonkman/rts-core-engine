@@ -5,8 +5,10 @@
 //! selection is what `GetSelectedUnits()` returns on the next line and what
 //! selection orders given after it go to (FAF selects a factory, issues a
 //! build and reselects in one frame: construction.lua, hotbuild.lua). The
-//! engine adopts it as the player's selection at the end of the frame
-//! (`UserVm::take_selection_request`), which then runs `OnSelectionChanged`.
+//! engine adopts it as the player's selection before the next input event
+//! and after the frame (`UserVm::take_selection_request`), then runs
+//! `OnSelectionChanged`; the player's own selection drops a request older
+//! than it (`UserVm::set_selection`).
 //!
 //! The selection is a list of unit objects (`__engine_selection`, nil when
 //! empty), which the engine also sets from the renderer's

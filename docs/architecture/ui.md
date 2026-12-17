@@ -110,7 +110,11 @@ makes on its own (selected units lost, their command data changed) are paced by 
 (`render::frame::SelectionPacing`): FAF's callback takes ~80 ms for 10k units, and a battle kills
 selected units every beat. Lost units leave `GetSelectedUnits` at once. Selecting from the
 interface (`SelectUnits`, `UISelectionByCategory`) is synchronous as in moho: `GetSelectedUnits()`
-and selection orders see it on the next line, and the renderer adopts it at the end of the frame.
+and selection orders see it on the next line. The renderer keeps one selection in the order things
+happen: it adopts the interface's before each input event (a group key then a right click in one
+frame orders the group), after the events and after the interface's frame, and tells the interface
+of a click's selection at once (dropping any request older than it), so a hotkey later in the frame
+acts on it.
 
 **Sync.** At the end of each beat the sim copies its `Sync` table (`engine::sync`; engine objects
 become entity ids) into the next snapshot. The renderer gives each copy to the interface in order and

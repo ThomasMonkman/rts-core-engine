@@ -1579,6 +1579,11 @@ impl UserVm {
     }
 
     fn selection_changed(&self, ids: &[u32]) -> LuaResult<()> {
+        // The player's selection is newer than any the interface asked for
+        // and the engine hasn't taken: that request is dropped (#279: it
+        // replaced a click's selection a frame later). One made by
+        // `OnSelectionChanged` below stands.
+        self.lua.globals().raw_set("__engine_select_request", LuaNil)?;
         let old: Vec<u32> = self.lua.named_registry_value::<Option<Vec<u32>>>("user.selection")?.unwrap_or_default();
         // The interface may have selected since (`SelectUnits` is
         // synchronous): then the same ids are still a change for it.
