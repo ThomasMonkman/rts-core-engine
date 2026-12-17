@@ -156,7 +156,7 @@ pub fn place(groups: &[RawGroup], target: FxVec3, degrees: Option<f64>) -> Vec<P
         .enumerate()
         .map(|(i, g)| {
             let heading = heading(degrees, &g.members, target);
-            PlacedGroup { slots: assign(target, heading, g.scale, &g.slots, &g.members, i as u8), heading, surface: g.surface, scale: g.scale }
+            PlacedGroup { slots: assign(heading, g.scale, &g.slots, &g.members, i as u8), heading, surface: g.surface, scale: g.scale }
         })
         .collect()
 }
@@ -179,7 +179,7 @@ pub fn plan(lua: &Lua, units: &[EntityId], name: Option<&str>, target: FxVec3, d
             for id in ids {
                 let Some(e) = w.get(id).filter(|e| !e.destroyed) else { continue };
                 let Some(u) = e.unit.as_deref() else { continue };
-                let m = Member { id, position: e.position(), category: e.category_index, max_speed: u.motion_params.max_speed.saturating_mul(u.motion_params.kind.speed_mult(u.motion.speed)) };
+                let m = Member { id, position: e.position(), category: e.category_index, max_speed: u.motion_params.max_speed.saturating_mul(u.motion_params.kind.speed_mult(u.motion.speed)), facing: e.orientation.heading() };
                 found.push((m, e.cold.blueprint_id.clone(), u.radius * 2, u.motion_params.kind));
             }
         }

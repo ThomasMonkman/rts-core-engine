@@ -2416,7 +2416,7 @@ fn preview_vm(engine: &engine::Engine) -> rts_core_engine::ui::UserVm {
 
 /// `units` as the interface gets them from a snapshot (f32 positions),
 /// told to `vm`; returned as the preview takes them.
-fn show_units(engine: &engine::Engine, vm: &rts_core_engine::ui::UserVm, units: &[u32]) -> Vec<(u32, [f32; 3])> {
+fn show_units(engine: &engine::Engine, vm: &rts_core_engine::ui::UserVm, units: &[u32]) -> Vec<(u32, [f32; 3], f32)> {
     use rts_core_engine::ui::UnitInfo;
     let w = engine.sim_lua().app_data_ref::<EntityWorld>().unwrap();
     let infos: Vec<UnitInfo> = units
@@ -2427,9 +2427,10 @@ fn show_units(engine: &engine::Engine, vm: &rts_core_engine::ui::UserVm, units: 
             UnitInfo { id, blueprint: e.cold.blueprint_id.as_str().into(), army: 1, health: 1.0, max_health: 1.0, build_rate: 0.0, build: 1.0, position: [x as f32, y as f32, z as f32], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }
         })
         .collect();
+    let facings: Vec<f32> = units.iter().map(|&id| w.get(id).unwrap().orientation.heading().to_num::<f32>()).collect();
     drop(w);
     vm.update_units(&infos).expect("units");
-    infos.iter().map(|u| (u.id, u.position)).collect()
+    infos.iter().zip(facings).map(|(u, f)| (u.id, u.position, f)).collect()
 }
 
 /// A formation placed with the held right button lays out, slot for slot,

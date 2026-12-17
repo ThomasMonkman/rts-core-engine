@@ -203,8 +203,9 @@ pub struct Issued {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FormationDrag {
     /// The selection's units that move, id order, where they were on the
-    /// press (the preview's layout is made once from these).
-    pub units: Vec<(u32, [f32; 3])>,
+    /// press and the way they faced (radians, 0 = +z): the preview's layout
+    /// is made once from these.
+    pub units: Vec<(u32, [f32; 3], f32)>,
     /// The press point: the formation's centre.
     pub anchor: Vec3,
     /// Whole degrees the formation faces (0 = south / +z, 90 = east): from
@@ -218,10 +219,16 @@ pub struct FormationDrag {
 /// `anchor` facing `facing` (see [`FormationDrag`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FormationPreviewRequest {
-    pub units: Vec<(u32, [f32; 3])>,
+    pub units: Vec<(u32, [f32; 3], f32)>,
     pub formation: &'static str,
     pub anchor: Vec3,
     pub facing: i32,
+}
+
+/// The heading (radians, 0 = +z) of rotation `[x, y, z, w]`: where its +z
+/// points on the ground, as the sim's `FxQuat::heading`.
+fn heading_of([x, y, z, w]: [f32; 4]) -> f32 {
+    (2.0 * (x * z + w * y)).atan2(1.0 - 2.0 * (x * x + y * y))
 }
 
 fn sorted(mut v: Vec<u32>) -> Vec<u32> {
@@ -403,17 +410,17 @@ impl PlayerControl {
     /// A formation drag from `anchor` for the selection's units that move
     /// (as the order will be given: those the player commands).
     fn start_drag(&self, scene: &World, anchor: Vec3) -> FormationDrag {
-        let units: Vec<(u32, [f32; 3])> = self
+        let units: Vec<(u32, [f32; 3], f32)> = self
             .selection
             .iter()
             .filter_map(|&id| Self::view(scene, id))
             .filter(|e| e.kind == ViewKind::Unit && self.commandable(scene, e) && Self::caps_of(scene, e) & caps::MOVE != 0)
-            .map(|e| (e.id, e.position))
+            .map(|e| (e.id, e.position, heading_of(e.rotation)))
             .collect();
         // Facing away from the units' centre (moho's `COORDS_Orient` of
         // anchor - centre, 0x10400675).
         let n = units.len().max(1) as f32;
-        let centre = units.iter().fold(Vec3::ZERO, |c, (_, p)| c + Vec3::from_array(*p) / n);
+        let centre = units.iter().fold(Vec3::ZERO, |c, (_, p, _)| c + Vec3::from_array(*p) / n);
         let facing = if units.is_empty() || (anchor - centre).truncate().length_squared() == 0.0 { 0 } else { facing_degrees(centre, anchor) };
         FormationDrag { units, anchor, facing, shown_now: false }
     }

@@ -42,7 +42,7 @@ impl FormationPreview {
     /// `layout` (the interface's `formation_layout`) when the units or the
     /// formation changed, placed again when the anchor or facing did;
     /// `height` gives the ground under a point.
-    pub fn update(&mut self, request: Option<FormationPreviewRequest>, layout: impl FnOnce(&str, &[(u32, [f32; 3])]) -> Option<Vec<RawGroup>>, height: impl Fn(f32, f32) -> f32) {
+    pub fn update(&mut self, request: Option<FormationPreviewRequest>, layout: impl FnOnce(&str, &[(u32, [f32; 3], f32)]) -> Option<Vec<RawGroup>>, height: impl Fn(f32, f32) -> f32) {
         let Some(request) = request else {
             self.drawn = None;
             self.slots.clear();
@@ -112,13 +112,13 @@ mod tests {
     use rts_core_engine::engine::sim::math::Fx;
 
     fn group() -> RawGroup {
-        let member = |id: u32, x: f64| Member { id, position: FxVec3::from_f64(x, 0.0, 0.0), category: None, max_speed: Fx::ONE };
+        let member = |id: u32, x: f64| Member { id, position: FxVec3::from_f64(x, 0.0, 0.0), category: None, max_speed: Fx::ONE, facing: Fx::ZERO };
         let slot = |x: f64| RawSlot { x: Fx::from_num(x), z: Fx::ZERO, filter: None, rotate: true };
         RawGroup { members: vec![member(1, -10.0), member(2, 10.0)], slots: vec![slot(-1.0), slot(1.0)], scale: Fx::from_num(3), surface: true }
     }
 
     fn request(facing: i32) -> FormationPreviewRequest {
-        FormationPreviewRequest { units: vec![(1, [-10.0, 0.0, 0.0]), (2, [10.0, 0.0, 0.0])], formation: "AttackFormation", anchor: Vec3::new(100.0, 0.0, 50.0), facing }
+        FormationPreviewRequest { units: vec![(1, [-10.0, 0.0, 0.0], 0.0), (2, [10.0, 0.0, 0.0], 0.0)], formation: "AttackFormation", anchor: Vec3::new(100.0, 0.0, 50.0), facing }
     }
 
     /// The script runs once per selection and formation: turning the

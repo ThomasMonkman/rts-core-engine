@@ -1663,7 +1663,8 @@ impl UserVm {
         Ok((size("SizeX"), size("SizeZ")))
     }
 
-    /// Formation `name` laid out for `units` (entity id, position) by FAF's
+    /// Formation `name` laid out for `units` (entity id, position, heading
+    /// in radians: which way it faces, 0 = +z) by FAF's
     /// `formations.lua` in this state, for the held right button's preview
     /// (moho runs the script in the user state for it, MohoEngine.dll
     /// 0x10400200). The sim's own step (`api::formation::lay_out`) with this
@@ -1671,7 +1672,7 @@ impl UserVm {
     /// interface doesn't know, and structures, are left out, as the sim
     /// leaves out units that can't move. `None` without a formation (none,
     /// an unknown one, a failing script).
-    pub fn formation_layout(&self, name: &str, units: &[(u32, [f32; 3])]) -> LuaResult<Option<Vec<crate::engine::api::formation::RawGroup>>> {
+    pub fn formation_layout(&self, name: &str, units: &[(u32, [f32; 3], f32)]) -> LuaResult<Option<Vec<crate::engine::api::formation::RawGroup>>> {
         use crate::engine::api::formation::{footprint_size, lay_out, layout_function, LayoutUnit};
         use crate::engine::sim::formation::Member;
         use crate::engine::sim::movement::MotionKind;
@@ -1682,7 +1683,7 @@ impl UserVm {
         let bps: Option<LuaTable> = lua.globals().raw_get("__blueprints")?;
         let domain = crate::engine::api::categories::domain(lua)?;
         let (mut surface, mut air) = (Vec::new(), Vec::new());
-        for &(id, [x, y, z]) in units {
+        for &(id, [x, y, z], facing) in units {
             let Some(bp) = data.as_ref().and_then(|d| d.raw_get::<Option<LuaTable>>(id).ok().flatten()).and_then(|u| u.raw_get::<Option<String>>("bp").ok().flatten()) else { continue };
             let object: LuaValue = get.call(id.to_string())?;
             if !crate::ui::shapes::truthy(&object) {
@@ -1694,7 +1695,7 @@ impl UserVm {
                 .and_then(|b| b.raw_get::<Option<LuaTable>>("Physics").ok().flatten())
                 .and_then(|p| p.raw_get::<Option<String>>("MotionType").ok().flatten())
                 .map_or(MotionKind::None, |m| MotionKind::parse(&m));
-            let member = Member { id, position: crate::engine::sim::math::FxVec3::from_f64(x as f64, y as f64, z as f64), category: domain.index_of(&bp), max_speed: crate::engine::sim::math::Fx::ZERO };
+            let member = Member { id, position: crate::engine::sim::math::FxVec3::from_f64(x as f64, y as f64, z as f64), category: domain.index_of(&bp), max_speed: crate::engine::sim::math::Fx::ZERO, facing: crate::engine::sim::math::from_lua(f64::from(facing)) };
             // (FAF sets `SizeMax` on every unit blueprint.)
             let unit = LayoutUnit { member, footprint: footprint_size(lua, &bp)?.unwrap_or(crate::engine::sim::math::Fx::ONE), object };
             match motion {
