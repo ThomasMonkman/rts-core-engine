@@ -897,7 +897,9 @@ fn beam_tick(lua: &Lua) -> LuaResult<()> {
     };
     for (unit, beam) in rising {
         let Some(now) = lua.app_data_ref::<Beaming>().and_then(|b| b.0.get(&unit).copied()) else { continue };
-        let gone = |id| entity::world(lua).get(id).is_none_or(|e| e.destroyed);
+        // (A killed transport is gone too, though its wreck lingers: a unit
+        // rising to it stops, and keeps its orders.)
+        let gone = |id| entity::world(lua).get(id).is_none_or(|e| e.destroyed || e.cold.killed);
         // The slot filled underneath (or the transport died): abort and let
         // the load order pick another slot.
         let slot_free = !gone(beam.transport)
@@ -1051,7 +1053,7 @@ fn load_aboard(lua: &Lua, transport: EntityId, unit: EntityId, id: crate::engine
     // (One world borrow at a time: a second `world()` while one lives is a
     // `BorrowMutError`.)
     let pos = entity::world(lua).get(unit).filter(|e| !e.destroyed).map(|e| e.position());
-    let tpos = entity::world(lua).get(transport).filter(|e| !e.destroyed).map(|e| e.position());
+    let tpos = entity::world(lua).get(transport).filter(|e| !e.destroyed && !e.cold.killed).map(|e| e.position());
     let done = |lua: &Lua| {
         if !reverse && lua.app_data_ref::<Commands>().and_then(|c| c.current(unit).map(|c| c.id)) == Some(id) {
             pop(lua, unit);

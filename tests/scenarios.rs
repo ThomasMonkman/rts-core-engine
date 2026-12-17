@@ -1729,6 +1729,11 @@ fn ferry_queue() {
 }
 
 #[test]
+fn ferry_transport_dies() {
+    scenario("ferry_transport_dies", 900);
+}
+
+#[test]
 fn ferry_service() {
     scenario("ferry_service", 3000);
 }
