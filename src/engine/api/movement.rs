@@ -386,8 +386,21 @@ fn dive_tick(world: &mut EntityWorld, candidates: &[u32], terrain: Option<&crate
     }
 }
 
+/// Attached units take their parent's layer
+/// ([`EntityWorld::parent_layers_into`]), with `OnLayerChange`.
+fn parent_layer_tick(lua: &Lua) -> LuaResult<()> {
+    // (Empty, the usual case: no allocation.)
+    let mut changes = Vec::new();
+    crate::engine::api::entity::world(lua).parent_layers_into(&mut changes);
+    for (unit, layer) in changes {
+        set_layer(lua, unit, layer)?;
+    }
+    Ok(())
+}
+
 pub fn tick(lua: &Lua) -> LuaResult<()> {
     crash_tick(lua)?;
+    parent_layer_tick(lua)?;
     // Submarines diving and surfacing: (unit, new, old) vertical events.
     let mut dive_events: Vec<(u32, movement::VerticalMotion, movement::VerticalMotion)> = Vec::new();
     let mut layer_events: Vec<(u32, crate::engine::sim::layer::Layer, crate::engine::sim::layer::Layer)> = Vec::new();
