@@ -757,12 +757,24 @@ impl Commands {
     /// command, at the back of its own queue (moho adds the built unit to
     /// every command of the factory's queue in turn, `AddCommandToQueue`).
     pub fn join_factory_queue(&mut self, factory: EntityId, unit: EntityId) {
+        self.join_factory_queue_from(factory, unit, false);
+    }
+
+    /// [`Self::join_factory_queue`], with `skip_moves` leaving out the
+    /// queue's leading Move commands (moho's second add loop, MohoEngine.dll
+    /// 0x101e5d30, for a unit a ferrying transport carries along them).
+    pub fn join_factory_queue_from(&mut self, factory: EntityId, unit: EntityId, skip_moves: bool) {
         let ids: Vec<CommandId> = self.factory_queues.get(&factory).cloned().unwrap_or_default();
         if ids.is_empty() || factory == unit {
             return;
         }
+        let mut leading = skip_moves;
         for id in ids {
             let Some(c) = self.map.get_mut(&id) else { continue };
+            if leading && c.kind == CommandKind::Move {
+                continue;
+            }
+            leading = false;
             let Err(i) = c.units.binary_search(&unit) else { continue };
             c.units.insert(i, unit);
             let kind = c.kind;
