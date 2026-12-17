@@ -27,7 +27,8 @@ struct Out {
     }
     // A Seraphim unit being built grows from a quarter size, and so does its
     // shadow (moho's `SeraphimBuildDepthVS`, the `SeraphimBuild` techniques'
-    // depth technique; the other build techniques cast at full size).
+    // depth technique; the UEF and Cybran ones cast at full size, the Aeon
+    // ones not at all: `api::mesh::casts_shadow`).
     // `bones.z` marks it, `team.a` is the fraction complete.
     let p = pos * select(1.0, 0.25 + 0.75 * team.a, bones.z == 1u);
     var world = (model * vec4<f32>(p, 1.0)).xyz;

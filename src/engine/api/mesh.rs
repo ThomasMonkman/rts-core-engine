@@ -530,6 +530,21 @@ impl BuildShader {
     }
 }
 
+/// Whether a technique casts a sun shadow: `shading`, or the build-in
+/// technique `build` in its place. An Aeon unit being built casts none
+/// (#322): moho's depth pass draws a mesh only where its technique's
+/// `renderStage` has `STAGE_DEPTH` and it names a `depthTechnique`
+/// (`MeshRenderer::RenderDepth`, MohoEngine.dll 0x103a87de, 0x103a886e),
+/// and `AeonBuild` / `AeonBuildNoAnimation` name none (FAF's High has the
+/// stage alone). Checked against the games' files by
+/// `render::techniques`' `shadows_match_the_mounted_mesh_fx`.
+pub fn casts_shadow(shading: Shading, build: Option<BuildShader>) -> bool {
+    match build {
+        Some(b) => !matches!(b, BuildShader::Aeon | BuildShader::AeonNoAnimation),
+        None => !(matches!(shading, Shading::MapImager | Shading::ShieldFill) || (shading.effect_only() && !shading.effect_casts_shadow()) || shading.is_shield()),
+    }
+}
+
 /// `path` with `.` and `..` segments resolved (`/a/b/../c` -> `/a/c`).
 fn collapse_dots(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
