@@ -3048,6 +3048,24 @@ mod selection_order_tests {
     use rts_core_engine::engine::snapshot::{EntityView, Sighting, ViewKind};
     use rts_core_engine::ui::{UiWorld, UnitInfo, UserVm};
 
+    /// A selected transport's cargo changing (a unit boarding or leaving)
+    /// refreshes the selection, so FAF's construction panel lists the new
+    /// cargo while it stays selected (it only filled once the load order
+    /// ended, when the queue changed).
+    #[test]
+    fn cargo_boarding_a_selected_transport_refreshes_the_panel() {
+        let Some(data) = rts_core_engine::test_data::require_game("cargo refresh test") else { return };
+        let engine = data.engine();
+        let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
+        vm.init().expect("userInit.lua");
+        let info = |cargo: Vec<u32>| UnitInfo { id: 1, blueprint: "uea0104".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [10.0, 0.0, 10.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(crate::engine::snapshot::UnitDetail { cargo, ..Default::default() }) };
+        vm.update_units(&[info(vec![])]).unwrap();
+        assert!(!vm.update_units(&[info(vec![])]).unwrap(), "nothing changed");
+        assert!(vm.update_units(&[info(vec![5])]).unwrap(), "a unit boarded");
+        assert!(!vm.update_units(&[info(vec![5])]).unwrap(), "still the same cargo");
+        assert!(vm.update_units(&[info(vec![])]).unwrap(), "it got off");
+    }
+
     /// #279: one selection in event order. A group key selects tank 2 from
     /// the interface (`SelectUnits`) and a right click follows in the same
     /// frame: the frame's loop takes the interface's selection before the
