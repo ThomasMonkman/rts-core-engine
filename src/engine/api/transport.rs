@@ -1740,9 +1740,16 @@ fn ferry_tasks(lua: &Lua) -> LuaResult<()> {
             && let Some(cmd) = c.get_mut(id) {
             cmd.focus = Some(made);
         }
-        if let Some(obj) = entity::object(lua, unit)? {
-            UnitCallbacks::on_ferry_point_set(lua, &Obj::<moho::Unit>::new(obj), &bp_id)?;
-        }
+        ferry_point_set(lua, unit)?;
+    }
+    Ok(())
+}
+
+/// The transport hears `OnFerryPointSet()` (its ferry task starting).
+pub(crate) fn ferry_point_set(lua: &Lua, unit: EntityId) -> LuaResult<()> {
+    let Some(bp_id) = entity::world(lua).get(unit).filter(|e| !e.destroyed).map(|e| e.cold.blueprint_id.clone()) else { return Ok(()) };
+    if let Some(obj) = entity::object(lua, unit)? {
+        UnitCallbacks::on_ferry_point_set(lua, &Obj::<moho::Unit>::new(obj), &bp_id)?;
     }
     Ok(())
 }

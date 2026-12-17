@@ -16,6 +16,18 @@
 //! moho takes each leg as a subtask; ours queues it as an order ahead of the
 //! ferry order (`Commands::issue_front`) and steps on when it's done.
 //!
+//! A transport assisting a ferry beacon (a Guard order on it, the interface's
+//! right click) joins its route. moho's guard task (`CUnitGuardTask`, set
+//! target 0x101fc490) flags a `TRANSPORTATION` guarder of a `TRANSPORTATION`
+//! or `FERRYBEACON` unit (+0x79); its update (0x101fe9b0, at 0x101fede8) then,
+//! for a `FERRYBEACON` target, runs a ferry task of its own as a subtask
+//! (0x101fa510, the second `CUnitFerryTask` ctor 0x101f8d30: `Ferrying`, the
+//! beacon as its beacon (+0x58), assisting (+0x38), and `OnFerryPointSet`).
+//! Its route (0x101f9890, assisting with the beacon as its target) is the
+//! command queue of the first of its army's `TRANSPORTATION` units that is
+//! `Ferrying` and whose current command's focus unit is that beacon; the
+//! task ends when the beacon goes (0x101fa160). No second beacon is made.
+//!
 //! A unit ordered to load onto a ferry beacon (the right click, a factory's
 //! rally to one, `CPlatoon:UseFerryBeacon`) waits there (moho's
 //! `CUnitWaitForFerryTask`, update 0x101fa920: `WaitForFerry`, walks to the
@@ -57,6 +69,10 @@ pub(crate) struct Route {
     pub index: u32,
     /// The leg queued ahead of the ferry order, while it runs.
     pub pending: Option<CommandId>,
+    /// Assisting this beacon (`command` is then the transport's Guard on
+    /// it): the route is the beacon's ferry route ([`owner`]).
+    #[serde(default)]
+    pub assist: Option<EntityId>,
 }
 
 /// Ferrying transports.
@@ -213,6 +229,15 @@ pub(crate) fn routes(lua: &Lua) -> LuaResult<()> {
                 out.insert(u, cmd.id);
             }
         }
+        // Transports guarding a ferry beacon (the guard task's ferry subtask).
+        for u in c.units_doing(&[CommandKind::Guard]) {
+            if let Some(cmd) = c.current(u)
+                && let CommandTarget::Entity(b) = cmd.target
+                && is_beacon(lua, b)
+                && is(lua, u, "TRANSPORTATION") {
+                out.insert(u, cmd.id);
+            }
+        }
         if let Some(r) = routes.as_ref() {
             for (&u, route) in &r.0 {
                 let current = c.current(u).map(|cmd| cmd.id);
@@ -234,7 +259,15 @@ pub(crate) fn routes(lua: &Lua) -> LuaResult<()> {
             // the beacon (state 4).
             None => {
                 let loaded = !transport::passengers(lua, unit).is_empty();
-                Route { command, phase: if loaded { Phase::Out } else { Phase::ToBeacon }, index: 1, pending: None }
+                let assist = commands(lua).get(command).filter(|c| c.kind == CommandKind::Guard).and_then(|c| match c.target {
+                    CommandTarget::Entity(b) => Some(b),
+                    _ => None,
+                });
+                if assist.is_some() {
+                    // The assisting ferry task's ctor (0x101f8d30) broadcasts it too.
+                    transport::ferry_point_set(lua, unit)?;
+                }
+                Route { command, phase: if loaded { Phase::Out } else { Phase::ToBeacon }, index: 1, pending: None, assist }
             }
         };
         if let Some(p) = route_state.pending {
@@ -260,10 +293,37 @@ fn leg(lua: &Lua, unit: EntityId, kind: CommandKind, at: FxVec3) -> CommandId {
     commands(lua).issue_front(unit, kind, CommandTarget::Ground(at), None, 0)
 }
 
+/// The transport whose ferry route an assister of `beacon` flies, and its
+/// ferry command (moho's 0x101f9890, assisting): the first of `unit`'s
+/// army's `TRANSPORTATION` units, in id order, ferrying with that beacon as
+/// its ferry command's focus (its current order, or the one behind the leg
+/// ours queues ahead of it).
+fn owner(lua: &Lua, unit: EntityId, beacon: EntityId) -> Option<(EntityId, CommandId)> {
+    let army = entity::world(lua).get(unit).and_then(|e| e.army);
+    let mut candidates: Vec<(EntityId, CommandId)> = {
+        let c = commands(lua);
+        let mut v: Vec<(EntityId, CommandId)> = c.units_doing(&[CommandKind::Ferry]).into_iter().filter_map(|u| Some((u, c.current(u)?.id))).collect();
+        if let Some(r) = lua.app_data_ref::<FerryRoutes>() {
+            v.extend(r.0.iter().filter(|(_, r)| r.assist.is_none()).map(|(&u, r)| (u, r.command)));
+        }
+        v.retain(|&(u, cmd)| u != unit && c.get(cmd).is_some_and(|cmd| cmd.kind == CommandKind::Ferry && cmd.focus == Some(beacon)));
+        v
+    };
+    candidates.sort_unstable();
+    candidates.into_iter().find(|&(u, _)| {
+        entity::world(lua).get(u).is_some_and(|e| !e.destroyed && !e.cold.killed && e.army == army) && is(lua, u, "TRANSPORTATION")
+    })
+}
+
 fn step(lua: &Lua, unit: EntityId, r: &mut Route) -> LuaResult<()> {
-    let points = route(lua, unit, r.command);
+    let (points, beacon) = match r.assist {
+        Some(b) => match owner(lua, unit, b) {
+            Some((u, cmd)) => (route(lua, u, cmd), Some(b).filter(|&b| is_beacon(lua, b))),
+            None => return Ok(()),
+        },
+        None => (route(lua, unit, r.command), commands(lua).get(r.command).and_then(|c| c.focus).filter(|&b| is_beacon(lua, b))),
+    };
     let Some(&start) = points.first() else { return Ok(()) };
-    let beacon = commands(lua).get(r.command).and_then(|c| c.focus).filter(|&b| is_beacon(lua, b));
     match r.phase {
         // To the beacon (moho moves unless already in reach: 0x101f9fa0).
         Phase::ToBeacon => {
