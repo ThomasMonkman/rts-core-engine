@@ -73,6 +73,8 @@ pub struct RenderState {
     pub control: std::sync::Arc<crate::engine::snapshot::SimControl>,
     /// Selection and orders.
     pub player: super::player::PlayerControl,
+    /// The held right button's formation preview.
+    pub formation_preview: super::formation_preview::FormationPreview,
     /// The user layer (FAF's UI scripts), booted once the VFS arrives.
     pub ui: Option<rts_core_engine::ui::UserVm>,
     /// The interface VM once its blueprints and `userInit.lua` have run,
@@ -659,6 +661,7 @@ impl RenderState {
             request,
             control,
             player: super::player::PlayerControl::new(options.player, options.select.clone(), options.orders),
+            formation_preview: Default::default(),
             ui: None,
             ui_booting: None,
             ui_failed: false,

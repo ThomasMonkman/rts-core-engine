@@ -847,8 +847,10 @@ fn carrier_pairs_are_the_viewer_s_own() {
 
 /// Selection and right-click orders on a real scene: a box selects the six
 /// tanks (the observer gets the army with most units in the box), a
-/// double-click selects every tank of that type on screen, a right drag sends
-/// a formation move facing the drag, a right click on the enemy sends an attack.
+/// double-click selects every tank of that type on screen, a quick right drag
+/// sends a plain move, the held right button places a formation (turned by
+/// the mouse, switched by a left click, queued with Shift, attack-moving
+/// with Alt), a right click on the enemy sends an attack.
 #[test]
 fn box_select_and_right_click_orders() {
     use super::player::{Event, Mods, PlayerControl};
@@ -903,26 +905,82 @@ fn box_select_and_right_click_orders() {
     p.handle(&mut h.world, Event::LeftUp(tx_, ty_), none, None);
     assert_eq!(p.selection, ids, "double-click: every uel0201 of army 1 on screen");
 
-    // Right drag from open ground eastwards: a plain move (the sim ignores
-    // the formation fields for hand-issued orders; kept for replay format
-    // stability, still sent with the drag's facing).
+    // A quick right drag from open ground: a plain move to the press, no
+    // formation (the preview never showed).
     let (ax, ay) = at(&h, 386.0, 596.0);
     let (bx, by) = at(&h, 392.0, 596.0);
     p.handle(&mut h.world, Event::RightDown(ax, ay), none, None);
+    assert!(p.formation_preview().is_none(), "no preview before the button is held");
     p.handle(&mut h.world, Event::RightUp(bx, by), none, None);
     let c = rx.try_recv().expect("a move order");
     assert_eq!((c.army, c.kind, c.units.clone(), c.queue), (1, CommandKind::Move, ids.clone(), false));
-    assert_eq!(c.formation.as_deref(), Some("AttackFormation"));
-    let facing = c.facing.expect("drag sets the facing");
-    assert!((facing - 90).abs() <= 3, "facing {facing}");
+    assert_eq!((c.formation.as_deref(), c.facing), (None, None));
     let CommandTarget::Ground(g) = c.target else { panic!("ground target") };
     let (gx, _, gz) = g.to_f64();
     assert!((gx - 386.0).abs() < 1.5 && (gz - 596.0).abs() < 1.5, "target where the drag started: ({gx:.1}, {gz:.1})");
 
-    // Shift + right click on the enemy tank: a queued attack.
+    // Held: the formation preview shows round the press, facing away from
+    // the tanks (centre 394, 582: about -30 degrees); dragging east turns
+    // it east; letting go is a formation move in the shown formation.
+    p.handle(&mut h.world, Event::RightDown(ax, ay), none, None);
+    p.age_right_press(super::player::FORMATION_PREVIEW_DELAY);
+    let shown = p.formation_preview().expect("the preview shows once held");
+    assert_eq!((shown.formation, shown.units.iter().map(|u| u.0).collect::<Vec<_>>()), ("AttackFormation", ids.clone()));
+    assert!((shown.facing + 30).abs() <= 3, "away from the tanks: {}", shown.facing);
+    p.handle(&mut h.world, Event::Move(bx, by), none, None);
+    let turned = p.formation_preview().unwrap().facing;
+    assert!((turned - 90).abs() <= 3, "turned to the cursor: {turned}");
+    p.handle(&mut h.world, Event::RightUp(bx, by), none, None);
+    assert!(p.formation_preview().is_none(), "gone on release");
+    let c = rx.try_recv().expect("a formation move");
+    assert_eq!((c.kind, c.units.clone(), c.queue, c.formation.as_deref(), c.facing), (CommandKind::FormMove, ids.clone(), false, Some("AttackFormation"), Some(turned)));
+    assert_eq!(c.target, CommandTarget::Ground(g), "at the press point");
+    assert!(rx.try_recv().is_err(), "one order per release");
+
+    // A left click while held switches formation and shows it at once (no
+    // selection change); it's kept for the next drag. Shift queues it.
+    let shift = Mods { shift: true, ..Mods::default() };
+    p.handle(&mut h.world, Event::RightDown(ax, ay), shift, None);
+    assert!(p.formation_preview().is_none());
+    p.handle(&mut h.world, Event::LeftDown(bx, by), shift, None);
+    p.handle(&mut h.world, Event::LeftUp(bx, by), shift, None);
+    assert_eq!(p.selection, ids, "the left click selects nothing");
+    assert_eq!(p.formation_preview().map(|r| r.formation), Some("GrowthFormation"));
+    p.handle(&mut h.world, Event::RightUp(ax, ay), shift, None);
+    let c = rx.try_recv().expect("a queued formation move");
+    assert_eq!((c.kind, c.queue, c.formation.as_deref()), (CommandKind::FormMove, true, Some("GrowthFormation")));
+    assert!((c.facing.unwrap() + 30).abs() <= 3, "not turned: {:?}", c.facing);
+    assert_eq!(p.formation_name(), "GrowthFormation", "kept");
+    p.handle(&mut h.world, Event::RightDown(ax, ay), none, None);
+    p.handle(&mut h.world, Event::LeftDown(bx, by), none, None);
+    p.handle(&mut h.world, Event::RightUp(ax, ay), none, None);
+    assert_eq!(rx.try_recv().expect("formation move").formation.as_deref(), Some("AttackFormation"), "cycles back");
+
+    // Alt + held: a formation attack-move.
+    let alt = Mods { alt: true, ..Mods::default() };
+    p.handle(&mut h.world, Event::RightDown(ax, ay), alt, None);
+    p.age_right_press(super::player::FORMATION_PREVIEW_DELAY);
+    p.handle(&mut h.world, Event::RightUp(ax, ay), alt, None);
+    let c = rx.try_recv().expect("an attack-move");
+    assert_eq!((c.kind, c.formation.as_deref()), (CommandKind::FormAggressiveMove, Some("AttackFormation")));
+
+    // An armed order is cancelled by the right press: no drag, no order.
+    p.handle(&mut h.world, Event::Key(winit::keyboard::KeyCode::KeyT), none, None);
+    p.handle(&mut h.world, Event::RightDown(ax, ay), none, None);
+    assert!(!p.right_held());
+    p.handle(&mut h.world, Event::RightUp(ax, ay), none, None);
+    assert!(rx.try_recv().is_err(), "the cancelling click orders nothing");
+
+    // Held over the enemy tank: still an attack, never a formation.
     let e = h.scene.frame_entities().iter().find(|e| e.id == enemy).unwrap().position;
     let (ex, ey) = at(&h, e[0], e[2]);
-    let shift = Mods { shift: true, ..Mods::default() };
+    p.handle(&mut h.world, Event::RightDown(ex, ey), none, None);
+    p.age_right_press(super::player::FORMATION_PREVIEW_DELAY);
+    p.handle(&mut h.world, Event::RightUp(ex, ey), none, None);
+    let c = rx.try_recv().expect("an attack order");
+    assert_eq!((c.kind, c.target, c.formation), (CommandKind::Attack, CommandTarget::Entity(enemy), None));
+
+    // Shift + right click on the enemy tank: a queued attack.
     p.handle(&mut h.world, Event::RightDown(ex, ey), shift, None);
     p.handle(&mut h.world, Event::RightUp(ex, ey), shift, None);
     let c = rx.try_recv().expect("an attack order");

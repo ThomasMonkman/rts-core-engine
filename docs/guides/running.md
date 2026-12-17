@@ -92,12 +92,11 @@ goes back to every army. A player in a live game keeps their own army's view (ch
 | left-click / left-drag | select a unit / box-select (shift adds; click empty ground to clear) |
 | double-click | every unit of that type (and army) on screen |
 | right-click | order by what's under the cursor: attack an enemy, reclaim a prop (engineers), repair a damaged / guard an own unit, else move |
-| right-drag | move in formation, facing the drag direction |
+| hold right (half a second), then let go | place a formation (moho's): its slots and facing show round the press point; move the mouse to turn it, left-click while holding to switch between `AttackFormation` (wide, shallow) and `GrowthFormation` (narrower, deeper), kept for the next one; letting go moves the selection there in that layout (Alt: attack-move). A quicker release is a plain right-click |
 | shift + order | queue it after the current orders |
 | alt + right-click, or `T` then click | attack-move (on an enemy: attack it; on a tree or rock: the ground there; selected factories take it as their rally) |
 | `P` then click | patrol |
 | `H` | stop |
-| `F` | cycle formation |
 | ctrl/cmd + 0-9, 0-9 (twice: centre camera), shift + 0-9 | set / recall / add to a control group |
 | Esc | cancel an armed order, else clear the selection |
 | `+` / `-` | game speed up / down (0.25x … 16x, max; the keys step one at a time with no upper limit, max is step +77; FAF's clock shows the step asked for and the actual speed as measured) |

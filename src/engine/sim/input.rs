@@ -575,6 +575,9 @@ mod tests {
         for c in [
             cmd(1),
             PlayerCommand { kind: CommandKind::Attack, target: CommandTarget::Entity(77), formation: None, facing: None, queue: false, ..cmd(2) },
+            // A held right button's formation placements.
+            PlayerCommand { kind: CommandKind::FormMove, formation: Some("GrowthFormation".into()), facing: Some(-179), ..cmd(1) },
+            PlayerCommand { kind: CommandKind::FormAggressiveMove, formation: Some("AttackFormation".into()), facing: Some(180), queue: false, ..cmd(1) },
             PlayerCommand { kind: CommandKind::Stop, target: CommandTarget::None, units: vec![], ..cmd(3) },
             PlayerCommand { kind: CommandKind::BuildFactory, target: CommandTarget::None, blueprint: Some("uel0101".into()), count: 5, ..cmd(1) },
             PlayerCommand { kind: CommandKind::Stop, toggle: Some(Toggle::ScriptBit(3, true)), ..cmd(1) },
