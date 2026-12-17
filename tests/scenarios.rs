@@ -1724,6 +1724,11 @@ fn ferry_beacon() {
 }
 
 #[test]
+fn ferry_queue() {
+    scenario("ferry_queue", 3200);
+}
+
+#[test]
 fn ferry_service() {
     scenario("ferry_service", 3000);
 }

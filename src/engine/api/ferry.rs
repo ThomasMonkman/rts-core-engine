@@ -33,7 +33,11 @@
 //! `CUnitWaitForFerryTask`, update 0x101fa920: `WaitForFerry`, walks to the
 //! beacon; once a transport is assigned it boards it (the load task); the
 //! order ends when it gets off again, or if boarding fails, or the beacon
-//! goes). Ours: the boarding is an order ahead of the beacon order.
+//! goes). Ours: the boarding is an order ahead of the beacon order. A failed
+//! boarding puts the unit back in the queue instead (moho assigns a slot as
+//! it boards, so it rarely fails; ours picks units a pass ahead, counting the
+//! room of those still walking to it, and one that still finds no room would
+//! otherwise stand at the beacon with no order).
 //!
 //! Per tick, in unit id order, from `transport::tick`.
 
@@ -179,7 +183,14 @@ pub(crate) fn waits(lua: &Lua) {
         }
         let boarding = wait.boarding.is_some_and(|b| commands(lua).queue(unit).any(|c| c.id == b));
         if !boarding {
-            end_wait(lua, unit, wait.command, true);
+            // Its boarding failed (no room after all, or the transport
+            // gone): it waits at the beacon for the next transport rather
+            // than giving up its ferry order.
+            wait.transport = None;
+            wait.boarding = None;
+            if let Some(mut w) = lua.app_data_mut::<FerryWaits>() {
+                w.0.insert(unit, wait);
+            }
         }
     }
 }
@@ -380,17 +391,41 @@ fn step(lua: &Lua, unit: EntityId, r: &mut Route) -> LuaResult<()> {
 /// already taken this pass). Each boards it (an order ahead of its beacon order).
 fn pick_up(lua: &Lua, transport_id: EntityId, beacon: EntityId) {
     let army = entity::world(lua).get(transport_id).and_then(|e| e.army);
-    let waiting: Vec<EntityId> = lua
+    let (mut waiting, mut coming): (Vec<EntityId>, Vec<EntityId>) = lua
         .app_data_ref::<FerryWaits>()
-        .map(|w| w.0.iter().filter(|(_, w)| w.beacon == beacon && w.transport.is_none()).map(|(&u, _)| u).collect())
+        .map(|w| {
+            let waiting = w.0.iter().filter(|(_, w)| w.beacon == beacon && w.transport.is_none()).map(|(&u, _)| u).collect();
+            let coming = w.0.iter().filter(|(_, w)| w.transport == Some(transport_id) && !w.riding).map(|(&u, _)| u).collect();
+            (waiting, coming)
+        })
         .unwrap_or_default();
     if waiting.is_empty() {
         return;
     }
+    // Largest first, as they board (`transport::load_aboard`), so the room
+    // counted here is the room they find.
+    let by_size = |lua: &Lua, units: &mut Vec<EntityId>| units.sort_by_key(|&u| (std::cmp::Reverse(transport::class_of(lua, u)), u));
+    by_size(lua, &mut waiting);
+    by_size(lua, &mut coming);
     let storage = transport::storage_slots(lua, transport_id);
     let mut room_storage = storage.saturating_sub(transport::stored_units(lua, transport_id).len() as u32) as i64;
     let layout = transport::layout(lua, transport_id);
     let mut taken = transport::reserved(lua, transport_id, &layout);
+    // Units it took on earlier passes still on their way to it hold their
+    // room too (else it took more than it holds, and the extra ones' boarding
+    // failed).
+    let beaming = |lua: &Lua, u: EntityId| lua.app_data_ref::<transport::Beaming>().is_some_and(|b| b.contains(u));
+    for unit in coming {
+        let aboard = entity::world(lua).get(unit).is_some_and(|e| e.attachment.is_some());
+        if aboard || beaming(lua, unit) {
+            continue;
+        }
+        if storage > 0 {
+            room_storage -= 1;
+        } else if let Some((_, held)) = layout.assign(transport::class_of(lua, unit), &taken) {
+            taken.extend(held);
+        }
+    }
     for unit in waiting {
         let ok = {
             let w = entity::world(lua);

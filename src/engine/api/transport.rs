@@ -291,6 +291,13 @@ pub struct Loading(BTreeMap<EntityId, u32>);
 #[derive(Default)]
 pub struct Beaming(BTreeMap<EntityId, Beam>);
 
+impl Beaming {
+    /// `unit` is rising into a transport (its slot already reserved).
+    pub(crate) fn contains(&self, unit: EntityId) -> bool {
+        self.0.contains_key(&unit)
+    }
+}
+
 /// One unit's rise into a transport.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Beam {
