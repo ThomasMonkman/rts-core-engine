@@ -222,7 +222,8 @@ tick) and diff the two logs.
 and every pull request: Linux and Windows, each on x64 and arm64 (`ubuntu-24.04`,
 `ubuntu-24.04-arm`, `windows-latest`, `windows-11-arm`). The sim must be bit-identical across
 them, and the build and clippy differ per target: a lint that only fires on Windows once broke
-`develop` with nothing to catch it. Each platform reports on its own (`fail-fast: false`). Windows is
+`develop` with nothing to catch it. Each platform reports on its own (`fail-fast: false`), and a last
+job, `test`, passes only when all four do: it's the check `develop`'s branch rule requires. Windows is
 much slower, so its jobs get a longer timeout. macOS isn't run: it's the development machine.
 
 CI has no game data, so it sets `RTS_SKIP_DATA_TESTS=1`: the data tests skip, and what's left is

@@ -43,7 +43,7 @@ env:
   CARGO_PROFILE_TEST_OPT_LEVEL: "0"
 
 jobs:
-  test:
+  platform:
     name: test (${{ matrix.leg.name }})
     runs-on: ${{ matrix.leg.runner }}
     # Windows builds are much slower than Linux.
@@ -136,3 +136,20 @@ jobs:
       - name: Disk
         if: always()
         run: df -h .
+
+  # The check develop's branch rule requires, by this name: passes only when
+  # every platform does. It runs even when one failed or was cancelled
+  # (`always`): a skipped job would count as passed.
+  test:
+    name: test
+    needs: platform
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every platform passed
+        env:
+          RESULT: ${{ needs.platform.result }}
+        run: |
+          echo "platforms: $RESULT"
+          [ "$RESULT" = success ]
