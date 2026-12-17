@@ -83,8 +83,11 @@ over any other control the world never sees it. Every press first goes to FAF's
    moho: a new taker replaces it, and when the holder abandons the focus nobody has it (the focus
    doesn't return to the previous holder);
 4. the key map: the player's bindings (FAF's preset, or their own from `Game.prefs`), looked up by
-   FAF's key names and run as console commands (`UserVm::console`). Most run in the interface's Lua;
-   a few (`UI_SelectByCategory`, `UI_TrackUnit`, ...) run in the engine (`render/console.rs`).
+   FAF's key names and run as console commands (`UserVm::console`). Most run in the interface's Lua
+   (`UI_SelectByCategory` too, so FAF's smart select reads the new selection on its next line); a few
+   (`UI_TrackUnit`, `UI_ExpandCurrentSelection`, ...) run in the engine (`render/console.rs`).
+   On Windows keys are named by the layout's virtual key, as moho does, so a FAF `Game.prefs`
+   binding works on any layout; elsewhere by their position on a US layout.
 
 While an edit has the focus, the renderer's own keys (game speed, camera) stand down.
 

@@ -68,6 +68,31 @@ fn outermost_carrier(lua: &Lua, unit: LuaTable) -> LuaResult<LuaTable> {
     }
 }
 
+/// `UI_SelectByCategory [+add] [+inview] [+idle] [+nearest]
+/// [+excludeengineers] [+goto] NAMES...` (the key map's selection keys,
+/// FAF's smart select through `ConExecute`): the focus army's units in all
+/// the named categories, worked out and selected at once by
+/// `UISelectionByCategory`'s rules (`__engine_select_by_category`), so
+/// `GetSelectedUnits()` on the next line sees them (#276: FAF's Ctrl-A read
+/// the old selection back). None found: the selection is left as it is.
+/// `+goto` centres the main camera on the (first) unit chosen.
+pub(crate) fn select_by_category_command(lua: &Lua, args: &str) -> LuaResult<()> {
+    let (flags, names): (Vec<&str>, Vec<&str>) = args.split_whitespace().partition(|w| w.starts_with('+'));
+    let has = |f: &str| flags.iter().any(|g| g.eq_ignore_ascii_case(f));
+    let pick: LuaFunction = lua.globals().get("__engine_select_by_category")?;
+    let Some(ids) = pick.call::<Option<Vec<u32>>>((names.join(" "), has("+add"), has("+inview"), has("+nearest"), has("+idle"), has("+excludeengineers")))? else { return Ok(()) };
+    let units = units_by_id(lua, ids.into_iter().map(|id| LuaValue::Number(f64::from(id))))?;
+    select(lua, values(Some(&units))?)?;
+    if has("+goto")
+        && let Some(first) = units.raw_get::<Option<LuaTable>>(1)?
+    {
+        let position: LuaValue = first.get::<LuaFunction>("GetPosition")?.call(&first)?;
+        let camera: LuaTable = lua.globals().get::<LuaFunction>("GetCamera")?.call("WorldCamera")?;
+        camera.get::<LuaFunction>("SnapTo")?.call::<()>((&camera, position))?;
+    }
+    Ok(())
+}
+
 /// Makes `units` the selection: each living unit once, in entity id order.
 /// A player selects only the focus army's units: the real game drops the
 /// others (`probe_selcat_focus`: `SelectUnits` handed army 2's units as army
