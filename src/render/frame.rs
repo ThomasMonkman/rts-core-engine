@@ -505,6 +505,13 @@ fn camera_head(world: &crate::render::world::World, name: &str) -> usize {
     }
 }
 
+/// The interface's screen height (logical pixels) in a window `window`
+/// physical pixels tall whose bottom `bar` pixels the stats bar takes
+/// (never more than half the window).
+fn interface_height(window: f32, bar: f32, ui_scale: f32) -> f32 {
+    (window - bar.clamp(0.0, window * 0.5)) / ui_scale
+}
+
 /// FAF's name for a key (`/lua/keymap/keyNames.lua`: Windows' virtual-key
 /// codes by name). Keys are physical positions (winit's `KeyCode`, US
 /// names), named as a US layout's virtual keys: the key left of 1 is
@@ -1242,7 +1249,10 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     // The interface's screen is logical pixels (as the base game's at this
     // window size); its draw list is scaled back up below.
     let ui_scale = s.ui_scale();
-    let _ = vm.set_screen(screen[0] / ui_scale, screen[1] / ui_scale);
+    // Laid out above the stats bar (#302), which egui draws over the
+    // window's bottom; positions are from the top, so the mouse's are the
+    // same. (Only a change lays it out again: `set_screen`.)
+    let _ = vm.set_screen(screen[0] / ui_scale, interface_height(screen[1], s.bar.reserve.height, ui_scale));
     if let Some(h) = &s.second {
         let scale = h.scale_factor.max(0.25);
         let _ = vm.set_head_screen(1, h.size.0 as f32 / scale, h.size.1 as f32 / scale);
@@ -2805,11 +2815,12 @@ pub fn render_frame(s: &mut RenderState) {
     let mut smaa = s.settings.smaa;
     let show_debug = s.show_debug;
     let mut show_status = s.show_status;
+    let mut bar_points = 0.0;
     let egui_span = rts_core_engine::prof_span!("egui run");
     let full_output = s.egui_ctx.run_ui(raw_input, |ui| {
         // The stats bar (its button at the right hides it; the same button
         // alone in the corner brings it back).
-        super::status_bar::show(ui, &bar_stats, &control, &mut bar, &mut show_status);
+        bar_points = super::status_bar::show(ui, &bar_stats, &control, &mut bar, &mut show_status);
         if let (Some(hint), Some(at)) = (&cursor_hint, ui.ctx().pointer_hover_pos()) {
             egui::Area::new(egui::Id::new("cursor hint")).fixed_pos(at + egui::vec2(18.0, 18.0)).interactable(false).show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(hint));
@@ -2859,6 +2870,10 @@ pub fn render_frame(s: &mut RenderState) {
 
     s.settings.smaa = smaa;
     s.show_status = show_status;
+    // (`--screenshot` captures leave the bar out: the interface keeps the
+    // whole window, as the real game's would.)
+    let bar_pixels = if s.screenshot.is_some() { 0.0 } else { bar_points * full_output.pixels_per_point };
+    bar.reserve.update(bar_pixels);
     s.bar = bar;
     drop(ui_span);
     // `--screenshot`: save this frame once the sim is far enough along (the
@@ -2949,6 +2964,20 @@ mod follow_middle_tests {
         assert!(gone.is_empty());
     }
 
+}
+
+#[cfg(test)]
+mod interface_height_tests {
+    /// FAF's interface ends where the stats bar starts (#302): a 768 px
+    /// window with a 50 px bar lays it out 718 tall, at 2x 359 logical;
+    /// no bar, the whole window.
+    #[test]
+    fn the_interface_stops_above_the_bar() {
+        assert_eq!(super::interface_height(768.0, 50.0, 1.0), 718.0);
+        assert_eq!(super::interface_height(1536.0, 100.0, 2.0), 718.0);
+        assert_eq!(super::interface_height(768.0, 0.0, 1.0), 768.0);
+        assert_eq!(super::interface_height(100.0, 80.0, 1.0), 50.0, "never under half the window");
+    }
 }
 
 #[cfg(test)]

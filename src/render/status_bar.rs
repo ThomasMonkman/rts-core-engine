@@ -59,6 +59,48 @@ pub struct BarUi {
     /// The network panel is open.
     pub net_open: bool,
     pub net: NetView,
+    /// The room kept for the bar under FAF's interface.
+    pub reserve: Reserve,
+}
+
+/// How much of the window's bottom the bar takes from FAF's interface,
+/// which is laid out above it (#302: the bar covered the construction
+/// panel's pause button, at the bottom of the screen). The interface is laid
+/// out again whenever this changes, so the room follows the bar at once
+/// when it grows, but shrinks only once the bar has been lower for
+/// [`Self::SHRINK_FRAMES`] frames: the bar wraps to a second line as its
+/// readouts' widths change, and a readout near the edge mustn't re-lay out
+/// the interface every frame.
+#[derive(Default)]
+pub struct Reserve {
+    /// Physical pixels kept.
+    pub height: f32,
+    lower_frames: u32,
+}
+
+impl Reserve {
+    const SHRINK_FRAMES: u32 = 60;
+
+    /// The bar was `height` physical pixels tall this frame (0 hidden):
+    /// the room to keep.
+    pub fn update(&mut self, height: f32) -> f32 {
+        let height = height.max(0.0).ceil();
+        if height >= self.height {
+            self.height = height;
+            self.lower_frames = 0;
+        } else if height == 0.0 {
+            // Hidden: the room is given back at once.
+            self.height = 0.0;
+            self.lower_frames = 0;
+        } else {
+            self.lower_frames += 1;
+            if self.lower_frames >= Self::SHRINK_FRAMES {
+                self.height = height;
+                self.lower_frames = 0;
+            }
+        }
+        self.height
+    }
 }
 
 /// What the bar shows of the network, refreshed a few times a second (the
@@ -358,7 +400,8 @@ fn sparkline(ui: &mut Ui, samples: &[f32], what: &str) {
 }
 
 /// The bar. `show_status` false: just the button that brings it back.
-pub fn show(ui: &mut Ui, b: &Stats, control: &SimControl, bar: &mut BarUi, show_status: &mut bool) {
+/// Returns its height (egui points; 0 hidden).
+pub fn show(ui: &mut Ui, b: &Stats, control: &SimControl, bar: &mut BarUi, show_status: &mut bool) -> f32 {
     if !*show_status {
         egui::Area::new(egui::Id::new("status toggle")).anchor(egui::Align2::RIGHT_BOTTOM, [-4.0, -4.0]).show(ui.ctx(), |ui| {
             if ui.small_button("⏶").on_hover_text("show the stats bar").clicked() {
@@ -366,13 +409,13 @@ pub fn show(ui: &mut Ui, b: &Stats, control: &SimControl, bar: &mut BarUi, show_
             }
         });
         net_window(ui.ctx(), bar);
-        return;
+        return 0.0;
     }
     let r = readouts(b, &bar.net);
     // Shown in this order; entities last (unpadded: its width moves nothing).
     const ORDER: [usize; 5] = [0, 1, 2, 4, 3];
     let mut overflow = Vec::new();
-    egui::Panel::bottom("status").show_inside(ui, |ui| {
+    let panel = egui::Panel::bottom("status").show_inside(ui, |ui| {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("⏷").on_hover_text("hide the stats bar").clicked() {
@@ -414,6 +457,7 @@ pub fn show(ui: &mut Ui, b: &Stats, control: &SimControl, bar: &mut BarUi, show_
         }
     });
     net_window(ui.ctx(), bar);
+    panel.response.rect.height()
 }
 
 /// Readout `i` (fps, sim, time, entities, net) with its tooltip.
@@ -608,6 +652,24 @@ fn net_window(ctx: &egui::Context, bar: &mut BarUi) {
 
 #[cfg(test)]
 mod tests {
+    /// The room under the interface follows the bar up at once, back down
+    /// only once it has stayed lower (no relayout each frame while a
+    /// readout flips the second line on and off), and all of it when the
+    /// bar is hidden.
+    #[test]
+    fn room_for_the_bar_grows_at_once_and_shrinks_when_settled() {
+        let mut r = super::Reserve::default();
+        assert_eq!(r.update(24.2), 25.0);
+        assert_eq!(r.update(48.0), 48.0, "wrapped to two lines");
+        assert_eq!(r.update(24.0), 48.0, "one frame lower: kept");
+        assert_eq!(r.update(48.0), 48.0);
+        for _ in 0..super::Reserve::SHRINK_FRAMES - 1 {
+            assert_eq!(r.update(24.0), 48.0);
+        }
+        assert_eq!(r.update(24.0), 24.0, "settled on one line");
+        assert_eq!(r.update(0.0), 0.0, "hidden");
+    }
+
     use super::*;
 
     #[test]

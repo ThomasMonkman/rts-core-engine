@@ -60,7 +60,10 @@ Height Depth`), then `OnInit`.
   their own pipeline ([rendering.md](rendering.md#movies-in-the-interface-renderuirs-shadersuiwesl-fs_movie)).
 - **Display density:** the interface works in logical pixels, as the base game at the window's size.
   The window's scale factor divides the screen size and mouse positions it sees and multiplies its
-  draw list, snapped to whole pixels. FAF's `ui_scale` option works on top.
+  draw list, snapped to whole pixels. FAF's `ui_scale` option works on top. While the engine's
+  stats bar shows, the interface's screen stops above it (`frame.rs` `interface_height`), so FAF's
+  bottom-row controls (the construction panel's pause button) aren't under it; `--screenshot`
+  runs keep the whole window.
 - **Heads:** one root frame per head (`GetFrame(n)`). Each head draws its own frame's controls and
   the mouse only reaches the head it's on ([rendering.md](rendering.md#the-second-head-statesecondhead-framesecond_frame)).
 
