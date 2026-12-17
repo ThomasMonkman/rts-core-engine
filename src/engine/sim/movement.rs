@@ -686,12 +686,12 @@ pub fn backoff_distance(guard_scan_radius: Fx, min_radius: Fx, max_radius: Fx) -
 /// 0x101df927..0x101dfad5) moves the unit straight away from the target to
 /// its `GuardScanRadius` from it (unit blueprint +0x454, the offset scaled
 /// to it by 0x101a0f20), again every 10 ticks while still too close, then
-/// closes on the target until in range (state 3). FAF sets the radius to
-/// 1.1 x the first weapon's `MaxRadius`, capped by tech level
-/// (`blueprints-units.lua`): a Lobo (30) backs off to 33 and comes back
-/// to its range, which ours does in one go. A radius set in the blueprint
-/// may lie in the band (ours then uses it too) or inside `MinRadius`
-/// (moho's unit never gets out).
+/// closes on the target until in range (state 3). The move ends as soon as
+/// the range test passes: in the real game (`probe_attackstand`) a Lobo
+/// (`MinRadius` 5, FAF's `GuardScanRadius` 33) ordered onto a target 3 away
+/// brakes once out of `MinRadius` and stops at 7.3, and ours (which drops
+/// the point once out of it) at 6.5. The distance here only sets the
+/// direction's goal.
 pub fn backoff_point(pos: FxVec3, target: FxVec3, heading: Fx, guard_scan_radius: Fx, min_radius: Fx, max_radius: Fx) -> FxVec3 {
     let standoff = backoff_distance(guard_scan_radius, min_radius, max_radius);
     let (dx, dz) = (pos.x - target.x, pos.z - target.z);

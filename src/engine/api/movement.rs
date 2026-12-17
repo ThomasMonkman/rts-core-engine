@@ -404,12 +404,15 @@ fn parent_layer_tick(lua: &Lua) -> LuaResult<()> {
 /// it). Moho's attack task keeps moving toward the target until its weapon
 /// can fire, and backs off when it's too close (`CUnitAttackTargetTask`,
 /// MohoEngine.dll 0x101df700):
-/// - too close: the point it backs off to (`movement::backoff_point`);
+/// - too close: the point it backs off to (`movement::backoff_point`),
+///   until its range test passes, when it brakes (as the real game's,
+///   `probe_attackstand`);
 /// - within reach but outside the picked weapon's heading arc: moho drives
 ///   on toward the target (state 3 keeps its move going), which turns a
 ///   unit whose arc is ahead of it but takes one whose arc is to its side
 ///   or rear right up to the target, never able to fire (issue #310).
-///   Ours stops at its reach like any attack and turns on the spot until
+///   (`probe_attackstand`: an MML with the target behind it creeps 2
+///   while it turns, a Fatboy 1.) Ours stops at its reach like any attack and turns on the spot until
 ///   the arc's centre is on the target (a turn as `movement::Env::face`'s:
 ///   started, it runs on, once the target is in the arc, to within half
 ///   the arc of its centre).
@@ -460,17 +463,9 @@ fn attack_stand(
         return;
     }
     let Some(picked) = w.target_weapon(unit, kind) else { return };
-    // Out of `MinRadius` while backing off: it carries on to the point
-    // (moho's move runs its course; stopped on the edge, a target coming on
-    // would have it back inside at once).
-    if picked.min_radius > Fx::ZERO && d.motion_state.speed != Fx::ZERO {
-        let standoff = movement::backoff_distance(d.guard_scan_radius, picked.min_radius, picked.max_radius) - Fx::ONE;
-        let (dx, dz) = (pos.x - at.x, pos.z - at.z);
-        if dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)) < standoff.saturating_mul(standoff) {
-            backoff.push_first(unit, movement::backoff_point(pos, at, movement::facing(e), d.guard_scan_radius, picked.min_radius, picked.max_radius));
-            return;
-        }
-    }
+    // Out of `MinRadius`, the back-off ends there: the real game's unit
+    // brakes as soon as its range test passes (`probe_attackstand`: a Lobo
+    // ordered 3 from its target stops at 7.3, not its `GuardScanRadius`).
     match stand {
         // (A unit with an `AttackAngle` turns to hold the target at it.)
         Some(AttackStand::OutsideArc { .. }) if angled => faces.push((unit, (at, Fx::PI / 180, Fx::PI / 180), true)),

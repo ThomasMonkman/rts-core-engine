@@ -4,9 +4,11 @@
 -- unit does what it takes to get there (issue #310: units went to the target
 -- and did nothing):
 --   A a Lobo (`uel0103`, MinRadius 5, MaxRadius 30) ordered onto a generator 3
---     away backs off to its stop distance and shells it;
+--     away backs off out of its MinRadius, stops and shells it;
 --   B an MML (`ual0111`, MinRadius 15, MaxRadius 65, body-slaved, heading arc
---     60) ordered onto one 8 away backs off to its stop distance and fires;
+--     60) ordered onto one 8 away backs off out of its MinRadius and fires;
+--   (real game, `probe_attackstand`: the Lobo stops at 7.3 and fires at 7.3,
+--   the MML fires at 17.9 and stops at 16.8)
 --   C a Fatboy (`uel0401`, `AttackAngle` 20) ordered onto a tank 35 away at
 --     105 degrees off its nose on the left, outside its first weapon's
 --     heading arc (`RightTurret01`, 75 +-120, not slaved): it turns, and that
@@ -59,16 +61,15 @@ ForkThread(function()
         for label, n in l.fires do table.insert(parts, fmt('%s %d (first at %.1f)', label, n, l.first[label])) end
         note(fmt('%s: %.1f from the target; %s', l.name, dist(l.u, l.target), table.concat(parts, ', ')))
     end
-    local function fired(l, label, min)
+    local function fired(l, label, min, max)
         local n = l.fires[label] or 0
         check(n > 0, fmt('%s: %s never fired on the ordered target (%.1f from it)', l.name, label, dist(l.u, l.target)))
-        if n > 0 and min then check(l.first[label] > min, fmt('%s: %s first fired at %.1f, short of %d', l.name, label, l.first[label], min)) end
+        if n > 0 and min then check(l.first[label] > min and l.first[label] < max, fmt('%s: %s first fired at %.1f, not between %d and %d', l.name, label, l.first[label], min, max)) end
     end
-    -- Backed off to their stop distances (28.2 and 63.2: FAF's
-    -- GuardScanRadius, 1.1 x MaxRadius, is beyond them), not just out of
-    -- MinRadius.
-    fired(la, la.u:GetWeapon(1):GetBlueprint().Label, 24)
-    fired(lb, lb.u:GetWeapon(1):GetBlueprint().Label, 55)
+    -- Backed off just out of MinRadius, braking once the range test passes
+    -- (not out to FAF's GuardScanRadius, 1.1 x MaxRadius).
+    fired(la, la.u:GetWeapon(1):GetBlueprint().Label, 5, 10)
+    fired(lb, lb.u:GetWeapon(1):GetBlueprint().Label, 15, 20)
     fired(lc, 'RightTurret01')
     ScenarioResult.done = true
 end)
