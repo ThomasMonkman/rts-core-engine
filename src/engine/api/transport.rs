@@ -533,20 +533,16 @@ fn is_staging(lua: &Lua, unit: EntityId) -> bool {
 /// storage never reaches here.
 fn attach(lua: &Lua, transport: EntityId, unit: EntityId, bone: u32, hang: bool) -> LuaResult<()> {
     {
+        let manips = lua.app_data_ref::<crate::engine::sim::manipulator::Manipulators>();
+        let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
+        let clips = lua.app_data_ref::<crate::engine::sim::pose::Clips>();
         let mut w = entity::world(lua);
-        let self_bone = if hang {
-            w.get(unit).and_then(|e| {
-                let sk = e.cold.skeleton.as_ref()?;
-                let found = sk.bones.iter().position(|b| b.name.eq_ignore_ascii_case("AttachPoint")).map(|i| i as u32);
-                let air = e.unit.as_deref().is_some_and(|u| u.motion_params.kind == crate::engine::sim::movement::MotionKind::Air);
-                found.or(air.then_some(0))
-            })
-        } else {
-            None
-        };
+        let self_bone = if hang { w.get(unit).and_then(hang_bone) } else { None };
         w.attach(unit, Attachment { parent: transport, parent_bone: Some(bone), self_bone });
         w.set_parent_offset(unit, FxVec3::default());
-        w.set_bone_facing(unit, hang);
+        // Placed by its bones as posed (as each tick after places it), so
+        // a bot already folding doesn't jump on the next tick.
+        w.set_bone_facing_posed(unit, hang, |p, b| manips.as_deref().is_some_and(|m| m.of(p.id).next().is_some()).then(|| crate::engine::sim::pose::bone_world(p, Some(b), manips.as_deref(), weapons.as_deref(), clips.as_deref())));
     }
     set_state(lua, unit, "Attached", true);
     // Down (on a pad, or picked up): no longer coming down.
@@ -933,8 +929,11 @@ fn beam_tick(lua: &Lua) -> LuaResult<()> {
         // countdown (moho 0x101eb661: `0.5*cos(pi*0.1*t) + 0.5` with t
         // down from 10; here the ease runs 0 at the ground to 1 at the
         // slot). One world borrow at a time.
+        // The unit rises by the bone it will hang from (its `AttachPoint`,
+        // as posed: a T3 bot's fold clip lifts it), so the attach puts it
+        // where the rise left it rather than dropping it from the slot.
         let from = entity::world(lua).get(unit).map(|e| e.position());
-        let to = slot_world(lua, beam.transport, beam.bone);
+        let to = slot_world(lua, beam.transport, beam.bone).map(|slot| slot - hang_offset(lua, unit));
         let (Some(from), Some(to)) = (from, to) else {
             stop_beam(lua, unit);
             continue;
@@ -972,8 +971,34 @@ fn stop_beam(lua: &Lua, unit: EntityId) {
 
 /// World position of `transport`'s attach `bone` in its rest pose (see
 /// `Entity::bone_world_position`; posed bones don't move transports).
+/// Where `unit`'s hang bone is posed, from its origin: its `AttachPoint`
+/// (an aircraft without one, its root bone), as [`attach`] picks; zero
+/// for none.
+fn hang_offset(lua: &Lua, unit: EntityId) -> FxVec3 {
+    let manips = lua.app_data_ref::<crate::engine::sim::manipulator::Manipulators>();
+    let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
+    let clips = lua.app_data_ref::<crate::engine::sim::pose::Clips>();
+    let w = entity::world(lua);
+    let Some(e) = w.get(unit) else { return FxVec3::default() };
+    let Some(bone) = hang_bone(e) else { return FxVec3::default() };
+    crate::engine::sim::pose::bone_world(e, Some(bone), manips.as_deref(), weapons.as_deref(), clips.as_deref()).0 - e.position()
+}
+
+/// The bone cargo hangs from: its `AttachPoint`, else an aircraft's root.
+fn hang_bone(e: &crate::engine::sim::entity::Entity) -> Option<u32> {
+    let sk = e.cold.skeleton.as_ref()?;
+    let found = sk.bones.iter().position(|b| b.name.eq_ignore_ascii_case("AttachPoint")).map(|i| i as u32);
+    let air = e.unit.as_deref().is_some_and(|u| u.motion_params.kind == crate::engine::sim::movement::MotionKind::Air);
+    found.or(air.then_some(0))
+}
+
 fn slot_world(lua: &Lua, transport: EntityId, bone: u32) -> Option<FxVec3> {
-    entity::world(lua).get(transport).map(|e| e.bone_world_position(Some(bone)))
+    // As posed, as the attach places cargo on it (a uea0104's large points
+    // ride 0.6 above their rest pose).
+    let manips = lua.app_data_ref::<crate::engine::sim::manipulator::Manipulators>();
+    let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
+    let clips = lua.app_data_ref::<crate::engine::sim::pose::Clips>();
+    entity::world(lua).get(transport).map(|e| crate::engine::sim::pose::bone_world(e, Some(bone), manips.as_deref(), weapons.as_deref(), clips.as_deref()).0)
 }
 
 /// The transport's brain hears it has no room (`OnTransportFull`).

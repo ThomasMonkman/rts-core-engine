@@ -1639,10 +1639,16 @@ impl EntityWorld {
     /// Makes an attached entity face as its parent bone does (`on`) or as
     /// its parent does, and moves it there.
     pub fn set_bone_facing(&mut self, child: EntityId, on: bool) {
+        self.set_bone_facing_posed(child, on, |_, _| None);
+    }
+
+    /// [`EntityWorld::set_bone_facing`] with the bones as `posed` places
+    /// them (else their rest poses).
+    pub fn set_bone_facing_posed(&mut self, child: EntityId, on: bool, posed: impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) {
         let Some(i) = self.index(child) else { return };
         let Some(a) = self.dense[i].attachment else { return };
         self.dense[i].cold.bone_facing = on;
-        self.snap(i, a, &|_, _| None);
+        self.snap(i, a, &posed);
     }
 
     /// Sets an attached entity's offset from its parent (`SetParentOffset`)
