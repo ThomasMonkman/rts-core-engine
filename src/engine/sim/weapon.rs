@@ -982,8 +982,20 @@ impl SearchFilters {
     fn allow(&self, e: &crate::engine::sim::entity::Entity, layer: crate::engine::sim::layer::Layer) -> bool {
         let benign = self.benign.as_ref().is_some_and(|b| e.category_index.is_some_and(|c| b.contains(c)));
         let p = e.position();
-        let outside = layer != crate::engine::sim::layer::Layer::Air && self.playable.is_some_and(|(x0, z0, x1, z1)| p.x < x0 || p.z < z0 || p.x > x1 || p.z > z1);
-        !benign && !outside
+        let air = layer == crate::engine::sim::layer::Layer::Air;
+        let outside = !air && self.playable.is_some_and(|(x0, z0, x1, z1)| p.x < x0 || p.z < z0 || p.x > x1 || p.z > z1);
+        !benign && !outside && !Self::held(e, air)
+    }
+
+    /// A unit the search passes over while it's held: attached to a parent
+    /// and in the air or unfinished (a factory's buildee on its pad, an
+    /// aircraft docked), or an unfinished aircraft (0x101c4ee2..0x101c4f23:
+    /// the parent at `+0x18c`, `IsBeingBuilt` at vtable slot 0x2c). A
+    /// structure under construction isn't attached, so stays a target.
+    /// Search only: an attack order still takes it.
+    fn held(e: &crate::engine::sim::entity::Entity, air: bool) -> bool {
+        let unfinished = e.fraction_complete < Fx::ONE;
+        (e.attachment.is_some() && (air || unfinished)) || (air && unfinished)
     }
 }
 
@@ -3033,6 +3045,45 @@ mod tests {
             step(&mut ws, &w, None, None, &mut out);
         }
         assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(outside)));
+    }
+
+    /// The search passes over a factory's unfinished buildee on its pad (and
+    /// a finished aircraft attached to a parent), but not a structure under
+    /// construction, which isn't attached (MohoEngine.dll 0x101c4ee2;
+    /// `probe_padtarget`).
+    #[test]
+    fn search_skips_a_factorys_buildee_but_not_an_unfinished_structure() {
+        use crate::engine::sim::entity::Attachment;
+        let mut w = EntityWorld::default();
+        let me = unit(&mut w, 1, 0.0, 0.0);
+        let factory = unit(&mut w, 2, 10.0, 0.0);
+        let pad = unit(&mut w, 2, 4.0, 0.0);
+        let site = unit(&mut w, 2, 8.0, 0.0);
+        w.get_mut(factory).unwrap().unit.as_deref_mut().unwrap().do_not_target = true;
+        w.attach(pad, Attachment { parent: factory, parent_bone: None, self_bone: None });
+        w.get_mut(pad).unwrap().fraction_complete = Fx::from_num(0.25);
+        w.get_mut(site).unwrap().fraction_complete = Fx::from_num(0.25);
+        let mut ws = Weapons::default();
+        gun(&mut ws, me);
+        ws.get_mut(me, 1).fire_target_layers = LayerMask::LAND | LayerMask::AIR;
+        let mut out = Vec::new();
+        step(&mut ws, &w, None, None, &mut out);
+        assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(site)), "the structure, not the nearer buildee");
+        // A finished unit attached on land is a target; in the air it isn't.
+        w.get_mut(site).unwrap().unit.as_deref_mut().unwrap().do_not_target = true;
+        w.get_mut(pad).unwrap().fraction_complete = Fx::ONE;
+        for _ in 0..12 {
+            step(&mut ws, &w, None, None, &mut out);
+        }
+        assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(pad)));
+        w.get_mut(pad).unwrap().unit.as_deref_mut().unwrap().layer = Layer::Air;
+        let mut ws = Weapons::default();
+        gun(&mut ws, me);
+        ws.get_mut(me, 1).fire_target_layers = LayerMask::LAND | LayerMask::AIR;
+        for _ in 0..12 {
+            step(&mut ws, &w, None, None, &mut out);
+        }
+        assert_eq!(ws.get(me, 1).unwrap().target, None);
     }
 
     /// An `AI.NeedUnpack` unit searches for nothing while it moves

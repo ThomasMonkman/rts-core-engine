@@ -1672,6 +1672,57 @@ fn detach_from_transport_bails_the_passenger_out() {
     assert!(y < 40.0, "set down from the air, not left hanging: y={y}");
 }
 
+/// Live cargo let go in flight with `DetachFrom(true)` (`skipBallistic`)
+/// hears no transport callbacks, doesn't fall (it sinks at most 8, to no
+/// lower than 0.25 above the ground) and stays in the `Air` layer, moving
+/// or not; it isn't made immobile, so it takes a move order. The real
+/// game's (`probe_cargodrop`): still `Air` 600 ticks on, and after moving.
+#[test]
+fn skip_ballistic_detach_leaves_live_cargo_hanging_in_the_air_layer() {
+    use rts_core_engine::engine::sim::layer::Layer;
+    let Some((mut engine, transport, cargo)) = loaded_transport() else { return };
+    send(&engine, tick_now(&engine) + 1, 0, PlayerCommand { kind: CommandKind::Move, target: ground(460.0, 600.0), ..move_to(1, &[transport], 0.0, 0.0) });
+    for _ in 0..20 {
+        engine.tick().unwrap();
+    }
+    let tank = cargo[0];
+    let heard: bool = engine
+        .sim_lua()
+        .load(format!(
+            "local u = GetUnitById('{tank}') \
+             SkipHeard = false \
+             local f = u.OnDetachedFromTransport \
+             u.OnDetachedFromTransport = function(self, a, b) SkipHeard = true return f(self, a, b) end \
+             u:DetachFrom(true) \
+             return SkipHeard or u:IsUnitState('Immobile')"
+        ))
+        .eval()
+        .expect("detach");
+    assert!(!heard, "no transport callbacks, not immobile");
+    let state = |e: &engine::Engine| {
+        let w = e.sim_lua().app_data_ref::<EntityWorld>().unwrap();
+        let t = w.get(tank).unwrap();
+        let p = t.position();
+        let ground = e.sim_lua().app_data_ref::<rts_core_engine::engine::sim::terrain::Terrain>().unwrap().surface_at(p.x, p.z);
+        (t.attachment.is_none(), (p.y - ground).to_num::<f64>(), t.unit.as_deref().unwrap().layer, p)
+    };
+    let (_, up0, _, at) = state(&engine);
+    for _ in 0..30 {
+        engine.tick().unwrap();
+        let (free, up, layer, _) = state(&engine);
+        assert!(free, "let go");
+        assert!(up >= 0.2 && (up - up0).abs() < 1e-6, "held where it settled, not falling: {up} (first {up0})");
+        assert_eq!(layer, Layer::Air);
+    }
+    send(&engine, tick_now(&engine) + 1, 0, move_to(1, &[tank], at.x.to_num::<f64>() + 15.0, at.z.to_num::<f64>()));
+    for _ in 0..80 {
+        engine.tick().unwrap();
+    }
+    let (_, _, layer, p) = state(&engine);
+    assert!((p.x - at.x).to_num::<f64>() > 5.0, "it moved: {p:?} from {at:?}");
+    assert_eq!(layer, Layer::Air, "still Air after moving");
+}
+
 /// Three of the tanks loaded into a T1 transport: (engine, transport,
 /// the three tanks).
 fn loaded_transport() -> Option<(engine::Engine, u32, Vec<u32>)> {

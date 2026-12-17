@@ -1531,6 +1531,31 @@ impl EntityWorld {
             .any(|&(_, c)| self.get(c).is_some_and(|e| e.unit.is_some() && e.attachment.is_some_and(|a| a.parent == parent)))
     }
 
+    /// Attached units whose layer isn't their parent unit's, with the
+    /// parent's layer, ascending id, into `out` (cleared first). An attached
+    /// unit takes its parent's layer every motion tick (moho's
+    /// `CUnitMotion::MotionTick`, MohoEngine.dll 0x102989c2..0x10298adc, in
+    /// the `Attached` motion state `NotifyAttached` sets), except while
+    /// it's being built (the tick returns early, 0x102986e5) or while the
+    /// parent's focus entity is the unit (a factory's buildee, 0x10298aba).
+    /// So a finished aircraft on a factory's pad or a landed air staging
+    /// platform is on `Land`, and cargo changes layer with its transport.
+    /// Units without motion (`RULEUMT_None`) have no motion tick; a parent
+    /// that isn't a unit is left out (ours keeps no layer for those).
+    pub fn parent_layers_into(&self, out: &mut Vec<(EntityId, crate::engine::sim::layer::Layer)>) {
+        out.clear();
+        for &(p, c) in &self.children {
+            let Some(child) = self.get(c).filter(|e| !e.destroyed && e.fraction_complete >= Fx::ONE && e.attachment.is_some_and(|a| a.parent == p)) else { continue };
+            let Some(u) = child.unit.as_deref().filter(|u| u.motion_params.kind != crate::engine::sim::movement::MotionKind::None) else { continue };
+            let Some(parent) = self.get(p).and_then(|e| e.unit.as_deref()) else { continue };
+            if parent.focus != Some(c) && parent.layer != u.layer {
+                out.push((c, parent.layer));
+            }
+        }
+        out.sort_unstable_by_key(|&(c, _)| c);
+        out.dedup_by_key(|&mut (c, _)| c);
+    }
+
     /// [`EntityWorld::attach`] onto the parent bone as `posed` places it
     /// (manipulators applied: sliders, aims, clips), else its rest pose.
     pub fn attach_posed(&mut self, child: EntityId, attachment: Attachment, posed: impl Fn(&Entity, u32) -> Option<FxVec3>) {
@@ -2644,6 +2669,42 @@ mod tests {
         let loaded: EntityWorld = postcard::from_bytes(&postcard::to_allocvec(&w).unwrap()).unwrap();
         check(&loaded);
         assert_eq!(loaded.units_of(12).count(), 1);
+    }
+
+    /// An attached unit takes its parent unit's layer (moho's
+    /// `MotionTick` 0x10298ac3; `probe_padtarget` air-att: a finished
+    /// `uea0101` attached to an air factory reads `Land`), except a
+    /// buildee: unfinished, or the parent's focus entity.
+    #[test]
+    fn attached_units_take_their_parents_layer() {
+        use crate::engine::sim::layer::Layer;
+        use crate::engine::sim::movement::MotionKind;
+        let mut w = EntityWorld::default();
+        let unit = |w: &mut EntityWorld, layer, kind| {
+            let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3::default(), FxQuat::IDENTITY);
+            let u = w.get_mut(id).unwrap().unit.as_deref_mut().unwrap();
+            u.layer = layer;
+            u.motion_params.kind = kind;
+            id
+        };
+        let factory = unit(&mut w, Layer::Land, MotionKind::None);
+        let (plane, built, focused) = (unit(&mut w, Layer::Air, MotionKind::Air), unit(&mut w, Layer::Air, MotionKind::Air), unit(&mut w, Layer::Air, MotionKind::Air));
+        let fixed = unit(&mut w, Layer::Air, MotionKind::None);
+        let on = |parent| Attachment { parent, parent_bone: None, self_bone: None };
+        let other = unit(&mut w, Layer::Land, MotionKind::None);
+        for c in [plane, built, fixed] {
+            w.attach(c, on(factory));
+        }
+        w.attach(focused, on(other));
+        w.get_mut(built).unwrap().fraction_complete = Fx::from_num(0.5);
+        w.get_mut(other).unwrap().unit.as_deref_mut().unwrap().focus = Some(focused);
+        let mut out = Vec::new();
+        w.parent_layers_into(&mut out);
+        assert_eq!(out, vec![(plane, Layer::Land)]);
+        // The focus moves on (the build is done): the parent's layer.
+        w.get_mut(other).unwrap().unit.as_deref_mut().unwrap().focus = None;
+        w.parent_layers_into(&mut out);
+        assert_eq!(out, vec![(plane, Layer::Land), (focused, Layer::Land)]);
     }
 
     /// The attach index lists what's attached now, in id order, and the

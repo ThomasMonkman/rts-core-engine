@@ -43,9 +43,11 @@
 //!   `SurfacingSub` surfaces before it sets off (moho's `CUnitUnloadUnits`).
 //! - Detaching: a passenger ordered out (`DetachFromTransport`) leaves the
 //!   transport at once and falls, its order done. Script's
-//!   `Entity:DetachFrom` on cargo does the same ([`script_detach`]): FAF
+//!   `Entity:DetachFrom` on cargo lets it fall too ([`script_detach`]): FAF
 //!   detaches a unit killed aboard that way, so a killed transport's cargo
-//!   (which FAF kills first) comes off it, falls and gets `OnImpact`.
+//!   (which FAF kills first) comes off it, falls and gets `OnImpact`. Live
+//!   cargo let go so hears no transport callbacks, and with `skipBallistic`
+//!   stays in the air.
 //! - Ferrying: a transport on a ferry route reads `Ferrying` and loops it
 //!   for as long as the order stands: to the beacon, picking up the units
 //!   waiting there, out along the route, unloading at its end, and back
@@ -574,6 +576,12 @@ fn bone_name(lua: &Lua, entity: EntityId, bone: u32) -> String {
 /// layer of where it stands (after the detach callbacks, which expect the
 /// unit still airborne).
 fn detach(lua: &Lua, transport: EntityId, unit: EntityId) -> LuaResult<()> {
+    detach_notified(lua, transport, unit, true)
+}
+
+/// [`detach`], with the transport callbacks (`OnTransportDetach`, and
+/// FAF's `OnDetachedFromTransport` from it) only when `notify`.
+fn detach_notified(lua: &Lua, transport: EntityId, unit: EntityId, notify: bool) -> LuaResult<()> {
     end_service(lua, unit);
     let (bone, drop) = {
         let mut w = entity::world(lua);
@@ -594,7 +602,7 @@ fn detach(lua: &Lua, transport: EntityId, unit: EntityId) -> LuaResult<()> {
     set_state(lua, unit, "Attached", false);
     set_state(lua, unit, "Refueling", false);
     let name = bone.map(|b| bone_name(lua, transport, b)).unwrap_or_default();
-    if let (Some(t), Some(u)) = (object(lua, transport)?, object(lua, unit)?) {
+    if notify && let (Some(t), Some(u)) = (object(lua, transport)?, object(lua, unit)?) {
         UnitCallbacks::on_transport_detach(lua, &t, "unit", name, Obj::new(u))?;
     }
     if let Some(velocity) = drop {
@@ -642,18 +650,36 @@ pub(crate) fn transported_by(w: &crate::engine::sim::entity::EntityWorld, unit: 
     w.get(unit)?.unit.as_deref()?.stored_in.or_else(|| on_attach_point(w, unit))
 }
 
-/// `Entity:DetachFrom` on a transport's cargo: the transport hears
-/// `OnTransportDetach(bone, unit)` and the unit falls (unless
-/// `skip_ballistic`: it stays where it was let go). So a unit killed aboard
-/// leaves its transport: FAF's `OnAttachedKilled` detaches it, and the real
-/// game's log reads `OnTransportDetach`, `OnDetachedFromTransport`, then
-/// the cargo's `OnKilled` (dev/probes probe_mov_air TR3); ours left the
-/// dead cargo attached, with no callbacks. False: not cargo, nothing done.
+/// `Entity:DetachFrom` on a transport's cargo. A unit killed aboard leaves
+/// its transport so (FAF's `OnAttachedKilled` detaches it) with the
+/// callbacks: the real game's log reads `OnTransportDetach`,
+/// `OnDetachedFromTransport`, then the cargo's `OnKilled` (dev/probes
+/// probe_mov_air TR3). A live unit let go by script hears none of them
+/// (`probe_cargodrop2`, either form), so FAF doesn't make it immobile.
+/// It falls with the transport's velocity; with `skip_ballistic` it
+/// doesn't: it stays where it was let go, in the `Air` layer for good (it
+/// can still move; moho's `UpdateCurrentLayer` has no way out of `Air` for
+/// a ground unit): real game, `probe_cargodrop`, 600 ticks. (The real one
+/// slides on 2.7 with the transport's speed: not done. Moving, it keeps its
+/// height above the ground; ours walks on the ground: not done.)
+/// False: not cargo, nothing done.
 pub(crate) fn script_detach(lua: &Lua, unit: EntityId, skip_ballistic: bool) -> LuaResult<bool> {
     let Some(transport) = carried_by(lua, unit) else { return Ok(false) };
-    detach(lua, transport, unit)?;
-    if skip_ballistic && let Some(mut f) = lua.app_data_mut::<crate::engine::api::movement::Falling>() {
-        f.0.remove(&unit);
+    let killed = entity::world(lua).get(unit).is_some_and(|e| e.cold.killed);
+    detach_notified(lua, transport, unit, killed)?;
+    let held = skip_ballistic && lua.app_data_mut::<crate::engine::api::movement::Falling>().is_some_and(|mut f| f.0.remove(&unit).is_some());
+    if held {
+        // It sinks up to 8 (fitted: 7.8..8.3 in four of five real drops,
+        // the fifth 4.7), never below 0.25 above the ground, and settles
+        // there: not stood on the ground below.
+        let mut w = entity::world(lua);
+        if let Some(p) = w.get(unit).map(|e| e.position()) {
+            let floor = lua.app_data_ref::<crate::engine::sim::terrain::Terrain>().map_or(p.y, |t| t.surface_at(p.x, p.z)) + Fx::from_num(0.25);
+            w.set_position(unit, FxVec3 { y: (p.y - Fx::from_num(8)).max(floor.min(p.y)), ..p });
+        }
+        if let Some(u) = w.get_mut(unit).and_then(|e| e.unit.as_deref_mut()) {
+            u.on_ground = true;
+        }
     }
     Ok(true)
 }

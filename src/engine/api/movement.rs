@@ -386,8 +386,21 @@ fn dive_tick(world: &mut EntityWorld, candidates: &[u32], terrain: Option<&crate
     }
 }
 
+/// Attached units take their parent's layer
+/// ([`EntityWorld::parent_layers_into`]), with `OnLayerChange`.
+fn parent_layer_tick(lua: &Lua) -> LuaResult<()> {
+    // (Empty, the usual case: no allocation.)
+    let mut changes = Vec::new();
+    crate::engine::api::entity::world(lua).parent_layers_into(&mut changes);
+    for (unit, layer) in changes {
+        set_layer(lua, unit, layer)?;
+    }
+    Ok(())
+}
+
 pub fn tick(lua: &Lua) -> LuaResult<()> {
     crash_tick(lua)?;
+    parent_layer_tick(lua)?;
     // Submarines diving and surfacing: (unit, new, old) vertical events.
     let mut dive_events: Vec<(u32, movement::VerticalMotion, movement::VerticalMotion)> = Vec::new();
     let mut layer_events: Vec<(u32, crate::engine::sim::layer::Layer, crate::engine::sim::layer::Layer)> = Vec::new();
@@ -795,7 +808,14 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                 let wet = t.water_surface.is_some_and(|w| crate::engine::sim::layer::wet(u.motion_params.kind, t.height_at(p.x, p.z), w, u.motion_params.layer_change_offset));
                 // (A submerged submarine stays under: it changes layer
                 // diving and surfacing, `dive_tick`.)
+                // (A ground unit let go in flight with `skipBallistic` stays
+                // `Air`, moving or not: moho's `UpdateCurrentLayer`
+                // (MohoEngine.dll 0x102a1c00) only moves a unit between
+                // land, seabed and water; `probe_cargodrop`. Aircraft change
+                // layer landing and taking off, below.)
+                let parked_in_air = u.layer == crate::engine::sim::layer::Layer::Air;
                 let layer = match crate::engine::sim::layer::Layer::for_motion(u.motion_params.kind, wet) {
+                    _ if parked_in_air => u.layer,
                     crate::engine::sim::layer::Layer::Water if u.layer == crate::engine::sim::layer::Layer::Sub => crate::engine::sim::layer::Layer::Sub,
                     l => l,
                 };
