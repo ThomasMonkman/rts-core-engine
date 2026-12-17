@@ -1096,6 +1096,9 @@ pub struct Snapshot {
     /// The army this client plays (its command source's), if any; with
     /// `armies`.
     pub local_army: Option<u32>,
+    /// The session's `CheatsEnabled`; with `armies`. Without it an observer
+    /// commands nothing: the sim refuses its commands (`OkayToMessWith`).
+    pub cheats: bool,
     /// The army this client now views as (1-based; -1: observer) when the
     /// sim's `SetFocusArmy` changed it.
     pub focus_army: Option<i32>,
@@ -3403,6 +3406,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             snap.scenario = scenario_info(lua).map(Arc::new);
             let source = crate::engine::api::command_source::local_source(lua);
             snap.local_army = armies.list.iter().find(|a| a.command_sources.contains(&source)).map(|a| a.index);
+            snap.cheats = lua.app_data_ref::<crate::engine::api::command_source::Cheats>().is_some_and(|c| c.enabled);
             snap.armies = Some(Arc::new(armies.list.iter().map(|a| ArmyInfo { index: a.index, name: a.name.clone(), nickname: a.nickname.clone(), faction: a.faction, human: a.human, civilian: a.civilian }).collect()));
         }
         // The first snapshot's `local_army` covers the start (the player

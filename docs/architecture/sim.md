@@ -157,7 +157,9 @@ them; none of them touches sim state.
   at the start of that tick, in `(tick, client, seq)` order. In multiplayer a tick runs only once
   every client's commands for it have arrived ([networking.md](networking.md)).
 - **Checks.** Applying is defensive, as for any network input: only live units of the command's
-  army take it, and entity targets must exist.
+  army take it, only when the client it came from may command that army (`OkayToMessWithArmy`, by
+  the command source the network says sent it: an observer or another army's player changes
+  nothing without cheats), and entity targets must exist.
 - **Command sources** (`api/command_source.rs`): each human army's player in army order, then
   observers. `OkayToMessWithArmy` follows moho's rules (the army's own players, else cheats).
 - **Sim callbacks.** A command can carry a `SimCallback` (`Func`, `Args`) instead of an order. `Args`

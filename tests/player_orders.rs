@@ -157,6 +157,83 @@ fn commands_only_move_the_senders_units() {
     assert!(c.is_idle(enemy));
 }
 
+/// An observer, or a player naming an army that isn't theirs, changes
+/// nothing on an AI's units without cheats (#255): the sim judges the
+/// command by the command source it came from (moho's `OkayToMessWith`),
+/// never by the army the command names. A factory's queue edits, pause,
+/// stop, upgrade and a move are all dropped; with cheats on the observer's
+/// pause goes through (the engine's watching mode).
+#[test]
+fn observer_and_foreign_commands_leave_an_ai_factory_alone() {
+    use rts_core_engine::engine::api::command_source::Cheats;
+    use rts_core_engine::engine::sim::army::Armies;
+    use rts_core_engine::engine::sim::input::Toggle;
+    let Some((mut engine, _tanks, _)) = setup() else { return };
+    // Army 1 is player 0's; army 2 is an AI (no command source); source 5
+    // is an observer. A lobby game without cheats.
+    {
+        let lua = engine.sim_lua();
+        let mut armies = lua.app_data_mut::<Armies>().unwrap();
+        armies.get_mut(1).unwrap().command_sources = [0].into();
+        armies.get_mut(2).unwrap().command_sources = Default::default();
+        drop(armies);
+        lua.app_data_mut::<Cheats>().unwrap().enabled = false;
+    }
+    let fac: u32 = engine
+        .sim_lua()
+        .load(
+            r#"
+            local b = ArmyBrains[2]
+            b:__engine_SetStorage('MASS', 50000) b:__engine_SetStorage('ENERGY', 500000)
+            b:GiveResource('MASS', 50000) b:GiveResource('ENERGY', 500000)
+            local fac = CreateUnitHPR('ueb0101', 'ARMY_2', 440, GetTerrainHeight(440, 640), 640, 0, 0, 0)
+            IssueBuildFactory({ fac }, 'uel0105', 3)
+            return tonumber(fac:GetEntityId())
+            "#,
+        )
+        .eval()
+        .unwrap();
+    for _ in 0..10 {
+        engine.tick().unwrap();
+    }
+    let state = |e: &engine::Engine| {
+        let lua = e.sim_lua();
+        let queue: Vec<(CommandKind, u32, String)> = lua.app_data_ref::<Commands>().unwrap().queue(fac).map(|c| (c.kind, c.count, c.blueprint.clone().unwrap_or_default())).collect();
+        let w = lua.app_data_ref::<EntityWorld>().unwrap();
+        let u = w.get(fac).unwrap().unit.as_deref().unwrap();
+        (queue, u.paused, u.fire_state)
+    };
+    let before = state(&engine);
+    assert_eq!(before.0, vec![(CommandKind::BuildFactory, 3, "uel0105".to_string())], "the AI's factory is building");
+    let base = PlayerCommand { army: 2, kind: CommandKind::Stop, units: vec![fac], target: CommandTarget::None, queue: true, formation: None, facing: None, blueprint: None, count: 0, toggle: None, script: None, callback: None, category: None, retarget: None, spawn: None };
+    let attempts = [
+        PlayerCommand { kind: CommandKind::BuildFactory, blueprint: Some("uel0201".into()), count: 5, ..base.clone() },
+        PlayerCommand { toggle: Some(Toggle::BuildCount(1, -2)), ..base.clone() },
+        PlayerCommand { toggle: Some(Toggle::Paused(true)), ..base.clone() },
+        PlayerCommand { toggle: Some(Toggle::FireState(1)), ..base.clone() },
+        PlayerCommand { queue: false, ..base.clone() },
+        PlayerCommand { kind: CommandKind::Upgrade, blueprint: Some("ueb0201".into()), queue: false, ..base.clone() },
+        move_to(2, &[fac], 420.0, 600.0),
+    ];
+    for client in [5, 0] {
+        let t = tick_now(&engine) + 1;
+        let scheduled = attempts.iter().cloned().enumerate().map(|(seq, command)| Scheduled { tick: t, client, seq: seq as u32, command });
+        rts_core_engine::engine::api::player_input::schedule(engine.sim_lua(), scheduled);
+        engine.tick().unwrap();
+        engine.tick().unwrap();
+        let after = state(&engine);
+        assert_eq!((&after.0, after.1, after.2), (&before.0, false, before.2), "source {client}'s commands changed the AI's factory");
+    }
+    assert_eq!(engine.sim_lua().app_data_ref::<Cheats>().unwrap().cheaters, vec![0, 5], "both noted as trying to cheat");
+    // With cheats on, the observer may (the engine's watching mode).
+    engine.sim_lua().app_data_mut::<Cheats>().unwrap().enabled = true;
+    let t = tick_now(&engine) + 1;
+    rts_core_engine::engine::api::player_input::schedule(engine.sim_lua(), [Scheduled { tick: t, client: 5, seq: 0, command: attempts[2].clone() }]);
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    assert!(state(&engine).1, "with cheats on the observer's pause applies");
+}
+
 /// A queued waypoint dragged in the command graph (moho's
 /// `SetCommandTarget`): the shared order moves for every unit on it and they
 /// go to the new spot; another army can't move it, and a ground order can't

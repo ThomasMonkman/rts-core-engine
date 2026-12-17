@@ -2,8 +2,10 @@
 //! moho does with the command stream from the user layer / the network.
 //!
 //! Each command is checked like any untrusted network input: only live units
-//! of the sending army take it, and entity targets must exist. Then it acts
-//! like the matching `Issue*` call: the units' orders are cleared unless it is
+//! of the army it names take it, and only when its command source (the
+//! client it arrived from, never its own say) may command that army
+//! (`OkayToMessWithArmy`: the army's players, else cheats). Entity targets
+//! must exist. Then it acts like the matching `Issue*` call: the units' orders are cleared unless it is
 //! queued. A hand-issued move is a plain `Move` to the target for every
 //! unit (FAF's UI only ever sends `RULEUCC_Move`): units beeline, they
 //! never form up. Formations come only from sim-side callers (platoons,
@@ -169,15 +171,21 @@ fn spawn(lua: &Lua, army: u32, c: &PlayerCommand) {
 }
 
 /// The command's units that may take it: live units of its army, in id
-/// order.
+/// order; none when the sender may not command that army. The army is the
+/// sender's say; whether they may command it is the sim's, by the command
+/// source the command arrived from (moho's `Sim::IssueCommand`,
+/// `ProcessInfoPair` and the command-queue edits drop each unit
+/// `OkayToMessWith` refuses: MohoEngine.dll 0x1031842c, 0x10317e6b). So
+/// an observer, or a player naming an army not theirs, changes nothing
+/// unless cheats are on (#255).
 fn own_units(lua: &Lua, c: &PlayerCommand) -> Vec<EntityId> {
-    let w = entity::world(lua);
-    let mut units: Vec<EntityId> = c
-        .units
-        .iter()
-        .copied()
-        .filter(|&id| w.get(id).is_some_and(|e| e.kind == EntityKind::Unit && !e.destroyed && e.army == Some(c.army)))
-        .collect();
+    let mut units: Vec<EntityId> = {
+        let w = entity::world(lua);
+        c.units.iter().copied().filter(|&id| w.get(id).is_some_and(|e| e.kind == EntityKind::Unit && !e.destroyed && e.army == Some(c.army))).collect()
+    };
+    if units.is_empty() || !crate::engine::api::command_source::okay_to_mess_with_army(lua, c.army) {
+        return Vec::new();
+    }
     units.sort_unstable();
     units.dedup();
     units
@@ -441,6 +449,9 @@ fn retarget(lua: &Lua, army: u32, id: crate::engine::sim::command::CommandId, ta
         if !movable {
             return;
         }
+    }
+    if !crate::engine::api::command_source::okay_to_mess_with_army(lua, army) {
+        return;
     }
     if kind == CommandKind::BuildMobile && lua.app_data_ref::<crate::engine::api::construction::Builds>().is_some_and(|b| b.started_commands().contains(&id)) {
         return;

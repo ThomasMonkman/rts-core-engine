@@ -372,15 +372,25 @@ impl PlayerControl {
         scene.entity(id)
     }
 
-    /// Can the player give orders to `e`?
-    fn commandable(&self, e: &EntityView) -> bool {
+    /// A unit or structure of the player's army (an observer's: any army's)
+    /// that isn't inside its factory, while not viewing as one army: what a
+    /// box selects.
+    fn in_reach(&self, e: &EntityView) -> bool {
         !self.view_only && matches!(e.kind, ViewKind::Unit | ViewKind::Structure) && !e.in_builder && e.army != 0 && self.player.is_none_or(|p| p == e.army)
+    }
+
+    /// Can the player order `e`? An observer only with cheats on: without,
+    /// the sim refuses every command of theirs (moho's `OkayToMessWith`),
+    /// so none is sent and the interface's queue edits, pauses and builds
+    /// on a selected AI factory do nothing (#255).
+    fn commandable(&self, scene: &World, e: &EntityView) -> bool {
+        self.in_reach(e) && (self.player.is_some() || scene.cheats)
     }
 
     /// Can the player give orders to unit `id` (an ally's waypoints show,
     /// but aren't the player's to drag)?
     pub fn commands(&self, scene: &World, id: u32) -> bool {
-        Self::view(scene, id).is_some_and(|e| self.commandable(&e))
+        Self::view(scene, id).is_some_and(|e| self.commandable(scene, &e))
     }
 
     /// Structure `from` finished upgrading into `to`: selected or grouped,
@@ -582,7 +592,7 @@ impl PlayerControl {
         let picks = scene.blueprint_pick.as_deref();
         let inside: Vec<EntityView> = scene
             .drawn()
-            .filter(|e| self.commandable(e) && !scene.unselectable(e))
+            .filter(|e| self.in_reach(e) && !scene.unselectable(e))
             .filter(|e| {
                 let bounds = scene.mesh_bounds.get(e.mesh as usize).copied().flatten();
                 let pick = picks.and_then(|p| p.get(e.blueprint as usize).copied()).unwrap_or([0.0, 0.5, 1.0, 1.0, 1.0]);
@@ -614,7 +624,7 @@ impl PlayerControl {
     /// unit's order to the ground.
     pub fn right_click_order(&self, scene: &World, at: (f64, f64)) -> Option<CommandKind> {
         let target = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id));
-        let units: Vec<EntityView> = self.selection.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(e)).collect();
+        let units: Vec<EntityView> = self.selection.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(scene, e)).collect();
         let held = self.right_pressed_at.is_some_and(|t| t.elapsed() >= FORMATION_PREVIEW_DELAY);
         self.selection_order(scene, &units, target.as_ref(), held).map(|o| o.0)
     }
@@ -777,7 +787,7 @@ impl PlayerControl {
     fn order_at(&mut self, scene: &World, at: (f64, f64), facing: Option<i32>, forced: Option<CommandKind>, queue: bool, held: bool) {
         let Some(ground) = scene.ground_at(at.0 as f32, at.1 as f32) else { return };
         let target_view = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id));
-        let units: Vec<EntityView> = self.selection.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(e)).collect();
+        let units: Vec<EntityView> = self.selection.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(scene, e)).collect();
         if units.is_empty() {
             return;
         }
@@ -880,7 +890,7 @@ impl PlayerControl {
             .unwrap_or(&self.selection)
             .iter()
             .filter_map(|&id| Self::view(scene, id))
-            .filter(|e| self.commandable(e) && e.build >= 1.0 && Self::caps_of(scene, e) & caps::DOCK != 0)
+            .filter(|e| self.commandable(scene, e) && e.build >= 1.0 && Self::caps_of(scene, e) & caps::DOCK != 0)
             .collect();
         if units.is_empty() {
             return;
@@ -905,7 +915,7 @@ impl PlayerControl {
         let ids: Vec<u32> = units.map_or_else(|| self.selection.clone(), <[u32]>::to_vec);
         let mut by_army: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
         for id in ids {
-            if let Some(e) = Self::view(scene, id).filter(|e| self.commandable(e)) {
+            if let Some(e) = Self::view(scene, id).filter(|e| self.commandable(scene, e)) {
                 by_army.entry(e.army).or_default().push(id);
             }
         }
@@ -934,7 +944,7 @@ impl PlayerControl {
         let ids: Vec<u32> = units.map_or_else(|| self.selection.clone(), <[u32]>::to_vec);
         let mut by_army: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
         for id in ids {
-            if let Some(e) = Self::view(scene, id).filter(|e| self.commandable(e)) {
+            if let Some(e) = Self::view(scene, id).filter(|e| self.commandable(scene, e)) {
                 by_army.entry(e.army).or_default().push(id);
             }
         }
@@ -989,7 +999,7 @@ impl PlayerControl {
         // The attack mode on the ground splits the selection (moho's
         // attack command mode: [`Self::attack_mode`]).
         if kind == CommandKind::Attack && matches!(target, CommandTarget::Ground(_)) {
-            let units: Vec<EntityView> = ids.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(e)).collect();
+            let units: Vec<EntityView> = ids.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(scene, e)).collect();
             let formation = FORMATIONS[self.formation].map(String::from);
             self.attack_mode(scene, &units, None, ground, queue, formation, None);
             return;
@@ -1047,7 +1057,7 @@ impl PlayerControl {
     /// `SetCommandTarget` / `SetCommandCells`).
     pub fn retarget(&mut self, scene: &World, owner: u32, command: u32, target: CommandTarget) {
         let Some(tx) = &self.orders else { return };
-        let Some(army) = Self::view(scene, owner).filter(|e| self.commandable(e)).map(|e| e.army) else { return };
+        let Some(army) = Self::view(scene, owner).filter(|e| self.commandable(scene, e)).map(|e| e.army) else { return };
         let _ = tx.send(PlayerCommand { army, kind: CommandKind::Stop, units: Vec::new(), target, queue: true, formation: None, facing: None, blueprint: None, count: 0, toggle: None, script: None, callback: None, category: None, retarget: Some(command), spawn: None });
     }
 
@@ -1058,7 +1068,7 @@ impl PlayerControl {
         let mut sent = Vec::new();
         let mut by_army: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
         for &id in ids {
-            if let Some(e) = Self::view(scene, id).filter(|e| self.commandable(e)) {
+            if let Some(e) = Self::view(scene, id).filter(|e| self.commandable(scene, e)) {
                 by_army.entry(e.army).or_default().push(id);
             }
         }
@@ -1103,6 +1113,29 @@ mod tests {
         p.end_session(SessionEnd::Restart);
         p.adopt_army(Some(1), false);
         assert_eq!(p.player, Some(3));
+    }
+
+    /// An observer in a game without cheats sends nothing for an AI's
+    /// factory it has selected (#255): no pause, build count, build or
+    /// stop; with cheats on (a session without a lobby) it may.
+    #[test]
+    fn an_observer_commands_nothing_without_cheats() {
+        use crate::engine::sim::input::Toggle;
+        use crate::engine::snapshot::Sighting;
+        let fac = EntityView { id: 1, kind: ViewKind::Structure, army: 2, position: [10.0, 0.0, 10.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let mut w = World::new(64, 64);
+        w.set_entities(vec![fac]);
+        for cheats in [false, true] {
+            w.cheats = cheats;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut p = PlayerControl::new(None, vec![1], Some(tx.into()));
+            p.toggle_ui(&w, None, Toggle::Paused(true));
+            p.toggle_ui(&w, None, Toggle::BuildCount(1, -1));
+            p.issue_ui(&w, None, CommandKind::BuildFactory, Some("uel0105"), 1, true, None);
+            p.issue_ui(&w, None, CommandKind::Stop, None, 0, false, None);
+            assert_eq!(rx.try_iter().count(), if cheats { 4 } else { 0 }, "cheats {cheats}");
+            assert!(p.commands(&w, 1) == cheats);
+        }
     }
 
     /// `IssueDockCommand`: the selection's dockers (finished, with

@@ -385,6 +385,8 @@ pub struct World {
     pub fixed_blend: Option<f32>,
     pub armies: Option<Arc<Vec<crate::engine::snapshot::ArmyInfo>>>,
     pub local_army: Option<u32>,
+    /// The session's `CheatsEnabled` (`Snapshot::cheats`).
+    pub cheats: bool,
     pub focus_army_changed: Option<i32>,
     pub upgraded: Vec<(u32, u32)>,
     /// Launches for cameras following their launcher (`frame::camera_follows`).
@@ -475,6 +477,7 @@ impl World {
             fixed_blend: None,
             armies: None,
             local_army: None,
+            cheats: false,
             focus_army_changed: None,
             upgraded: Vec::new(),
             camera_follows: Vec::new(),
@@ -910,6 +913,7 @@ impl World {
             if let Some(a) = snap.armies.take() {
                 self.armies = Some(a);
                 self.local_army = snap.local_army;
+                self.cheats = snap.cheats;
             }
             if let Some(a) = snap.alliances.take() {
                 self.alliances = Some(a);
