@@ -883,8 +883,7 @@ fn goal(cmd: Option<&crate::engine::sim::command::Command>, world: &EntityWorld,
         // then holds the way out, marked `NO_REACH`).
         K::Guard | K::Repair if build_site.is_some_and(|(_, s)| s == NO_REACH) => build_site.map(|(p, _)| (p, Fx::from_num(0.5), false)),
         K::Guard => {
-            let builder = world.get(unit).and_then(|e| e.unit.as_deref()).is_some_and(|u| u.helps_build());
-            let building = me.filter(|_| builder).and_then(|me| match cmd.target {
+            let building = me.filter(|_| helps(world, unit)).and_then(|me| match cmd.target {
                 CommandTarget::Entity(id) => world
                     .get(id)
                     .and_then(|e| e.unit.as_deref()?.focus)
@@ -895,6 +894,15 @@ fn goal(cmd: Option<&crate::engine::sim::command::Command>, world: &EntityWorld,
             });
             if let Some(p) = building {
                 return Some((p, build_range, false));
+            }
+            // The guarded unit itself needs the work (a commander upgrading,
+            // damaged, unfinished, a silo building a missile): worked from
+            // build range as a repair is, not from beside it (#324). Moho's
+            // guard task starts a repair task on it (the scan at
+            // MohoEngine.dll 0x101fda10 returns the guarded unit when it's
+            // damaged or in state 0x26, `Enhancing`).
+            if helps(world, unit) && matches!(cmd.target, CommandTarget::Entity(id) if needs_help(world, id)) {
+                return touch(cmd.target).map(|p| (p, build_range, false));
             }
             // Otherwise it settles by the unit it guards, centre to centre
             // the two avoidance radii apart and at least 2: the real game's
@@ -950,6 +958,21 @@ fn goal(cmd: Option<&crate::engine::sim::command::Command>, world: &EntityWorld,
         K::Ferry => None,
         _ => None,
     }
+}
+
+/// Whether `unit`, guarding, works on what it guards
+/// (`UnitData::helps_build`).
+fn helps(world: &EntityWorld, unit: EntityId) -> bool {
+    world.get(unit).and_then(|e| e.unit.as_deref()).is_some_and(|u| u.helps_build())
+}
+
+/// Whether a builder guarding `id` has work on the unit itself
+/// (`api::construction`'s assist pass does it).
+fn needs_help(world: &EntityWorld, id: EntityId) -> bool {
+    use crate::engine::sim::unit_state::UnitStates;
+    let Some(e) = world.get(id).filter(|e| !e.destroyed) else { return false };
+    let busy = |state: &str| UnitStates::index(state).is_some_and(|i| e.unit.as_deref().is_some_and(|u| u.states.contains(i)));
+    e.fraction_complete < Fx::ONE || e.health < e.max_health || busy("Enhancing") || busy("SiloBuildingAmmo")
 }
 
 /// Whether `unit` is cargo gathering for a pick-up: its load order has a

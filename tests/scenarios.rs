@@ -1528,6 +1528,11 @@ fn assist_enhancement() {
 }
 
 #[test]
+fn assist_enhancement_range() {
+    scenario("assist_enhancement_range", 400);
+}
+
+#[test]
 fn build_restriction_check() {
     scenario("build_restriction_check", 100);
 }
