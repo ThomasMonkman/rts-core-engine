@@ -505,9 +505,20 @@ fn camera_head(world: &crate::render::world::World, name: &str) -> usize {
     }
 }
 
-/// FAF's name for a key (`/lua/keymap/defaultKeyMap.lua`).
+/// FAF's name for a key (`/lua/keymap/keyNames.lua`: Windows' virtual-key
+/// codes by name). Keys are physical positions (winit's `KeyCode`, US
+/// names), named as a US layout's virtual keys: the key left of 1 is
+/// `Tilde` (VK_OEM_3), the extra key of ISO keyboards `Chevron`
+/// (VK_OEM_102). On Windows the writing keys are named by the layout's
+/// virtual key instead ([`layout_key_name`]), as moho names them, so a FAF
+/// `Game.prefs` binding works on any layout: a Nordic keyboard's `§`
+/// (left of 1) is VK_OEM_5, `Backslash` to FAF.
 fn faf_key_name(k: winit::keyboard::KeyCode) -> Option<&'static str> {
     use winit::keyboard::KeyCode as K;
+    #[cfg(windows)]
+    if let Some(name) = layout_key_name(k) {
+        return Some(name);
+    }
     Some(match k {
         K::KeyA => "A", K::KeyB => "B", K::KeyC => "C", K::KeyD => "D", K::KeyE => "E", K::KeyF => "F", K::KeyG => "G",
         K::KeyH => "H", K::KeyI => "I", K::KeyJ => "J", K::KeyK => "K", K::KeyL => "L", K::KeyM => "M", K::KeyN => "N",
@@ -517,14 +528,70 @@ fn faf_key_name(k: winit::keyboard::KeyCode) -> Option<&'static str> {
         K::Digit5 => "5", K::Digit6 => "6", K::Digit7 => "7", K::Digit8 => "8", K::Digit9 => "9",
         K::F1 => "F1", K::F2 => "F2", K::F3 => "F3", K::F4 => "F4", K::F5 => "F5", K::F6 => "F6",
         K::F7 => "F7", K::F8 => "F8", K::F9 => "F9", K::F10 => "F10", K::F11 => "F11", K::F12 => "F12",
-        K::Escape => "Esc", K::Tab => "Tab", K::Space => "Space", K::Enter => "Enter", K::Backspace => "Backspace",
+        K::Escape => "Esc", K::Tab => "Tab", K::Space => "Space", K::Enter | K::NumpadEnter => "Enter", K::Backspace => "Backspace",
         K::Delete => "Delete", K::Insert => "Insert", K::Home => "Home", K::End => "End", K::PageUp => "PageUp", K::PageDown => "PageDown",
         K::ArrowUp => "UpArrow", K::ArrowDown => "DownArrow", K::ArrowLeft => "LeftArrow", K::ArrowRight => "RightArrow",
         K::Period => "Period", K::Comma => "Comma", K::Slash => "Slash", K::BracketLeft => "LeftBracket", K::BracketRight => "RightBracket",
         K::Minus => "Minus", K::Equal => "Equals", K::Pause => "Pause",
+        K::Backquote => "Tilde", K::Backslash => "Backslash", K::IntlBackslash => "Chevron", K::Semicolon => "Semicolon", K::Quote => "Quote",
         K::NumpadAdd => "NumPlus", K::NumpadSubtract => "NumMinus", K::NumpadMultiply => "NumStar", K::NumpadDivide => "NumSlash",
+        K::Numpad0 => "Num0", K::Numpad1 => "Num1", K::Numpad2 => "Num2", K::Numpad3 => "Num3", K::Numpad4 => "Num4",
+        K::Numpad5 => "Num5", K::Numpad6 => "Num6", K::Numpad7 => "Num7", K::Numpad8 => "Num8", K::Numpad9 => "Num9",
+        K::NumpadDecimal => "NumPeriod",
         _ => return None,
     })
+}
+
+/// FAF's name for a Windows virtual-key code of the keyboard's writing keys
+/// (letters, digits, the OEM punctuation keys; `keyNames.lua`).
+#[cfg(any(windows, test))]
+fn vk_key_name(vk: u32) -> Option<&'static str> {
+    const LETTERS: [&str; 26] = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"];
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    Some(match vk {
+        0x30..=0x39 => DIGITS[(vk - 0x30) as usize],
+        0x41..=0x5A => LETTERS[(vk - 0x41) as usize],
+        0xBA => "Semicolon",
+        0xBB => "Equals",
+        0xBC => "Comma",
+        0xBD => "Minus",
+        0xBE => "Period",
+        0xBF => "Slash",
+        0xC0 => "Tilde",
+        0xDB => "LeftBracket",
+        0xDC => "Backslash",
+        0xDD => "RightBracket",
+        0xDE => "Quote",
+        0xDF => "Backtick",
+        0xE2 => "Chevron",
+        _ => return None,
+    })
+}
+
+/// On Windows, a writing key's name by the virtual key the keyboard layout
+/// gives its position (as moho reads `WM_KEYDOWN`): AZERTY's A is `A`, a
+/// Nordic `§` is `Backslash`. Other keys (F keys, arrows, the numpad) are
+/// the same on every layout.
+#[cfg(windows)]
+fn layout_key_name(k: winit::keyboard::KeyCode) -> Option<&'static str> {
+    use winit::keyboard::KeyCode as K;
+    use winit::platform::scancode::PhysicalKeyExtScancode;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+    let writing = matches!(
+        k,
+        K::Backquote | K::Backslash | K::IntlBackslash | K::BracketLeft | K::BracketRight | K::Comma | K::Equal | K::Minus | K::Period | K::Quote | K::Semicolon | K::Slash
+            | K::IntlRo | K::IntlYen
+            | K::Digit0 | K::Digit1 | K::Digit2 | K::Digit3 | K::Digit4 | K::Digit5 | K::Digit6 | K::Digit7 | K::Digit8 | K::Digit9
+            | K::KeyA | K::KeyB | K::KeyC | K::KeyD | K::KeyE | K::KeyF | K::KeyG | K::KeyH | K::KeyI | K::KeyJ | K::KeyK | K::KeyL | K::KeyM
+            | K::KeyN | K::KeyO | K::KeyP | K::KeyQ | K::KeyR | K::KeyS | K::KeyT | K::KeyU | K::KeyV | K::KeyW | K::KeyX | K::KeyY | K::KeyZ
+    );
+    if !writing {
+        return None;
+    }
+    let scancode = winit::keyboard::PhysicalKey::Code(k).to_scancode()?;
+    // SAFETY: a plain lookup in the thread's keyboard layout.
+    let vk = unsafe { MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK_EX) };
+    vk_key_name(vk)
 }
 
 /// Wheel rotation per notch in interface events (Windows' `WHEEL_DELTA`,
@@ -2823,6 +2890,36 @@ mod follow_middle_tests {
         assert!(gone.is_empty());
     }
 
+}
+
+#[cfg(test)]
+mod key_name_tests {
+    use super::{faf_key_name, vk_key_name};
+    use winit::keyboard::KeyCode as K;
+
+    /// The keys FAF's key map names that had no name (#276): the key left
+    /// of 1, the backslash, ISO's extra key, ;, ' and the numpad, by
+    /// `keyNames.lua`.
+    #[cfg(not(windows))]
+    #[test]
+    fn every_faf_key_has_its_name() {
+        let names: Vec<_> = [K::Backquote, K::Backslash, K::IntlBackslash, K::Semicolon, K::Quote, K::Numpad0, K::Numpad9, K::NumpadDecimal, K::NumpadEnter].into_iter().map(faf_key_name).collect();
+        let want = ["Tilde", "Backslash", "Chevron", "Semicolon", "Quote", "Num0", "Num9", "NumPeriod", "Enter"];
+        assert_eq!(names, want.map(Some));
+    }
+
+    /// Windows names keys by the layout's virtual keys, as FAF's
+    /// `Game.prefs` holds them: a Swedish `§` (VK_OEM_5) is `Backslash`.
+    #[test]
+    fn virtual_keys_have_faf_names() {
+        assert_eq!(vk_key_name(0xDC), Some("Backslash"), "VK_OEM_5: Nordic §");
+        assert_eq!(vk_key_name(0xC0), Some("Tilde"), "VK_OEM_3");
+        assert_eq!(vk_key_name(0xE2), Some("Chevron"), "VK_OEM_102");
+        assert_eq!(vk_key_name(0x41), Some("A"));
+        assert_eq!(vk_key_name(0x39), Some("9"));
+        assert_eq!(vk_key_name(0x70), None, "F1: not a writing key");
+        assert_eq!(faf_key_name(K::F1), Some("F1"), "named the same on every layout");
+    }
 }
 
 #[cfg(test)]
