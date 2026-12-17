@@ -1595,6 +1595,35 @@ fn detach_from_transport_bails_the_passenger_out() {
     assert!(y < 40.0, "set down from the air, not left hanging: y={y}");
 }
 
+/// Cargo let go in flight with `DetachFrom(true)` (`skipBallistic`) doesn't
+/// fall: it's on the ground the next tick and keeps the `Air` layer (the real
+/// game's, `probe_attachlayer` cargo: 0.25 above the ground, still `Air` 30
+/// ticks on).
+#[test]
+fn skip_ballistic_detach_sets_cargo_down_still_in_the_air_layer() {
+    let Some((mut engine, transport, cargo)) = loaded_transport() else { return };
+    send(&engine, tick_now(&engine) + 1, 0, PlayerCommand { kind: CommandKind::Move, target: ground(460.0, 600.0), ..move_to(1, &[transport], 0.0, 0.0) });
+    for _ in 0..20 {
+        engine.tick().unwrap();
+    }
+    let tank = cargo[0];
+    engine.sim_lua().load(format!("GetUnitById('{tank}'):DetachFrom(true)")).exec().expect("detach");
+    let state = |e: &engine::Engine| {
+        let w = e.sim_lua().app_data_ref::<EntityWorld>().unwrap();
+        let t = w.get(tank).unwrap();
+        let p = t.position();
+        let ground = e.sim_lua().app_data_ref::<rts_core_engine::engine::sim::terrain::Terrain>().unwrap().height_at(p.x, p.z);
+        (t.attachment.is_none(), (p.y - ground).to_num::<f64>(), t.unit.as_deref().unwrap().layer)
+    };
+    for _ in 0..30 {
+        engine.tick().unwrap();
+        let (free, up, layer) = state(&engine);
+        assert!(free, "let go");
+        assert!(up.abs() < 0.5, "on the ground, not falling: {up}");
+        assert_eq!(layer, rts_core_engine::engine::sim::layer::Layer::Air);
+    }
+}
+
 /// Three of the tanks loaded into a T1 transport: (engine, transport,
 /// the three tanks).
 fn loaded_transport() -> Option<(engine::Engine, u32, Vec<u32>)> {

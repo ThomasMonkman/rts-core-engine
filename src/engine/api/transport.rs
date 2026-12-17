@@ -652,8 +652,19 @@ pub(crate) fn transported_by(w: &crate::engine::sim::entity::EntityWorld, unit: 
 pub(crate) fn script_detach(lua: &Lua, unit: EntityId, skip_ballistic: bool) -> LuaResult<bool> {
     let Some(transport) = carried_by(lua, unit) else { return Ok(false) };
     detach(lua, transport, unit)?;
-    if skip_ballistic && let Some(mut f) = lua.app_data_mut::<crate::engine::api::movement::Falling>() {
-        f.0.remove(&unit);
+    let fell = skip_ballistic && lua.app_data_mut::<crate::engine::api::movement::Falling>().is_some_and(|mut f| f.0.remove(&unit).is_some());
+    if fell {
+        // No fall: moho's `NotifyDetached` with `skipBallistic`
+        // (MohoEngine.dll 0x10298077..0x102980a3) keeps the layer, and the
+        // land motion snaps it to the ground. Real game (`probe_attachlayer`
+        // cargo): a tank let go 4 up in flight is 0.25 above the ground the
+        // next tick and still `Air` 30 ticks later (moho only re-reads the
+        // layer of a unit that moves, `UpdateCurrentLayer` 0x102988d8).
+        let mut w = entity::world(lua);
+        if let Some(p) = w.get(unit).map(|e| e.position()) {
+            let y = lua.app_data_ref::<crate::engine::sim::terrain::Terrain>().map_or(p.y, |t| t.surface_at(p.x, p.z));
+            w.set_position(unit, FxVec3 { y, ..p });
+        }
     }
     Ok(true)
 }
