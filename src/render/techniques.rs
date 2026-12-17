@@ -565,16 +565,13 @@ mod tests {
 
     /// Techniques whose shadow differs from the games' `mesh.fx`, left as
     /// they are for now: ours cast one for map clutter (grass, kelp), the
-    /// interface's arrow and a wreck at Low Fidelity, and none for
-    /// `NormalMappedGlow` (projectiles; the real game's bomb does cast one,
-    /// `dev/probes` probe_gfx_aeonbuild).
+    /// interface's arrow and a wreck at Low Fidelity.
     const SHADOW_DIFFERS: &[(&str, Option<u8>)] = &[
         ("Clutter", None),
         ("UnderwaterClutter", None),
         ("UndulatingClutter", None),
         ("UnderwaterUndulatingClutter", None),
         ("NormalMappedAlphaNoShadow", None),
-        ("NormalMappedGlow", None),
         ("Wreckage", Some(0)),
     ];
 

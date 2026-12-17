@@ -541,7 +541,7 @@ impl BuildShader {
 pub fn casts_shadow(shading: Shading, build: Option<BuildShader>) -> bool {
     match build {
         Some(b) => !matches!(b, BuildShader::Aeon | BuildShader::AeonNoAnimation),
-        None => !(matches!(shading, Shading::NormalMappedGlow | Shading::MapImager | Shading::ShieldFill) || (shading.effect_only() && !shading.effect_casts_shadow()) || shading.is_shield()),
+        None => !(matches!(shading, Shading::MapImager | Shading::ShieldFill) || (shading.effect_only() && !shading.effect_casts_shadow()) || shading.is_shield()),
     }
 }
 
