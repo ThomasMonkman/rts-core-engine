@@ -7,7 +7,9 @@
 --     order ends. Moho's attack task (`CUnitAttackTargetTask` update,
 --     MohoEngine.dll 0x101df73a..0x101df7f3) ends on any tick its
 --     attacker's `GetTargetWeapon(target)` finds no weapon, for a plain
---     attack order (a formation attack waits until it's in range first).
+--     attack order and a formation attack alike (FAF probe
+--     `probe_attackend`: both end on the tick the sub reaches `Sub`).
+--   C the same as A with `IssueFormAttack`: it ends too.
 --   B a tank ordered onto an amphibious tank (`url0203`) that drives into
 --     the sea: on the seabed it's still in the tank's fire layers, so the
 --     order stands; the tank waits on the shore and fires while the target
@@ -41,6 +43,7 @@ ForkThread(function()
     local sub = make('urs0203', 'ARMY_2', 444, 640)
     sub:SetFireState(1)
     local firedA = fires(tankA)
+    local tankC = make('uel0201', 'ARMY_1', 405, 648)
     -- B: the amphibious tank drives out to sea.
     -- (A sub starts submerged: surface it first.)
     IssueDive({ sub })
@@ -54,27 +57,32 @@ ForkThread(function()
     amph:SetFireState(1)
     local firedB = fires(tankB)
     IssueAttack({ tankA }, sub)
+    IssueFormAttack({ tankC }, sub, 'AttackFormation', 0)
     IssueAttack({ tankB }, amph)
     WaitTicks(100)
     local function d2(a, b) local p, q = a:GetPosition(), b:GetPosition() return math.sqrt((p[1] - q[1]) * (p[1] - q[1]) + (p[3] - q[3]) * (p[3] - q[3])) end
     note(fmt('A: %d shots at the surfaced sub, %.1f away', firedA.count, d2(tankA, sub)))
     check(firedA.count > 0, 'A: the tank shoots the surfaced sub')
     check(queued(tankA) == 1, 'A: the attack order stands while the sub is surfaced')
+    check(queued(tankC) == 1, 'C: the formation attack stands while the sub is surfaced')
     note(fmt('B: %d shots before the target drives off', firedB.count))
     check(firedB.count > 0, 'B: the tank shoots the amphibious tank on land')
 
     IssueDive({ sub })
     IssueMove({ amph }, { 505, GetTerrainHeight(505, 585), 585 })
-    local dived, ended
+    local dived, ended, endedC
     local firedB0 = firedB.count
     for t = 1, 140 do
         WaitTicks(1)
         if not dived and sub:GetCurrentLayer() == 'Sub' then dived = t end
         if dived and not ended and queued(tankA) == 0 then ended = t end
+        if dived and not endedC and queued(tankC) == 0 then endedC = t end
     end
     note(fmt('A: sub in the Sub layer at T+%s, the attack ended at T+%s', tostring(dived), tostring(ended)))
     check(dived ~= nil, 'A: the sub dives')
     check(ended ~= nil and dived ~= nil and ended - dived <= 2, 'A: the attack ends once no weapon can attack the dived sub')
+    note(fmt('C: the formation attack ended at T+%s', tostring(endedC)))
+    check(endedC ~= nil and dived ~= nil and endedC - dived <= 2, 'C: the formation attack ends the same way')
     local firedA0 = firedA.count
     WaitTicks(20)
     check(firedA.count == firedA0, 'A: no shots at the dived sub')

@@ -145,21 +145,20 @@ fn unhittable_prop(lua: &Lua, world: &EntityWorld, weapons: Option<&Weapons>, un
 /// when it finds none (0x101df7e1), unless the task's byte +0x8d is set or
 /// a submerged `SurfacingSub` with `AI.AutoSurfaceToAttack` is to surface
 /// for it (0x101df772..0x101df79d). Dispatch (0x101f4690, table
-/// 0x101f5378) makes a plain attack's task with +0x8d clear and a formation
-/// attack's with it set (0x101dea10 / 0x101dea90 -> constructor
-/// 0x101dec40, 0x101ded2c), which the task clears once in range
-/// (0x101dfbed) or on a formation check (0x101dfb2c, not traced): only
-/// plain attacks end here. Static reading; not probed. Before,
-/// ours followed such a target for good, parked at its weapons' range and
-/// never firing (issue #310).
+/// 0x101f5378) builds a formation attack's task with +0x8d set (0x101dea90
+/// -> constructor 0x101dec40, 0x101ded2c), but the real game ends it the
+/// same way: FAF probe `probe_attackend`, a tank's `IssueAttack` and
+/// `IssueFormAttack` on a surfaced sub both end on the tick the sub reaches
+/// the `Sub` layer (the task clears +0x8d at 0x101dfb2c / 0x101dfbed before
+/// that). Before, ours followed such a target for good, parked at its
+/// weapons' range and never firing (issue #310).
 fn unattackable_unit(world: &EntityWorld, weapons: Option<&Weapons>, unit: EntityId, target: &crate::engine::sim::entity::Entity) -> bool {
     if target.kind != EntityKind::Unit {
         return false;
     }
     let Some(kind) = RangeTarget::of(target, None) else { return false };
-    // (Only an armed attacker: by the same reading an unarmed one's attack
-    // ends at once too, but ours lets an engineer move to attack, and that
-    // waits on a probe.)
+    // (Only an armed attacker here. In the real game an unarmed engineer's
+    // attack is gone at once and it doesn't move, `probe_attackend`.)
     let Some(weapons) = weapons.filter(|w| !w.of(unit).is_empty()) else { return false };
     if weapons.range_for(unit, kind).is_some() {
         return false;
@@ -198,7 +197,7 @@ fn resolve(lua: &Lua) {
             if unhittable_prop(lua, &world, weapons.as_deref(), u, cmd.kind, t) {
                 return true;
             }
-            if cmd.kind == K::Attack && unattackable_unit(&world, weapons.as_deref(), u, target) {
+            if matches!(cmd.kind, K::Attack | K::FormAttack) && unattackable_unit(&world, weapons.as_deref(), u, target) {
                 return true;
             }
             // An attack target that became friendly is no longer a target.
