@@ -35,12 +35,20 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 static ADAPTER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// A device on whatever adapter the machine has; `None` (the test skips)
-/// without one, unless `RTS_REQUIRE_GPU` is set.
+/// without one (or, in CI, on Windows' software rasteriser), unless
+/// `RTS_REQUIRE_GPU` is set.
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let found = pollster::block_on(async {
         let (_, adapter) = rts_core_engine::hardware::windowless_adapter().await.ok()?;
         let info = adapter.get_info();
         eprintln!("shader lab: {} ({:?})", info.name, info.backend);
+        // Windows' software rasteriser (WARP), all a GPU-less Windows CI
+        // runner has: the sheet ran on past ten minutes there. Skipped in CI
+        // (`CI`, which GitHub sets) as no adapter is; Linux CI draws the lab
+        // on lavapipe. A local run on WARP still draws it.
+        if info.name.contains("Microsoft Basic Render Driver") && std::env::var_os("CI").is_some() {
+            return None;
+        }
         let _ = ADAPTER.set(info.name.clone());
         adapter.request_device(&wgpu::DeviceDescriptor { label: Some("shader lab"), ..Default::default() }).await.ok()
     });
