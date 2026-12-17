@@ -117,8 +117,7 @@ impl GpuModel {
     /// techniques have no shadow pass); nor the effect techniques but the
     /// cloaks; nor does the border round the map.
     pub fn shadowless(&self) -> bool {
-        use crate::engine::api::mesh::Shading;
-        self.effect || matches!(self.shading, Shading::NormalMappedGlow | Shading::MapImager | Shading::ShieldFill) || (self.shading.effect_only() && !self.shading.effect_casts_shadow()) || self.shading.is_shield()
+        self.effect || !crate::engine::api::mesh::casts_shadow(self.shading, self.build)
     }
 
     /// Its row of the frame's asset table, as level `level` of `family`.
