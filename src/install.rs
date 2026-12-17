@@ -189,7 +189,7 @@ fn given_path(flag: Option<&Path>, by: &'static str, var: &'static str) -> Optio
 }
 
 /// Finds both locations.
-pub fn locate(overrides: &Overrides) -> Result<Install, Missing> {
+pub fn locate(overrides: &Overrides) -> Result<Install, Box<Missing>> {
     let game = given_path(overrides.game.as_deref(), "--game-dir", "RTS_GAME_DIR");
     match overrides.game_type {
         // (The command line refuses `--game-type` with `--fa`.)
@@ -201,37 +201,37 @@ pub fn locate(overrides: &Overrides) -> Result<Install, Missing> {
 }
 
 /// `--game-type base|loud`: the game folder first, then its init file.
-fn locate_in_game(game_type: GameType, explicit_game: Option<Given>, settings: Settings) -> Result<Install, Missing> {
+fn locate_in_game(game_type: GameType, explicit_game: Option<Given>, settings: Settings) -> Result<Install, Box<Missing>> {
     let Some((game_from, game)) = locate_game_from(explicit_game.as_ref(), settings.game, None) else {
-        return Err(Missing { game: true, game_given: explicit_game, ..Default::default() });
+        return Err(Box::new(Missing { game: true, game_given: explicit_game, ..Default::default() }));
     };
     match game_type.init_files().iter().map(|f| game.join(f)).find(|f| f.is_file()) {
         Some(init) => Ok(Install { init, game, init_from: game_type.found_by(), game_from }),
-        None => Err(Missing { fa: true, game_type: Some((game_type, game)), ..Default::default() }),
+        None => Err(Box::new(Missing { fa: true, game_type: Some((game_type, game)), ..Default::default() })),
     }
 }
 
 /// `--game-type faf-coop-campaigns`: FAF found as usual, then the co-op init file
 /// beside its init file (the FAF client's `bin/`).
-fn locate_coop(explicit_fa: Option<Given>, explicit_game: Option<Given>, settings: Settings) -> Result<Install, Missing> {
+fn locate_coop(explicit_fa: Option<Given>, explicit_game: Option<Given>, settings: Settings) -> Result<Install, Box<Missing>> {
     let found = locate_from(explicit_fa, explicit_game, settings)?;
     let dir = found.init.parent().map(Path::to_path_buf).unwrap_or_default();
     let init = dir.join(COOP_INIT_FILE);
     if !init.is_file() {
-        return Err(Missing { fa: true, game_type: Some((GameType::FafCoop, dir)), ..Default::default() });
+        return Err(Box::new(Missing { fa: true, game_type: Some((GameType::FafCoop, dir)), ..Default::default() }));
     }
     Ok(Install { init, init_from: GameType::FafCoop.found_by(), ..found })
 }
 
 /// Finds the Forged Alliance install folder alone, where [`locate`] would
 /// without command-line overrides.
-pub fn locate_game() -> Result<PathBuf, Missing> {
+pub fn locate_game() -> Result<PathBuf, Box<Missing>> {
     let given = env_given("RTS_GAME_DIR");
     let settings = read_settings();
     let init = locate_init_from(env_given("RTS_FA").as_ref(), settings.fa);
     match locate_game_from(given.as_ref(), settings.game, init.as_ref().map(|(_, i)| i.as_path())) {
         Some((_, path)) => Ok(path),
-        None => Err(Missing { game: true, game_given: given, ..Default::default() }),
+        None => Err(Box::new(Missing { game: true, game_given: given, ..Default::default() })),
     }
 }
 
@@ -250,12 +250,12 @@ fn locate_game_from(explicit_game: Option<&Given>, saved: Option<PathBuf>, init:
     }
 }
 
-fn locate_from(explicit_fa: Option<Given>, explicit_game: Option<Given>, settings: Settings) -> Result<Install, Missing> {
+fn locate_from(explicit_fa: Option<Given>, explicit_game: Option<Given>, settings: Settings) -> Result<Install, Box<Missing>> {
     let init = locate_init_from(explicit_fa.as_ref(), settings.fa);
     let game = locate_game_from(explicit_game.as_ref(), settings.game, init.as_ref().map(|(_, i)| i.as_path()));
     match (init, game) {
         (Some((init_from, init)), Some((game_from, game))) => Ok(Install { init, game, init_from, game_from }),
-        (init, game) => Err(Missing { game_type: None, fa_given: explicit_fa.filter(|_| init.is_none()), game_given: explicit_game.filter(|_| game.is_none()), fa: init.is_none(), game: game.is_none() }),
+        (init, game) => Err(Box::new(Missing { game_type: None, fa_given: explicit_fa.filter(|_| init.is_none()), game_given: explicit_game.filter(|_| game.is_none()), fa: init.is_none(), game: game.is_none() })),
     }
 }
 
