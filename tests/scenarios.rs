@@ -1115,6 +1115,11 @@ fn transport_pickup() {
 }
 
 #[test]
+fn transport_land_to_load() {
+    scenario("transport_land_to_load", 600);
+}
+
+#[test]
 fn transport_flight_height() {
     scenario("transport_flight_height", 600);
 }

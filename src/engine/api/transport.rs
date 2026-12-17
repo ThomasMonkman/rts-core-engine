@@ -13,13 +13,16 @@
 //! - Loading onto an air transport (a pick-up, [`join_pickup`] /
 //!   [`pick_up`]): the transport joins the load order given to its cargo
 //!   and flies to the cargo, which gathers at its group's centre
-//!   (movement); it comes down to its `TransportHoverHeight` over it, and
-//!   the cargo standing in reach goes up the beam together:
+//!   (movement); it comes down to its `TransportHoverHeight` over it and
+//!   sets down there (`Land` layer, [`set_down`]), and the cargo standing
+//!   in reach goes up the beam together:
 //!   `OnStartTransportBeamUp(transport, bone)` runs, the unit holds still
 //!   and rises to its slot over ~9 ticks (~0.9 s, cosine-eased), then it is
 //!   attached at the reserved slot, `transport:OnTransportAttach(bone,
 //!   unit)` runs (FAF's handler calls `unit:OnAttachedToTransport`), and
-//!   the order ends. No fitting slot: the order ends unloaded.
+//!   the order ends, the cargo still in the `Land` layer. The next tick
+//!   the transport lifts off, it and its cargo going `Air` together
+//!   ([`lift_off`]). No fitting slot: the order ends unloaded.
 //! - Loading otherwise (a carrier, an air staging platform, a ferrying
 //!   transport at its beacon, a transport that has left the load order for
 //!   another): a unit whose current order is `TransportLoadUnits` on a live
@@ -531,10 +534,13 @@ fn attach(lua: &Lua, transport: EntityId, unit: EntityId, bone: u32, hang: bool)
     set_state(lua, unit, "Attached", true);
     // Down (on a pad, or picked up): no longer coming down.
     set_state(lua, unit, "MovingDown", false);
-    // Passengers ride in the air (FAF's drop logic waits for the change
-    // back on landing).
+    // Passengers take the transport's layer: `Land` on one set down over
+    // them to load (the real game's cargo attaches in `Land` and goes `Air`
+    // with the transport as it lifts off, [`lift_off`]), `Air` on one
+    // hovering (FAF's drop logic waits for the change back on landing).
     if !is_staging(lua, transport) {
-        crate::engine::api::movement::set_layer(lua, unit, crate::engine::sim::layer::Layer::Air)?;
+        let layer = entity::world(lua).get(transport).and_then(|e| e.unit.as_deref()).map_or(crate::engine::sim::layer::Layer::Air, |u| u.layer);
+        crate::engine::api::movement::set_layer(lua, unit, layer)?;
     }
     if is_staging(lua, transport) {
         set_state(lua, unit, "Refueling", true);
@@ -1125,6 +1131,70 @@ pub(crate) fn join_pickup(lua: &Lua, command: crate::engine::sim::command::Comma
     c.join(command, transport);
 }
 
+/// A transport in place over its cargo sets down: it stays at its
+/// `TransportHoverHeight` but reads landed, `OnLayerChange(Land, Air)`
+/// (`Water` over water: inferred, as an aircraft landing there) and then
+/// `OnMotionVertEventChange(Hover, Down)`, at rest, until it lifts off
+/// ([`lift_off`]; movement holds it while `Hover`). The real game's T1
+/// transport did so on the tick it came to rest 3.87 over the ground, 12
+/// ticks before its cargo attached, and its T2 the same (dev/probes
+/// probe_mov_air TR1..TR3). Once only: a no-op while it's down.
+fn set_down(lua: &Lua, transport: EntityId) -> LuaResult<()> {
+    use crate::engine::sim::layer::Layer;
+    use crate::engine::sim::movement::VerticalMotion;
+    static DOWN: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| UnitStates::index("MovingDown").expect("state"));
+    let layer = {
+        let mut w = entity::world(lua);
+        let Some(e) = w.get_mut(transport).filter(|e| !e.destroyed && !e.cold.killed) else { return Ok(()) };
+        let p = e.position();
+        let Some(u) = e.unit.as_deref_mut().filter(|u| u.layer == Layer::Air && u.motion_state.vertical != VerticalMotion::Hover) else { return Ok(()) };
+        // At rest, no longer coming down.
+        (u.motion_state.speed, u.motion_state.climb, u.motion_state.spin) = (Fx::ZERO, Fx::ZERO, FxVec3::default());
+        u.states.set(*DOWN, false);
+        let wet = lua.app_data_ref::<crate::engine::sim::terrain::Terrain>().is_some_and(|t| t.surface_at(p.x, p.z) > t.height_at(p.x, p.z));
+        if wet { Layer::Water } else { Layer::Land }
+    };
+    crate::engine::api::movement::set_layer(lua, transport, layer)?;
+    vertical_event(lua, transport, VerticalMotion::Hover)
+}
+
+/// A transport set down to load ([`set_down`]) lifts off once its pick-up
+/// is over (loaded, or given something else to do): `Hover -> Up`, then
+/// `OnLayerChange(Air, Land)` for it and, on the same tick, for each unit
+/// aboard (id order). The real game's T1 transport lifted off the tick
+/// after its four tanks attached, all five changing layer on that tick
+/// (dev/probes probe_mov_air TR1; TR3 the same). Its movement climbs it
+/// back to its `Elevation` from here.
+fn lift_off(lua: &Lua, transport: EntityId) -> LuaResult<()> {
+    use crate::engine::sim::layer::Layer;
+    use crate::engine::sim::movement::VerticalMotion;
+    let down = entity::world(lua).get(transport).filter(|e| !e.destroyed && !e.cold.killed).and_then(|e| e.unit.as_deref()).is_some_and(|u| u.motion_state.vertical == VerticalMotion::Hover);
+    if !down {
+        return Ok(());
+    }
+    vertical_event(lua, transport, VerticalMotion::Up)?;
+    crate::engine::api::movement::set_layer(lua, transport, Layer::Air)?;
+    for unit in passengers(lua, transport) {
+        crate::engine::api::movement::set_layer(lua, unit, Layer::Air)?;
+    }
+    Ok(())
+}
+
+/// Sets `unit`'s vertical motion state to `new`, with
+/// `OnMotionVertEventChange(new, old)` if it changed.
+fn vertical_event(lua: &Lua, unit: EntityId, new: crate::engine::sim::movement::VerticalMotion) -> LuaResult<()> {
+    let old = {
+        let mut w = entity::world(lua);
+        let Some(u) = w.get_mut(unit).and_then(|e| e.unit.as_deref_mut()) else { return Ok(()) };
+        std::mem::replace(&mut u.motion_state.vertical, new)
+    };
+    if old != new
+        && let Some(u) = object(lua, unit)? {
+        UnitCallbacks::on_motion_vert_event_change(lua, &u, "unit", new.name(), old.name())?;
+    }
+    Ok(())
+}
+
 /// The mean position of the live ones of `units`.
 fn centre(lua: &Lua, units: &[EntityId]) -> Option<FxVec3> {
     let w = entity::world(lua);
@@ -1150,8 +1220,9 @@ fn centre(lua: &Lua, units: &[EntityId]) -> Option<FxVec3> {
 /// platoon's three units still closing up as their transport arrived
 /// attached over 10 ticks (probe_ai_transport `LoadUnits`).
 ///
-/// Ours starts the beam as soon as the transport is in place: the real one
-/// hovered 13 ticks more before it settled, and 3 more before the beam
+/// Ours sets down and starts the beam as soon as the transport is in
+/// place: the real one hovered 13 ticks more before it settled, and 3 more
+/// before the beam
 /// (shorter waits are wanted here). Inferred, for cargo that can't get
 /// there (a group split by water, a gather point it can't stand on): when
 /// what is left has stood out of reach for `STALL_TICKS`, the gather point
@@ -1186,9 +1257,9 @@ fn pick_up(lua: &Lua, transport: EntityId, id: crate::engine::sim::command::Comm
             .collect()
     };
     if pending.is_empty() {
-        if let Some(mut p) = lua.app_data_mut::<Pickups>() {
-            p.0.remove(&transport);
-        }
+        // (Its entry stays: next tick's pass sees the order gone and lifts
+        // it off.)
+        save(lua, state);
         pop(lua, transport);
         return Ok(());
     }
@@ -1199,6 +1270,8 @@ fn pick_up(lua: &Lua, transport: EntityId, id: crate::engine::sim::command::Comm
         save(lua, state);
         return Ok(());
     }
+    // In place: it sets down, at its hover height ([`set_down`]).
+    set_down(lua, transport)?;
     // In reach: under the transport, or settled in the clump the cargo
     // makes round the gather point.
     let count = pending.len() as u32;
@@ -1214,6 +1287,8 @@ fn pick_up(lua: &Lua, transport: EntityId, id: crate::engine::sim::command::Comm
         state.stalled = if stuck { state.stalled + 1 } else { 0 };
         if state.stalled >= STALL_TICKS {
             state.stalled = 0;
+            // (Set down: it lifts off to fly there.)
+            lift_off(lua, transport)?;
             let nearest = pending.iter().min_by_key(|p| (xz_dist2(p.1, tpos), p.0)).map(|p| p.1);
             if let (Some(at), Some(mut c)) = (nearest, lua.app_data_mut::<Commands>())
                 && let Some(cmd) = c.get_mut(id) {
@@ -1386,8 +1461,18 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
     }
     // Pick-ups whose order is gone (done, or the transport was given
     // another) are over.
-    if let (Some(c), Some(mut p)) = (lua.app_data_ref::<Commands>(), lua.app_data_mut::<Pickups>()) {
-        p.0.retain(|&transport, pickup| c.current(transport).is_some_and(|cmd| cmd.id == pickup.command));
+    // One set down over its cargo lifts off now, the tick after its last
+    // attach ([`lift_off`]).
+    let ended: Vec<EntityId> = match (lua.app_data_ref::<Commands>(), lua.app_data_mut::<Pickups>()) {
+        (Some(c), Some(mut p)) => {
+            let ended = p.0.iter().filter(|&(&transport, pickup)| c.current(transport).is_none_or(|cmd| cmd.id != pickup.command)).map(|(&transport, _)| transport).collect();
+            p.0.retain(|&transport, pickup| c.current(transport).is_some_and(|cmd| cmd.id == pickup.command));
+            ended
+        }
+        _ => Vec::new(),
+    };
+    for transport in ended {
+        lift_off(lua, transport)?;
     }
     begin_loading(lua)?;
     ferry_tasks(lua)?;

@@ -354,7 +354,10 @@ impl HorzState {
 }
 
 /// Moho `VerticalMovementState` (aircraft): climbing, at flight height,
-/// descending, on the ground.
+/// descending, on the ground, or a transport set down at its
+/// `TransportHoverHeight` to load (`Hover`: the real game's transports read
+/// `Down -> Hover` as they land over their cargo and `Hover -> Up` as they
+/// lift off with it; dev/probes probe_mov_air TR1..TR3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum VerticalMotion {
     #[default]
@@ -362,6 +365,7 @@ pub enum VerticalMotion {
     Up,
     Top,
     Down,
+    Hover,
 }
 
 impl VerticalMotion {
@@ -371,6 +375,7 @@ impl VerticalMotion {
             VerticalMotion::Up => "Up",
             VerticalMotion::Top => "Top",
             VerticalMotion::Down => "Down",
+            VerticalMotion::Hover => "Hover",
         }
     }
 }
@@ -1653,8 +1658,10 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     // then takes off.
     let landed = data.layer != crate::engine::sim::layer::Layer::Air && (!p.winged || state.landing.is_some());
     if p.kind == MotionKind::Air && landed {
-        // (Down on the pad it's docking on: it waits for the pad to take it.)
-        if (cmd.is_none() && data.navigator_goal.is_none()) || pad.is_some_and(|d| dist2(pos, d) <= Fx::ONE) {
+        // (Down on the pad it's docking on: it waits for the pad to take it.
+        // A transport set down over its cargo (`Hover`) holds there until
+        // the transport stage lifts it off: `api::transport`.)
+        if (cmd.is_none() && data.navigator_goal.is_none()) || pad.is_some_and(|d| dist2(pos, d) <= Fx::ONE) || state.vertical == VerticalMotion::Hover {
             return None;
         }
         let mut m = still(unit, e, MotionState { vertical: VerticalMotion::Up, idle_since: None, hold: None, landing: None, ..state });
@@ -3850,8 +3857,8 @@ pub fn candidates(world: &EntityWorld, commands: &Commands, out: &mut Vec<Entity
 /// (dev/probes probe_re3_mov MS): a transport descending to its cargo or its
 /// drop point, an aircraft to an air staging pad, an idle one landing.
 /// (Its one-tick `MovingUp` on lifting off after a load or from a pad isn't
-/// modelled: ours' transports load hovering, and docked aircraft don't
-/// leave their pad on an order. Submarines' are set by their dive,
+/// modelled: a loaded transport lifts off in `api::transport`, and docked
+/// aircraft don't leave their pad on an order. Submarines' are set by their dive,
 /// `api::movement`.)
 fn air_vertical_states(u: &mut crate::engine::sim::entity::UnitData, task: bool, m: &Moved) {
     static DOWN: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| crate::engine::sim::unit_state::UnitStates::index("MovingDown").expect("state"));
@@ -4641,6 +4648,45 @@ mod tests {
             let pos = w.get(p).unwrap().position();
             assert!(c.is_done(cmd), "winged={winged}: the move completed with a target in range: at {pos:?}");
         }
+    }
+
+    /// A transport set down over its cargo (`Land` layer, `Hover`) holds
+    /// there whatever it is ordered to do next, and gives no take-off: the
+    /// transport stage lifts it off (`api::transport::lift_off`), so it and
+    /// its cargo go `Air` on one tick. Back in the `Air` layer it flies.
+    #[test]
+    fn set_down_transport_holds_until_lifted_off() {
+        let mut w = EntityWorld::default();
+        let mut c = Commands::default();
+        let p = plane(&mut w, 32.0, 10.0);
+        {
+            let u = w.get_mut(p).unwrap().unit.as_mut().unwrap();
+            u.motion_params.winged = false;
+            u.motion_params.min_speed = Fx::ZERO;
+            u.layer = crate::engine::sim::layer::Layer::Land;
+            u.motion_state.vertical = VerticalMotion::Hover;
+        }
+        c.issue(&[p], CommandKind::Move, CommandTarget::Ground(FxVec3::from_f64(32.0, 30.0, 300.0)), None, 0);
+        let start = w.get(p).unwrap().position();
+        let (mut cands, mut moved, mut events) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..5 {
+            candidates(&w, &c, &mut cands);
+            step(&w, &c, Env::default(), &cands, usize::MAX, &mut moved);
+            assert!(moved.iter().all(|m| m.unit != p), "set down: no move, no take-off");
+            apply(&mut w, &mut c, &moved, &mut events);
+        }
+        assert_eq!(w.get(p).unwrap().position(), start);
+        {
+            let u = w.get_mut(p).unwrap().unit.as_mut().unwrap();
+            u.layer = crate::engine::sim::layer::Layer::Air;
+            u.motion_state.vertical = VerticalMotion::Up;
+        }
+        for _ in 0..5 {
+            candidates(&w, &c, &mut cands);
+            step(&w, &c, Env::default(), &cands, usize::MAX, &mut moved);
+            apply(&mut w, &mut c, &moved, &mut events);
+        }
+        assert!(w.get(p).unwrap().position().z > start.z, "lifted off, it flies its order");
     }
 
     /// A landed UEF T1 bomber (`uea0103`: `Elevation` 14, `LiftFactor` 10,
