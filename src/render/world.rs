@@ -1074,6 +1074,12 @@ impl World {
         self.ui_world().interface_units(ids)
     }
 
+    /// The local commands the latest snapshot covers
+    /// (`Snapshot::local_acked`).
+    pub fn orders_acked(&self) -> u64 {
+        self.latest.as_ref().map_or(0, |s| s.local_acked)
+    }
+
     /// Sets the interface's team colours (`None`: the mode is off).
     pub fn set_team_colors(&mut self, colors: Option<Vec<u32>>) {
         self.team_colors = colors;

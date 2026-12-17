@@ -242,6 +242,7 @@ impl Driver {
             self.player.selection = ids;
         }
         if self.player.selection != self.selection {
+            vm.set_orders_acked(w.orders_acked());
             let _ = vm.update_units(&w.interface_units(&self.player.selection));
             if let Err(e) = vm.set_selection(&self.player.selection) {
                 tracing::warn!("UI selection: {e}");
@@ -358,7 +359,7 @@ fn issue_orders(player: &mut PlayerControl, w: &World, vm: &UserVm) {
     // The interface hears every order given (moho's OnCommandIssued), as
     // a window's does (`frame.rs`).
     for o in std::mem::take(&mut player.issued) {
-        if let Err(e) = vm.command_issued(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.script.as_ref()) {
+        if let Err(e) = vm.command_issued(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.script.as_ref(), o.sent) {
             tracing::warn!("UI OnCommandIssued: {e}");
             if !o.queue {
                 let _ = vm.end_command_mode(true);

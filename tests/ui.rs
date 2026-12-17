@@ -622,9 +622,9 @@ fn issued_orders_end_command_mode() {
     let start = "import('/lua/ui/game/commandmode.lua').StartCommandMode('order', { name = 'RULEUCC_Attack' })";
     vm.lua().load(start).exec().unwrap();
     let at = CommandTarget::Ground(FxVec3::from_f64(100.0, 10.0, 100.0));
-    vm.command_issued(CommandKind::Attack, at, true, None, &[], None).unwrap();
+    vm.command_issued(CommandKind::Attack, at, true, None, &[], None, 1).unwrap();
     assert!(vm.command_mode().unwrap().is_some(), "a queued order keeps the mode");
-    vm.command_issued(CommandKind::Attack, at, false, None, &[], None).unwrap();
+    vm.command_issued(CommandKind::Attack, at, false, None, &[], None, 1).unwrap();
     assert_eq!(vm.command_mode().unwrap(), None, "an order ends it");
 }
 
@@ -2010,7 +2010,7 @@ fn issued_orders_leave_feedback_markers() {
     vm.start_hud().expect("game interface");
     vm.frame(1.0 / 60.0).unwrap();
     let at = CommandTarget::Ground(FxVec3::from_f64(100.0, 10.0, 120.0));
-    vm.command_issued(CommandKind::Move, at, false, None, &[], None).unwrap();
+    vm.command_issued(CommandKind::Move, at, false, None, &[], None, 1).unwrap();
     let meshes = vm.interface_meshes();
     let marker = meshes.iter().find(|m| m.mesh.eq_ignore_ascii_case("/meshes/game/Move_lod0.scm")).unwrap_or_else(|| panic!("a move marker: {meshes:?}"));
     assert_eq!(marker.shader, "CommandFeedback");
@@ -2844,7 +2844,7 @@ fn enhancement_orders_reach_the_enhancement_queue() {
     vm.frame(1.0 / 60.0).unwrap();
     let text = rts_core_engine::engine::sim::lua_data::LuaData::string;
     let script = rts_core_engine::engine::sim::lua_data::LuaData::Table(vec![(text("Enhancement"), text("AdvancedEngineering")), (text("TaskName"), text("EnhanceTask"))]);
-    vm.command_issued(CommandKind::Script, CommandTarget::None, false, None, &[42], Some(&script)).unwrap();
+    vm.command_issued(CommandKind::Script, CommandTarget::None, false, None, &[42], Some(&script), 1).unwrap();
     let queued: Option<String> = vm
         .lua()
         .load("local q = import('/lua/ui/notify/enhancementqueue.lua').getEnhancementQueue()['42'] return q and q[1] and q[1].Name")
@@ -2870,41 +2870,72 @@ fn assisting_a_tech2_extractor_caps_it_with_storages() {
     // The order table as FAF's exe hands it over (FAF probe probe_guardcmd):
     // the guarded unit's blueprint, its id and position.
     vm.lua().load("local cm = import('/lua/ui/game/commandmode.lua') local f = cm.OnCommandIssued cm.OnCommandIssued = function(c) SeenCommand = c return f(c) end").exec().unwrap();
-    vm.command_issued(CommandKind::Guard, CommandTarget::Entity(43), false, None, &[42], None).unwrap();
+    vm.command_issued(CommandKind::Guard, CommandTarget::Entity(43), false, None, &[42], None, 1).unwrap();
     let seen: String = vm.lua().load("local c = SeenCommand return c.Blueprint .. ' ' .. c.Target.Type .. ' ' .. c.Target.EntityId .. ' ' .. c.Target.Position[1]").eval().unwrap();
     assert_eq!(seen, "ueb1202 Entity 43 110");
     let callbacks: Vec<_> = vm.take_orders().unwrap().into_iter().filter_map(|o| o.callback.map(|c| (c.func, o.units))).collect();
     assert!(callbacks.iter().any(|(func, units)| func == "RingWithStorages" && units.as_deref() == Some(&[42][..])), "{callbacks:?}");
 }
 
-/// Enhancement orders are in the unit's command queue as soon as they're
-/// given (moho's UserUnit queue has them at once; the sim's details come a
-/// snapshot later): FAF's construction panel counts the queue's Script
-/// commands against its enhancement queue at OnCommandIssued and dropped
-/// both queued enhancements when they weren't there yet. The
-/// prediction gives way to the sim's queue when it changes, or after 2 s.
-#[test]
-fn enhancement_orders_stay_queued_until_the_sim_confirms() {
-    use rts_core_engine::engine::sim::command::{CommandKind, CommandTarget};
-    use rts_core_engine::engine::snapshot::UnitDetail;
-    use rts_core_engine::ui::UnitInfo;
-    let Some(vm) = vm() else { return };
-    vm.set_screen(1280.0, 720.0).unwrap();
-    vm.start_hud().expect("game interface");
-    let acu = |commands: Vec<(u8, Option<String>, u32, [f32; 3])>| UnitInfo { id: 42, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(UnitDetail { id: 42, commands, ..Default::default() }) };
-    vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![acu(vec![])]));
-    vm.update_units(&[acu(vec![])]).unwrap();
-    vm.set_selection(&[42]).unwrap();
-    vm.frame(1.0 / 60.0).unwrap();
-    // What the enhancement tab writes into the blueprint's entries when it opens.
-    vm.lua().load("for name, t in __blueprints['uel0001'].Enhancements do if type(t) == 'table' and t.Slot then t.ID = name t.UnitID = 'uel0001' end end").exec().unwrap();
-    for enhancement in ["AdvancedEngineering", "Shield"] {
-        let text = rts_core_engine::engine::sim::lua_data::LuaData::string;
-        let script = rts_core_engine::engine::sim::lua_data::LuaData::Table(vec![(text("Enhancement"), text(enhancement)), (text("TaskName"), text("EnhanceTask"))]);
-        vm.command_issued(CommandKind::Script, CommandTarget::None, true, None, &[42], Some(&script)).unwrap();
+/// A selected UEF commander in the game's interface, for its upgrade queue.
+struct UpgradingAcu {
+    vm: rts_core_engine::ui::UserVm,
+}
+
+impl UpgradingAcu {
+    fn new() -> Option<Self> {
+        let vm = vm()?;
+        vm.set_screen(1280.0, 720.0).unwrap();
+        vm.set_focus_army(1).unwrap();
+        vm.set_armies(&[rts_core_engine::engine::snapshot::ArmyInfo { index: 1, name: "ARMY_1".into(), nickname: "Player".into(), faction: 1, human: true, civilian: false }]).unwrap();
+        vm.start_hud().expect("game interface");
+        // Past the opening, when the panels are still hidden.
+        for _ in 0..420 {
+            vm.frame(1.0 / 60.0).unwrap();
+        }
+        let acu = Self { vm };
+        acu.vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![Self::info(0)]));
+        acu.vm.update_units(&[Self::info(0)]).unwrap();
+        acu.vm.set_selection(&[42]).unwrap();
+        acu.vm.frame(1.0 / 60.0).unwrap();
+        // The panel shows it, on the upgrade tab (which also writes the IDs
+        // into the blueprint's upgrades).
+        acu.vm.lua().load("import('/lua/ui/game/construction.lua').controls.enhancementTab:SetCheck(true)").exec().unwrap();
+        let shown: (usize, bool) = acu.vm.lua().load("return table.getn(GetSelectedUnits() or {}), import('/lua/ui/game/construction.lua').controls.enhancementTab:IsChecked()").eval().unwrap();
+        assert_eq!(shown, (1, true), "the commander is selected, its upgrade tab open");
+        Some(acu)
     }
-    let state = || -> String {
-        vm.lua()
+
+    /// The commander as a snapshot has it, with `scripts` upgrade orders.
+    fn info(scripts: usize) -> rts_core_engine::ui::UnitInfo {
+        use rts_core_engine::engine::{sim::command::CommandKind, snapshot::UnitDetail};
+        let commands = vec![(CommandKind::Script as u8, None, 1, [0.0; 3]); scripts];
+        rts_core_engine::ui::UnitInfo { id: 42, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(UnitDetail { id: 42, commands, ..Default::default() }) }
+    }
+
+    /// The player orders `enhancement`, the local client's command `sent`.
+    fn order(&self, enhancement: &str, queue: bool, sent: u64) {
+        use rts_core_engine::engine::sim::command::{CommandKind, CommandTarget};
+        use rts_core_engine::engine::sim::lua_data::LuaData;
+        let text = LuaData::string;
+        let script = LuaData::Table(vec![(text("Enhancement"), text(enhancement)), (text("TaskName"), text("EnhanceTask"))]);
+        self.vm.command_issued(CommandKind::Script, CommandTarget::None, queue, None, &[42], Some(&script), sent).unwrap();
+    }
+
+    /// A snapshot that has run the first `acked` commands, the commander
+    /// with `scripts` upgrade orders; then FAF's construction panel builds
+    /// its queue again (as a selection refresh or a reselect has it do),
+    /// dropping the upgrades it finds no order for.
+    fn snapshot(&self, acked: u64, scripts: usize) {
+        self.vm.set_orders_acked(acked);
+        self.vm.update_units(&[Self::info(scripts)]).unwrap();
+        self.vm.lua().load("import('/lua/ui/game/construction.lua').updateCommandQueue()").exec().unwrap();
+    }
+
+    /// FAF's upgrade list | the unit's command queue.
+    fn state(&self) -> String {
+        self.vm
+            .lua()
             .load(
                 "local q = import('/lua/ui/notify/enhancementqueue.lua').getEnhancementQueue()['42'] or {} \
                  local c = {} for _, e in __engine_unit(42):GetCommandQueue() do table.insert(c, e.type) end \
@@ -2913,23 +2944,77 @@ fn enhancement_orders_stay_queued_until_the_sim_confirms() {
             )
             .eval()
             .unwrap()
-    };
-    assert_eq!(state(), "AdvancedEngineering,Shield | Script,Script");
-    // The sim hasn't confirmed them yet: the same (empty) details keep the prediction.
-    vm.update_units(&[acu(vec![])]).unwrap();
-    assert_eq!(state(), "AdvancedEngineering,Shield | Script,Script");
-    // The sim's queue arrives: its commands replace the prediction.
-    let script = CommandKind::Script as u8;
-    vm.update_units(&[acu(vec![(script, None, 1, [0.0; 3]), (script, None, 1, [0.0; 3])])]).unwrap();
-    assert_eq!(state(), "AdvancedEngineering,Shield | Script,Script");
-    // An order the sim never confirms goes after 2 s.
-    vm.command_issued(CommandKind::Script, CommandTarget::None, false, None, &[42], None).unwrap();
-    assert_eq!(state().split(" | ").nth(1), Some("Script"), "an unqueued order replaces the queue");
-    for _ in 0..150 {
-        vm.frame(1.0 / 60.0).unwrap();
     }
-    vm.update_units(&[acu(vec![(script, None, 1, [0.0; 3]), (script, None, 1, [0.0; 3])])]).unwrap();
-    assert_eq!(state().split(" | ").nth(1), Some("Script,Script"));
+}
+
+/// Enhancement orders are in the unit's command queue as soon as they're
+/// given (moho's UserUnit queue has them at once; the sim's details come a
+/// snapshot later): FAF's construction panel counts the queue's Script
+/// commands against its enhancement queue at OnCommandIssued and dropped
+/// both queued enhancements when they weren't there yet. The prediction
+/// gives way to the sim's queue once the sim has run the orders, whatever
+/// it made of them.
+#[test]
+fn enhancement_orders_stay_queued_until_the_sim_confirms() {
+    let Some(acu) = UpgradingAcu::new() else { return };
+    acu.order("AdvancedEngineering", false, 1);
+    acu.order("Shield", true, 2);
+    assert_eq!(acu.state(), "AdvancedEngineering,Shield | Script,Script");
+    // The sim hasn't run them yet: the same (empty) details keep the prediction.
+    acu.snapshot(0, 0);
+    assert_eq!(acu.state(), "AdvancedEngineering,Shield | Script,Script");
+    // The sim's queue arrives: its commands replace the prediction.
+    acu.snapshot(2, 2);
+    assert_eq!(acu.state(), "AdvancedEngineering,Shield | Script,Script");
+    // An unqueued order replaces the queue at once; the sim refuses it.
+    acu.vm.command_issued(rts_core_engine::engine::sim::command::CommandKind::Script, rts_core_engine::engine::sim::command::CommandTarget::None, false, None, &[42], None, 3).unwrap();
+    assert_eq!(acu.state().split(" | ").nth(1), Some("Script"), "an unqueued order replaces the queue");
+    acu.vm.set_orders_acked(3);
+    acu.vm.update_units(&[UpgradingAcu::info(2)]).unwrap();
+    assert_eq!(acu.state().split(" | ").nth(1), Some("Script,Script"), "the refused order goes, though the sim's queue is as it was");
+}
+
+/// #325: upgrades clicked one after another. The sim confirms the first
+/// while the others are still on their way: those stay in the queue, so
+/// FAF's panel keeps showing every one. (All the predictions used to go
+/// when the queue first changed, and the panel dropped an upgrade for
+/// each order it then missed, the one being built first.)
+#[test]
+fn enhancement_orders_confirmed_one_by_one_all_stay_queued() {
+    let Some(acu) = UpgradingAcu::new() else { return };
+    let all = "AdvancedEngineering,Shield,HeavyAntiMatterCannon | Script,Script,Script";
+    acu.order("AdvancedEngineering", false, 1);
+    acu.order("Shield", true, 2);
+    acu.snapshot(1, 1);
+    assert_eq!(acu.state(), "AdvancedEngineering,Shield | Script,Script", "the second is still on its way");
+    acu.order("HeavyAntiMatterCannon", true, 3);
+    assert_eq!(acu.state(), all);
+    acu.snapshot(1, 1);
+    assert_eq!(acu.state(), all);
+    acu.snapshot(2, 2);
+    assert_eq!(acu.state(), all);
+    acu.snapshot(3, 3);
+    assert_eq!(acu.state(), all);
+    // The first is built: the panel moves on to the next two.
+    acu.snapshot(3, 2);
+    assert_eq!(acu.state(), "Shield,HeavyAntiMatterCannon | Script,Script");
+}
+
+/// #325: upgrades queued in a paused game. Nothing confirms them however
+/// long the pause (they used to leave the queue after 2 s, and the panel
+/// dropped them all), and they're all there when it runs on.
+#[test]
+fn enhancement_orders_given_while_paused_stay_queued() {
+    let Some(acu) = UpgradingAcu::new() else { return };
+    acu.order("AdvancedEngineering", false, 1);
+    acu.order("Shield", true, 2);
+    for _ in 0..600 {
+        acu.vm.frame(1.0 / 60.0).unwrap();
+    }
+    acu.snapshot(0, 0);
+    assert_eq!(acu.state(), "AdvancedEngineering,Shield | Script,Script", "ten seconds into the pause");
+    acu.snapshot(2, 2);
+    assert_eq!(acu.state(), "AdvancedEngineering,Shield | Script,Script");
 }
 
 /// Hovering a structure in the build menu shows FAF's extended tooltip:

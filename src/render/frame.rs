@@ -1704,6 +1704,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             s.ui_selection_pacing.lost = true;
         } else {
             let started = std::time::Instant::now();
+            vm.set_orders_acked(s.world.orders_acked());
             let _ = vm.update_units(&s.world.interface_units(&s.player.selection));
             let told = if s.player.selection == s.ui_selection && !s.ui_selection_pacing.lost {
                 vm.refresh_selection()
@@ -1968,6 +1969,7 @@ fn tell_interface_selection(s: &mut RenderState) {
     }
     let _s = rts_core_engine::prof_span!("interface selection");
     let started = std::time::Instant::now();
+    vm.set_orders_acked(s.world.orders_acked());
     let _ = vm.update_units(&s.world.interface_units(&s.player.selection));
     if let Err(e) = vm.set_selection(&s.player.selection) {
         tracing::warn!("UI selection: {e}");
@@ -2747,7 +2749,7 @@ pub fn render_frame(s: &mut RenderState) {
         }
         if let Some(vm) = &s.ui {
             for o in issued {
-                if let Err(e) = vm.command_issued(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.script.as_ref()) {
+                if let Err(e) = vm.command_issued(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.script.as_ref(), o.sent) {
                     tracing::warn!("UI OnCommandIssued: {e}");
                     if !o.queue {
                         let _ = vm.end_command_mode(true);
