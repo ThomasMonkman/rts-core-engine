@@ -136,6 +136,39 @@ fn unhittable_prop(lua: &Lua, world: &EntityWorld, weapons: Option<&Weapons>, un
     weapons.is_none_or(|w| !w.fires_at_ground(unit, layer))
 }
 
+/// An attack order on a unit none of the attacker's weapons can attack
+/// where it is now (its layer, its categories), as when a submarine dives
+/// under a tank's attack: the order ends. Moho's
+/// attack task (`CUnitAttackTargetTask` update, MohoEngine.dll 0x101df700)
+/// begins every tick with the attacker's `GetTargetWeapon(target)`
+/// ([`Weapons::range_for`]; 0x101df74d) and ends (returns -1, 0x101e0053)
+/// when it finds none (0x101df7e1), unless the task's byte +0x8d is set or
+/// a submerged `SurfacingSub` with `AI.AutoSurfaceToAttack` is to surface
+/// for it (0x101df772..0x101df79d). Dispatch (0x101f4690, table
+/// 0x101f5378) makes a plain attack's task with +0x8d clear and a formation
+/// attack's with it set (0x101dea10 / 0x101dea90 -> constructor
+/// 0x101dec40, 0x101ded2c), which the task clears once in range
+/// (0x101dfbed) or on a formation check (0x101dfb2c, not traced): only
+/// plain attacks end here. Static reading; not probed. Before,
+/// ours followed such a target for good, parked at its weapons' range and
+/// never firing (issue #310).
+fn unattackable_unit(world: &EntityWorld, weapons: Option<&Weapons>, unit: EntityId, target: &crate::engine::sim::entity::Entity) -> bool {
+    if target.kind != EntityKind::Unit {
+        return false;
+    }
+    let Some(kind) = RangeTarget::of(target, None) else { return false };
+    // (Only an armed attacker: by the same reading an unarmed one's attack
+    // ends at once too, but ours lets an engineer move to attack, and that
+    // waits on a probe.)
+    let Some(weapons) = weapons.filter(|w| !w.of(unit).is_empty()) else { return false };
+    if weapons.range_for(unit, kind).is_some() {
+        return false;
+    }
+    !world.get(unit).and_then(|e| e.unit.as_deref()).is_some_and(|d| {
+        d.motion_params.auto_surface_to_attack && d.motion_params.surfacing_sub && d.layer == crate::engine::sim::layer::Layer::Sub
+    })
+}
+
 /// Ends orders whose purpose is gone.
 fn resolve(lua: &Lua) {
     let (Some(world), Some(mut commands)) = (lua.app_data_ref::<EntityWorld>(), lua.app_data_mut::<Commands>()) else {
@@ -163,6 +196,9 @@ fn resolve(lua: &Lua) {
                 return true;
             }
             if unhittable_prop(lua, &world, weapons.as_deref(), u, cmd.kind, t) {
+                return true;
+            }
+            if cmd.kind == K::Attack && unattackable_unit(&world, weapons.as_deref(), u, target) {
                 return true;
             }
             // An attack target that became friendly is no longer a target.
