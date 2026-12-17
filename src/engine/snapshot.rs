@@ -2061,7 +2061,7 @@ fn blueprint_unselectable(lua: &mlua::Lua, ids: &[String]) -> Vec<bool> {
 /// `Transport.ClassGenericUpTo`, same index as [`blueprint_caps`]. The slot
 /// classes are bits (bit `class - 1`, classes 1..4) from the model's
 /// `attachpoint` bones — the same ones
-/// [`crate::engine::api::transport::free_slots`] boards into, so the cursor
+/// [`crate::engine::api::transport::assign_slot`] boards into, so the cursor
 /// offers loads only where boarding can actually work (a docking pad's
 /// `attachpoint` bones are class 1 only: an air-staging dock takes the
 /// gunships that land on it, not the engineers classed 2 and 3). Class is

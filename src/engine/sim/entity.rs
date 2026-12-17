@@ -307,6 +307,10 @@ pub struct EntityCold {
     pub draw_scale: FxVec3,
     /// Offset from the attach point in the parent's frame (`SetParentOffset`).
     pub parent_offset: FxVec3,
+    /// Attached, it faces as its parent bone does (transport cargo), not as
+    /// the parent does ([`EntityWorld::set_bone_facing`]).
+    #[serde(default)]
+    pub bone_facing: bool,
     /// Mesh blueprint replacing the blueprint's own (`SetMesh`), e.g. wrecks.
     pub mesh_override: Option<String>,
     /// What the renderer draws (`api::mesh::MeshRegistry` index of the
@@ -758,6 +762,7 @@ impl EntityWorld {
                 base_collision: CollisionShape::None,
                 draw_scale: FxVec3 { x: Fx::ONE, y: Fx::ONE, z: Fx::ONE },
                 parent_offset: FxVec3::default(),
+                bone_facing: false,
                 mesh_override: None,
                 render_mesh: None,
                 strategic_icon: None,
@@ -1564,6 +1569,7 @@ impl EntityWorld {
             self.unit_epoch += 1;
         }
         self.dense[i].attachment = Some(attachment);
+        self.dense[i].cold.bone_facing = false;
         if let Some(u) = self.dense[i].unit.as_deref_mut() {
             u.on_ground = false;
         }
@@ -1575,27 +1581,34 @@ impl EntityWorld {
     /// on the parent bone as `posed` places it (else its rest pose).
     fn snap(&mut self, i: usize, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<FxVec3>) {
         let Some(bone_at) = self.parent_bone_at(a, posed) else { return };
-        let pose = self.snapped(i, a, bone_at);
+        let pose = self.snapped(i, a, bone_at, posed);
         self.place_snapped(i, pose);
     }
 
     /// Where attachment `a`'s parent bone is (as `posed` places it, else
     /// its rest pose), and the parent's facing; `None` if the parent is gone.
-    fn parent_bone_at(&self, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<FxVec3>) -> Option<(FxVec3, FxQuat)> {
+    fn parent_bone_at(&self, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<FxVec3>) -> Option<(FxVec3, FxQuat, FxQuat)> {
         let p = self.get(a.parent)?;
-        let bone_at = match a.parent_bone {
-            Some(CENTRE_BONE) => p.collision_centre(),
-            bone => bone.and_then(|b| posed(p, b)).unwrap_or_else(|| p.bone_world_position(bone)),
+        let (bone_at, bone_facing) = match a.parent_bone {
+            Some(CENTRE_BONE) => (p.collision_centre(), p.orientation),
+            bone => (bone.and_then(|b| posed(p, b)).unwrap_or_else(|| p.bone_world_position(bone)), p.bone_world_rotation(bone)),
         };
-        Some((bone_at, p.orientation))
+        Some((bone_at, p.orientation, bone_facing))
     }
 
     /// The facing and position attached entity `i` takes with its parent
     /// bone at `bone_at` ([`EntityWorld::parent_bone_at`]). Reads only `i`.
-    fn snapped(&self, i: usize, a: Attachment, (bone_at, orientation): (FxVec3, FxQuat)) -> (FxQuat, FxVec3) {
+    fn snapped(&self, i: usize, a: Attachment, (bone_at, orientation, bone_facing): (FxVec3, FxQuat, FxQuat), posed: &impl Fn(&Entity, u32) -> Option<FxVec3>) -> (FxQuat, FxVec3) {
         let c = &self.dense[i];
+        let orientation = if c.cold.bone_facing { bone_facing } else { orientation };
         let target = bone_at + orientation.rotate(c.cold.parent_offset);
-        let bone = c.bone_world_position_facing(a.self_bone, orientation);
+        // Cargo hangs by its bone as posed (a T3 bot's `AttachPoint` stands
+        // 0.2 above its rest pose), turned to the new facing.
+        let posed_bone = a.self_bone.filter(|_| c.cold.bone_facing).and_then(|b| posed(c, b));
+        let bone = match posed_bone {
+            Some(wp) => c.position + orientation.rotate(c.orientation.conjugate().rotate(wp - c.position)),
+            None => c.bone_world_position_facing(a.self_bone, orientation),
+        };
         let p = FxVec3 {
             x: target.x - (bone.x - c.position.x),
             y: target.y - (bone.y - c.position.y),
@@ -1613,6 +1626,15 @@ impl EntityWorld {
         if p != self.dense[i].position {
             self.move_to(i, p);
         }
+    }
+
+    /// Makes an attached entity face as its parent bone does (`on`) or as
+    /// its parent does, and moves it there.
+    pub fn set_bone_facing(&mut self, child: EntityId, on: bool) {
+        let Some(i) = self.index(child) else { return };
+        let Some(a) = self.dense[i].attachment else { return };
+        self.dense[i].cold.bone_facing = on;
+        self.snap(i, a, &|_, _| None);
     }
 
     /// Sets an attached entity's offset from its parent (`SetParentOffset`)
@@ -1697,7 +1719,7 @@ impl EntityWorld {
             // Children of one parent bone are usually neighbours in id
             // order: each worker keeps the last parent bone it posed.
             let world = &*self;
-            let pose = |last: &mut Option<(Attachment, Option<(FxVec3, FxQuat)>)>, i: u32| {
+            let pose = |last: &mut Option<(Attachment, Option<(FxVec3, FxQuat, FxQuat)>)>, i: u32| {
                 let i = i as usize;
                 let a = world.dense[i].attachment.expect("kids are attached");
                 let at = match *last {
@@ -1708,7 +1730,7 @@ impl EntityWorld {
                         at
                     }
                 };
-                at.map(|at| world.snapped(i, a, at))
+                at.map(|at| world.snapped(i, a, at, &posed))
             };
             poses.clear();
             if ids.len() >= parallel_min {

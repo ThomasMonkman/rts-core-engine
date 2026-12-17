@@ -443,7 +443,7 @@ impl PlayerControl {
     }
 
     /// Cargo-slot classes of `e`'s model (bit `class - 1`): where the sim's
-    /// `free_slots` finds a bone to board into.
+    /// `transport::assign_slot` finds a bone to board into.
     fn slot_mask(scene: &World, e: &EntityView) -> u8 {
         scene.blueprint_transport.as_ref().and_then(|t| t.get(e.blueprint as usize)).map_or(0, |&(s, _, _)| s)
     }

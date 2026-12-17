@@ -316,8 +316,8 @@ fn step(lua: &Lua, unit: EntityId, r: &mut Route) -> LuaResult<()> {
 /// The units waiting at `beacon` that `transport` takes, in id order (moho
 /// collects its army's in its unit list's order): not assigned yet, not
 /// aboard, that it can carry (the shared rule, `sim::carry`) and has room
-/// for (each class's free slots, or storage, less those already taken this
-/// pass). Each boards it (an order ahead of its beacon order).
+/// for (a free attach point, `transport::layout`, or storage, less those
+/// already taken this pass). Each boards it (an order ahead of its beacon order).
 fn pick_up(lua: &Lua, transport_id: EntityId, beacon: EntityId) {
     let army = entity::world(lua).get(transport_id).and_then(|e| e.army);
     let waiting: Vec<EntityId> = lua
@@ -329,7 +329,8 @@ fn pick_up(lua: &Lua, transport_id: EntityId, beacon: EntityId) {
     }
     let storage = transport::storage_slots(lua, transport_id);
     let mut room_storage = storage.saturating_sub(transport::stored_units(lua, transport_id).len() as u32) as i64;
-    let mut room: [i64; 4] = [1, 2, 3, 4].map(|class| transport::free_slots(lua, transport_id, class).len() as i64);
+    let layout = transport::layout(lua, transport_id);
+    let mut taken = transport::reserved(lua, transport_id, &layout);
     for unit in waiting {
         let ok = {
             let w = entity::world(lua);
@@ -342,15 +343,15 @@ fn pick_up(lua: &Lua, transport_id: EntityId, beacon: EntityId) {
         if !crate::engine::sim::carry::can_carry(&passenger, &carrier) {
             continue;
         }
-        let class = transport::class_of(lua, unit).clamp(1, 4) as usize - 1;
-        let fits = if storage > 0 { room_storage > 0 } else { room[class] > 0 };
+        let held = if storage > 0 { None } else { layout.assign(transport::class_of(lua, unit), &taken).map(|(_, held)| held) };
+        let fits = if storage > 0 { room_storage > 0 } else { held.is_some() };
         if !fits {
             continue;
         }
         if storage > 0 {
             room_storage -= 1;
         } else {
-            room[class] -= 1;
+            taken.extend(held.unwrap_or_default());
         }
         let boarding = commands(lua).issue_front(unit, CommandKind::TransportLoadUnits, CommandTarget::Entity(transport_id), None, 0);
         if let Some(mut w) = lua.app_data_mut::<FerryWaits>()
