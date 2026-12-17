@@ -143,7 +143,7 @@ unsafe fn top_text(state: *mut ffi::lua_State) -> String {
         if ffi::lua_type(state, -1) == ffi::LUA_TSTRING {
             let mut len = 0;
             let p = ffi::lua_tolstring(state, -1, &mut len);
-            String::from_utf8_lossy(std::slice::from_raw_parts(p as *const u8, len)).into_owned()
+            String::from_utf8_lossy(std::slice::from_raw_parts(p.cast::<u8>(), len)).into_owned()
         } else {
             format!("(error object: {})", CStr::from_ptr(ffi::lua_typename(state, ffi::lua_type(state, -1))).to_string_lossy())
         }
@@ -211,7 +211,7 @@ unsafe extern "C-unwind" fn env_index(state: *mut ffi::lua_State) -> c_int {
         {
             let mut len = 0;
             let p = ffi::lua_tolstring(state, 2, &mut len);
-            let name = std::slice::from_raw_parts(p as *const u8, len);
+            let name = std::slice::from_raw_parts(p.cast::<u8>(), len);
             let n = find_local(live.paused, live.level, name);
             if n > 0 {
                 ffi::lua_getlocal(live.paused, live.level, n);
@@ -250,7 +250,7 @@ unsafe extern "C-unwind" fn env_newindex(state: *mut ffi::lua_State) -> c_int {
         {
             let mut len = 0;
             let p = ffi::lua_tolstring(state, 2, &mut len);
-            let name = std::slice::from_raw_parts(p as *const u8, len);
+            let name = std::slice::from_raw_parts(p.cast::<u8>(), len);
             let n = find_local(live.paused, live.level, name);
             if n > 0 {
                 ffi::lua_pushvalue(state, 3);

@@ -319,7 +319,7 @@ impl<'a> Stopped<'a> {
         if p.is_null() {
             return String::new();
         }
-        let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, len) };
+        let bytes = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) };
         let s = String::from_utf8_lossy(bytes);
         if s.chars().count() > max { format!("{}…", s.chars().take(max).collect::<String>()) } else { s.into_owned() }
     }
@@ -660,7 +660,7 @@ impl<'a> Stopped<'a> {
     unsafe fn bytes_at(&self, idx: c_int) -> &[u8] {
         let mut len = 0usize;
         let p = unsafe { ffi::lua_tolstring(self.state, idx, &mut len) };
-        if p.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(p as *const u8, len) } }
+        if p.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) } }
     }
 
     /// Pushes the value of `name` at `level`: a local, else an upvalue, else

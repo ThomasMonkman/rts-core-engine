@@ -124,18 +124,6 @@ jobs:
       - name: Tests
         run: cargo test --workspace --no-fail-fast
 
-      # One-off (remove once read): each test binary's link time, from the
-      # nightly compiler's own phase timings. Rebuilds just that binary with
-      # -Z time-passes and prints its link lines.
-      - name: Link times
-        continue-on-error: true
-        run: |
-          for t in $(ls tests/*.rs | xargs -n1 basename | sed 's/\.rs$//'); do
-            echo "$t: $(cargo rustc --profile test --test "$t" -- -Z time-passes 2>&1 | grep -E 'time:.*(link_binary|run_linker)' | tr -s ' ' | tr '\n' ' ')"
-          done
-          echo "lib: $(cargo rustc --profile test --lib -- -Z time-passes 2>&1 | grep -E 'time:.*(link_binary|run_linker)' | tr -s ' ' | tr '\n' ' ')"
-          echo "bin: $(cargo rustc --profile test --bin rts-core-engine -- -Z time-passes 2>&1 | grep -E 'time:.*(link_binary|run_linker)' | tr -s ' ' | tr '\n' ' ')"
-
       # Type-checks the benches without a second, release build.
       - name: Benches compile
         run: cargo check --workspace --benches
