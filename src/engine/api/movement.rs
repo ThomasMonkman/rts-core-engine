@@ -809,10 +809,11 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                 // (A submerged submarine stays under: it changes layer
                 // diving and surfacing, `dive_tick`.)
                 // (A ground unit let go in flight with `skipBallistic` stays
-                // `Air` until it moves: moho re-reads the layer only of a
-                // unit with a velocity, `UpdateCurrentLayer` from
-                // MohoEngine.dll 0x102988d8; `probe_attachlayer` cargo.)
-                let parked_in_air = u.layer == crate::engine::sim::layer::Layer::Air && m.state.speed == Fx::ZERO;
+                // `Air`, moving or not: moho's `UpdateCurrentLayer`
+                // (MohoEngine.dll 0x102a1c00) only moves a unit between
+                // land, seabed and water; `probe_cargodrop`. Aircraft change
+                // layer landing and taking off, below.)
+                let parked_in_air = u.layer == crate::engine::sim::layer::Layer::Air;
                 let layer = match crate::engine::sim::layer::Layer::for_motion(u.motion_params.kind, wet) {
                     _ if parked_in_air => u.layer,
                     crate::engine::sim::layer::Layer::Water if u.layer == crate::engine::sim::layer::Layer::Sub => crate::engine::sim::layer::Layer::Sub,
