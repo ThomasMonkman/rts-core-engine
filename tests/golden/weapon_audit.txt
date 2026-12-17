@@ -666,7 +666,7 @@
 473@180|xrl0403|2|urb1101|pass|2|750
 474|xrl0403|3|urs0103|pass|16|80
 475|xrl0403|4|urb2109|pass|6|1
-476|xrl0403|5|ura0101|pass|7|18
+476|xrl0403|5|ura0101|pass|9|18
 476@180|xrl0403|5|ura0101|pass|2|18
 477|xrl0403|6|urb1101|no-target|0|0
 478|xrl0403|7|-|non-attack|0|0

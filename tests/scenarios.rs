@@ -1893,3 +1893,13 @@ fn fatboy_seabed_build() {
 fn fatboy_shore_cliff() {
     scenario("fatboy_shore_cliff", 400);
 }
+
+#[test]
+fn attack_layer_change() {
+    scenario("attack_layer_change", 600);
+}
+
+#[test]
+fn attack_chase() {
+    scenario("attack_chase", 600);
+}
