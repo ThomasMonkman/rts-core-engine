@@ -482,7 +482,10 @@ fn retarget(lua: &Lua, army: u32, id: crate::engine::sim::command::CommandId, ta
     if kind == CommandKind::Ferry
         && let (Some(beacon), CommandTarget::Ground(p)) = (focus, target)
         && crate::engine::api::ferry::is_beacon(lua, beacon) {
-        entity::world(lua).set_position(beacon, p);
+        // On the ground (or the water) there, as it was made: the drag's
+        // point carries the height the interface picked.
+        let y = lua.app_data_ref::<crate::engine::sim::terrain::Terrain>().map_or(p.y, |t| t.surface_at(p.x, p.z));
+        entity::world(lua).set_position(beacon, crate::engine::sim::math::FxVec3 { y, ..p });
     }
 }
 

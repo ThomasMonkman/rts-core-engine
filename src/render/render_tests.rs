@@ -1220,6 +1220,9 @@ fn ferry_beacon_offers_load() {
     assert_eq!(order(vec![tank]), Some(CommandKind::TransportLoadUnits), "a tank waits for the ferry");
     assert_eq!(order(vec![factory]), Some(CommandKind::TransportLoadUnits), "a factory sends its units there");
     assert_ne!(order(vec![ferry]), Some(CommandKind::TransportLoadUnits), "a transport doesn't board it");
+    // Nothing selected (grabbing the route's waypoint to drag it): no load
+    // cursor. (Every unit of an empty selection is a factory, vacuously.)
+    assert_eq!(order(vec![]), None, "nothing selected offers nothing");
 }
 
 /// Repro: with an engineer selected, a Fatboy under
