@@ -79,8 +79,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
 }
 
 /// A unit was just killed: a finished aircraft in the air (moho: in the
-/// `Air` layer, or a transport hovering with cargo, which ours always do
-/// in the air) starts to fall with the velocity it was flying at and a
+/// `Air` layer, or a transport set down to load, `ShouldHoverInsteadOfLand`,
+/// which takes the `Air` layer again) starts to fall with the velocity it was flying at and a
 /// random tumble (`CUnitMotion::CalcMoveAir` 0x1029d9d9 puts a dead
 /// aircraft in the `Ballistic` motion state). One killed on the ground
 /// doesn't move and gets no `OnImpact` from the engine (FAF's
@@ -90,7 +90,8 @@ pub fn start_falling(lua: &Lua, unit: u32) {
     let (velocity, orientation, blueprint) = {
         let w = crate::engine::api::entity::world(lua);
         let Some(e) = w.get(unit).filter(|e| !e.destroyed && e.attachment.is_none() && e.fraction_complete >= Fx::ONE) else { return };
-        if e.unit.as_deref().is_none_or(|u| u.layer != crate::engine::sim::layer::Layer::Air) {
+        let set_down = e.unit.as_deref().is_some_and(|u| u.motion_state.vertical == movement::VerticalMotion::Hover);
+        if e.unit.as_deref().is_none_or(|u| u.layer != crate::engine::sim::layer::Layer::Air) && !set_down {
             return;
         }
         let terrain = lua.app_data_ref::<crate::engine::sim::terrain::Terrain>();
@@ -105,6 +106,10 @@ pub fn start_falling(lua: &Lua, unit: u32) {
         (Some(size), Some(mut rng)) => movement::crash_spin(orientation, movement::box_inertia(size), || Fx::from_bits((rng.next_u64() >> 32) as i64)),
         _ => crate::engine::sim::math::FxQuat::IDENTITY,
     };
+    if let Some(u) = crate::engine::api::entity::world(lua).get_mut(unit).and_then(|e| e.unit.as_deref_mut())
+        && u.motion_state.vertical == movement::VerticalMotion::Hover {
+        (u.layer, u.motion_state.vertical) = (crate::engine::sim::layer::Layer::Air, movement::VerticalMotion::Down);
+    }
     if let Some(mut f) = lua.app_data_mut::<Falling>() {
         f.0.insert(unit, movement::Fall { velocity, spin });
     }

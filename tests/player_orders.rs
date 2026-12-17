@@ -265,6 +265,176 @@ fn a_dragged_waypoint_moves_the_order() {
     }
 }
 
+/// A ferry route's waypoint dragged: the beacon (the order's focus unit,
+/// made where the route was set) goes with it, so units sent to the beacon
+/// gather at the new spot.
+#[test]
+fn a_dragged_ferry_waypoint_takes_its_beacon() {
+    let Some((mut engine, _, _)) = setup() else { return };
+    let transport: u32 = engine
+        .sim_lua()
+        .load("return tonumber(CreateUnitHPR('uea0104', 'ARMY_1', 400, GetTerrainHeight(400, 560) + 8, 560, 0, 0, 0):GetEntityId())")
+        .eval()
+        .expect("transport");
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 0, PlayerCommand { kind: CommandKind::Ferry, ..move_to(1, &[transport], 420.0, 640.0) });
+    for _ in 0..3 {
+        engine.tick().unwrap();
+    }
+    let (id, beacon) = {
+        let c = engine.sim_lua().app_data_ref::<Commands>().unwrap();
+        let cmd = c.queue(transport).find(|c| c.kind == CommandKind::Ferry).expect("ferry order");
+        (cmd.id, cmd.focus.expect("a beacon"))
+    };
+    let p = position(&engine, beacon);
+    assert!((p.0 - 420.0).abs() < 0.5 && (p.1 - 640.0).abs() < 0.5, "beacon made at the route's point: {p:?}");
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 1, PlayerCommand { units: Vec::new(), target: ground(380.0, 600.0), retarget: Some(id), ..move_to(1, &[], 0.0, 0.0) });
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    let p = position(&engine, beacon);
+    assert!((p.0 - 380.0).abs() < 0.5 && (p.1 - 600.0).abs() < 0.5, "beacon moved with the waypoint: {p:?}");
+}
+
+/// A transport assisting another's ferry beacon (the right click: a Guard
+/// on it) joins that route: moho's guard task runs a ferry task of its own
+/// at the beacon (0x101fe9b0 -> `CUnitFerryTask` 0x101f8d30), flying the
+/// route of the transport whose ferry command owns the beacon (0x101f9890).
+/// B, near the beacon, picks up the tanks waiting there and sets them down
+/// at the route's end before A (far away) arrives; no second beacon.
+#[test]
+fn a_transport_assisting_a_ferry_beacon_joins_its_route() {
+    let Some((mut engine, tanks, _)) = setup() else { return };
+    let spawn = |x: f64, z: f64| -> u32 {
+        engine.sim_lua().load(format!("return tonumber(CreateUnitHPR('uea0104', 'ARMY_1', {x}, GetTerrainHeight({x}, {z}) + 8, {z}, 0, 0, 0):GetEntityId())")).eval().expect("transport")
+    };
+    let (a, b) = (spawn(250.0, 450.0), spawn(404.0, 596.0));
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 0, PlayerCommand { kind: CommandKind::Ferry, ..move_to(1, &[a], 400.0, 600.0) });
+    send(&engine, t, 1, PlayerCommand { kind: CommandKind::Ferry, queue: true, ..move_to(1, &[a], 440.0, 640.0) });
+    for _ in 0..3 {
+        engine.tick().unwrap();
+    }
+    let beacon = {
+        let c = engine.sim_lua().app_data_ref::<Commands>().unwrap();
+        c.queue(a).find(|c| c.kind == CommandKind::Ferry).and_then(|c| c.focus).expect("A's beacon")
+    };
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 2, PlayerCommand { kind: CommandKind::Guard, target: CommandTarget::Entity(beacon), ..move_to(1, &[b], 0.0, 0.0) });
+    send(&engine, t, 3, PlayerCommand { kind: CommandKind::TransportLoadUnits, target: CommandTarget::Entity(beacon), ..move_to(1, &tanks[..2], 0.0, 0.0) });
+    let beacons = |e: &engine::Engine| -> u32 { e.sim_lua().load("return table.getn(ArmyBrains[1]:GetListOfUnits(categories.FERRYBEACON, false))").eval().unwrap() };
+    let state = |e: &engine::Engine, id: u32, s: &str| -> bool { e.sim_lua().load(format!("return GetEntityById({id}):IsUnitState('{s}')")).eval().unwrap() };
+    for _ in 0..5 {
+        engine.tick().unwrap();
+    }
+    assert!(state(&engine, b, "Ferrying"), "B ferries");
+    let mut rode_b = [false; 2];
+    let mut delivered = false;
+    for _ in 0..1500 {
+        engine.tick().unwrap();
+        {
+            let w = engine.sim_lua().app_data_ref::<EntityWorld>().unwrap();
+            for (i, &tank) in tanks[..2].iter().enumerate() {
+                if w.get(tank).and_then(|e| e.attachment.as_ref()).is_some_and(|at| at.parent == b) {
+                    rode_b[i] = true;
+                }
+            }
+        }
+        delivered = rode_b.iter().all(|&r| r)
+            && tanks[..2].iter().all(|&tank| {
+                let p = position(&engine, tank);
+                let attached = engine.sim_lua().app_data_ref::<EntityWorld>().unwrap().get(tank).is_some_and(|e| e.attachment.is_some());
+                !attached && ((p.0 - 440.0).powi(2) + (p.1 - 640.0).powi(2)).sqrt() < 12.0
+            });
+        if delivered {
+            break;
+        }
+    }
+    assert_eq!(rode_b, [true, true], "both tanks rode B");
+    assert!(delivered, "B set them down at the route's end: {:?}", tanks[..2].iter().map(|&t| position(&engine, t)).collect::<Vec<_>>());
+    assert_eq!(beacons(&engine), 1, "one beacon, A's");
+    assert!(state(&engine, b, "Ferrying"), "B still ferries");
+    let guarding = engine.sim_lua().app_data_ref::<Commands>().unwrap().queue(b).any(|c| c.kind == CommandKind::Guard && c.target == CommandTarget::Entity(beacon));
+    assert!(guarding, "B keeps its assist on the beacon");
+}
+
+/// A transport assisting a factory ferries what it builds along its rally
+/// route (moho's guard task +0x78 -> a ferry task whose route is the
+/// factory's command queue: picks up at the factory, unloads at the end of
+/// the leading rally moves; the built units skip those moves).
+#[test]
+fn a_transport_assisting_a_factory_ferries_its_rally_route() {
+    let Some((mut engine, _tanks, enemy)) = setup() else { return };
+    engine.sim_lua().load(format!("GetEntityById({enemy}):Destroy()")).exec().unwrap();
+    let (fac, tr): (u32, u32) = engine
+        .sim_lua()
+        .load(
+            r#"
+            local b = ArmyBrains[1]
+            b:__engine_SetStorage('MASS', 50000) b:__engine_SetStorage('ENERGY', 500000)
+            b:GiveResource('MASS', 50000) b:GiveResource('ENERGY', 500000)
+            local fac = CreateUnitHPR('ueb0101', 'ARMY_1', 380, GetTerrainHeight(380, 640), 640, 0, 0, 0)
+            local tr = CreateUnitHPR('uea0107', 'ARMY_1', 370, GetTerrainHeight(370, 620) + 8, 620, 0, 0, 0)
+            return tonumber(fac:GetEntityId()), tonumber(tr:GetEntityId())
+            "#,
+        )
+        .eval()
+        .unwrap();
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 0, move_to(1, &[fac], 420.0, 620.0));
+    send(&engine, t, 1, PlayerCommand { queue: true, ..move_to(1, &[fac], 400.0, 590.0) });
+    send(&engine, t, 2, PlayerCommand { kind: CommandKind::Guard, target: CommandTarget::Entity(fac), ..move_to(1, &[tr], 0.0, 0.0) });
+    let build = PlayerCommand { kind: CommandKind::BuildFactory, units: vec![fac], target: CommandTarget::None, queue: true, formation: None, facing: None, blueprint: Some("uel0106".into()), count: 2, army: 1, toggle: None, script: None, callback: None, category: None, retarget: None, spawn: None };
+    send(&engine, t, 3, build);
+    let state = |e: &engine::Engine, id: u32, s: &str| -> bool { e.sim_lua().load(format!("return GetEntityById({id}):IsUnitState('{s}')")).eval().unwrap() };
+    for _ in 0..5 {
+        engine.tick().unwrap();
+    }
+    assert!(state(&engine, tr, "Ferrying"), "the transport ferries");
+    let built = |e: &engine::Engine| -> Vec<u32> {
+        e.sim_lua().app_data_ref::<EntityWorld>().unwrap().iter().filter(|x| !x.destroyed && x.cold.blueprint_id == "uel0106" && x.army == Some(1) && x.fraction_complete >= rts_core_engine::engine::sim::math::Fx::ONE).map(|x| x.id).collect()
+    };
+    let mut checked_orders = false;
+    let mut rode = std::collections::BTreeSet::new();
+    let mut delivered = false;
+    for _ in 0..4000 {
+        engine.tick().unwrap();
+        let units = built(&engine);
+        if !checked_orders && let Some(&first) = units.first() {
+            // The built unit loads onto the factory and skips the leading
+            // rally moves, which it rides.
+            let c = engine.sim_lua().app_data_ref::<Commands>().unwrap();
+            let loads = c.queue(first).any(|cmd| cmd.kind == CommandKind::TransportLoadUnits && cmd.target == CommandTarget::Entity(fac));
+            let rally = c.factory_queue(fac).map(|cmd| cmd.id).collect::<Vec<_>>();
+            assert!(loads, "a built unit loads onto its factory: {:?}", c.queue(first).map(|c| c.kind).collect::<Vec<_>>());
+            assert!(!c.queue(first).any(|cmd| rally.contains(&cmd.id)), "it skips the rally moves");
+            checked_orders = true;
+        }
+        {
+            let w = engine.sim_lua().app_data_ref::<EntityWorld>().unwrap();
+            for &u in &units {
+                if w.get(u).and_then(|e| e.attachment.as_ref()).is_some_and(|at| at.parent == tr) {
+                    rode.insert(u);
+                }
+            }
+        }
+        delivered = units.len() == 2
+            && rode.len() == 2
+            && units.iter().all(|&u| {
+                let p = position(&engine, u);
+                let attached = engine.sim_lua().app_data_ref::<EntityWorld>().unwrap().get(u).is_some_and(|e| e.attachment.is_some());
+                !attached && ((p.0 - 400.0).powi(2) + (p.1 - 590.0).powi(2)).sqrt() < 12.0
+            });
+        if delivered {
+            break;
+        }
+    }
+    assert!(checked_orders, "the factory built a unit");
+    assert_eq!(rode.len(), 2, "both units rode the transport");
+    assert!(delivered, "it set them down at the end of the rally moves: {:?}", built(&engine).iter().map(|&u| position(&engine, u)).collect::<Vec<_>>());
+    assert!(state(&engine, tr, "Ferrying"), "it still ferries");
+}
+
 #[test]
 fn queued_orders_append_and_stop_clears() {
     let Some((mut engine, tanks, enemy)) = setup() else { return };

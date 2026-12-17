@@ -307,6 +307,10 @@ pub struct EntityCold {
     pub draw_scale: FxVec3,
     /// Offset from the attach point in the parent's frame (`SetParentOffset`).
     pub parent_offset: FxVec3,
+    /// Attached, it faces as its parent bone does (transport cargo), not as
+    /// the parent does ([`EntityWorld::set_bone_facing`]).
+    #[serde(default)]
+    pub bone_facing: bool,
     /// Mesh blueprint replacing the blueprint's own (`SetMesh`), e.g. wrecks.
     pub mesh_override: Option<String>,
     /// What the renderer draws (`api::mesh::MeshRegistry` index of the
@@ -758,6 +762,7 @@ impl EntityWorld {
                 base_collision: CollisionShape::None,
                 draw_scale: FxVec3 { x: Fx::ONE, y: Fx::ONE, z: Fx::ONE },
                 parent_offset: FxVec3::default(),
+                bone_facing: false,
                 mesh_override: None,
                 render_mesh: None,
                 strategic_icon: None,
@@ -1558,12 +1563,13 @@ impl EntityWorld {
 
     /// [`EntityWorld::attach`] onto the parent bone as `posed` places it
     /// (manipulators applied: sliders, aims, clips), else its rest pose.
-    pub fn attach_posed(&mut self, child: EntityId, attachment: Attachment, posed: impl Fn(&Entity, u32) -> Option<FxVec3>) {
+    pub fn attach_posed(&mut self, child: EntityId, attachment: Attachment, posed: impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) {
         let Some(i) = self.index(child) else { return };
         if self.dense[i].kind == EntityKind::Unit {
             self.unit_epoch += 1;
         }
         self.dense[i].attachment = Some(attachment);
+        self.dense[i].cold.bone_facing = false;
         if let Some(u) = self.dense[i].unit.as_deref_mut() {
             u.on_ground = false;
         }
@@ -1573,29 +1579,44 @@ impl EntityWorld {
 
     /// Puts attached entity `i` where `a` says, if its parent still exists:
     /// on the parent bone as `posed` places it (else its rest pose).
-    fn snap(&mut self, i: usize, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<FxVec3>) {
+    fn snap(&mut self, i: usize, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) {
         let Some(bone_at) = self.parent_bone_at(a, posed) else { return };
-        let pose = self.snapped(i, a, bone_at);
+        let pose = self.snapped(i, a, bone_at, posed);
         self.place_snapped(i, pose);
     }
 
     /// Where attachment `a`'s parent bone is (as `posed` places it, else
     /// its rest pose), and the parent's facing; `None` if the parent is gone.
-    fn parent_bone_at(&self, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<FxVec3>) -> Option<(FxVec3, FxQuat)> {
+    fn parent_bone_at(&self, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) -> Option<(FxVec3, FxQuat, FxQuat)> {
         let p = self.get(a.parent)?;
-        let bone_at = match a.parent_bone {
-            Some(CENTRE_BONE) => p.collision_centre(),
-            bone => bone.and_then(|b| posed(p, b)).unwrap_or_else(|| p.bone_world_position(bone)),
+        let (bone_at, bone_facing) = match a.parent_bone {
+            Some(CENTRE_BONE) => (p.collision_centre(), p.orientation),
+            bone => bone.and_then(|b| posed(p, b)).unwrap_or_else(|| (p.bone_world_position(bone), p.bone_world_rotation(bone))),
         };
-        Some((bone_at, p.orientation))
+        Some((bone_at, p.orientation, bone_facing))
     }
 
     /// The facing and position attached entity `i` takes with its parent
     /// bone at `bone_at` ([`EntityWorld::parent_bone_at`]). Reads only `i`.
-    fn snapped(&self, i: usize, a: Attachment, (bone_at, orientation): (FxVec3, FxQuat)) -> (FxQuat, FxVec3) {
+    fn snapped(&self, i: usize, a: Attachment, (bone_at, orientation, bone_facing): (FxVec3, FxQuat, FxQuat), posed: &impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) -> (FxQuat, FxVec3) {
         let c = &self.dense[i];
-        let target = bone_at + orientation.rotate(c.cold.parent_offset);
-        let bone = c.bone_world_position_facing(a.self_bone, orientation);
+        // Cargo hangs by its bone as posed, bone frame to bone frame: the
+        // unit turns so its bone faces as the parent's does. A T3 bot's fold
+        // clip (`TransportAnimation`) lifts its root 0.2 and pitches it 12.6
+        // degrees, so the real game's bot hangs that much nose-down
+        // (dev/probes probe_transportslots).
+        let frame = if c.cold.bone_facing { bone_facing } else { orientation };
+        let target = bone_at + frame.rotate(c.cold.parent_offset);
+        let self_frame = a.self_bone.filter(|_| c.cold.bone_facing).map(|b| posed(c, b).unwrap_or_else(|| (c.bone_world_position(Some(b)), c.bone_world_rotation(Some(b)))));
+        let (orientation, bone) = match self_frame {
+            Some((wp, wq)) => {
+                let unturn = c.orientation.conjugate();
+                // (A clip-posed rotation needn't be unit length.)
+                let facing = frame.mul(unturn.mul(wq).normalized().conjugate()).normalized();
+                (facing, c.position + facing.rotate(unturn.rotate(wp - c.position)))
+            }
+            None => (frame, c.bone_world_position_facing(a.self_bone, frame)),
+        };
         let p = FxVec3 {
             x: target.x - (bone.x - c.position.x),
             y: target.y - (bone.y - c.position.y),
@@ -1613,6 +1634,21 @@ impl EntityWorld {
         if p != self.dense[i].position {
             self.move_to(i, p);
         }
+    }
+
+    /// Makes an attached entity face as its parent bone does (`on`) or as
+    /// its parent does, and moves it there.
+    pub fn set_bone_facing(&mut self, child: EntityId, on: bool) {
+        self.set_bone_facing_posed(child, on, |_, _| None);
+    }
+
+    /// [`EntityWorld::set_bone_facing`] with the bones as `posed` places
+    /// them (else their rest poses).
+    pub fn set_bone_facing_posed(&mut self, child: EntityId, on: bool, posed: impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) {
+        let Some(i) = self.index(child) else { return };
+        let Some(a) = self.dense[i].attachment else { return };
+        self.dense[i].cold.bone_facing = on;
+        self.snap(i, a, &posed);
     }
 
     /// Sets an attached entity's offset from its parent (`SetParentOffset`)
@@ -1633,7 +1669,7 @@ impl EntityWorld {
     }
 
     /// [`EntityWorld::follow_attachments_posed`] with its parallel threshold.
-    pub fn follow_attachments_posed(&mut self, posed: impl Fn(&Entity, u32) -> Option<FxVec3> + Sync) {
+    pub fn follow_attachments_posed(&mut self, posed: impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)> + Sync) {
         self.follow_attachments_posed_with(posed, FOLLOW_PARALLEL_MIN);
     }
 
@@ -1652,7 +1688,7 @@ impl EntityWorld {
     /// wave's poses are computed (in parallel from `parallel_min` children)
     /// and then applied serially in id order, so the result is the same for
     /// any thread count. Nearly always a single wave.
-    pub fn follow_attachments_posed_with(&mut self, posed: impl Fn(&Entity, u32) -> Option<FxVec3> + Sync, parallel_min: usize) {
+    pub fn follow_attachments_posed_with(&mut self, posed: impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)> + Sync, parallel_min: usize) {
         use rayon::prelude::*;
         if self.children.is_empty() {
             return;
@@ -1697,7 +1733,7 @@ impl EntityWorld {
             // Children of one parent bone are usually neighbours in id
             // order: each worker keeps the last parent bone it posed.
             let world = &*self;
-            let pose = |last: &mut Option<(Attachment, Option<(FxVec3, FxQuat)>)>, i: u32| {
+            let pose = |last: &mut Option<(Attachment, Option<(FxVec3, FxQuat, FxQuat)>)>, i: u32| {
                 let i = i as usize;
                 let a = world.dense[i].attachment.expect("kids are attached");
                 let at = match *last {
@@ -1708,7 +1744,7 @@ impl EntityWorld {
                         at
                     }
                 };
-                at.map(|at| world.snapped(i, a, at))
+                at.map(|at| world.snapped(i, a, at, &posed))
             };
             poses.clear();
             if ids.len() >= parallel_min {

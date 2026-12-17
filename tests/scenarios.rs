@@ -1115,6 +1115,16 @@ fn transport_pickup() {
 }
 
 #[test]
+fn transport_capacity() {
+    scenario("transport_capacity", 600);
+}
+
+#[test]
+fn transport_land_to_load() {
+    scenario("transport_land_to_load", 600);
+}
+
+#[test]
 fn transport_flight_height() {
     scenario("transport_flight_height", 600);
 }
@@ -1711,6 +1721,16 @@ fn killing_a_commander_ends_the_game() {
 #[test]
 fn ferry_beacon() {
     scenario("ferry_beacon", 100);
+}
+
+#[test]
+fn ferry_queue() {
+    scenario("ferry_queue", 3200);
+}
+
+#[test]
+fn ferry_transport_dies() {
+    scenario("ferry_transport_dies", 900);
 }
 
 #[test]

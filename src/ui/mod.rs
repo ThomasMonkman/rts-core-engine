@@ -1214,6 +1214,11 @@ impl UserVm {
                 t.raw_set(&k_auto_surface, d.auto_surface)?;
                 t.raw_set(&k_submerged, d.submerged)?;
                 if changed(&|p| p.cargo == d.cargo) {
+                    // The construction panel's lower row lists a selected
+                    // transport's cargo (`GetAttachedUnitsList`), built on
+                    // the selection callback: a unit boarding or leaving
+                    // refreshes it, as one does in the real game.
+                    command_data_changed |= p.is_some();
                     t.raw_set("cargo", d.cargo.clone())?;
                 }
                 if changed(&|p| p.assisters == d.assisters) {

@@ -443,7 +443,7 @@ impl PlayerControl {
     }
 
     /// Cargo-slot classes of `e`'s model (bit `class - 1`): where the sim's
-    /// `free_slots` finds a bone to board into.
+    /// `transport::assign_slot` finds a bone to board into.
     fn slot_mask(scene: &World, e: &EntityView) -> u8 {
         scene.blueprint_transport.as_ref().and_then(|t| t.get(e.blueprint as usize)).map_or(0, |&(s, _, _)| s)
     }
@@ -846,7 +846,8 @@ impl PlayerControl {
             }
             // Factories (all of the selection) onto a ferry beacon: the units
             // they build wait there (0x103e6970; sent as a factory command).
-            if beacon && units.iter().all(|u| Self::order_categories(scene, u) & oc::FACTORY != 0) {
+            // (Not with nothing selected: no cursor over a beacon then.)
+            if beacon && !units.is_empty() && units.iter().all(|u| Self::order_categories(scene, u) & oc::FACTORY != 0) {
                 return on(CommandKind::TransportLoadUnits);
             }
             // The transport picks it up: moho's 0x103e6580, a selected

@@ -119,6 +119,11 @@ impl Job {
 pub struct Builds(BTreeMap<EntityId, Job>);
 
 impl Builds {
+    /// What `builder` is building (its job's unit), if anything.
+    pub(crate) fn target(&self, builder: EntityId) -> Option<EntityId> {
+        self.0.get(&builder).map(|j| j.target)
+    }
+
     /// Commands whose structure has been started (a builder is on it).
     pub fn started_commands(&self) -> BTreeSet<CommandId> {
         self.0.values().map(|j| j.command).collect()
@@ -1213,9 +1218,17 @@ fn send_to_rally(lua: &Lua, factory: EntityId, unit: EntityId) {
     }
     let finished = entity::world(lua).get(unit).is_some_and(|e| !e.destroyed && e.fraction_complete >= Fx::ONE);
     if finished {
+        // A transport assisting the top factory ferries it: the unit loads
+        // onto that factory (waiting there for the transport), then takes
+        // the rally orders after the leading moves, which it rides along
+        // (`ferry`, MohoEngine.dll 0x101e6157..0x101e63b3).
+        let ferried = crate::engine::api::ferry::ferries_from(lua, top, unit);
         let mut c = lua.app_data_mut::<Commands>().expect("Commands");
         let source = if top != factory && c.factory_queue(top).next().is_none() { factory } else { top };
-        c.join_factory_queue(source, unit);
+        if ferried {
+            c.issue(&[unit], CommandKind::TransportLoadUnits, CommandTarget::Entity(top), None, 0);
+        }
+        c.join_factory_queue_from(source, unit, ferried);
     }
 }
 

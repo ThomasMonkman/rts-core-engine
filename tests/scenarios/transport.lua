@@ -80,9 +80,11 @@ ForkThread(function()
     check(not string.find(got, 'aborted', 1, true), 'not aborted: ' .. got)
     check(not t:IsUnitState('TransportLoading'), 'done loading')
     check(tanks[1]:IsUnitState('Attached') and tanks[1]:GetCurrentLayer() == 'Air', 'passengers ride attached, in the air')
-    -- Cargo hangs underneath: the passenger's feet sit below the transport.
+    -- Cargo hangs by its AttachPoint at the transport's bone: a T1 tank's
+    -- origin sits 0.10 above a T1 transport's (the real game's, dev/probes
+    -- probe_transportslots), its body under the airframe.
     local tp, pp = pos(t), pos(tanks[1])
-    check(pp[2] < tp[2], 'cargo hangs below the transport: ' .. pp[2] .. ' vs ' .. tp[2])
+    check(math.abs(pp[2] - tp[2]) < 0.5, 'cargo hangs at the transport: ' .. pp[2] .. ' vs ' .. tp[2])
     IssueTransportUnload({t}, {440, 0, 560})
     local dropped_y = nil
     for _ = 1, 400 do
