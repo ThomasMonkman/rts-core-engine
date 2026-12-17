@@ -1,5 +1,5 @@
 //! Console commands the interface hands the engine (key map actions that
-//! aren't `UI_Lua`): unit selection by category, camera tracking, sim rate.
+//! aren't `UI_Lua`): expanding the selection, camera tracking, sim rate.
 //! The interface's own commands run in the user layer (`UserVm::console`).
 
 use rts_core_engine::engine::snapshot::ViewKind;
@@ -12,7 +12,6 @@ use crate::render::state::RenderState;
 pub fn run(s: &mut RenderState, line: &str) {
     let (cmd, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(c, r)| (c, r.trim()));
     match cmd.to_ascii_lowercase().as_str() {
-        "ui_selectbycategory" => select_by_category(s, rest),
         "ui_expandcurrentselection" => expand_selection(s),
         // Ours, for scripted runs (`--ui-lua`): the mouse moved to a window
         // point (physical pixels, as `--cursor`), a button pressed, released
@@ -593,60 +592,6 @@ fn own_units(s: &RenderState, army: Option<u32>) -> Vec<(u32, String, [f32; 3])>
         .filter(|e| army.is_none_or(|a| a == e.army))
         .filter_map(|e| Some((e.id, blueprints.get(e.blueprint as usize)?.clone(), e.position)))
         .collect()
-}
-
-/// `UI_SelectByCategory [+add] [+inview] [+idle] [+nearest]
-/// [+excludeengineers] [+goto] NAMES...`: the focus army's units (an
-/// observer's: none, as `UISelectionByCategory`'s) in all the
-/// named categories, on screen / idle / the one nearest the cursor / without
-/// engineers; `+add` adds them to the selection; `+goto` centres the camera
-/// on the result. (FAF's `UISelectionByCategory` comes here too.)
-fn select_by_category(s: &mut RenderState, args: &str) {
-    let (flags, names): (Vec<&str>, Vec<&str>) = args.split_whitespace().partition(|w| w.starts_with('+'));
-    let has = |f: &str| flags.iter().any(|g| g.eq_ignore_ascii_case(f));
-    let Some(vm) = &s.ui else { return };
-    let Some(focus) = vm.focus_army() else { return };
-    let units = own_units(s, Some(focus));
-    let pairs: Vec<(u32, &str)> = units.iter().map(|(id, bp, _)| (*id, bp.as_str())).collect();
-    let mut ids = vm.filter_category(&pairs, &names.join(" ")).unwrap_or_default();
-    if has("+excludeengineers") {
-        let engineers = vm.filter_category(&pairs, "ENGINEER").unwrap_or_default();
-        ids.retain(|id| engineers.binary_search(id).is_err());
-    }
-    if has("+idle") {
-        let busy = s.world.latest.as_ref().map(|l| l.busy.clone()).unwrap_or_default();
-        ids.retain(|id| busy.binary_search(id).is_err());
-    }
-    let position = |id: u32| units.iter().find(|u| u.0 == id).map(|u| u.2);
-    if has("+inview") {
-        ids.retain(|&id| position(id).is_some_and(|p| s.world.in_view(p.into())));
-    }
-    if has("+nearest") {
-        // Nearest the ground under the cursor (else the camera's focus).
-        let from = s
-            .input
-            .cursor
-            .and_then(|(x, y)| s.world.ground_at(x as f32, y as f32))
-            .or_else(|| s.world.camera().map(|c| c.target));
-        if let Some(from) = from {
-            let d2 = |id: u32| position(id).map_or(f32::MAX, |p| (p[0] - from.x).powi(2) + (p[2] - from.z).powi(2));
-            ids = ids.into_iter().min_by(|a, b| d2(*a).total_cmp(&d2(*b)).then(a.cmp(b))).into_iter().collect();
-        }
-    }
-    if has("+add") {
-        ids.extend(s.player.selection.iter().copied());
-        ids.sort_unstable();
-        ids.dedup();
-    }
-    if ids.is_empty() {
-        return;
-    }
-    ids.sort_unstable();
-    if has("+goto")
-        && let (Some(p), Some(cam)) = (position(ids[0]), s.world.camera_mut()) {
-        cam.target = glam::Vec3::from_array(p);
-    }
-    s.player.selection = ids;
 }
 
 /// `UI_ExpandCurrentSelection`: every unit of the player's of the

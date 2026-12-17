@@ -60,7 +60,10 @@ Height Depth`), then `OnInit`.
   their own pipeline ([rendering.md](rendering.md#movies-in-the-interface-renderuirs-shadersuiwesl-fs_movie)).
 - **Display density:** the interface works in logical pixels, as the base game at the window's size.
   The window's scale factor divides the screen size and mouse positions it sees and multiplies its
-  draw list, snapped to whole pixels. FAF's `ui_scale` option works on top.
+  draw list, snapped to whole pixels. FAF's `ui_scale` option works on top. While the engine's
+  stats bar shows, the interface's screen stops above it (`frame.rs` `interface_height`), so FAF's
+  bottom-row controls (the construction panel's pause button) aren't under it; `--screenshot`
+  runs keep the whole window.
 - **Heads:** one root frame per head (`GetFrame(n)`). Each head draws its own frame's controls and
   the mouse only reaches the head it's on ([rendering.md](rendering.md#the-second-head-statesecondhead-framesecond_frame)).
 
@@ -83,8 +86,11 @@ over any other control the world never sees it. Every press first goes to FAF's
    moho: a new taker replaces it, and when the holder abandons the focus nobody has it (the focus
    doesn't return to the previous holder);
 4. the key map: the player's bindings (FAF's preset, or their own from `Game.prefs`), looked up by
-   FAF's key names and run as console commands (`UserVm::console`). Most run in the interface's Lua;
-   a few (`UI_SelectByCategory`, `UI_TrackUnit`, ...) run in the engine (`render/console.rs`).
+   FAF's key names and run as console commands (`UserVm::console`). Most run in the interface's Lua
+   (`UI_SelectByCategory` too, so FAF's smart select reads the new selection on its next line); a few
+   (`UI_TrackUnit`, `UI_ExpandCurrentSelection`, ...) run in the engine (`render/console.rs`).
+   On Windows keys are named by the layout's virtual key, as moho does, so a FAF `Game.prefs`
+   binding works on any layout; elsewhere by their position on a US layout.
 
 While an edit has the focus, the renderer's own keys (game speed, camera) stand down.
 
@@ -107,7 +113,11 @@ makes on its own (selected units lost, their command data changed) are paced by 
 (`render::frame::SelectionPacing`): FAF's callback takes ~80 ms for 10k units, and a battle kills
 selected units every beat. Lost units leave `GetSelectedUnits` at once. Selecting from the
 interface (`SelectUnits`, `UISelectionByCategory`) is synchronous as in moho: `GetSelectedUnits()`
-and selection orders see it on the next line, and the renderer adopts it at the end of the frame.
+and selection orders see it on the next line. The renderer keeps one selection in the order things
+happen: it adopts the interface's before each input event (a group key then a right click in one
+frame orders the group), after the events and after the interface's frame, and tells the interface
+of a click's selection at once (dropping any request older than it), so a hotkey later in the frame
+acts on it.
 
 **Sync.** At the end of each beat the sim copies its `Sync` table (`engine::sync`; engine objects
 become entity ids) into the next snapshot. The renderer gives each copy to the interface in order and

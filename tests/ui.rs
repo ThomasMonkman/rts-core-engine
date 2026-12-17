@@ -708,8 +708,8 @@ fn game_prefs_key_bindings_apply() {
     assert!(!vm.key("S", false, false, false).unwrap());
     // Engine console commands are handed to the renderer.
     vm.take_console().unwrap(); // (FAF's start-up settings)
-    vm.console("UI_SelectByCategory +idle ENGINEER").unwrap();
-    assert_eq!(vm.take_console().unwrap(), vec!["UI_SelectByCategory +idle ENGINEER".to_string()]);
+    vm.console("UI_TrackUnit").unwrap();
+    assert_eq!(vm.take_console().unwrap(), vec!["UI_TrackUnit".to_string()]);
 }
 
 /// FAF's camera API reads the renderer's camera and asks it to move: zoom
@@ -3497,6 +3497,38 @@ fn selecting_from_lua_is_synchronous() {
     assert_eq!(vm.take_selection_request().unwrap(), Some(vec![5]));
     let cleared: bool = vm.lua().load("SelectUnits(nil) return GetSelectedUnits() == nil").eval().unwrap();
     assert!(cleared, "SelectUnits(nil): nil at once");
+}
+
+/// The key map's `UI_SelectByCategory` selects at once too (#276): FAF's
+/// smart select (Ctrl-A's "select all air fighters") runs it through
+/// `ConExecute` and reads `GetSelectedUnits()` on the next line, so a
+/// selection queued for the renderer was read back as the old one. Its
+/// flags: `+excludeengineers` leaves the engineer out, `+add` keeps the
+/// selection.
+#[test]
+fn select_by_category_console_command_is_synchronous() {
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    vm.set_focus_army(1).unwrap();
+    vm.start_hud().expect("game interface");
+    vm.frame(1.0 / 60.0).unwrap();
+    let unit = |id, blueprint: &str| UnitInfo { id, blueprint: blueprint.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
+    let units = [unit(3, "uel0201"), unit(5, "ueb0101"), unit(7, "uel0105")];
+    vm.update_units(&units).unwrap();
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(units.to_vec()));
+    let booting = vm.take_console().unwrap();
+    let selected = |code: &str| -> String {
+        vm.lua()
+            .load(format!("SelectUnits({{ GetUnitById(5) }}) {code} local out = {{}} for _, u in GetSelectedUnits() or {{}} do table.insert(out, u:GetEntityId()) end return table.concat(out, ',')"))
+            .eval()
+            .unwrap()
+    };
+    assert_eq!(selected("ConExecute('UI_SelectByCategory MOBILE LAND')"), "3,7", "seen on the next line");
+    assert_eq!(selected("ConExecute('UI_SelectByCategory +excludeengineers MOBILE')"), "3");
+    assert_eq!(selected("ConExecute('UI_SelectByCategory +add +excludeengineers MOBILE')"), "3,5");
+    assert_eq!(selected("ConExecute('UI_SelectByCategory NAVAL')"), "5", "none found: the selection stays");
+    assert_eq!(vm.take_selection_request().unwrap(), Some(vec![5]), "the renderer adopts it");
+    assert!(vm.take_console().unwrap().is_empty(), "nothing left for the renderer (booting queued {booting:?})");
 }
 
 /// `UISelectionByCategory('ALLUNITS')` takes a structure still being built

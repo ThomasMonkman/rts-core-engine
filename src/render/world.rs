@@ -670,14 +670,9 @@ impl World {
         self.minimap.as_ref().filter(|m| self.active == 0 && m.contains(x, y))
     }
 
-    /// Whether world point `p` shows in a world view (on any head).
-    pub fn in_view(&self, p: Vec3) -> bool {
-        self.heads.iter().flat_map(|h| &h.views).any(|v| self.cameras.get(&v.camera).and_then(|c| v.project(c, p)).is_some_and(|[x, y]| x >= v.rect[0] && y >= v.rect[1] && x <= v.rect[2] && y <= v.rect[3]))
-    }
-
-    /// [`Self::in_view`] as a test that outlives this frame's borrow (the
-    /// interface's `UISelectionByCategory`): a copy of the views and their
-    /// cameras.
+    /// Whether world point `p` shows in a world view (on any head), as a
+    /// test that outlives this frame's borrow (the interface's
+    /// `UISelectionByCategory`): a copy of the views and their cameras.
     pub fn in_view_test(&self) -> impl Fn(Vec3) -> bool + 'static {
         let views: Vec<(crate::render::camera::View, crate::render::camera::Camera)> = self
             .heads

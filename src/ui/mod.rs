@@ -798,13 +798,14 @@ impl UserVm {
             /// as moho does, so `GetSelectedUnits()` on the next line sees them:
             /// the focus army's units in the category expression (an observer,
             /// focus -1, gets none, as in the real game: `probe_selcat_focus`), idle / on screen / the one nearest the cursor when
-            /// asked, plus the selection when adding. Structures still being
+            /// asked, without engineers when `no_engineers` (the console's
+            /// `+excludeengineers`), plus the selection when adding. Structures still being
             /// built count; cargo, units inside their factory and upgrades'
             /// unfinished structures don't (as the real game's
             /// `UISelectionByCategory`: `probe_ui_units`, `probe_rf_visual3`). Nil when none,
             /// leaving the selection as it is.
             #[lua(internal)]
-            __engine_select_by_category = |lua, (expr, add, in_view, nearest, idle): (String, bool, bool, bool, bool)| {
+            __engine_select_by_category = |lua, (expr, add, in_view, nearest, idle, no_engineers): (String, bool, bool, bool, bool, Option<bool>)| {
                 let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
                 // (The world's handles, so no app data is borrowed while
                 // the category filter's Lua runs.)
@@ -820,7 +821,13 @@ impl UserVm {
                     list.push(&**bp)?;
                 }
                 let f: LuaFunction = lua.globals().get("__engine_filter_category")?;
-                let mut ids: Vec<u32> = f.call((list, expr))?;
+                let mut ids: Vec<u32> = f.call((&list, expr))?;
+                // (`UI_SelectByCategory +excludeengineers`.)
+                if no_engineers == Some(true) {
+                    let mut engineers: Vec<u32> = f.call((&list, "ENGINEER"))?;
+                    engineers.sort_unstable();
+                    ids.retain(|id| engineers.binary_search(id).is_err());
+                }
                 let position = |id: u32| {
                     let e = world.entities();
                     e.binary_search_by_key(&id, |e| e.id).ok().map(|i| world.position(&e[i]))
@@ -1572,6 +1579,11 @@ impl UserVm {
     }
 
     fn selection_changed(&self, ids: &[u32]) -> LuaResult<()> {
+        // The player's selection is newer than any the interface asked for
+        // and the engine hasn't taken: that request is dropped (#279: it
+        // replaced a click's selection a frame later). One made by
+        // `OnSelectionChanged` below stands.
+        self.lua.globals().raw_set("__engine_select_request", LuaNil)?;
         let old: Vec<u32> = self.lua.named_registry_value::<Option<Vec<u32>>>("user.selection")?.unwrap_or_default();
         // The interface may have selected since (`SelectUnits` is
         // synchronous): then the same ids are still a change for it.
@@ -2544,8 +2556,8 @@ impl UserVm {
     }
 
     /// Runs a console command (a key map action, `ConExecute`): the
-    /// interface's own here; the engine's (`UI_SelectByCategory`,
-    /// `UI_TrackUnit`, sim rate, ...) are queued for the renderer
+    /// interface's own here (`UI_SelectByCategory` too); the engine's
+    /// (`UI_TrackUnit`, sim rate, ...) are queued for the renderer
     /// ([`UserVm::take_console`]).
     pub fn console(&self, line: &str) -> LuaResult<()> {
         console(&self.lua, line)
@@ -2568,18 +2580,6 @@ impl UserVm {
         let Some(q) = g.raw_get::<Option<LuaTable>>("__engine_console")? else { return Ok(Vec::new()) };
         g.raw_set("__engine_console", LuaNil)?;
         q.sequence_values::<String>().collect()
-    }
-
-    /// Of `units` (entity id, blueprint id), those in the category
-    /// expression (space-separated names, intersected; `ALLUNITS` any).
-    pub fn filter_category(&self, units: &[(u32, &str)], expr: &str) -> LuaResult<Vec<u32>> {
-        let list = self.lua.create_table_with_capacity(units.len() * 2, 0)?;
-        for &(id, bp) in units {
-            list.push(id)?;
-            list.push(bp)?;
-        }
-        let f: LuaFunction = self.lua.globals().get("__engine_filter_category")?;
-        f.call::<Vec<u32>>((list, expr))
     }
 
     /// Units the interface selected (`SelectUnits`) since the last call.
@@ -2736,6 +2736,9 @@ pub fn console(lua: &Lua, line: &str) -> LuaResult<()> {
             let sel: LuaTable = import()?.call("/lua/ui/game/selection.lua")?;
             callbacks::SelectionSets::apply_selection_set(&sel, rest)?;
         }
+        // Selected at once, as `UISelectionByCategory`: FAF's smart select
+        // reads `GetSelectedUnits()` on the next line.
+        "ui_selectbycategory" => selection::select_by_category_command(lua, rest)?,
         _ => {
             let queue: LuaTable = match lua.globals().raw_get::<Option<LuaTable>>("__engine_console")? {
                 Some(q) => q,
