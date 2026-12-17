@@ -1898,3 +1898,8 @@ fn fatboy_shore_cliff() {
 fn attack_layer_change() {
     scenario("attack_layer_change", 600);
 }
+
+#[test]
+fn attack_chase() {
+    scenario("attack_chase", 600);
+}

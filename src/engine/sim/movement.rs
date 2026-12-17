@@ -569,6 +569,11 @@ impl PathQueue {
         self.waiting.len()
     }
 }
+/// How far a moving goal (an entity's) may drift from where its unit's path
+/// was searched to before the path is searched again, at least: the drift
+/// allowed is a quarter of the distance still to go, or this.
+const FOLLOW_DRIFT: i32 = 4;
+
 /// Within this distance a waypoint counts as passed.
 fn waypoint_radius() -> Fx {
     Fx::from_num(1.5)
@@ -1762,6 +1767,8 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     let mut path_update = PathUpdate::Keep;
     let mut path_work = 0;
     let mut request = None;
+    // Waiting for a path with none to follow meanwhile: brake.
+    let mut hold_for_path = false;
     if goal.is_none() && data.path.is_some() {
         path_update = PathUpdate::Clear;
     }
@@ -1978,8 +1985,32 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
                 // comes and goes as the block moves.)
                 (Some(_), Some(_)) if direct => (g, false, false, Fx::ZERO),
                 (Some(nav), Some(layer)) => 'ground: {
+                    // A goal that moves (a unit attacked, chased, guarded,
+                    // ...) keeps its path while it has drifted only a little
+                    // from where the path was searched to: a quarter of the
+                    // way still to go, at least [`FOLLOW_DRIFT`]. Searched
+                    // only for the exact goal, a chaser searched again every
+                    // tick, and with the path budget spent (a big battle)
+                    // braked while it waited its turn, never above a crawl
+                    // (issue #310).
+                    let follows = chasing || cmd.is_some_and(|c| matches!(c.target, CommandTarget::Entity(_)));
+                    let drift = (dist / 4).max(Fx::from_num(FOLLOW_DRIFT));
+                    // Near the goal (within a sector) the drifted path is
+                    // kept only while the goal is in sight, and then it
+                    // steers straight for it; else (round a cliff, or a
+                    // goal over ground it can't reach, an aircraft's) it's
+                    // searched again, the nearest point it can reach moving
+                    // with the goal. A path that ended short of its goal
+                    // (unreachable) is never kept for a moved one.
+                    let in_sector = dist <= Fx::from_num(crate::engine::sim::hpa::SECTOR);
+                    let in_sight = std::cell::OnceCell::new();
+                    let sight = || *in_sight.get_or_init(|| nav.path_clear(layer, pos, &[g]));
+                    let close_enough = |path: &UnitPath| {
+                        path.goal == g
+                            || (follows && dist2(path.goal, g) <= drift && path.waypoints.last() == Some(&path.goal) && (!in_sector || sight()))
+                    };
                     let current = data.path.as_deref().filter(|path| {
-                        path.goal == g && (path.version == nav.version || nav.path_clear(layer, pos, &path.waypoints[path.next.min(path.waypoints.len())..]))
+                        close_enough(path) && (path.version == nav.version || nav.path_clear(layer, pos, &path.waypoints[path.next.min(path.waypoints.len())..]))
                     });
                     let mut path = match current {
                         Some(path) if path.version == nav.version => std::borrow::Cow::Borrowed(path),
@@ -1990,26 +2021,37 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
                             std::borrow::Cow::Owned(p2)
                         }
                         None => {
-                            let waypoints = match env.granted {
+                            let searched = match env.granted {
                                 // Queued: the path searched for it this tick,
-                                // else ask and hold.
-                                Some(granted) => match granted.binary_search_by_key(&unit, |r| r.0) {
-                                    Ok(i) => granted[i].1.clone(),
-                                    Err(_) => {
-                                        request = Some(PathRequest { class: layer, from: pos, to: g });
-                                        break 'ground (pos, true, false, Fx::ZERO);
-                                    }
-                                },
-                                None => SEARCH.with(|s| {
+                                // else ask.
+                                Some(granted) => granted.binary_search_by_key(&unit, |r| r.0).ok().map(|i| granted[i].1.clone()),
+                                None => Some(SEARCH.with(|s| {
                                     let mut s = s.borrow_mut();
                                     let waypoints = crate::engine::sim::nav::find_path(nav, &mut s, layer, pos, g, PATH_BUDGET);
                                     path_work = s.work.max(1);
                                     waypoints
-                                }),
+                                })),
                             };
-                            let p2 = UnitPath { goal: g, waypoints, next: 0, version: nav.version };
-                            path_update = PathUpdate::Replace(Box::new(p2.clone()));
-                            std::borrow::Cow::Owned(p2)
+                            match searched {
+                                Some(waypoints) => {
+                                    let p2 = UnitPath { goal: g, waypoints, next: 0, version: nav.version };
+                                    path_update = PathUpdate::Replace(Box::new(p2.clone()));
+                                    std::borrow::Cow::Owned(p2)
+                                }
+                                None => {
+                                    request = Some(PathRequest { class: layer, from: pos, to: g });
+                                    // While it waits, a follower keeps on along
+                                    // the path it has (to where its goal was, on
+                                    // an unchanged grid); anything else holds.
+                                    match data.path.as_deref().filter(|path| follows && path.version == nav.version) {
+                                        Some(old) => std::borrow::Cow::Borrowed(old),
+                                        None => {
+                                            hold_for_path = true;
+                                            break 'ground (pos, true, false, Fx::ZERO);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     };
                     let len = path.waypoints.len();
@@ -2046,7 +2088,18 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
                         Fx::ZERO
                     };
                     match path.waypoints.get(next) {
-                        Some(&w) => (w, next + 1 >= len, next + 1 >= len && w != g, rest),
+                        Some(&w) => {
+                            let last = next + 1 >= len;
+                            // (Short of the goal it was searched for.)
+                            let short = last && w != path.goal;
+                            // A path searched for where a moving goal was:
+                            // straight for where it is now when that's in
+                            // sight, on the last leg or near (within a
+                            // sector), as a path searched this tick would
+                            // run; else on along the path.
+                            let near_goal = (last && !short) || in_sector;
+                            if path.goal != g && near_goal && sight() { (g, true, false, Fx::ZERO) } else { (w, last, short, rest) }
+                        }
                         None => (g, true, false, Fx::ZERO),
                     }
                 }
@@ -2054,7 +2107,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
             };
             let (sx, sz) = (steer.x - pos.x, steer.z - pos.z);
             let leg = sqrt(sx.saturating_mul(sx).saturating_add(sz.saturating_mul(sz)));
-            if request.is_some() {
+            if hold_for_path {
                 // Waiting for a path: hold (brake) where it is.
                 target_speed = Fx::ZERO;
             } else if end_short && leg <= waypoint_radius() {
@@ -5122,6 +5175,59 @@ mod tests {
         assert_eq!(waiting, vec![24, 8, 0, 0], "16 a tick");
         assert!(served.iter().all(|&s| s), "everyone has a path after 3 ticks");
         assert_eq!(run(0), (waiting, served, positions), "parallel and serial agree");
+    }
+
+    /// Issue #310: tanks chasing a moving attack target while the path
+    /// queue is over budget (a big battle). The target moves every tick, so
+    /// a path kept only for the exact goal is searched again every tick, and
+    /// a unit waiting its turn in the queue brakes to a stop.
+    #[test]
+    fn chasers_keep_moving_when_the_path_budget_is_spent() {
+        use crate::engine::assets::scmap::Heightmap;
+        use crate::engine::sim::nav::NavGrid;
+        let t = Terrain::from_heightmap(&Heightmap { width: 256, height: 256, scale: 1.0 / 128.0, samples: vec![0; 257 * 257] });
+        let mut nav = NavGrid::build(&t, &[false; 256]);
+        nav.refresh();
+        let run = |parallel_min: usize| {
+            let mut w = EntityWorld::default();
+            let mut c = Commands::default();
+            let target = tank(&mut w, 100.0, 80.0);
+            let ids: Vec<EntityId> = (0..48).map(|i| tank(&mut w, 40.0 + (i % 8) as f64 * 4.0, 40.0 + (i / 8) as f64 * 4.0)).collect();
+            for &u in &ids {
+                w.get_mut(u).unwrap().unit.as_mut().unwrap().attack_range = Fx::from_num(18);
+            }
+            c.issue(&ids, CommandKind::Attack, CommandTarget::Entity(target), None, 0);
+            // Any search spends the budget: one batch of 16 a tick.
+            let mut q = PathQueue { budget: 1, ..PathQueue::default() };
+            let (mut cands, mut moved, mut events) = (Vec::new(), Vec::new(), Vec::new());
+            // Ticks a chaser out of range spent below half speed.
+            let mut slow = 0u32;
+            for tick in 0..300u64 {
+                // The target drives away along x at 2 a second, then stops.
+                if tick < 150 {
+                    let p = w.get(target).unwrap().position();
+                    w.set_position(target, FxVec3 { x: p.x + Fx::from_num(0.2), ..p });
+                }
+                candidates(&w, &c, &mut cands);
+                cands.retain(|&u| u != target);
+                step_queued(&w, &c, Env { terrain: Some(&t), nav: Some(&nav), tick: Some(tick), ..Env::default() }, &cands, parallel_min, &mut q, &mut moved);
+                apply(&mut w, &mut c, &moved, &mut events);
+                let tp = w.get(target).unwrap().position();
+                for &u in &ids {
+                    let e = w.get(u).unwrap();
+                    if tick >= 10 && dist2(e.position(), tp) > Fx::from_num(20) && e.unit.as_ref().unwrap().motion_state.speed < Fx::from_num(1.7) {
+                        slow += 1;
+                    }
+                }
+            }
+            let tp = w.get(target).unwrap().position();
+            let worst = ids.iter().map(|&u| dist2(w.get(u).unwrap().position(), tp)).max().unwrap();
+            (slow, worst, ids.iter().map(|&u| w.get(u).unwrap().position()).collect::<Vec<_>>())
+        };
+        let (slow, worst, positions) = run(usize::MAX);
+        assert_eq!(slow, 0, "chasers out of range never slow down to wait for a path");
+        assert!(worst <= Fx::from_num(18), "every chaser closes to its range of the target: the furthest is {worst} away");
+        assert_eq!(run(0), (slow, worst, positions), "parallel and serial agree");
     }
 
     /// A dead aircraft over flat ground: it keeps its velocity, gains
