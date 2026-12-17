@@ -617,6 +617,14 @@ fn attack_stop_distance() {
     scenario("attack_stop_distance", 200);
 }
 
+/// Issue #310: an attack order is in range only when its weapon's whole range
+/// test passes; inside `MinRadius` the unit backs off, outside the heading arc
+/// it turns.
+#[test]
+fn attack_min_radius_and_arc() {
+    scenario("attack_min_radius_and_arc", 420);
+}
+
 #[test]
 fn orders_refused_at_issue() {
     scenario("orders_refused_at_issue", 200);

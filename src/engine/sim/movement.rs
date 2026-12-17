@@ -662,6 +662,48 @@ fn attack_reach(range: Fx) -> Fx {
     if range > Fx::ZERO { (range * Fx::from_num(0.9)).max(range - Fx::from_num(1.8)) } else { Fx::from_num(2) }
 }
 
+/// How far from its target [`backoff_point`] puts a unit.
+pub fn backoff_distance(guard_scan_radius: Fx, min_radius: Fx, max_radius: Fx) -> Fx {
+    let reach = attack_reach(max_radius);
+    if guard_scan_radius > min_radius && guard_scan_radius <= reach {
+        guard_scan_radius
+    } else if reach > min_radius {
+        reach
+    } else {
+        (min_radius + max_radius) / 2
+    }
+}
+
+/// Where a unit at `pos` on an attack order backs off to from a target at
+/// `target` it's too close to fire on (inside `min_radius`; `max_radius`
+/// its weapon's reach): straight away from the target (standing on it,
+/// ahead along `heading`), out to its `AI.GuardScanRadius` from it when
+/// that lies between the radii, else out to where an attack order stops
+/// closing ([`attack_reach`]), or halfway between the radii when that
+/// isn't beyond `min_radius`.
+///
+/// Moho's attack task (`CUnitAttackTargetTask` state 2, MohoEngine.dll
+/// 0x101df927..0x101dfad5) moves the unit straight away from the target to
+/// its `GuardScanRadius` from it (unit blueprint +0x454, the offset scaled
+/// to it by 0x101a0f20), again every 10 ticks while still too close, then
+/// closes on the target until in range (state 3). FAF sets the radius to
+/// 1.1 x the first weapon's `MaxRadius`, capped by tech level
+/// (`blueprints-units.lua`): a Lobo (30) backs off to 33 and comes back
+/// to its range, which ours does in one go. A radius set in the blueprint
+/// may lie in the band (ours then uses it too) or inside `MinRadius`
+/// (moho's unit never gets out).
+pub fn backoff_point(pos: FxVec3, target: FxVec3, heading: Fx, guard_scan_radius: Fx, min_radius: Fx, max_radius: Fx) -> FxVec3 {
+    let standoff = backoff_distance(guard_scan_radius, min_radius, max_radius);
+    let (dx, dz) = (pos.x - target.x, pos.z - target.z);
+    let len = crate::engine::sim::math::sqrt(dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)));
+    let (sx, sz) = if len > Fx::from_num(0.01) {
+        (dx / len, dz / len)
+    } else {
+        crate::engine::sim::math::sin_cos(heading)
+    };
+    FxVec3 { x: target.x + sx * standoff, y: pos.y, z: target.z + sz * standoff }
+}
+
 /// Plain orders to a point given to at least this many units follow a
 /// shared flow field (`flow`) instead of a search each.
 pub const FLOW_MIN: u32 = 32;
@@ -1482,6 +1524,9 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     let pos = e.position();
     let order_range = env.order_ranges.and_then(|m| m.get(&unit)).copied().unwrap_or(data.attack_range);
     let mut goal = if immobile { None } else { goal(cmd, world, unit, data.build_range, order_range, engaged, env.build_sites.and_then(|m| m.get(&unit)).copied()) };
+    if let Some(&p) = env.order_backoff.and_then(|m| m.get(&unit)).filter(|_| goal.is_some()) {
+        goal = Some((p, Fx::ONE, false));
+    }
     let mut chasing = false;
     if let Some(t) = env.chases.and_then(|m| m.get(&unit)).filter(|_| !immobile).and_then(|t| world.get(*t)).filter(|t| !t.destroyed) {
         goal = Some((t.position(), attack_reach(order_range), false));
@@ -3529,6 +3574,10 @@ pub struct Env<'a> {
     /// Likewise for each unit's attack order's target, or the target it
     /// chases: how close it closes.
     pub order_ranges: Option<&'a UnitMap<Fx>>,
+    /// Units on an attack order too close to its target to fire
+    /// (`Weapons::attack_stand`: inside `MinRadius`): the point they back
+    /// off to, in place of closing on it ([`backoff_point`]).
+    pub order_backoff: Option<&'a UnitMap<FxVec3>>,
     /// Builders on a BuildMobile order: where what they build stands (the
     /// site snapped to the grid, `construction::snap_site`) and its larger
     /// skirt side, which moho's build range adds (see `goal`).
