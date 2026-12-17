@@ -406,11 +406,28 @@ struct FrameRate {
     elapsed: f32,
 }
 
-/// Units whose queue holds an order predicted at issue
-/// ([`UserVm::command_issued`]), by when (interface seconds): the sim's
-/// queue replaces it when it changes, or after 2 s if it never does.
+/// Orders predicted at issue ([`UserVm::command_issued`]) that the sim
+/// hasn't run yet, by unit, oldest first. They stay in the unit's queue,
+/// after what the sim's has, until a snapshot acknowledges them one by one
+/// ([`OrdersAcked`]). Not by time, nor all at once when the queue changes:
+/// the sim confirms the first of two upgrades clicked in turn while the
+/// second is still on its way, and a paused game confirms none; FAF's
+/// panel drops for good every upgrade it doesn't find an order for (#325).
 #[derive(Default)]
-struct PredictedOrders(std::collections::BTreeMap<u32, f64>);
+struct PredictedOrders(std::collections::BTreeMap<u32, Vec<PredictedOrder>>);
+
+/// One of [`PredictedOrders`].
+struct PredictedOrder {
+    /// It replaces the unit's queue (not shift-queued).
+    clear: bool,
+    /// Commands sent by then, this one's included (`OrderSender::sent`).
+    sent: u64,
+}
+
+/// The local commands the sim has run as of the snapshot the units' data
+/// comes from (`Snapshot::local_acked`).
+#[derive(Default)]
+struct OrdersAcked(u64);
 
 /// How the economy overlay looks (the game's `EconOverlayParams`).
 #[derive(Clone, Debug, PartialEq)]
@@ -1120,6 +1137,14 @@ impl UserVm {
         self.lua.globals().raw_set("__engine_alliances", all)
     }
 
+    /// The local commands the sim has run as of the snapshot the next
+    /// [`Self::update_units`] data comes from (`Snapshot::local_acked`):
+    /// orders predicted at issue give way to the sim's queue by it.
+    /// [`Self::set_world`] sets it too.
+    pub fn set_orders_acked(&self, acked: u64) {
+        self.lua.set_app_data(OrdersAcked(acked));
+    }
+
     /// The latest data of units the interface knows (selected ones). True
     /// when what a unit may build changed (its build restrictions arrived or
     /// changed, or an upgrade was queued or done): moho then re-runs the
@@ -1135,7 +1160,7 @@ impl UserVm {
         // made once (a `&str` key is made into one per write).
         let key = |k: &str| self.lua.create_string(k);
         let (k_focus, k_fuel, k_fire_state, k_script_bits, k_paused, k_overcharge_paused, k_creator, k_auto_mode, k_auto_surface, k_submerged, k_stunned, k_guarding) = (key("focus")?, key("fuel")?, key("fireState")?, key("scriptBits")?, key("paused")?, key("overchargePaused")?, key("creator")?, key("autoMode")?, key("autoSurface")?, key("submerged")?, key("stunned")?, key("guarding")?);
-        let now = self.time();
+        let acked = self.lua.app_data_ref::<OrdersAcked>().map_or(0, |a| a.0);
         // (Moved out and back, as no Lua runs in between: no allocation.)
         let mut predicted = self.lua.app_data_mut::<PredictedOrders>().map(|mut p| std::mem::take(&mut p.0)).unwrap_or_default();
         let mut awaiting = self.lua.remove_app_data::<AwaitingDetails>();
@@ -1148,12 +1173,18 @@ impl UserVm {
                 // What this table already holds (nothing if it was just made).
                 let p = if fresh { None } else { written.0.get(&u.id) };
                 let changed = |part: &dyn Fn(&crate::engine::snapshot::UnitDetail) -> bool| p.is_none_or(|p| !part(p));
-                // An order predicted at issue (`command_issued`) the sim
-                // hasn't confirmed in 2 s (refused, or never sent): back to
-                // the sim's queue.
-                let stale_prediction = predicted.get(&u.id).is_some_and(|&at| now - at > 2.0);
-                if changed(&|p| p.commands == d.commands) || stale_prediction {
-                    predicted.remove(&u.id);
+                // Orders predicted at issue (`command_issued`) the sim has
+                // run by now (or refused): its queue tells.
+                let mut settled = false;
+                if let Some(orders) = predicted.get_mut(&u.id) {
+                    let before = orders.len();
+                    orders.retain(|o| o.sent > acked);
+                    settled = orders.len() != before;
+                    if orders.is_empty() {
+                        predicted.remove(&u.id);
+                    }
+                }
+                if changed(&|p| p.commands == d.commands) || settled {
                     let q = self.lua.create_table_with_capacity(d.commands.len(), 0)?;
                     for (i, (kind, bp, count, at)) in d.commands.iter().enumerate() {
                         let c = self.lua.create_table_with_capacity(0, 6)?;
@@ -1168,6 +1199,21 @@ impl UserVm {
                         c.raw_set("y", at[1])?;
                         c.raw_set("z", at[2])?;
                         q.raw_set(i + 1, c)?;
+                    }
+                    // Those still on their way, after it (as
+                    // `__engine_predict_command` put them, units.lua).
+                    for o in predicted.get(&u.id).into_iter().flatten() {
+                        if o.clear {
+                            q.clear()?;
+                        }
+                        let c = self.lua.create_table_with_capacity(0, 6)?;
+                        c.raw_set("type", "Script")?;
+                        c.raw_set("ID", q.raw_len() + 1)?;
+                        c.raw_set("x", u.position[0])?;
+                        c.raw_set("y", u.position[1])?;
+                        c.raw_set("z", u.position[2])?;
+                        c.raw_set("predicted", true)?;
+                        q.raw_push(c)?;
                     }
                     t.raw_set("queue", q)?;
                     // Its queued upgrades: what it may build includes theirs.
@@ -1296,6 +1342,7 @@ impl UserVm {
     /// (moho answers `GetUnitById` for any unit the player knows). Held
     /// units' basics are written again on their next read.
     pub fn set_world(&self, world: UiWorld) {
+        self.set_orders_acked(world.latest.as_ref().map_or(0, |s| s.local_acked));
         // The focus army's units that lost health since the last beat: the
         // next beat tells `gamemain.OnFocusArmyUnitDamaged` (FAF's battle
         // music counts them).
@@ -2181,7 +2228,10 @@ impl UserVm {
     /// Tells the interface about an order the player gave (moho's
     /// `OnCommandIssued(command)`, FAF's `commandmode.lua`: ends command
     /// mode unless shift-queued, per-type follow-ups, command feedback).
-    pub fn command_issued(&self, kind: crate::engine::sim::command::CommandKind, target: crate::engine::sim::command::CommandTarget, queue: bool, blueprint: Option<&str>, units: &[u32], script: Option<&crate::engine::sim::lua_data::LuaData>) -> LuaResult<()> {
+    /// `sent`: commands sent by then, this one's included
+    /// (`OrderSender::sent`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn command_issued(&self, kind: crate::engine::sim::command::CommandKind, target: crate::engine::sim::command::CommandTarget, queue: bool, blueprint: Option<&str>, units: &[u32], script: Option<&crate::engine::sim::lua_data::LuaData>, sent: u64) -> LuaResult<()> {
         let cmd = self.user_command(kind, target, queue, blueprint, units, script)?;
         // A script order (an enhancement) is in its units' queues before
         // FAF hears of it, as moho's are (units.lua).
@@ -2189,9 +2239,10 @@ impl UserVm {
             if let Some(f) = self.lua.globals().raw_get::<Option<LuaFunction>>("__engine_predict_command")? {
                 f.call::<()>((units, "Script", !queue))?;
             }
-            let now = self.time();
             let mut predicted = self.lua.remove_app_data::<PredictedOrders>().unwrap_or_default();
-            predicted.0.extend(units.iter().map(|&u| (u, now)));
+            for &u in units {
+                predicted.0.entry(u).or_default().push(PredictedOrder { clear: !queue, sent });
+            }
             self.lua.set_app_data(predicted);
         }
         let import: LuaFunction = self.lua.globals().get("import")?;
