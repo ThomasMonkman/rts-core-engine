@@ -1,5 +1,7 @@
-# Builds and tests on Linux (the Mac is the development machine; Windows and
-# macOS runners bill extra on a private repo).
+# Builds and tests on Linux and Windows, x64 and arm64: the sim must be
+# bit-identical across platforms, and clippy and the build differ per target
+# (Windows-only lints have broken develop before). The Mac is the development
+# machine, so macOS isn't run here.
 # CI has no game data (../fa, the game install, the vault maps), so the tests
 # that need it skip (RTS_SKIP_DATA_TESTS): this catches build breaks, unit
 # tests, the data-free suites and, on Mesa's software GPU, the shader lab.
@@ -23,9 +25,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RTS_SKIP_DATA_TESTS: "1"
-  # The shader lab fails without a GPU adapter where it would skip
-  # (src/render/shader_lab.rs): lavapipe is installed below.
-  RTS_REQUIRE_GPU: "1"
   # A fresh CI checkout gains nothing from incremental builds.
   CARGO_INCREMENTAL: "0"
   # No debug info: the test binaries with it fill the runner's ~14 GB disk
@@ -44,9 +43,24 @@ env:
   CARGO_PROFILE_TEST_OPT_LEVEL: "0"
 
 jobs:
-  test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+  platform:
+    name: test (${{ matrix.leg.name }})
+    runs-on: ${{ matrix.leg.runner }}
+    # Windows builds are much slower than Linux.
+    timeout-minutes: ${{ matrix.leg.os == 'windows' && 120 || 60 }}
+    strategy:
+      # Every platform reports, not just the first to fail.
+      fail-fast: false
+      matrix:
+        leg:
+          - { name: linux, os: linux, runner: ubuntu-24.04 }
+          - { name: linux-arm64, os: linux, runner: ubuntu-24.04-arm }
+          - { name: windows, os: windows, runner: windows-latest }
+          - { name: windows-arm64, os: windows, runner: windows-11-arm }
+    defaults:
+      run:
+        # Git's bash on Windows: the same commands everywhere.
+        shell: bash
     steps:
       - uses: actions/checkout@v7
         with:
@@ -55,15 +69,49 @@ jobs:
       # cpal links ALSA (docs/guides/packaging.md); Vulkan, X11 and Wayland load at run time.
       # mesa-vulkan-drivers is lavapipe, the software GPU the shader lab draws on.
       - name: Linux packages
+        if: matrix.leg.os == 'linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev mesa-vulkan-drivers
+
+      # The shader lab fails without a GPU adapter where it would skip
+      # (src/render/shader_lab.rs): Linux has lavapipe above. The Windows
+      # runners have no Vulkan / DX12 adapter we can count on, so it may skip there.
+      - name: Require a GPU (Linux)
+        if: matrix.leg.os == 'linux'
+        run: echo "RTS_REQUIRE_GPU=1" >> "$GITHUB_ENV"
+
+      # The arm64 Windows image may not ship rustup: install it if missing
+      # (as release.yml).
+      - name: rustup (Windows arm64)
+        if: matrix.leg.name == 'windows-arm64'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            Invoke-WebRequest https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe -OutFile "$env:RUNNER_TEMP\rustup-init.exe"
+            & "$env:RUNNER_TEMP\rustup-init.exe" -y --default-toolchain none --profile minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "$env:USERPROFILE\.cargo\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          }
+
+      # ring needs clang to build for aarch64-pc-windows-msvc (MSVC's cl.exe
+      # can't assemble its arm64 code): put the image's LLVM on PATH.
+      - name: clang (Windows arm64)
+        if: matrix.leg.name == 'windows-arm64'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            $llvm = "$env:ProgramFiles\LLVM\bin"
+            if (-not (Test-Path "$llvm\clang.exe")) { throw "no clang on this image (looked in $llvm)" }
+            $llvm | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          }
 
       # The pinned nightly from rust-toolchain.toml.
       - name: Toolchain
         run: rustup toolchain install
 
       # The compiled dependencies (target/ minus our crates) and the cargo
-      # registry as one archive, keyed by Cargo.lock and the toolchain. Only
-      # develop saves it; pull requests restore develop's.
+      # registry as one archive, keyed by Cargo.lock, the toolchain and the
+      # runner's OS and architecture. Only develop saves it; pull requests
+      # restore develop's.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
@@ -88,3 +136,20 @@ jobs:
       - name: Disk
         if: always()
         run: df -h .
+
+  # The check develop's branch rule requires, by this name: passes only when
+  # every platform does. It runs even when one failed or was cancelled
+  # (`always`): a skipped job would count as passed.
+  test:
+    name: test
+    needs: platform
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every platform passed
+        env:
+          RESULT: ${{ needs.platform.result }}
+        run: |
+          echo "platforms: $RESULT"
+          [ "$RESULT" = success ]

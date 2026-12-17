@@ -31,13 +31,25 @@ use crate::engine::api::mesh::Shading;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// The adapter's name, once [`device`] has found one.
+static ADAPTER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// A device on whatever adapter the machine has; `None` (the test skips)
-/// without one, unless `RTS_REQUIRE_GPU` is set.
+/// without one (or, in CI, on Windows' software rasteriser), unless
+/// `RTS_REQUIRE_GPU` is set.
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let found = pollster::block_on(async {
         let (_, adapter) = rts_core_engine::hardware::windowless_adapter().await.ok()?;
         let info = adapter.get_info();
         eprintln!("shader lab: {} ({:?})", info.name, info.backend);
+        // Windows' software rasteriser (WARP), all a GPU-less Windows CI
+        // runner has: the sheet ran on past ten minutes there. Skipped in CI
+        // (`CI`, which GitHub sets) as no adapter is; Linux CI draws the lab
+        // on lavapipe. A local run on WARP still draws it.
+        if info.name.contains("Microsoft Basic Render Driver") && std::env::var_os("CI").is_some() {
+            return None;
+        }
+        let _ = ADAPTER.set(info.name.clone());
         adapter.request_device(&wgpu::DeviceDescriptor { label: Some("shader lab"), ..Default::default() }).await.ok()
     });
     if found.is_none() {
@@ -382,6 +394,21 @@ const ACROSS: u32 = 8;
 const SHIFT: f64 = 0.35;
 const NOISE: f64 = 1.5;
 
+/// [`SHIFT`] for llvmpipe with 128-bit vectors (arm64's NEON; x86's AVX2 is
+/// 256-bit): it rounds every shader the same way, 0.4 to 0.7 brighter than
+/// the golden on GitHub's arm64 Linux runner, where x86's lavapipe, the Mac
+/// and real GPUs stay under 0.35. A changed shader constant still moves a
+/// tile several units (one 4% darker: about 10).
+const SHIFT_LLVMPIPE_128: f64 = 1.0;
+
+/// The average-colour limit for the adapter the lab drew on.
+fn shift_limit() -> f64 {
+    match ADAPTER.get() {
+        Some(name) if name.contains("llvmpipe") && name.contains("128 bits") => SHIFT_LLVMPIPE_128,
+        _ => SHIFT,
+    }
+}
+
 /// Every pixel shader of the unit pass on the lab's sphere, against the
 /// golden sheet. Tiles run in `Ps::ALL`'s order, eight shaders to a row.
 /// Re-record: `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine unit_shaders_match`.
@@ -456,8 +483,8 @@ fn unit_shaders_match_their_sheet() {
         let (ours, theirs) = (tiles(&sheet, index as u32), tiles(&want, index as u32));
         let (shift, noise) = (golden::shift(&ours, &theirs), golden::difference(&ours, &theirs, 0).mean);
         worst = (worst.0.max(shift), worst.1.max(noise));
-        if shift >= SHIFT || noise >= NOISE {
-            differing.push(format!("{name}: average colour off by {shift:.2} (limit {SHIFT}), mean difference {noise:.2} (limit {NOISE})"));
+        if shift >= shift_limit() || noise >= NOISE {
+            differing.push(format!("{name}: average colour off by {shift:.2} (limit {}), mean difference {noise:.2} (limit {NOISE})", shift_limit()));
         }
     }
     eprintln!("shader lab: the sheet's worst shader is off by {:.3} in average colour and {:.3} in mean difference", worst.0, worst.1);
