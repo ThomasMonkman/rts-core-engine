@@ -94,6 +94,30 @@ ForkThread(function()
                 check(math.abs(h - math.pi / 2) < 0.2, 'a T1 tank on a small point faces sideways: ' .. h)
             end
         end
+        -- A T3 bot's fold clip pitches its root (and AttachPoint) 12.6
+        -- degrees; hung bone to bone, the bot tilts that much against the
+        -- transport (the real one: about 12, from 2-decimal quaternions).
+        -- T2s have no fold clip and hang level.
+        WaitTicks(30)
+        local function up(e)
+            local q = e:GetOrientation()
+            local x, y, z, w = q[1], q[2], q[3], q[4]
+            return Vector(2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w))
+        end
+        local function tilt(u, t)
+            local a, b = up(u), up(t)
+            return math.deg(math.acos(math.min(1, a[1] * b[1] + a[2] * b[2] + a[3] * b[3])))
+        end
+        lane = lanes[4]
+        for i, u in lane.units do
+            if u:IsUnitState('Attached') and lane.c[i] ~= 'uel0201' then
+                local want = lane.c[i] == 'uel0303' and 12.6 or 0
+                local got = tilt(u, lane.tr)
+                check(math.abs(got - want) < 1, 'lane 4 unit ' .. i .. ' (' .. lane.c[i] .. ') hangs tilted ' .. got .. ' degrees, not ' .. want)
+                local a, b = u:GetPosition('AttachPoint'), lane.tr:GetPosition(lane.got[u:GetEntityId()])
+                check(VDist3(a, b) < 0.05, 'lane 4 unit ' .. i .. ': still at its bone once folded (' .. VDist3(a, b) .. ' off)')
+            end
+        end
         note('aboard ' .. table.getn(lanes[1].tr:GetCargo()) .. ' ' .. table.getn(lanes[2].tr:GetCargo()) .. ' ' .. table.getn(lanes[3].tr:GetCargo()) .. ' ' .. table.getn(lanes[4].tr:GetCargo()))
     end)
     if not ok then check(false, tostring(err)) end

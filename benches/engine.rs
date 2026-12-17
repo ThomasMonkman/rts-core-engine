@@ -1599,7 +1599,7 @@ fn poses(c: &mut Criterion) {
         world.attach(child, Attachment { parent: walker, parent_bone: Some(deepest), self_bone: None });
     }
     c.bench_function("attachments/follow 100 on posed walker bones", |b| {
-        b.iter(|| world.follow_attachments_posed(|p, bone| manips.of(p.id).next().is_some().then(|| pose::bone_world(p, Some(bone), Some(&manips), None, Some(&clips)).0)))
+        b.iter(|| world.follow_attachments_posed(|p, bone| manips.of(p.id).next().is_some().then(|| pose::bone_world(p, Some(bone), Some(&manips), None, Some(&clips)))))
     });
 }
 

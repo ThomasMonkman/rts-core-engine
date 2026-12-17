@@ -1563,7 +1563,7 @@ impl EntityWorld {
 
     /// [`EntityWorld::attach`] onto the parent bone as `posed` places it
     /// (manipulators applied: sliders, aims, clips), else its rest pose.
-    pub fn attach_posed(&mut self, child: EntityId, attachment: Attachment, posed: impl Fn(&Entity, u32) -> Option<FxVec3>) {
+    pub fn attach_posed(&mut self, child: EntityId, attachment: Attachment, posed: impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) {
         let Some(i) = self.index(child) else { return };
         if self.dense[i].kind == EntityKind::Unit {
             self.unit_epoch += 1;
@@ -1579,7 +1579,7 @@ impl EntityWorld {
 
     /// Puts attached entity `i` where `a` says, if its parent still exists:
     /// on the parent bone as `posed` places it (else its rest pose).
-    fn snap(&mut self, i: usize, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<FxVec3>) {
+    fn snap(&mut self, i: usize, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) {
         let Some(bone_at) = self.parent_bone_at(a, posed) else { return };
         let pose = self.snapped(i, a, bone_at, posed);
         self.place_snapped(i, pose);
@@ -1587,27 +1587,35 @@ impl EntityWorld {
 
     /// Where attachment `a`'s parent bone is (as `posed` places it, else
     /// its rest pose), and the parent's facing; `None` if the parent is gone.
-    fn parent_bone_at(&self, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<FxVec3>) -> Option<(FxVec3, FxQuat, FxQuat)> {
+    fn parent_bone_at(&self, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) -> Option<(FxVec3, FxQuat, FxQuat)> {
         let p = self.get(a.parent)?;
         let (bone_at, bone_facing) = match a.parent_bone {
             Some(CENTRE_BONE) => (p.collision_centre(), p.orientation),
-            bone => (bone.and_then(|b| posed(p, b)).unwrap_or_else(|| p.bone_world_position(bone)), p.bone_world_rotation(bone)),
+            bone => bone.and_then(|b| posed(p, b)).unwrap_or_else(|| (p.bone_world_position(bone), p.bone_world_rotation(bone))),
         };
         Some((bone_at, p.orientation, bone_facing))
     }
 
     /// The facing and position attached entity `i` takes with its parent
     /// bone at `bone_at` ([`EntityWorld::parent_bone_at`]). Reads only `i`.
-    fn snapped(&self, i: usize, a: Attachment, (bone_at, orientation, bone_facing): (FxVec3, FxQuat, FxQuat), posed: &impl Fn(&Entity, u32) -> Option<FxVec3>) -> (FxQuat, FxVec3) {
+    fn snapped(&self, i: usize, a: Attachment, (bone_at, orientation, bone_facing): (FxVec3, FxQuat, FxQuat), posed: &impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) -> (FxQuat, FxVec3) {
         let c = &self.dense[i];
-        let orientation = if c.cold.bone_facing { bone_facing } else { orientation };
-        let target = bone_at + orientation.rotate(c.cold.parent_offset);
-        // Cargo hangs by its bone as posed (a T3 bot's `AttachPoint` stands
-        // 0.2 above its rest pose), turned to the new facing.
-        let posed_bone = a.self_bone.filter(|_| c.cold.bone_facing).and_then(|b| posed(c, b));
-        let bone = match posed_bone {
-            Some(wp) => c.position + orientation.rotate(c.orientation.conjugate().rotate(wp - c.position)),
-            None => c.bone_world_position_facing(a.self_bone, orientation),
+        // Cargo hangs by its bone as posed, bone frame to bone frame: the
+        // unit turns so its bone faces as the parent's does. A T3 bot's fold
+        // clip (`TransportAnimation`) lifts its root 0.2 and pitches it 12.6
+        // degrees, so the real game's bot hangs that much nose-down
+        // (dev/probes probe_transportslots).
+        let frame = if c.cold.bone_facing { bone_facing } else { orientation };
+        let target = bone_at + frame.rotate(c.cold.parent_offset);
+        let self_frame = a.self_bone.filter(|_| c.cold.bone_facing).map(|b| posed(c, b).unwrap_or_else(|| (c.bone_world_position(Some(b)), c.bone_world_rotation(Some(b)))));
+        let (orientation, bone) = match self_frame {
+            Some((wp, wq)) => {
+                let unturn = c.orientation.conjugate();
+                // (A clip-posed rotation needn't be unit length.)
+                let facing = frame.mul(unturn.mul(wq).normalized().conjugate()).normalized();
+                (facing, c.position + facing.rotate(unturn.rotate(wp - c.position)))
+            }
+            None => (frame, c.bone_world_position_facing(a.self_bone, frame)),
         };
         let p = FxVec3 {
             x: target.x - (bone.x - c.position.x),
@@ -1655,7 +1663,7 @@ impl EntityWorld {
     }
 
     /// [`EntityWorld::follow_attachments_posed`] with its parallel threshold.
-    pub fn follow_attachments_posed(&mut self, posed: impl Fn(&Entity, u32) -> Option<FxVec3> + Sync) {
+    pub fn follow_attachments_posed(&mut self, posed: impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)> + Sync) {
         self.follow_attachments_posed_with(posed, FOLLOW_PARALLEL_MIN);
     }
 
@@ -1674,7 +1682,7 @@ impl EntityWorld {
     /// wave's poses are computed (in parallel from `parallel_min` children)
     /// and then applied serially in id order, so the result is the same for
     /// any thread count. Nearly always a single wave.
-    pub fn follow_attachments_posed_with(&mut self, posed: impl Fn(&Entity, u32) -> Option<FxVec3> + Sync, parallel_min: usize) {
+    pub fn follow_attachments_posed_with(&mut self, posed: impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)> + Sync, parallel_min: usize) {
         use rayon::prelude::*;
         if self.children.is_empty() {
             return;
