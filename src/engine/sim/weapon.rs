@@ -407,6 +407,52 @@ impl WeaponState {
         restrictions_allow(&self.only_allow, &self.disallow, cat)
     }
 
+    /// Whether it can attack `target` at all (moho's check, MohoEngine.dll
+    /// 0x102b15c0): for a unit, its layer in the weapon's fire layers and
+    /// its categories through `TargetRestrictOnlyAllow` /
+    /// `TargetRestrictDisallow` (0x102b1440); for a ground point, `Land`
+    /// above water or `Water` below. A disabled `IgnoreIfDisabled` weapon
+    /// can't (FA exe 0x6dc028); other disabled weapons can.
+    pub fn can_attack(&self, target: RangeTarget) -> bool {
+        (self.enabled || !self.ignore_if_disabled)
+            && match target {
+                RangeTarget::Unit { layer, category } => self.fire_target_layers.intersects(layer) && self.allows(category),
+                RangeTarget::Ground { layer } => self.fire_target_layers.intersects(layer),
+            }
+    }
+
+    /// The blueprint heading arc (`HeadingArcCenter` / `HeadingArcRange`)
+    /// as a test of bearings, for a body facing `body_heading`.
+    fn heading_arc_at(&self, body_heading: Fx) -> HeadingTest {
+        match self.heading_arc {
+            None => HeadingTest::All,
+            Some((centre, range)) => HeadingTest::new(body_heading + centre - range, body_heading + centre + range),
+        }
+    }
+
+    /// Where the heading arc's bearing is taken from: the weapon bone
+    /// (moho's +0xa8: the last aim's muzzle, else its pitch, else its yaw
+    /// bone; ours the fire control's), as posed when the weapon has a
+    /// target (MohoEngine.dll 0x102b1ac3, 0x102b1adc). Without an arc it
+    /// doesn't matter: the unit's position.
+    fn arc_origin(&self, unit: &crate::engine::sim::entity::Entity) -> FxVec3 {
+        match self.heading_arc {
+            Some(_) => self.muzzle_posed.unwrap_or_else(|| unit.bone_world_position(self.muzzle_bone.or(self.pitch_bone).or(self.aim_bone))),
+            None => unit.position(),
+        }
+    }
+
+    /// Moho's range test of point `p` for this weapon on `unit`
+    /// (`UnitWeapon` 0x102b1be0 -> 0x102b19a0, the one the fire task runs):
+    /// `MaxRadius` and `MinRadius` in XZ from the unit's position, the
+    /// height limit, the heading arc off the body's heading.
+    pub fn range_code(&self, unit: &crate::engine::sim::entity::Entity, p: FxVec3) -> Reach {
+        let at = unit.position();
+        let height = self.max_height_diff.map(|limit| (at.y, limit));
+        let (max2, min2) = (self.max_radius.saturating_mul(self.max_radius), self.min_radius.saturating_mul(self.min_radius));
+        range_test(max2, min2, height, self.heading_arc_at(unit.orientation.heading()), self.arc_origin(unit), p, dist2_xz(p, at))
+    }
+
     pub fn new(unit: EntityId, index: u32) -> Self {
         Self {
             unit,
@@ -1211,22 +1257,17 @@ impl Weapons {
     /// MohoEngine.dll 0x101c41f0), which sizes a hovering aircraft's circle
     /// (`CalcCirclingOrientation`) and here also the attack approach. The
     /// first weapon in blueprint order (FAF lists a unit's main weapon
-    /// first) whose check (0x102b15c0) passes: for a unit, its layer in the
-    /// weapon's fire layers and its categories through
-    /// `TargetRestrictOnlyAllow` / `TargetRestrictDisallow` (0x102b1440); for
-    /// a ground point, `Land` above water or `Water` below. Moho checks
+    /// first) whose check passes ([`WeaponState::can_attack`]). Moho checks
     /// nothing else (enabled, manual fire, range). A Soul Ripper's guns (30),
     /// not its anti-air missiles (60, layer caps `Air|Land` but only allowed
     /// `AIR`), against a land unit.
     pub fn range_for(&self, unit: EntityId, target: RangeTarget) -> Option<Fx> {
-        self.of(unit)
-            .iter()
-            .filter(|w| w.enabled || !w.ignore_if_disabled)
-            .find(|w| match target {
-                RangeTarget::Unit { layer, category } => w.fire_target_layers.intersects(layer) && w.allows(category),
-                RangeTarget::Ground { layer } => w.fire_target_layers.intersects(layer),
-            })
-            .map(|w| w.max_radius)
+        self.target_weapon(unit, target).map(|w| w.max_radius)
+    }
+
+    /// The weapon [`Weapons::range_for`] picks.
+    pub fn target_weapon(&self, unit: EntityId, target: RangeTarget) -> Option<&WeaponState> {
+        self.of(unit).iter().find(|w| w.can_attack(target))
     }
 
     /// Whether any of a unit's weapons fires at the ground on `layer`
@@ -1239,30 +1280,70 @@ impl Weapons {
 
     /// Whether a unit with an attack order is in range of its target: when
     /// moho's attack task sets it as the attacker's desired target
-    /// (`CUnitAttackTargetTask` state 3, MohoEngine.dll 0x101dfba5: the
-    /// attacker's vtable +0x44, 0x101c4460, for the weapon
-    /// [`Weapons::range_for`] picks). That runs the weapon's own range test
-    /// (0x102b1be0, the fire task's) on the target's position, a structure's
-    /// centre like any unit's, from the attacker's position: ours tests
-    /// `MaxRadius` in XZ. (Moho's test also fails inside `MinRadius`, beyond
-    /// the height limit, outside the weapon's heading arc and for a disabled
-    /// weapon; the task then keeps moving. Not modelled.) A unit that can't
-    /// move is never out of range: the task sets the target as it starts
-    /// (state 1, 0x101df850..0x101df903).
+    /// ([`Weapons::attack_stand`] is [`AttackStand::InRange`]).
+    /// A unit that can't move is always in range: the task sets the target
+    /// as it starts (state 1, MohoEngine.dll 0x101df850..0x101df903).
     pub fn in_attack_range(&self, world: &EntityWorld, terrain: Option<&Terrain>, unit: EntityId, target: WeaponTarget) -> bool {
-        let Some(me) = world.get(unit) else { return false };
-        if me.unit.as_deref().is_some_and(|d| d.motion_params.kind == crate::engine::sim::movement::MotionKind::None) {
-            return true;
-        }
+        immobile(world, unit) || self.attack_stand(world, terrain, unit, target) == Some(AttackStand::InRange)
+    }
+
+    /// Where a unit with an attack order stands against its target, by the
+    /// tests of moho's attack task while it moves (`CUnitAttackTargetTask`
+    /// update MohoEngine.dll 0x101df700, state 3 from 0x101dfaf0), in its
+    /// order:
+    /// - in range (0x101dfba5): the attacker's vtable +0x44 (0x101c4460)
+    ///   for the weapon [`Weapons::range_for`] picks: enabled (+0xac), able
+    ///   to attack the target, and its range test 0
+    ///   ([`WeaponState::range_code`], on the target's own position, a
+    ///   structure's centre like any unit's). The task then sets the
+    ///   desired target and stops moving.
+    /// - too close (0x101dfc53): vtable +0x4c (0x101c45e0) over all the
+    ///   weapons that can attack the target: none of them enabled with
+    ///   range test 0, and one of them inside its `MinRadius` (test 1). The
+    ///   task then backs off (state 2, 0x101df927).
+    /// - otherwise it keeps moving toward the target: beyond the picked
+    ///   weapon's reach ([`AttackStand::Closing`]), or within it but outside
+    ///   its heading arc ([`AttackStand::OutsideArc`]; or disabled, or
+    ///   beyond its height limit: `Closing`).
+    ///
+    /// A unit that can't move is always in range. `None`: no weapon can
+    /// attack the target, or it's gone.
+    pub fn attack_stand(&self, world: &EntityWorld, terrain: Option<&Terrain>, unit: EntityId, target: WeaponTarget) -> Option<AttackStand> {
+        let me = world.get(unit)?;
         let (p, kind) = match target {
             WeaponTarget::Entity(t) => {
-                let Some(e) = world.get(t).filter(|e| !e.destroyed) else { return false };
-                let Some(kind) = RangeTarget::of(e, terrain) else { return false };
-                (e.position(), kind)
+                let e = world.get(t).filter(|e| !e.destroyed)?;
+                (e.position(), RangeTarget::of(e, terrain)?)
             }
             WeaponTarget::Ground(p) => (p, RangeTarget::ground(terrain, p)),
         };
-        self.range_for(unit, kind).is_some_and(|r| dist2_xz(p, me.position()) <= r.saturating_mul(r))
+        if immobile(world, unit) {
+            return Some(AttackStand::InRange);
+        }
+        let w = self.target_weapon(unit, kind)?;
+        let code = w.range_code(me, p);
+        if w.enabled && code == Reach::InRange {
+            return Some(AttackStand::InRange);
+        }
+        // (vtable +0x4c: an enabled weapon in range ends the search.)
+        let mut too_close = None;
+        for o in self.of(unit).iter().filter(|o| o.can_attack(kind)) {
+            match if o.index == w.index { code } else { o.range_code(me, p) } {
+                Reach::InRange if o.enabled => {
+                    too_close = None;
+                    break;
+                }
+                Reach::TooClose => too_close = Some(too_close.unwrap_or(Fx::ZERO).max(o.min_radius)),
+                _ => {}
+            }
+        }
+        if let Some(min_radius) = too_close {
+            return Some(AttackStand::TooClose { min_radius, max_radius: w.max_radius });
+        }
+        Some(match (code, w.heading_arc) {
+            (Reach::OutsideArc, Some((centre, range))) => AttackStand::OutsideArc { centre, range },
+            _ => AttackStand::Closing,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -1547,9 +1628,34 @@ type SearchKey = (usize, Reach, bool, Fx, EntityId);
 /// angle score, times a distance one; MohoEngine.dll 0x1071c1f0).
 const SEARCH_PENALTY: Fx = Fx::const_from_int(4);
 
+/// Where a unit on an attack order stands against its target
+/// ([`Weapons::attack_stand`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttackStand {
+    /// Its weapon can fire on it: the order's target becomes the desired
+    /// target and the unit holds.
+    InRange,
+    /// Inside a weapon's `MinRadius` (the largest of those too close), and
+    /// no weapon in range: the unit backs off. `max_radius` is the picked
+    /// weapon's.
+    TooClose { min_radius: Fx, max_radius: Fx },
+    /// Within the picked weapon's reach but outside its heading arc
+    /// (`HeadingArcCenter` / `HeadingArcRange`, radians off the body's
+    /// heading).
+    OutsideArc { centre: Fx, range: Fx },
+    /// Anything else: beyond its reach, above or below its height limit, or
+    /// the weapon disabled. The unit closes on the target.
+    Closing,
+}
+
+/// Whether a unit can't move (`Physics.MotionType` `RULEUMT_None`).
+fn immobile(world: &EntityWorld, unit: EntityId) -> bool {
+    world.get(unit).and_then(|e| e.unit.as_deref()).is_some_and(|d| d.motion_params.kind == crate::engine::sim::movement::MotionKind::None)
+}
+
 /// Moho's range test of a point (MohoEngine.dll 0x102b19a0), in its order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Reach {
+pub enum Reach {
     InRange,
     /// Within `MinRadius` (moho: at or inside; a weapon without one has no
     /// such band).
@@ -1793,14 +1899,15 @@ fn advance_target(
     // The blueprint's heading arc (`HeadingArcCenter` / `HeadingArcRange`):
     // the bearing from the weapon, off the body's heading (moho's range
     // test, 0x102b1b38).
+    // ([`WeaponState::range_code`]'s test, with the arc kept between ticks.)
     let heading_arc = match w.heading_arc {
         None => HeadingTest::All,
-        Some((centre, range)) => {
+        Some(_) => {
             let body_heading = unit.orientation.heading();
             match w.heading_arc_test {
                 Some((h, t)) if h == body_heading => t,
                 _ => {
-                    let t = HeadingTest::new(body_heading + centre - range, body_heading + centre + range);
+                    let t = w.heading_arc_at(body_heading);
                     w.heading_arc_test = Some((body_heading, t));
                     t
                 }
@@ -1809,13 +1916,7 @@ fn advance_target(
     };
     let (max2, min2) = (w.max_radius.saturating_mul(w.max_radius), w.min_radius.saturating_mul(w.min_radius));
     let height = w.max_height_diff.map(|limit| (unit.position().y, limit));
-    // The heading arc's bearing is from the weapon bone (moho's +0xa8: the
-    // last aim's muzzle, else its pitch, else its yaw bone; ours the fire
-    // control's), as posed when the weapon has a target (0x102b1adc).
-    let arc_origin = match w.heading_arc {
-        Some(_) => w.muzzle_posed.unwrap_or_else(|| unit.bone_world_position(w.muzzle_bone.or(w.pitch_bone).or(w.aim_bone))),
-        None => at,
-    };
+    let arc_origin = w.arc_origin(unit);
     let range_at = |p: FxVec3, d: Fx| range_test(max2, min2, height, heading_arc, arc_origin, p, d);
     let range_of = |p: FxVec3| range_at(p, dist2_xz(p, at));
     let turns_to = (w.slaved_to_body || w.auto_initiate) && data.motion_params.kind != crate::engine::sim::movement::MotionKind::None;
@@ -3382,6 +3483,67 @@ mod tests {
         assert!(at(&ws, &w, WeaponTarget::Entity(outside)));
         w.destroy(outside);
         assert!(at(&ws, &w, WeaponTarget::Entity(outside)));
+    }
+
+    /// Moho's attack task is in range only when the picked weapon's whole
+    /// range test passes and it's enabled (MohoEngine.dll 0x101c4460), and
+    /// backs off when a weapon is inside its `MinRadius` and none is in
+    /// range (0x101c45e0).
+    #[test]
+    fn attack_stand_runs_the_weapons_whole_range_test() {
+        use crate::engine::sim::movement::MotionKind;
+        let mut w = EntityWorld::default();
+        let me = unit(&mut w, 1, 0.0, 0.0);
+        w.get_mut(me).unwrap().unit.as_mut().unwrap().motion_params.kind = MotionKind::Land;
+        let near = unit(&mut w, 2, 3.0, 0.0);
+        let ahead = unit(&mut w, 2, 0.0, 10.0);
+        let behind = unit(&mut w, 2, 0.0, -10.0);
+        let high = unit(&mut w, 2, 10.0, 0.0);
+        w.set_position(high, FxVec3::from_f64(10.0, 40.0, 0.0));
+        let mut ws = Weapons::default();
+        gun(&mut ws, me);
+        ws.get_mut(me, 1).min_radius = Fx::from_num(5);
+        let stand = |ws: &Weapons, t| ws.attack_stand(&w, None, me, WeaponTarget::Entity(t));
+        let (five, eighteen) = (Fx::from_num(5), Fx::from_num(18));
+        assert_eq!(stand(&ws, near), Some(AttackStand::TooClose { min_radius: five, max_radius: eighteen }));
+        assert!(!ws.in_attack_range(&w, None, me, WeaponTarget::Entity(near)));
+        assert_eq!(stand(&ws, ahead), Some(AttackStand::InRange));
+        assert_eq!(stand(&ws, behind), Some(AttackStand::InRange));
+        // The heading arc: 30 degrees either side of the nose.
+        let range = Fx::from_num(30) * Fx::PI / 180;
+        ws.get_mut(me, 1).heading_arc = Some((Fx::ZERO, range));
+        assert_eq!(stand(&ws, ahead), Some(AttackStand::InRange));
+        assert_eq!(stand(&ws, behind), Some(AttackStand::OutsideArc { centre: Fx::ZERO, range }));
+        assert!(!ws.in_attack_range(&w, None, me, WeaponTarget::Entity(behind)));
+        ws.get_mut(me, 1).heading_arc = None;
+        // The height limit.
+        assert_eq!(stand(&ws, high), Some(AttackStand::InRange));
+        ws.get_mut(me, 1).max_height_diff = Some(Fx::from_num(5));
+        assert_eq!(stand(&ws, high), Some(AttackStand::Closing));
+        ws.get_mut(me, 1).max_height_diff = None;
+        // Disabled: never in range (it still picks the weapon).
+        ws.get_mut(me, 1).enabled = false;
+        assert_eq!(stand(&ws, ahead), Some(AttackStand::Closing));
+        assert!(!ws.in_attack_range(&w, None, me, WeaponTarget::Entity(ahead)));
+        assert_eq!(stand(&ws, near), Some(AttackStand::TooClose { min_radius: five, max_radius: eighteen }), "too close counts disabled weapons");
+        ws.get_mut(me, 1).enabled = true;
+        // Another weapon in range of it: no backing off (nor in range: only
+        // the picked weapon's test counts for that).
+        let s = ws.get_mut(me, 2);
+        s.max_radius = Fx::from_num(10);
+        s.fire_target_layers = LayerMask::LAND;
+        assert_eq!(stand(&ws, near), Some(AttackStand::Closing));
+        // Backing off: straight away from the target to its scan radius
+        // when that's in the band, else the stop distance.
+        use crate::engine::sim::movement::backoff_point;
+        let (from, o) = (FxVec3::from_f64(3.0, 0.0, 0.0), FxVec3::default());
+        let p = backoff_point(from, o, Fx::ZERO, Fx::from_num(12), five, eighteen);
+        assert_eq!((p.x, p.z), (Fx::from_num(12), Fx::ZERO));
+        let p = backoff_point(from, o, Fx::ZERO, Fx::from_num(20), five, eighteen);
+        assert_eq!((p.x, p.z), (eighteen - Fx::from_num(1.8), Fx::ZERO));
+        // (Too narrow a band for that: halfway.)
+        let p = backoff_point(FxVec3::from_f64(0.0, 0.0, -1.0), o, Fx::ZERO, Fx::ZERO, Fx::from_num(17), eighteen);
+        assert_eq!((p.x, p.z), (Fx::ZERO, -Fx::from_num(17.5)));
     }
 
     /// Real game `probe_retarget`: a weapon whose target dies with another
