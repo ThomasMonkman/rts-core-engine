@@ -471,7 +471,19 @@ fn retarget(lua: &Lua, army: u32, id: crate::engine::sim::command::CommandId, ta
     if kind == CommandKind::BuildMobile && lua.app_data_ref::<crate::engine::api::construction::Builds>().is_some_and(|b| b.started_commands().contains(&id)) {
         return;
     }
-    lua.app_data_mut::<Commands>().expect("Commands not in app_data").set_target(id, target);
+    let focus = {
+        let mut c = lua.app_data_mut::<Commands>().expect("Commands not in app_data");
+        c.set_target(id, target);
+        c.get(id).and_then(|c| c.focus)
+    };
+    // A ferry order's beacon (its focus unit, made at the order's point,
+    // `transport::ferry_tasks`) goes with its waypoint; units ordered onto
+    // the beacon follow it there.
+    if kind == CommandKind::Ferry
+        && let (Some(beacon), CommandTarget::Ground(p)) = (focus, target)
+        && crate::engine::api::ferry::is_beacon(lua, beacon) {
+        entity::world(lua).set_position(beacon, p);
+    }
 }
 
 /// Moho's `Sim::LuaSimCallback`: `DoCallback(Func, Args, units)` from FAF's

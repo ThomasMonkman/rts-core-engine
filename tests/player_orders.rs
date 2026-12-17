@@ -265,6 +265,37 @@ fn a_dragged_waypoint_moves_the_order() {
     }
 }
 
+/// A ferry route's waypoint dragged: the beacon (the order's focus unit,
+/// made where the route was set) goes with it, so units sent to the beacon
+/// gather at the new spot.
+#[test]
+fn a_dragged_ferry_waypoint_takes_its_beacon() {
+    let Some((mut engine, _, _)) = setup() else { return };
+    let transport: u32 = engine
+        .sim_lua()
+        .load("return tonumber(CreateUnitHPR('uea0104', 'ARMY_1', 400, GetTerrainHeight(400, 560) + 8, 560, 0, 0, 0):GetEntityId())")
+        .eval()
+        .expect("transport");
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 0, PlayerCommand { kind: CommandKind::Ferry, ..move_to(1, &[transport], 420.0, 640.0) });
+    for _ in 0..3 {
+        engine.tick().unwrap();
+    }
+    let (id, beacon) = {
+        let c = engine.sim_lua().app_data_ref::<Commands>().unwrap();
+        let cmd = c.queue(transport).find(|c| c.kind == CommandKind::Ferry).expect("ferry order");
+        (cmd.id, cmd.focus.expect("a beacon"))
+    };
+    let p = position(&engine, beacon);
+    assert!((p.0 - 420.0).abs() < 0.5 && (p.1 - 640.0).abs() < 0.5, "beacon made at the route's point: {p:?}");
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 1, PlayerCommand { units: Vec::new(), target: ground(380.0, 600.0), retarget: Some(id), ..move_to(1, &[], 0.0, 0.0) });
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    let p = position(&engine, beacon);
+    assert!((p.0 - 380.0).abs() < 0.5 && (p.1 - 600.0).abs() < 0.5, "beacon moved with the waypoint: {p:?}");
+}
+
 #[test]
 fn queued_orders_append_and_stop_clears() {
     let Some((mut engine, tanks, enemy)) = setup() else { return };
