@@ -216,6 +216,15 @@ it and red (`0xD8D80000`) where not, and its skirt and the skirts of the standin
 outlined 0.1 world units wide in those colours at alpha 216/255 (MohoEngine.dll 0x104194d7, 0x103f144a; real
 FAF `probe_gfx_ghost`: bloom adds the same to the ghost in both, +37/+50/+22 against ours +40/+52/+24).
 
+While the right button is held into a formation drag (`render/formation_preview.rs`), each selected unit shows
+at its slot as moho draws it (`UnitFormationPreview`): its mesh as a yellow ghost (the placement ghost's
+`UnitPlace` pipeline, instance colour ARGB `0xD8D8D800`, the formation's facing, one instanced draw per mesh in
+the `ghosts: placement` group) raised by its `SizeY` + `Physics.Elevation`, or, where the main view has the mesh
+past its last LOD cutoff, its `_over` strategic icon in the army's colour (`ui::IconQuad`: quads the CPU places,
+drawn with the icons' `strategic_icon` shader right over the world views' own icons, under the interface).
+Nothing else: no lines, arrow or text. The main thread works both out each frame from the preview's slots
+(`World::formation_marks`: an entity lookup and a projection per unit).
+
 Lines are straight and turn tightly at each waypoint on a chain (the first
 unit's chain, for a shared line): the corner is rounded (a quadratic through
 the waypoint) from `ui_CurveSmoothness` (35) pixels before it to 35 after, at

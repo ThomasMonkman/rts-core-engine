@@ -1892,15 +1892,6 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             other => items.push(other),
         }
     }
-    // The formation preview draws in every world view, with its shapes.
-    if let Some(preview) = &s.formation_preview.draw {
-        for v in &mut views {
-            let mut shapes = v.shapes.as_deref().cloned().unwrap_or_default();
-            shapes.lines.extend_from_slice(&preview.lines);
-            shapes.circles.extend_from_slice(&preview.circles);
-            v.shapes = Some(std::sync::Arc::new(shapes));
-        }
-    }
     s.world.set_views(views);
     // The second head's: root frame 1's world views and draw list (no
     // minimap: it draws on the main window only).
@@ -2282,6 +2273,12 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
 fn update_ghosts(s: &mut RenderState) {
     let _s = rts_core_engine::prof_span!("build ghost");
     update_build_ghost(s);
+    // The formation preview: the units' ghosts (and icons, zoomed out) at
+    // their slots, as this frame's cameras see them.
+    (s.frame_input.formation_ghosts, s.frame_input.formation_icons) = match s.formation_preview.facing() {
+        Some(facing) => s.world.formation_marks(&s.formation_preview.slots, facing),
+        None => Default::default(),
+    };
     s.frame_input.interface_meshes = s.ui.as_ref().map(|vm| vm.interface_meshes()).unwrap_or_default();
 }
 
@@ -2718,19 +2715,15 @@ pub fn render_frame(s: &mut RenderState) {
                 s.player.aim_drag(&s.world, at);
             }
             let request = s.player.formation_preview();
-            let (ui, world) = (&s.ui, &s.world);
-            s.formation_preview.update(
-                request,
-                |name, units| match ui.as_ref().map(|vm| vm.formation_layout(name, units)) {
-                    Some(Ok(groups)) => groups,
-                    Some(Err(e)) => {
-                        tracing::warn!("formation preview: {e}");
-                        None
-                    }
-                    None => None,
-                },
-                |x, z| world.surface_at(x, z),
-            );
+            let ui = &s.ui;
+            s.formation_preview.update(request, |name, units| match ui.as_ref().map(|vm| vm.formation_layout(name, units)) {
+                Some(Ok(groups)) => groups,
+                Some(Err(e)) => {
+                    tracing::warn!("formation preview: {e}");
+                    None
+                }
+                None => None,
+            });
         }
         // Console commands the interface's key map handed the engine.
         let console = s.ui.as_ref().and_then(|vm| vm.take_console().ok()).unwrap_or_default();

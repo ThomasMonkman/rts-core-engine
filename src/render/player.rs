@@ -153,9 +153,6 @@ pub struct PlayerControl {
     /// Index into [`FORMATIONS`]: the formation the next held right button
     /// places (kept between drags, as moho's).
     pub formation: usize,
-    /// When a left click while holding the right button last changed
-    /// `formation` (the cursor hint shows it a moment).
-    pub formation_changed: Option<std::time::Instant>,
     /// The held right button's formation drag (from its press).
     drag: Option<FormationDrag>,
     /// Left press (box selection start), screen px.
@@ -331,7 +328,6 @@ impl PlayerControl {
             groups: Default::default(),
             mode: Mode::Normal,
             formation: 0,
-            formation_changed: None,
             drag: None,
             left_press: None,
             right_press: None,
@@ -367,15 +363,14 @@ impl PlayerControl {
         }
     }
 
-    /// The hint by the cursor: the click a mode waits for, or the
-    /// formation being placed (or just picked, for a moment).
+    /// The hint by the cursor: the click a mode waits for. (A formation
+    /// being placed shows as its preview alone, as in the base game.)
     pub fn cursor_hint(&self) -> Option<String> {
         match self.mode {
-            Mode::AttackMove => return Some("attack-move: click a target".into()),
-            Mode::Patrol => return Some("patrol: click a point".into()),
-            Mode::Normal => {}
+            Mode::AttackMove => Some("attack-move: click a target".into()),
+            Mode::Patrol => Some("patrol: click a point".into()),
+            Mode::Normal => None,
         }
-        (self.formation_shown() || self.formation_changed.is_some_and(|t| t.elapsed().as_secs_f32() < 1.5)).then(|| format!("formation: {}", self.formation_name()))
     }
 
     pub fn formation_name(&self) -> &'static str {
@@ -534,7 +529,6 @@ impl PlayerControl {
             // 0x104354b0 / 0x10435597 -> 0x10400940).
             Event::LeftDown(..) if self.right_press.is_some() && self.drag.is_some() => {
                 self.formation = (self.formation + 1) % FORMATIONS.len();
-                self.formation_changed = Some(Instant::now());
                 if let Some(d) = self.drag.as_mut() {
                     d.shown_now = true;
                 }

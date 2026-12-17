@@ -1,6 +1,30 @@
 //! The held right button's formation preview (moho's `UnitFormationPreview`):
-//! where each selected unit will stand and which way the formation faces,
-//! drawn as world lines while the button is held.
+//! each selected unit shown where it will stand, as the base game draws it
+//! while the button is held (nothing before the hold's 0.5 s, nothing else:
+//! no lines, no arrow, no text).
+//!
+//! What moho draws (MohoEngine.dll, static), once the session's formation
+//! countdown is out, for every selected unit that is alive and in the
+//! formation:
+//! - its mesh at its slot (0x1041e2b0), with the mesh technique
+//!   `UnitFormationPreview` (FAF's `mesh.fx`: `VertexNormalVS` +
+//!   `UnitPlacePS`, the build placement ghost's: the instance colour lit by
+//!   the sun, alpha 0.2, after the water and the effects), instance colour
+//!   ARGB `0xD8D8D800` (yellow 216, 216, 0; 0x1041e6f9), at the blueprint's
+//!   `Display.UniformScale`, turned by the formation's orientation (every
+//!   ghost faces the way the formation does);
+//! - where that mesh is past its last LOD cutoff, its strategic icon instead
+//!   (0x10420b54, in the strategic icons' pass, technique
+//!   `TStrategicFormationIcon`: the icons' own `StrategicIconPS`): the
+//!   blueprint's `_over` texture (0x10421df3, the hovered state's) in the
+//!   army's colour, at the texture's size, no underlay, never flashing. (The
+//!   engine halves the vertex alpha, 0x10422297; the pixel shader takes its
+//!   alpha from the texture, so nothing shows of that.)
+//!
+//! Both stand at the slot's x, z on the surface (the terrain, or the water
+//! over it) raised by the blueprint's `SizeY` + `Physics.Elevation`
+//! (0x1041e437, 0x10420e0a): ghosts float their own height above the
+//! ground, aircraft's at their flying height.
 //!
 //! The slots are the sim's own: the interface's Lua state runs FAF's
 //! `formations.lua` through the sim's step (`UserVm::formation_layout` ->
@@ -12,41 +36,77 @@
 //! once per selection and formation; turning the formation only places
 //! it again (no Lua, no path search). Presentation only.
 
-use std::sync::Arc;
-
-use glam::Vec3;
-use rts_core_engine::engine::api::debug_draw::{DebugCircle, DebugDraw, DebugLine};
+use glam::{Mat4, Quat, Vec3};
 use rts_core_engine::engine::api::formation::{place, RawGroup};
 use rts_core_engine::engine::sim::math::FxVec3;
 
+use super::camera::LodPlane;
 use super::player::FormationPreviewRequest;
+use super::ui::IconQuad;
 
-/// Slot ring colour (ARGB), its facing tick, the formation's facing arrow.
-const SLOT_COLOR: u32 = 0xc0_40_e0_60;
-const FACING_COLOR: u32 = 0xe0_ff_ff_ff;
+/// The ghosts' instance colour: moho's `0xD8D8D800` (ARGB; `UnitPlacePS`
+/// replaces the alpha with 0.2).
+pub const GHOST_COLOR: [f32; 3] = [216.0 / 255.0, 216.0 / 255.0, 0.0];
+
+/// A unit's ghost at its slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FormationGhost {
+    /// Blueprint index (`Snapshot::blueprints`).
+    pub blueprint: u32,
+    pub position: Vec3,
+    /// Whole degrees the formation faces (0 = south / +z, 90 = east).
+    pub facing: i32,
+}
+
+impl FormationGhost {
+    /// Its mesh's transform at the blueprint's uniform `scale`: the model's
+    /// forward (+z) turned to the formation's facing.
+    pub fn model(&self, scale: f32) -> Mat4 {
+        Mat4::from_scale_rotation_translation(Vec3::splat(scale), Quat::from_rotation_y((self.facing as f32).to_radians()), self.position)
+    }
+}
+
+/// Where a unit shows at slot (`x`, `z`): on the `surface` there, raised by
+/// its blueprint's `SizeY` and `Physics.Elevation`.
+pub fn slot_position(x: f32, z: f32, surface: f32, size_y: f32, elevation: f32) -> Vec3 {
+    Vec3::new(x, surface + size_y + elevation, z)
+}
+
+/// A view shows the unit at `at` as its strategic icon, not its ghost: its
+/// mesh there is past its last LOD `cutoff` (moho skips the icon while
+/// `cutoff > metric`, 0x10420e83).
+pub fn iconic(lod: &LodPlane, at: Vec3, cutoff: f32) -> bool {
+    lod.metric(at) >= cutoff
+}
+
+/// A slot's icon centred on window pixel `centre`: the `_over` texture
+/// (`size` texels) at its own size, corners on whole pixels, cut to the
+/// view's rectangle `clip`; `None` when nothing of it is in the view.
+pub fn slot_icon(centre: [f32; 2], size: (u32, u32), icon_scale: f32, ui_scale: f32, clip: [f32; 4], texture: &std::sync::Arc<str>, color: [f32; 3]) -> Option<IconQuad> {
+    let (hw, hh) = super::overlays::icon_half_size(size, icon_scale, ui_scale);
+    let rect = super::overlays::pixel_rect(centre[0], centre[1], hw, hh);
+    let (rect, uv) = super::overlays::clip_quad(rect, clip).filter(|_| rect[2] > rect[0] && rect[3] > rect[1])?;
+    Some(IconQuad { rect, uv, texture: texture.clone(), color })
+}
 
 #[derive(Default)]
 pub struct FormationPreview {
     /// The layout and what it was made for (units, formation).
     layout: Option<(Vec<u32>, &'static str, Option<Vec<RawGroup>>)>,
-    /// The request last drawn.
+    /// The request last placed.
     drawn: Option<FormationPreviewRequest>,
     /// Each unit's slot (world x, z), unit order, as last placed.
     pub slots: Vec<(u32, [f32; 2])>,
-    /// The lines drawn into the world views (`None`: no preview).
-    pub draw: Option<Arc<DebugDraw>>,
 }
 
 impl FormationPreview {
     /// The preview for `request` (`None`: none shows): laid out through
     /// `layout` (the interface's `formation_layout`) when the units or the
-    /// formation changed, placed again when the anchor or facing did;
-    /// `height` gives the ground under a point.
-    pub fn update(&mut self, request: Option<FormationPreviewRequest>, layout: impl FnOnce(&str, &[(u32, [f32; 3], f32)]) -> Option<Vec<RawGroup>>, height: impl Fn(f32, f32) -> f32) {
+    /// formation changed, placed again when the anchor or facing did.
+    pub fn update(&mut self, request: Option<FormationPreviewRequest>, layout: impl FnOnce(&str, &[(u32, [f32; 3], f32)]) -> Option<Vec<RawGroup>>) {
         let Some(request) = request else {
             self.drawn = None;
             self.slots.clear();
-            self.draw = None;
             return;
         };
         if self.drawn.as_ref() == Some(&request) {
@@ -58,8 +118,12 @@ impl FormationPreview {
         }
         let groups = self.layout.as_ref().and_then(|l| l.2.as_deref()).unwrap_or_default();
         self.slots = slots(groups, request.anchor, request.facing);
-        self.draw = Some(Arc::new(lines(&self.slots, groups, request.anchor, request.facing, height)));
         self.drawn = Some(request);
+    }
+
+    /// The facing the slots were placed at (while a preview shows).
+    pub fn facing(&self) -> Option<i32> {
+        self.drawn.as_ref().map(|r| r.facing)
     }
 }
 
@@ -79,30 +143,6 @@ pub fn slots(groups: &[RawGroup], anchor: Vec3, facing: i32) -> Vec<(u32, [f32; 
         .collect();
     out.sort_unstable_by_key(|s| s.0);
     out
-}
-
-/// The preview's lines: a ring per slot (half the group's spacing) with a
-/// tick the way the formation faces, and an arrow from the anchor.
-fn lines(slots: &[(u32, [f32; 2])], groups: &[RawGroup], anchor: Vec3, facing: i32, height: impl Fn(f32, f32) -> f32) -> DebugDraw {
-    let (s, c) = (facing as f32).to_radians().sin_cos();
-    let radius = groups.iter().map(|g| g.scale.to_num::<f32>()).fold(f32::INFINITY, f32::min);
-    let radius = if radius.is_finite() { radius * 0.3 } else { 1.0 };
-    let mut d = DebugDraw::default();
-    for &(_, [x, z]) in slots {
-        let y = height(x, z) + 0.1;
-        d.circles.push(DebugCircle { center: [x, y, z], radius, color: SLOT_COLOR, width: 0.0, min_px: 2.0 });
-        d.lines.push(DebugLine { a: [x, y, z], b: [x + s * radius * 1.5, y, z + c * radius * 1.5], color: SLOT_COLOR, width: 0.0, min_px: 2.0 });
-    }
-    let length = radius * 6.0;
-    let y = height(anchor.x, anchor.z) + 0.1;
-    let tip = [anchor.x + s * length, y, anchor.z + c * length];
-    d.lines.push(DebugLine { a: [anchor.x, y, anchor.z], b: tip, color: FACING_COLOR, width: 0.0, min_px: 2.0 });
-    // The arrow head.
-    for side in [-1.0f32, 1.0] {
-        let (hs, hc) = ((facing as f32).to_radians() + std::f32::consts::PI + side * 0.5).sin_cos();
-        d.lines.push(DebugLine { a: tip, b: [tip[0] + hs * radius * 2.0, y, tip[2] + hc * radius * 2.0], color: FACING_COLOR, width: 0.0, min_px: 2.0 });
-    }
-    d
 }
 
 #[cfg(test)]
@@ -128,21 +168,52 @@ mod tests {
         let mut p = FormationPreview::default();
         let mut calls = 0;
         for facing in [0, 0, 180, 90] {
-            p.update(
-                Some(request(facing)),
-                |_, _| {
-                    calls += 1;
-                    Some(vec![group()])
-                },
-                |_, _| 0.0,
-            );
+            p.update(Some(request(facing)), |_, _| {
+                calls += 1;
+                Some(vec![group()])
+            });
         }
         assert_eq!(calls, 1);
         // Facing east (+x), the row runs north-south: x across is -z.
         let at = |id: u32| p.slots.iter().find(|s| s.0 == id).unwrap().1;
         assert!((at(1)[0] - 100.0).abs() < 1e-3 && (at(2)[0] - 100.0).abs() < 1e-3, "{:?}", p.slots);
-        assert!(p.draw.as_ref().is_some_and(|d| d.circles.len() == 2));
-        p.update(None, |_, _| unreachable!(), |_, _| 0.0);
-        assert!(p.draw.is_none() && p.slots.is_empty());
+        assert_eq!(p.facing(), Some(90));
+        p.update(None, |_, _| unreachable!());
+        assert!(p.facing().is_none() && p.slots.is_empty());
+    }
+
+    /// A ghost stands on the surface raised by the unit's height and flying
+    /// height, at its blueprint's scale, its nose the way the formation
+    /// faces.
+    #[test]
+    fn a_ghost_floats_its_height_up_and_faces_the_formation() {
+        let position = slot_position(10.0, 20.0, 5.0, 0.75, 18.0);
+        assert_eq!(position, Vec3::new(10.0, 23.75, 20.0));
+        for (facing, nose) in [(0, Vec3::Z), (90, Vec3::X), (180, Vec3::NEG_Z), (270, Vec3::NEG_X)] {
+            let m = FormationGhost { blueprint: 0, position, facing }.model(0.5);
+            assert!((m.transform_vector3(Vec3::Z) - nose * 0.5).length() < 1e-5, "facing {facing}");
+            assert!((m.transform_point3(Vec3::ZERO) - position).length() < 1e-5);
+        }
+        assert_eq!(GHOST_COLOR.map(|c| (c * 255.0).round() as u8), [0xd8, 0xd8, 0x00]);
+    }
+
+    /// Past its mesh's last LOD cutoff a slot shows the icon, within it the
+    /// ghost; the icon is the texture's size on whole pixels, cut to the
+    /// view.
+    #[test]
+    fn a_slot_past_its_mesh_cutoff_shows_the_icon() {
+        let lod = LodPlane::new(Vec3::new(0.0, 100.0, 0.0), Vec3::ZERO, 2.0);
+        assert!(!iconic(&lod, Vec3::new(0.0, 0.0, 0.0), 215.0), "metric 200: the ghost");
+        assert!(iconic(&lod, Vec3::new(0.0, -10.0, 0.0), 215.0), "metric 220: the icon");
+        assert!(!iconic(&lod, Vec3::new(0.0, -10.0, 0.0), f32::MAX), "no cutoff: never");
+        let texture: std::sync::Arc<str> = "/textures/ui/common/game/strategicicons/icon_land1_directfire_over.dds".into();
+        let view = [0.0, 0.0, 800.0, 600.0];
+        let q = slot_icon([100.4, 50.6], (22, 22), 1.0, 1.0, view, &texture, [1.0, 0.0, 0.0]).unwrap();
+        assert_eq!((q.rect, q.uv), ([89.0, 40.0, 111.0, 62.0], [0.0, 0.0, 1.0, 1.0]));
+        // At the view's edge only the part inside draws.
+        let q = slot_icon([0.0, 50.0], (22, 22), 1.0, 1.0, view, &texture, [1.0, 0.0, 0.0]).unwrap();
+        assert_eq!((q.rect, q.uv), ([0.0, 39.0, 11.0, 61.0], [0.5, 0.0, 1.0, 1.0]));
+        assert!(slot_icon([-50.0, 50.0], (22, 22), 1.0, 1.0, view, &texture, [1.0, 0.0, 0.0]).is_none());
+        assert!(slot_icon([100.0, 50.0], (0, 0), 1.0, 1.0, view, &texture, [1.0, 0.0, 0.0]).is_none(), "no texture");
     }
 }
