@@ -173,7 +173,11 @@ ring) get `-g` from the same profile and would record absolute paths, so the mac
 scripts source `dev/package/build-paths.sh`, which hands clang/GCC `-ffile-prefix-map`s
 for the home folder, the cargo registry and the checkout. Every script then runs
 `dev/package/check-build-paths.sh` on the package folder before zipping: it fails the build
-if any file holds the home folder, the checkout's path or `/<user name>/`. Each package holds the
+if any file holds the home folder, the checkout's path or `/<user name>/`. MSVC can't remap
+paths: its linker records every object and library by full path in the `.pdb`, and its compiler
+every C/C++ source. So Windows packages come from the release workflow, whose runner's paths
+(`D:\a\rts-core-engine\...`, `C:\Users\runneradmin\...`) say nothing about anyone and are
+allowed there; a Windows package built on a PC of your own fails the check. Each package holds the
 program and its symbols, `README.txt` (`dev/package/README.txt`: what to install, first start, where settings live),
 `LICENSE.txt` (a copy of the repository's `LICENSE`, the GNU GPL v3; also what `--license`
 prints) and `THIRD-PARTY-LICENSES.txt`: the licence notices of every Rust crate the program links

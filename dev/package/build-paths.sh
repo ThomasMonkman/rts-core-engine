@@ -7,8 +7,8 @@
 # record absolute source paths: the home folder, the user name, the checkout.
 # The same remaps for clang and GCC, through the CFLAGS/CXXFLAGS cc reads.
 # Both apply the last map that matches, so the general one comes first.
-# (MSVC's cl.exe has no such option: package-windows.ps1 builds from a short
-# path instead; check-build-paths.sh catches whatever is left.)
+# (MSVC has no such option: Windows packages are built on GitHub's runners,
+# whose paths are allowed; see check-build-paths.sh.)
 #
 #   repo=<checkout>; . dev/package/build-paths.sh   (dash passes no arguments to `.`)
 build_paths_repo=${repo:?set repo to the checkout before sourcing}

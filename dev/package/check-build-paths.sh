@@ -9,6 +9,18 @@
 #   dev/package/check-build-paths.sh <package folder>
 set -eu
 dir=$1
+[ -d "$dir" ] || { echo "check-build-paths: no folder $dir" >&2; exit 1; }
+
+# Windows can't be checked on CI: MSVC's linker records every object and
+# library it links by full path, and its compiler every C/C++ source, with no
+# option to remap them (as clang's and GCC's -ffile-prefix-map do). On GitHub's
+# runners those are only the runner's own paths (D:\a\rts-core-engine\...,
+# C:\Users\runneradmin\...); a Windows package built anywhere else still fails
+# here if it holds that machine's home folder or user name.
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_OS:-}" = Windows ]; then
+    echo "check-build-paths: GitHub's Windows runner, its paths are allowed"
+    exit 0
+fi
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
 user=${USER:-${USERNAME:-}}
 
