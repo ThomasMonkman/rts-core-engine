@@ -150,7 +150,7 @@ pub fn step(lua: &Lua) -> LuaResult<()> {
         let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
         let clips = lua.app_data_ref::<crate::engine::sim::pose::Clips>();
         let (manips, weapons, clips) = (manips.as_deref(), weapons.as_deref(), clips.as_deref());
-        w.follow_attachments_posed(|p, b| manips.is_some_and(|m| m.of(p.id).next().is_some()).then(|| crate::engine::sim::pose::bone_world(p, Some(b), manips, weapons, clips).0));
+        w.follow_attachments_posed(|p, b| manips.is_some_and(|m| m.of(p.id).next().is_some()).then(|| crate::engine::sim::pose::bone_world(p, Some(b), manips, weapons, clips)));
     }
     // Walk cycles and engine pods follow the motion just made.
     if let (Some(mut m), Some(w)) = (lua.app_data_mut::<crate::engine::sim::manipulator::Manipulators>(), lua.app_data_ref::<crate::engine::sim::entity::EntityWorld>()) {

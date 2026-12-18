@@ -404,7 +404,7 @@ pub fn contents(lua: &Lua) -> LuaResult<(Vec<(u32, u8)>, Vec<Vec<u8>>)> {
         for i in 0..lua_snapshot_stringcount(writer) {
             let mut len = 0;
             let p = lua_snapshot_string(writer, i, &mut len);
-            strings.push(std::slice::from_raw_parts(p as *const u8, len).to_vec());
+            strings.push(std::slice::from_raw_parts(p.cast::<u8>(), len).to_vec());
         }
         lua_snapshot_end(writer);
     }

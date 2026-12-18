@@ -152,6 +152,11 @@ pub struct FrameInput {
     /// The build placement ghost, and a template's other structures.
     pub ghost: Option<Ghost>,
     pub template_ghosts: Vec<Ghost>,
+    /// The held right button's formation preview: the units' ghosts at
+    /// their slots, and their strategic icons where a view is too far out
+    /// for the meshes (`formation_preview`).
+    pub formation_ghosts: Vec<crate::render::formation_preview::FormationGhost>,
+    pub formation_icons: Vec<crate::render::ui::IconQuad>,
     /// A waypoint being dragged (or let go, until the sim's move shows): its
     /// command, where its node is now, and whether the button is still held
     /// (a build's site then shows as the placement ghost).
@@ -202,6 +207,8 @@ impl Default for FrameInput {
             pending_orders: Default::default(),
             ghost: None,
             template_ghosts: Vec::new(),
+            formation_ghosts: Vec::new(),
+            formation_icons: Vec::new(),
             command_drag: None,
             interface_meshes: Vec::new(),
             user_decals: None,
@@ -346,6 +353,7 @@ pub struct World {
     pub blueprint_skirts: Option<Arc<Vec<Option<[f32; 4]>>>>,
     pub blueprint_ranges: Option<Arc<Vec<Vec<(u8, f32, f32)>>>>,
     pub blueprint_assist_range: Option<Arc<Vec<f32>>>,
+    pub blueprint_elevation: Option<Arc<Vec<f32>>>,
     /// The map's resource deposits (type, x, z, size).
     pub deposits: Option<Arc<Vec<(u8, f64, f64, f64)>>>,
     /// The sim's latest answer to the placement query (blueprint, spot,
@@ -385,6 +393,8 @@ pub struct World {
     pub fixed_blend: Option<f32>,
     pub armies: Option<Arc<Vec<crate::engine::snapshot::ArmyInfo>>>,
     pub local_army: Option<u32>,
+    /// The session's `CheatsEnabled` (`Snapshot::cheats`).
+    pub cheats: bool,
     pub focus_army_changed: Option<i32>,
     pub upgraded: Vec<(u32, u32)>,
     /// Launches for cameras following their launcher (`frame::camera_follows`).
@@ -455,6 +465,7 @@ impl World {
             blueprint_skirts: None,
             blueprint_ranges: None,
             blueprint_assist_range: None,
+            blueprint_elevation: None,
             deposits: None,
             placement: Vec::new(),
             sightings: Vec::new(),
@@ -475,6 +486,7 @@ impl World {
             fixed_blend: None,
             armies: None,
             local_army: None,
+            cheats: false,
             focus_army_changed: None,
             upgraded: Vec::new(),
             camera_follows: Vec::new(),
@@ -670,14 +682,9 @@ impl World {
         self.minimap.as_ref().filter(|m| self.active == 0 && m.contains(x, y))
     }
 
-    /// Whether world point `p` shows in a world view (on any head).
-    pub fn in_view(&self, p: Vec3) -> bool {
-        self.heads.iter().flat_map(|h| &h.views).any(|v| self.cameras.get(&v.camera).and_then(|c| v.project(c, p)).is_some_and(|[x, y]| x >= v.rect[0] && y >= v.rect[1] && x <= v.rect[2] && y <= v.rect[3]))
-    }
-
-    /// [`Self::in_view`] as a test that outlives this frame's borrow (the
-    /// interface's `UISelectionByCategory`): a copy of the views and their
-    /// cameras.
+    /// Whether world point `p` shows in a world view (on any head), as a
+    /// test that outlives this frame's borrow (the interface's
+    /// `UISelectionByCategory`): a copy of the views and their cameras.
     pub fn in_view_test(&self) -> impl Fn(Vec3) -> bool + 'static {
         let views: Vec<(crate::render::camera::View, crate::render::camera::Camera)> = self
             .heads
@@ -848,6 +855,9 @@ impl World {
             if let Some(r) = snap.blueprint_assist_range.take() {
                 self.blueprint_assist_range = Some(r);
             }
+            if let Some(e) = snap.blueprint_elevation.take() {
+                self.blueprint_elevation = Some(e);
+            }
             if let Some(s) = snap.blueprint_selection.take() {
                 self.blueprint_selection = Some(s);
             }
@@ -915,6 +925,7 @@ impl World {
             if let Some(a) = snap.armies.take() {
                 self.armies = Some(a);
                 self.local_army = snap.local_army;
+                self.cheats = snap.cheats;
             }
             if let Some(a) = snap.alliances.take() {
                 self.alliances = Some(a);
@@ -1061,6 +1072,12 @@ impl World {
     /// (`UiWorld::interface_units`).
     pub fn interface_units(&self, ids: &[u32]) -> Vec<rts_core_engine::ui::UnitInfo> {
         self.ui_world().interface_units(ids)
+    }
+
+    /// The local commands the latest snapshot covers
+    /// (`Snapshot::local_acked`).
+    pub fn orders_acked(&self) -> u64 {
+        self.latest.as_ref().map_or(0, |s| s.local_acked)
     }
 
     /// Sets the interface's team colours (`None`: the mode is off).
@@ -1237,6 +1254,46 @@ impl World {
         let hits: Vec<u32> = hits.into_iter().map(|(_, id)| id).collect();
         *self.icons_cache.borrow_mut() = Some((key.0, key.1, key.2, key.3, hits.clone()));
         hits
+    }
+
+    /// The formation preview's ghosts and icons (`formation_preview`) for
+    /// `slots` (unit, world x, z) facing `facing`: each live unit at its
+    /// slot as its ghost where the main view (the first) draws its mesh,
+    /// and in each of the main window's views as its `_over` strategic icon
+    /// where its mesh there is past its last LOD cutoff.
+    pub fn formation_marks(&self, slots: &[(u32, [f32; 2])], facing: i32) -> (Vec<super::formation_preview::FormationGhost>, Vec<super::ui::IconQuad>) {
+        use super::formation_preview::{iconic, slot_icon, slot_position, FormationGhost};
+        let rules = &self.icon_rules;
+        let views: Vec<_> = self.head_views(0).iter().filter_map(|v| self.cameras.get(&v.camera).map(|cam| (v, v.projector(cam), super::scene::CamView::of(cam).lod_plane()))).collect();
+        let (mut ghosts, mut icons) = (Vec::with_capacity(slots.len()), Vec::new());
+        for &(id, [x, z]) in slots {
+            let Some(e) = self.entity(id) else { continue };
+            let elevation = self.blueprint_elevation.as_ref().and_then(|t| t.get(e.blueprint as usize)).copied().unwrap_or(0.0);
+            let at = slot_position(x, z, self.surface_at(x, z), 2.0 * e.half[1], elevation);
+            let cutoff = if rules.force_lod { f32::MAX } else { self.mesh_cutoffs.get(e.mesh as usize).copied().unwrap_or(f32::MAX) };
+            if views.first().is_none_or(|(_, _, lod)| !iconic(lod, at, cutoff)) {
+                ghosts.push(FormationGhost { blueprint: e.blueprint, position: at, facing });
+            }
+            let mut icon = None;
+            for (v, projector, _) in views.iter().filter(|(_, _, lod)| iconic(lod, at, cutoff)) {
+                // (Looked up once a unit, and only when a view wants it.)
+                let Some((texture, size)) = icon.get_or_insert_with(|| self.over_icon(e.blueprint)).clone() else { break };
+                let color = e.army.checked_sub(1).and_then(|a| self.army_rgb.get(a as usize)).copied().unwrap_or([1.0; 3]);
+                if let Some(q) = projector.project(at).and_then(|c| slot_icon(c, size, rules.icon_scale, rules.ui_scale, v.rect, &texture, color)) {
+                    icons.push(q);
+                }
+            }
+        }
+        (ghosts, icons)
+    }
+
+    /// Blueprint `bp`'s hovered strategic icon: its `_over` texture and
+    /// that texture's size (none without an icon name or the file).
+    fn over_icon(&self, bp: u32) -> Option<(Arc<str>, (u32, u32))> {
+        let name = self.blueprint_icons.as_ref()?.get(bp as usize).filter(|n| !n.is_empty())?;
+        let mut sizes = self.icon_sizes.borrow_mut();
+        let info = super::overlays::icon_info_of(&mut sizes.info, self.vfs.as_ref(), name);
+        (info.sizes[1] != (0, 0)).then(|| (info.paths[1].clone(), info.sizes[1]))
     }
 
     /// The unit whose strategic icon is under window pixel (px, py) in a

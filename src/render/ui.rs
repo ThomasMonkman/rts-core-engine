@@ -49,6 +49,19 @@ pub struct WorldIcons {
     pub views: usize,
 }
 
+/// A strategic icon the CPU places (the formation preview's: an icon where
+/// no entity stands): `texture` over window rectangle `rect` (its part
+/// `uv`), drawn as the entity table's icons are (`ui.wesl`
+/// `strategic_icon`: the grey fill becomes `color`), with the world views'
+/// icons, under the interface.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IconQuad {
+    pub rect: [f32; 4],
+    pub uv: [f32; 4],
+    pub texture: Arc<str>,
+    pub color: [f32; 3],
+}
+
 /// The strategic icons' textures in the atlas, for the entity table's icon
 /// pass: an entry per icon name (its four states: rest, over, selected,
 /// selected and over), each state's atlas rectangle found when the entry is
@@ -177,6 +190,10 @@ pub struct UiRenderer {
     depth: std::sync::Mutex<Option<(wgpu::TextureView, [u32; 2])>>,
     /// The icons' occluders are drawn (off: a test's reference picture).
     pub occlude_icons: bool,
+    /// This frame's CPU-placed strategic icons ([`IconQuad`]), drawn over
+    /// the world views' own, and their pipeline (`fs_strategic`).
+    pub icon_quads: Vec<IconQuad>,
+    icon_pipeline: wgpu::RenderPipeline,
     icons: IconAtlas,
     /// Counts the texture files reloaded from disk.
     reloads: u32,
@@ -223,6 +240,8 @@ enum Tex {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Quads,
+    /// Quads drawn as strategic icons ([`IconQuad`]).
+    IconQuads,
     TableIcons(u8),
     MinimapUnder,
     MinimapOver,
@@ -316,6 +335,7 @@ impl UiRenderer {
             attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4],
         };
         let pipeline = Self::pipeline(device, &shader, &layout, "interface", ("vs", "fs"), format, quads.clone());
+        let icon_pipeline = Self::pipeline(device, &shader, &layout, "interface: placed strategic icons", ("vs", "fs_strategic"), format, quads.clone());
         let movie_pipeline = Self::pipeline(device, &shader, &movie_layout, "interface: movies", ("vs", "fs_movie"), format, quads);
         let vertices = device.create_buffer(&wgpu::BufferDescriptor { label: Some("interface: vertices"), size: 6 * 1024 * std::mem::size_of::<Vertex>() as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         Self {
@@ -334,6 +354,8 @@ impl UiRenderer {
             table_bars: None,
             depth: Default::default(),
             occlude_icons: true,
+            icon_quads: Vec::new(),
+            icon_pipeline,
             icons: IconAtlas::default(),
             reloads: 0,
             packer: Packer::default(),
@@ -835,6 +857,7 @@ impl UiRenderer {
         for (i, item) in items.iter().enumerate() {
             if i == icons.at {
                 world_icons(&mut self.batches);
+                self.placed_icons(device, queue, out, full);
             }
             match item {
                 // Expanded by the frame (`frame::minimap_items`: its quads
@@ -968,14 +991,43 @@ impl UiRenderer {
         }
         if icons.at >= items.len() {
             world_icons(&mut self.batches);
+            self.placed_icons(device, queue, out, full);
         }
         // Each run of quads goes on to the start of the next (or the end of
         // the vertices).
         let mut end = out.len() as u32;
-        for (_, _, range) in self.batches.iter_mut().rev().filter(|b| b.1 == Kind::Quads) {
+        for (_, _, range) in self.batches.iter_mut().rev().filter(|b| matches!(b.1, Kind::Quads | Kind::IconQuads)) {
             range.end = end;
             end = range.start;
         }
+    }
+
+    /// This frame's [`IconQuad`]s' vertices and draw calls.
+    fn placed_icons(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, out: &mut Vec<Vertex>, full: &mut bool) {
+        let quads = std::mem::take(&mut self.icon_quads);
+        let a = ATLAS as f32;
+        // (A formation's icons are a few textures many times over.)
+        let mut last: Option<(&Arc<str>, Option<Slot>)> = None;
+        for q in &quads {
+            let slot = match last {
+                Some((path, s)) if Arc::ptr_eq(path, &q.texture) || *path == q.texture => s,
+                _ => self.slot(device, queue, &Key::Texture(q.texture.to_string()), full),
+            };
+            last = Some((&q.texture, slot));
+            let Some(s) = slot else { continue };
+            let (x0, y0, sw, sh) = (s.x as f32, s.y as f32, s.w as f32, s.h as f32);
+            let (tw, th) = if s.own.is_some() { (sw, sh) } else { (a, a) };
+            let uv = [(x0 + q.uv[0] * sw) / tw, (y0 + q.uv[1] * sh) / th, (x0 + q.uv[2] * sw) / tw, (y0 + q.uv[3] * sh) / th];
+            let tex = s.own.map_or(Tex::Atlas, Tex::Own);
+            let at = out.len() as u32;
+            if self.batches.last().is_none_or(|&(b, k, _)| (b, k) != (tex, Kind::IconQuads)) {
+                self.batches.push((tex, Kind::IconQuads, at..at));
+            }
+            let (r, c) = (q.rect, [q.color[0], q.color[1], q.color[2], 1.0]);
+            let v = |x: f32, y: f32, u: f32, w: f32| Vertex { pos: [x, y], uv: [u, w], color: c };
+            out.extend_from_slice(&[v(r[0], r[1], uv[0], uv[1]), v(r[2], r[1], uv[2], uv[1]), v(r[0], r[3], uv[0], uv[3]), v(r[0], r[3], uv[0], uv[3]), v(r[2], r[1], uv[2], uv[1]), v(r[2], r[3], uv[2], uv[3])]);
+        }
+        self.icon_quads = quads;
     }
 
     /// Draws the interface over `target` (through its plain view, see
@@ -1017,7 +1069,7 @@ impl UiRenderer {
         let mut pipeline = None;
         for (tex, kind, range) in &self.batches {
             match kind {
-                Kind::Quads => {}
+                Kind::Quads | Kind::IconQuads => {}
                 Kind::TableIcons(view) => {
                     let (Some(icons), Some([occluders, table_icons])) = (icons, &self.table_icons) else { continue };
                     pass.set_bind_group(0, &self.bind_group, &[]);
@@ -1030,7 +1082,7 @@ impl UiRenderer {
                 Kind::MinimapUnder => self.minimap.draw_under(&mut pass),
                 Kind::MinimapOver => self.minimap.draw_over(&mut pass),
             }
-            if *kind != Kind::Quads {
+            if !matches!(kind, Kind::Quads | Kind::IconQuads) {
                 pipeline = None;
                 continue;
             }
@@ -1045,12 +1097,14 @@ impl UiRenderer {
                     None => continue,
                 },
             };
-            if pipeline != Some(movie) {
-                pass.set_pipeline(if movie { &self.movie_pipeline } else { &self.pipeline });
+            // (0: quads, 1: movies, 2: placed strategic icons.)
+            let which = if movie { 1 } else if *kind == Kind::IconQuads { 2 } else { 0 };
+            if pipeline != Some(which) {
+                pass.set_pipeline([&self.pipeline, &self.movie_pipeline, &self.icon_pipeline][which]);
                 if pipeline.is_none() {
                     pass.set_vertex_buffer(0, self.vertices.slice(..));
                 }
-                pipeline = Some(movie);
+                pipeline = Some(which);
             }
             pass.set_bind_group(0, bind_group, &[]);
             pass.draw(range.clone(), 0..1);

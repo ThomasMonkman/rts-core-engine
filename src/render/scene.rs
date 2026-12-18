@@ -489,6 +489,10 @@ pub struct Scene {
     /// allocation.
     queued_ghost_models: Vec<(u32, Mat4)>,
     template_ghost_draws: Vec<(u32, u32)>,
+    /// The formation preview's ghosts: each mesh's run of authored
+    /// instances, and (kept between frames) the list they are sorted in.
+    formation_ghost_draws: Vec<(u32, std::ops::Range<u32>)>,
+    formation_ghost_models: Vec<(u32, Mat4)>,
     /// Render-state tests: a fixed interpolation fraction (else from the
     /// wall clock), and every mesh drawn at its first level of detail
     /// wherever it is (so every drawn model's bones can be read).
@@ -1086,6 +1090,8 @@ impl Scene {
             queued_ghost_draws: Vec::new(),
             queued_ghost_models: Vec::new(),
             template_ghost_draws: Vec::new(),
+            formation_ghost_draws: Vec::new(),
+            formation_ghost_models: Vec::new(),
             fixed_alpha: None,
             record_all_bones: super::gfx_debug("no-cull"),
             bind_generation: 0,
@@ -1975,6 +1981,29 @@ impl Scene {
             self.authored.push(Instance::authored(model, Some(g.color), 0.0, 0.0));
             self.authored_assets.push(mesh);
         }
+        // The formation preview's ghosts (moho's `UnitFormationPreview`: the
+        // placement ghost's technique, yellow), one draw per mesh.
+        self.formation_ghost_draws.clear();
+        self.formation_ghost_models.clear();
+        if let Some(meshes) = self.input.blueprint_meshes.as_deref() {
+            for g in &self.input.formation_ghosts {
+                let Some(&(mesh, scale)) = meshes.get(g.blueprint as usize).filter(|&&(m, _)| m != u32::MAX) else { continue };
+                self.formation_ghost_models.push((mesh, g.model(scale)));
+            }
+        }
+        self.formation_ghost_models.sort_by_key(|&(mesh, _)| mesh);
+        for &(mesh, model) in &self.formation_ghost_models {
+            if self.stage.models.get(mesh).is_none() {
+                continue;
+            }
+            let slot = self.authored.len() as u32;
+            match self.formation_ghost_draws.last_mut() {
+                Some((m, r)) if *m == mesh && r.end == slot => r.end += 1,
+                _ => self.formation_ghost_draws.push((mesh, slot..slot + 1)),
+            }
+            self.authored.push(Instance::authored(model, Some(super::formation_preview::GHOST_COLOR), 0.0, 0.0));
+            self.authored_assets.push(mesh);
+        }
         // (Each with its place in the asset table, which a mesh first
         // asked for this frame has from the next.)
         let models = &self.stage.models;
@@ -2788,6 +2817,12 @@ impl Scene {
         self.ghost_draw.is_some()
     }
 
+    /// The formation preview's ghosts drawn this frame (render-state tests).
+    #[allow(dead_code)]
+    pub fn formation_ghosts(&self) -> usize {
+        self.formation_ghost_draws.iter().map(|(_, r)| r.len()).sum()
+    }
+
     /// Queued builds' ghosts drawn this frame (render-state tests).
     #[allow(dead_code)]
     pub fn queued_ghosts(&self) -> usize {
@@ -3153,12 +3188,15 @@ impl Scene {
             self.debug_lines.draw(&mut pass, &v.lines);
             pass.timed_pop();
             // FAF's `UnitPlace` renders after water and effects.
-            if let Some(data) = meshes.filter(|_| self.ghost_draw.is_some() || !self.template_ghost_draws.is_empty()) {
+            if let Some(data) = meshes.filter(|_| self.ghost_draw.is_some() || !self.template_ghost_draws.is_empty() || !self.formation_ghost_draws.is_empty()) {
                 pass.timed_push("ghosts: placement");
                 pass.set_pipeline(&models.place_pipeline);
                 let mut bound = models.begin(data);
                 for &(mesh, slot) in self.ghost_draw.iter().chain(&self.template_ghost_draws) {
                     models.draw(&mut pass, &mut bound, mesh, slot..slot + 1);
+                }
+                for (mesh, range) in &self.formation_ghost_draws {
+                    models.draw(&mut pass, &mut bound, *mesh, range.clone());
                 }
                 pass.timed_pop();
             }

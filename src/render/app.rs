@@ -240,16 +240,22 @@ impl ApplicationHandler<UserEvent> for App {
                 WindowEvent::CursorLeft { .. } => s.pointer_in_main = false,
                 _ => {}
             }
-            let response = s.egui_state.on_window_event(&s.window, &event);
-            if response.repaint {
-                s.window.request_redraw();
+            // Keys reach egui only while one of its text fields has the
+            // focus: otherwise its Tab moves the focus to a status-bar
+            // button (and Space / Enter would press it), and the game then
+            // lost every key until a click (#276).
+            if !matches!(event, WindowEvent::KeyboardInput { .. }) || egui_takes_keys(&s.egui_ctx) {
+                let response = s.egui_state.on_window_event(&s.window, &event);
+                if response.repaint {
+                    s.window.request_redraw();
+                }
             }
         }
         // Camera input, unless egui is using the pointer / keyboard.
         use winit::event::{ElementState, MouseButton};
         use winit::keyboard::PhysicalKey;
         match &event {
-            WindowEvent::KeyboardInput { event: key, .. } if !s.egui_ctx.egui_wants_keyboard_input() => {
+            WindowEvent::KeyboardInput { event: key, .. } if !egui_takes_keys(&s.egui_ctx) => {
                 if let PhysicalKey::Code(code) = key.physical_key {
                     use winit::keyboard::KeyCode as K;
                     // Ctrl+`: the debug windows and status bar (FAF binds no
@@ -777,9 +783,46 @@ fn exit_soon() {
     });
 }
 
+/// Whether egui has the keyboard: only while one of its text fields (a
+/// debug window's number being typed) has the focus. A focused button
+/// doesn't take keys from the game (egui's `egui_wants_keyboard_input` is
+/// any focus at all).
+fn egui_takes_keys(ctx: &egui::Context) -> bool {
+    ctx.text_edit_focused()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{EguiCursor, ScrollState, scale_rgba, wheel_notches};
+    use super::{EguiCursor, ScrollState, egui_takes_keys, scale_rgba, wheel_notches};
+
+    /// Tab moves egui's focus onto a button (the status bar's), which
+    /// egui counts as wanting the keyboard; the game keeps its keys then
+    /// (#276), and egui gets them only for a text field it has focused.
+    #[test]
+    fn a_focused_button_leaves_the_keys_to_the_game() {
+        let ctx = egui::Context::default();
+        let tab = egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let mut text = String::new();
+        let run = |events: Vec<egui::Event>, with_field: bool, text: &mut String| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                let _ = ui.button("pause");
+                if with_field {
+                    ui.text_edit_singleline(text);
+                }
+            });
+        };
+        run(Vec::new(), false, &mut text);
+        run(vec![tab.clone()], false, &mut text);
+        run(Vec::new(), false, &mut text);
+        assert!(ctx.egui_wants_keyboard_input(), "Tab focused the button");
+        assert!(!egui_takes_keys(&ctx), "but the game keeps the keys");
+        // Tab on to the text field: now egui types.
+        run(Vec::new(), true, &mut text);
+        run(vec![tab], true, &mut text);
+        run(Vec::new(), true, &mut text);
+        assert!(egui_takes_keys(&ctx), "a focused text field takes the keys");
+    }
     use winit::dpi::PhysicalPosition;
     use winit::event::{MouseScrollDelta, TouchPhase as T};
 

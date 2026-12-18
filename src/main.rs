@@ -36,7 +36,7 @@ const RUN_END_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Asks with folder pickers for what `install::locate` couldn't find,
 /// saving the answer to the settings file for next time. `None`: cancelled.
-fn ask_for_install(overrides: &install::Overrides, mut missing: install::Missing) -> Option<install::Install> {
+fn ask_for_install(overrides: &install::Overrides, mut missing: Box<install::Missing>) -> Option<install::Install> {
     let mut chosen = overrides.clone();
     let mut retry = false;
     loop {

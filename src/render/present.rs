@@ -746,6 +746,8 @@ impl Presenter {
             let at = 0;
             let _u = rts_core_engine::prof_span!("interface upload");
             self.ui_renderer.scale = late.ui_scale;
+            // (The formation preview's icons, over the world's own.)
+            self.ui_renderer.icon_quads.clone_from(&scene.input().formation_icons);
             let icons = super::ui::WorldIcons { at, views: scene.input().views.len().min(super::scene::MAX_VIEWS) };
             // (The interface's list after them, drawn where it is.)
             self.ui_renderer.prepare(&self.device, &self.queue, &[&items, &late.ui_items], icons, screen);

@@ -365,6 +365,11 @@ mod tests {
         args: Vec<String>,
         /// Its `string environment` (`<aeon>`, `<seraphim>`, `<water>`).
         environment: Option<String>,
+        /// Draws into the sun's shadow map: its `renderStage` has
+        /// `STAGE_DEPTH` and it names a `depthTechnique` (moho's
+        /// `MeshRenderer::RenderDepth`, MohoEngine.dll 0x103a87de and
+        /// 0x103a886e, skips a technique without either).
+        shadow: bool,
     }
 
     /// The technique blocks of a `mesh.fx` (comments stripped).
@@ -420,7 +425,8 @@ mod tests {
             });
             let technique = between(annotations, "abstractTechnique", ';').map(|t| t.trim_start_matches('=').trim().trim_matches('"').to_string()).unwrap_or(name);
             let environment = between(annotations, "environment", ';').map(|t| t.trim_start_matches('=').trim().trim_matches('"').to_string());
-            out.push(Block { technique, fidelity, shader, args, environment });
+            let shadow = between(annotations, "renderStage", ';').is_some_and(|s| s.contains("STAGE_DEPTH")) && annotations.contains("depthTechnique");
+            out.push(Block { technique, fidelity, shader, args, environment, shadow });
         }
         out
     }
@@ -555,5 +561,42 @@ mod tests {
             assert!(checked > 60, "{path}: only {checked} technique blocks checked");
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Techniques whose shadow differs from the games' `mesh.fx`, left as
+    /// they are for now: ours cast one for map clutter (grass, kelp), the
+    /// interface's arrow and a wreck at Low Fidelity.
+    const SHADOW_DIFFERS: &[(&str, Option<u8>)] = &[
+        ("Clutter", None),
+        ("UnderwaterClutter", None),
+        ("UndulatingClutter", None),
+        ("UnderwaterUndulatingClutter", None),
+        ("NormalMappedAlphaNoShadow", None),
+        ("Wreckage", Some(0)),
+    ];
+
+    /// Every technique we know casts a sun shadow where the games' own
+    /// `mesh.fx` has it cast one, units being built included (#322).
+    #[test]
+    fn shadows_match_the_mounted_mesh_fx() {
+        use crate::engine::api::mesh::{BuildShader, casts_shadow};
+        let Some(sources) = super::super::look::tests::real_mesh_fx("the games' mesh.fx") else {
+            return;
+        };
+        let mut wrong = Vec::new();
+        for (look, path, bytes) in sources {
+            let mut checked = 0;
+            for block in blocks(&String::from_utf8_lossy(&bytes)) {
+                let Some(shading) = Shading::known(&block.technique) else { continue };
+                checked += 1;
+                let ours = casts_shadow(shading, BuildShader::from_shader(&block.technique));
+                let known = SHADOW_DIFFERS.iter().any(|(t, f)| *t == block.technique && (f.is_none() || *f == block.fidelity));
+                if (ours != block.shadow) != known {
+                    wrong.push(format!("{look:?} {} at fidelity {:?}: mesh.fx {}, ours {}", block.technique, block.fidelity, block.shadow, ours));
+                }
+            }
+            assert!(checked > 60, "{path}: only {checked} technique blocks checked");
+        }
+        assert!(wrong.is_empty(), "casts a shadow? (one that now agrees leaves SHADOW_DIFFERS)\n{}", wrong.join("\n"));
     }
 }

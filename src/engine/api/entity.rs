@@ -203,7 +203,7 @@ pub fn attach_posed(lua: &Lua, child: EntityId, attachment: crate::engine::sim::
         let manips = lua.app_data_ref::<crate::engine::sim::manipulator::Manipulators>();
         let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
         let clips = lua.app_data_ref::<crate::engine::sim::pose::Clips>();
-        world(lua).attach_posed(child, attachment, |p, b| manips.as_deref().is_some_and(|m| m.of(p.id).next().is_some()).then(|| crate::engine::sim::pose::bone_world(p, Some(b), manips.as_deref(), weapons.as_deref(), clips.as_deref()).0));
+        world(lua).attach_posed(child, attachment, |p, b| manips.as_deref().is_some_and(|m| m.of(p.id).next().is_some()).then(|| crate::engine::sim::pose::bone_world(p, Some(b), manips.as_deref(), weapons.as_deref(), clips.as_deref())));
     }
     set_attached(lua, child, true);
 }

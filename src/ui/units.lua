@@ -326,8 +326,8 @@ end
 -- a lockstep turn later). FAF reads it straight from OnCommandIssued: an
 -- enhancement order's IntegrateEnhancements counts the queue's Script
 -- commands against its enhancement queue and drops the ones it can't find.
--- Called by the engine (`UserVm::command_issued`), which also drops a
--- prediction the sim never confirms.
+-- Called by the engine (`UserVm::command_issued`), which keeps it there until
+-- the sim has run the order (`UserVm::update_units`).
 function __engine_predict_command(ids, kind, clear)
     for _, id in ids do
         local u = fresh(id)

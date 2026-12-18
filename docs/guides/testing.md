@@ -218,11 +218,20 @@ tick) and diff the two logs.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` builds and tests on Linux for every push to `main` / `develop` and every
-pull request. CI has no game data, so it sets `RTS_SKIP_DATA_TESTS=1`: the data tests skip, and
-what's left is the build, the unit tests, the data-free suites, the [shader lab](#shader-lab) on
-Mesa's software GPU (the runner has no graphics card; the workflow installs `mesa-vulkan-drivers`),
-the doctests, `cargo check --benches` and [clippy](#clippy). `--no-fail-fast` reports every failing suite.
+`.github/workflows/ci.yml` builds and tests on four platforms for every push to `main` / `develop`
+and every pull request: Linux and Windows, each on x64 and arm64 (`ubuntu-24.04`,
+`ubuntu-24.04-arm`, `windows-latest`, `windows-11-arm`). The sim must be bit-identical across
+them, and the build and clippy differ per target: a lint that only fires on Windows once broke
+`develop` with nothing to catch it. Each platform reports on its own (`fail-fast: false`), and a last
+job, `test`, passes only when all four do: it's the check `develop`'s branch rule requires. Windows is
+much slower, so its jobs get a longer timeout. macOS isn't run: it's the development machine.
+
+CI has no game data, so it sets `RTS_SKIP_DATA_TESTS=1`: the data tests skip, and what's left is
+the build, the unit tests, the data-free suites, the doctests, `cargo check --benches` and
+[clippy](#clippy). On Linux the [shader lab](#shader-lab) runs too, on Mesa's software GPU (the
+runner has no graphics card; the workflow installs `mesa-vulkan-drivers` and sets
+`RTS_REQUIRE_GPU=1`, so a missing adapter fails rather than skips). On Windows it skips without an
+adapter. `--no-fail-fast` reports every failing suite.
 
 The player downloads are built by a separate workflow: [packaging.md](packaging.md#builds-in-ci-and-releases).
 
@@ -240,7 +249,7 @@ listed as warnings only.
 To keep CI quick:
 
 - The compiled dependencies are cached by [rust-cache](https://github.com/Swatinem/rust-cache), keyed
-  by `Cargo.lock` and the toolchain. Only `develop` saves the cache; a pull request restores
+  by `Cargo.lock`, the toolchain and the platform. Only `develop` saves the cache; a pull request restores
   `develop`'s.
 - Our own crates always rebuild, at opt-level 0 and without debug info or incremental compilation
   (environment variables in the workflow). Without game data the tests run in seconds anyway, and

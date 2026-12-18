@@ -1015,6 +1015,9 @@ pub struct Snapshot {
     /// Each blueprint's assist range for its placement ghost:
     /// `AI.GuardScanRadius` when `AI.ShowAssistRangeOnSelect`, else 0.
     pub blueprint_assist_range: Option<Arc<Vec<f32>>>,
+    /// Each blueprint's `Physics.Elevation` (same index; 0 when unset):
+    /// how high above the surface the formation preview shows it.
+    pub blueprint_elevation: Option<Arc<Vec<f32>>>,
     /// The answers to [`DebugRequest::placement`], in its order: each query,
     /// the skirt there (world XZ `x0, z0, x1, z1`, if the blueprint has one)
     /// and whether the structure may be built there.
@@ -1096,6 +1099,9 @@ pub struct Snapshot {
     /// The army this client plays (its command source's), if any; with
     /// `armies`.
     pub local_army: Option<u32>,
+    /// The session's `CheatsEnabled`; with `armies`. Without it an observer
+    /// commands nothing: the sim refuses its commands (`OkayToMessWith`).
+    pub cheats: bool,
     /// The army this client now views as (1-based; -1: observer) when the
     /// sim's `SetFocusArmy` changed it.
     pub focus_army: Option<i32>,
@@ -1425,6 +1431,15 @@ pub fn consumer_commands(lua: &mlua::Lua) -> Option<u64> {
     lua.app_data_ref::<SnapshotSink>()?.consumer.as_ref().map(|c| c.commands)
 }
 
+/// `v.to_num::<f32>()`, bit for bit, without `fixed`'s generic conversion
+/// (~30 a view, ~200k views a snapshot in a big battle): the raw bits to
+/// f32 is one correctly rounded step (ties to even, as `to_num`), and the
+/// scale by 2^-32 is exact (no `Fx` is small enough to go subnormal).
+#[inline]
+pub fn fx_f32(v: crate::engine::sim::math::Fx) -> f32 {
+    v.to_bits() as f32 * (1.0 / 4_294_967_296.0)
+}
+
 fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::engine::sim::category::CategorySet>) -> EntityView {
     let kind = match e.kind {
         EntityKind::Unit if e.cold.killed => ViewKind::Dying,
@@ -1434,7 +1449,7 @@ fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::eng
         EntityKind::Projectile => ViewKind::Projectile,
         _ => ViewKind::Other,
     };
-    let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
+    let f = fx_f32;
     let (center, half) = match e.collision_shape() {
         CollisionShape::Box { center, half } => ([f(center.x), f(center.y), f(center.z)], [f(half.x), f(half.y), f(half.z)]),
         CollisionShape::Sphere { center, radius } => ([f(center.x), f(center.y), f(center.z)], [f(radius); 3]),
@@ -1582,7 +1597,7 @@ pub fn note_hidden_bones(lua: &mlua::Lua, id: u32) {
 pub fn hidden_bones(world: &EntityWorld, owners: &mut HiddenBoneOwners, out: &mut Vec<(u32, u32)>, placed: &mut Vec<(u32, Pose)>) {
     out.clear();
     placed.clear();
-    let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
+    let f = fx_f32;
     owners.0.retain(|&id| match world.get(id) {
         Some(e) if !e.destroyed && (!e.cold.hidden_bones.is_empty() || !e.cold.bone_links.is_empty() || !e.cold.copied_pose.is_empty()) => {
             out.extend(e.cold.hidden_bones.iter().map(|&b| (id, b)));
@@ -1623,7 +1638,7 @@ pub fn manipulator_poses<'m>(
 ) {
     use crate::engine::sim::pose::Op;
     use rayon::prelude::*;
-    let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
+    let f = fx_f32;
     let v3 = |v: crate::engine::sim::math::FxVec3| [f(v.x), f(v.y), f(v.z)];
     out.clear();
     // Owner order straight from the (owner, id) index (what sorting the
@@ -1634,8 +1649,6 @@ pub fn manipulator_poses<'m>(
     let ids: Vec<crate::engine::sim::manipulator::ManipulatorId> = manips.owner_order().collect();
     drop(list_span);
     crate::prof_plot!("snapshot manipulators", ids.len());
-    // Each id fetched in the pass that builds its ops (below).
-    let posing = |id: &crate::engine::sim::manipulator::ManipulatorId| manips.get(*id).filter(|m| crate::engine::sim::manipulator::Manipulators::poses(m));
     // An op with its clip still a path (interned serially below).
     enum Pending<'a> {
         Ready(PoseOp),
@@ -1644,17 +1657,27 @@ pub fn manipulator_poses<'m>(
         /// onto `dest`, once the owner's other ops are known (below).
         Slave { dest: u32, src: u32 },
     }
-    let ops_for = |m: &&'m crate::engine::sim::manipulator::Manipulator| -> Vec<(u32, u32, Pending<'m>)> {
-        let m: &'m crate::engine::sim::manipulator::Manipulator = m;
-        let mut v = Vec::new();
-        if manips.aim_hidden(m) {
-            return v;
+    // Each manipulator's ops straight onto its chunk's list (no list per
+    // manipulator: ~120k of them in a big battle, every snapshot).
+    // `owned`: the owner's manipulators when the caller has them all (an
+    // aim or builder arm then needn't look them up again).
+    let ops_for = |m: &'m crate::engine::sim::manipulator::Manipulator, owned: Option<&[&'m crate::engine::sim::manipulator::Manipulator]>, v: &mut Vec<(u32, u32, Pending<'m>)>| {
+        let hidden = match owned {
+            Some(owned) => crate::engine::sim::manipulator::Manipulators::aim_hidden_among(m, owned.iter().copied()),
+            None => manips.aim_hidden(m),
+        };
+        if hidden {
+            return;
         }
         if let crate::engine::sim::manipulator::ManipulatorKind::Slave { dest: Some(dest), src: Some(src) } = m.kind {
             v.push((m.owner, m.id, Pending::Slave { dest, src }));
-            return v;
+            return;
         }
-        let scale = world.get(m.owner).map_or(crate::engine::sim::math::Fx::ONE, |e| e.cold.scale);
+        // (Only a slider reads its owner's scale: no entity lookup for the rest.)
+        let scale = match m.kind {
+            crate::engine::sim::manipulator::ManipulatorKind::Slider(_) => world.get(m.owner).map_or(crate::engine::sim::math::Fx::ONE, |e| e.cold.scale),
+            _ => crate::engine::sim::math::Fx::ONE,
+        };
         crate::engine::sim::pose::ops_of(&m.kind, m.owner, scale, weapons, None, |op| {
             let p = match op {
                 Op::Clip { clip: path, time, duration, looping, .. } => Pending::Clip { path, time: f(time), duration: f(duration), looping },
@@ -1663,6 +1686,24 @@ pub fn manipulator_poses<'m>(
             };
             v.push((m.owner, m.id, p));
         });
+    };
+    // A run of ids in owner order: each fetched once, then taken owner by
+    // owner. An owner cut by the run's ends may have more manipulators
+    // outside it, so those look theirs up (unless `complete`: every id).
+    let ops_of_all = |ids: &[crate::engine::sim::manipulator::ManipulatorId], complete: bool| {
+        let mut v = Vec::with_capacity(ids.len() * 2);
+        let all: Vec<&'m crate::engine::sim::manipulator::Manipulator> = ids.iter().filter_map(|&id| manips.get(id)).collect();
+        let mut start = 0;
+        while start < all.len() {
+            let owner = all[start].owner;
+            let end = start + all[start..].iter().take_while(|m| m.owner == owner).count();
+            let whole = complete || (start > 0 && end < all.len());
+            let run = &all[start..end];
+            for &m in run.iter().filter(|m| crate::engine::sim::manipulator::Manipulators::poses(m)) {
+                ops_for(m, whole.then_some(run), &mut v);
+            }
+            start = end;
+        }
         v
     };
     // (Thousands of units each with a few pods / rotators / clips: one
@@ -1672,11 +1713,11 @@ pub fn manipulator_poses<'m>(
         ids.par_chunks(256)
             .map(|chunk| {
                 let _s = crate::prof_span!("snapshot poses (worker)");
-                chunk.iter().filter_map(posing).flat_map(|m| ops_for(&m)).collect()
+                ops_of_all(chunk, false)
             })
             .collect()
     } else {
-        vec![ids.iter().filter_map(posing).flat_map(|m| ops_for(&m)).collect()]
+        vec![ops_of_all(&ids, true)]
     };
     drop(ops_span);
     let _merge = crate::prof_span!("snapshot manip merge");
@@ -1812,9 +1853,9 @@ fn effect_views_with(
     use rayon::prelude::*;
     out.clear();
     curves.clear();
-    let f3 = |v: FxVec3| [v.x.to_num::<f32>(), v.y.to_num::<f32>(), v.z.to_num::<f32>()];
+    let f3 = |v: FxVec3| [fx_f32(v.x), fx_f32(v.y), fx_f32(v.z)];
     let view_at = |id: u32, e: &crate::engine::sim::presentation::Effect, pos: FxVec3, rot: FxQuat, ended: bool| -> (EffectView, Vec<EffectCurve>) {
-        let r = [rot.x.to_num::<f32>(), rot.y.to_num::<f32>(), rot.z.to_num::<f32>(), rot.w.to_num::<f32>()];
+        let r = [fx_f32(rot.x), fx_f32(rot.y), fx_f32(rot.z), fx_f32(rot.w)];
         let q = glam::Quat::from_array(r).normalize();
         let position = glam::Vec3::from_array(f3(pos)) + q * glam::Vec3::new(e.offset[0] as f32, e.offset[1] as f32, e.offset[2] as f32);
         let param = |k: &str| e.params.get(k).map_or(f32::NAN, |v| *v as f32);
@@ -2055,7 +2096,7 @@ fn blueprint_unselectable(lua: &mlua::Lua, ids: &[String]) -> Vec<bool> {
 /// `Transport.ClassGenericUpTo`, same index as [`blueprint_caps`]. The slot
 /// classes are bits (bit `class - 1`, classes 1..4) from the model's
 /// `attachpoint` bones — the same ones
-/// [`crate::engine::api::transport::free_slots`] boards into, so the cursor
+/// [`crate::engine::api::transport::assign_slot`] boards into, so the cursor
 /// offers loads only where boarding can actually work (a docking pad's
 /// `attachpoint` bones are class 1 only: an air-staging dock takes the
 /// gunships that land on it, not the engineers classed 2 and 3). Class is
@@ -2214,6 +2255,18 @@ fn blueprint_assist_range(lua: &mlua::Lua, ids: &[String]) -> Vec<f32> {
                 Some(ai) if ai.raw_get::<Option<bool>>("ShowAssistRangeOnSelect").ok().flatten() == Some(true) => (ai.raw_get::<Option<f64>>("GuardScanRadius").ok().flatten().unwrap_or(0.0) as f32).max(0.0),
                 _ => 0.0,
             }
+        })
+        .collect()
+}
+
+/// Each blueprint's `Physics.Elevation` (see [`Snapshot::blueprint_elevation`]).
+fn blueprint_elevation(lua: &mlua::Lua, ids: &[String]) -> Vec<f32> {
+    use mlua::prelude::*;
+    let bps: Option<LuaTable> = lua.globals().raw_get("__blueprints").ok().flatten();
+    ids.iter()
+        .map(|id| {
+            let physics = bps.as_ref().and_then(|b| b.raw_get::<Option<LuaTable>>(id.as_str()).ok().flatten()).and_then(|bp| bp.raw_get::<Option<LuaTable>>("Physics").ok().flatten());
+            physics.and_then(|p| p.raw_get::<Option<f64>>("Elevation").ok().flatten()).unwrap_or(0.0) as f32
         })
         .collect()
 }
@@ -3382,6 +3435,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             snap.blueprint_skirts = Some(Arc::new(ids.iter().map(|id| crate::engine::api::build::skirt_of(lua, id).ok().flatten()).collect()));
             snap.blueprint_ranges = Some(Arc::new(blueprint_ranges(lua, &ids)));
             snap.blueprint_assist_range = Some(Arc::new(blueprint_assist_range(lua, &ids)));
+            snap.blueprint_elevation = Some(Arc::new(blueprint_elevation(lua, &ids)));
             snap.blueprints = Some(Arc::new(ids));
         }
         snap.deposits = lua.app_data_ref::<crate::engine::sim::deposit::Deposits>().map(|d| Arc::new(crate::engine::api::deposits::list(&d)));
@@ -3403,6 +3457,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             snap.scenario = scenario_info(lua).map(Arc::new);
             let source = crate::engine::api::command_source::local_source(lua);
             snap.local_army = armies.list.iter().find(|a| a.command_sources.contains(&source)).map(|a| a.index);
+            snap.cheats = lua.app_data_ref::<crate::engine::api::command_source::Cheats>().is_some_and(|c| c.enabled);
             snap.armies = Some(Arc::new(armies.list.iter().map(|a| ArmyInfo { index: a.index, name: a.name.clone(), nickname: a.nickname.clone(), faction: a.faction, human: a.human, civilian: a.civilian }).collect()));
         }
         // The first snapshot's `local_army` covers the start (the player
@@ -4014,5 +4069,108 @@ mod prop_list_tests {
         assert_eq!(latest[1].blended(Some(&previous[1]), None, 0.25).position[0], 12.5);
         assert_eq!(latest[2].blended(None, Some([4.0, 0.0, 0.0]), 0.5).position[0], 6.0);
         assert_eq!(latest[0].blended(None, None, 0.5).position[0], 5.0);
+    }
+}
+
+#[cfg(test)]
+mod fx_f32_tests {
+    use super::fx_f32;
+    use crate::engine::sim::math::Fx;
+
+    /// The fast conversion is `to_num::<f32>()` bit for bit: edges, ties
+    /// (both ways), and a sweep of every bit width.
+    #[test]
+    fn matches_to_num() {
+        let mut bits: Vec<i64> = vec![0, 1, -1, 2, -2, i64::MIN, i64::MAX, i64::MIN + 1, i64::MAX - 1, 1 << 32, -(1 << 32), 3 << 31];
+        for shift in 0..63 {
+            for d in [-3i64, -1, 0, 1, 3] {
+                bits.push((1i64 << shift).wrapping_add(d));
+                bits.push((-(1i64 << shift)).wrapping_add(d));
+                // Exactly half an f32 step past 2^shift (ties) and either side.
+                if shift > 24 {
+                    let half = 1i64 << (shift - 24);
+                    for k in [1i64, 2, 3] {
+                        bits.push((1i64 << shift) + k * half + d);
+                        bits.push(-((1i64 << shift) + k * half) + d);
+                    }
+                }
+            }
+        }
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            bits.push(x as i64);
+            bits.push((x as i64) >> (x % 63));
+        }
+        for b in bits {
+            let v = Fx::from_bits(b);
+            assert_eq!(fx_f32(v).to_bits(), v.to_num::<f32>().to_bits(), "bits {b:#x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod pose_tests {
+    use super::{PoseOp, fx_f32, manipulator_poses};
+    use crate::engine::sim::entity::EntityWorld;
+    use crate::engine::sim::manipulator::{Aim, BuilderArm, ManipulatorKind, Manipulators, Rotator};
+    use crate::engine::sim::math::Fx;
+    use crate::engine::sim::pose::{Op, ops_of};
+
+    /// Weapon aims and builder arms on the same bones, over enough owners
+    /// that the ops are built in parallel chunks that cut owners in two:
+    /// each manipulator shows or hides exactly as `aim_hidden` says, in
+    /// owner order.
+    #[test]
+    fn aims_under_builder_arms_across_chunks() {
+        let mut manips = Manipulators::default();
+        let owners: Vec<u32> = (1..=1500).collect();
+        // (Added round by round: ids aren't in owner order.)
+        for k in 0..3u32 {
+            for &owner in &owners {
+                let kind = match k {
+                    0 => ManipulatorKind::Aim(Aim {
+                        weapon_index: 0,
+                        label: String::new(),
+                        yaw_bone: Some(1),
+                        pitch_bone: Some(2),
+                        muzzle_bone: None,
+                        arc: Default::default(),
+                        reset_pose_time: Fx::ZERO,
+                        heading: Fx::from_num(owner) / 1000,
+                        pitch: Fx::from_num(0.25),
+                        heading_offset: Fx::ZERO,
+                        under_yaw_aim: false,
+                        active: owner % 5 != 0,
+                        straight_on_disable: false,
+                    }),
+                    1 => ManipulatorKind::BuilderArm(BuilderArm { yaw_bone: Some(1), pitch_bone: Some(2), aim_bone: None, arc: Default::default(), heading: Fx::from_num(0.5), pitch: Fx::ZERO, active: owner % 2 == 0 }),
+                    _ => ManipulatorKind::Rotator(Rotator { bone: Some(3), axis: "y".into(), angle: Fx::from_num(owner), goal: None, speed: Fx::ZERO, accel: Fx::ZERO, target_speed: Fx::ZERO, spin: Fx::ZERO }),
+                };
+                manips.add(owner, kind);
+            }
+        }
+        let mut want = Vec::new();
+        for m in manips.by_owner().filter(|m| Manipulators::poses(m) && !manips.aim_hidden(m)) {
+            ops_of(&m.kind, m.owner, Fx::ONE, None, None, |op| {
+                if let Op::Rotate { bone, radians, .. } = op {
+                    want.push((m.owner, m.id, bone, fx_f32(radians)));
+                }
+            });
+        }
+        let mut got = Vec::new();
+        manipulator_poses(&manips, None, &EntityWorld::default(), |_| 0, &mut got);
+        let got: Vec<_> = got
+            .iter()
+            .map(|(owner, p)| match p.op {
+                PoseOp::Rotate { bone, radians, .. } => (*owner, p.source, bone, radians),
+                other => panic!("unexpected op {other:?}"),
+            })
+            .collect();
+        // Some aims hidden and some shown, or the test proves nothing.
+        assert!(want.len() > owners.len() * 2 && want.len() < owners.len() * 5, "{}", want.len());
+        assert_eq!(got, want);
     }
 }

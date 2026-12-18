@@ -2,7 +2,7 @@ cargo-features = ["codegen-backend"]
 
 [package]
 name = "rts-core-engine"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 repository = "https://github.com/ThomasMonkman/rts-core-engine"
 # Never published to crates.io (cargo-about then leaves it out of the
@@ -96,10 +96,16 @@ inherits = "release"
 lto = "thin"
 codegen-units = 1
 incremental = false
-# What players get (dev/package): no symbols or line tables, and no paths
-# from the build machine (home folder, user name) left in the binary.
-debug = false
-strip = true
+# What players get (dev/package): symbols and line tables, so a crash's
+# backtrace in game.log names functions, files and lines (no types or locals:
+# those are only for a debugger, and full debug info is ~10x the size).
+# Windows writes them to a .pdb and macOS (the package script) to a .dSYM, each
+# shipped beside the program; Linux keeps them in the binary. No paths from
+# the build machine (home folder, user name): trim-paths remaps Rust's, the
+# package scripts remap the C/C++ compilers' (dev/package/build-paths.sh) and
+# check the package for any left (dev/package/check-build-paths.sh).
+debug = "line-tables-only"
+strip = false
 trim-paths = "all"
 
 [features]
@@ -227,7 +233,7 @@ wgpu ={ version = "29", default-features = false, features = ["std", "vulkan", "
 ash = { version = "0.38", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [target.'cfg(windows)'.build-dependencies]
 # The exe's version resource (`build.rs`): the FAF client reads its

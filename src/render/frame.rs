@@ -505,9 +505,27 @@ fn camera_head(world: &crate::render::world::World, name: &str) -> usize {
     }
 }
 
-/// FAF's name for a key (`/lua/keymap/defaultKeyMap.lua`).
+/// The interface's screen height (logical pixels) in a window `window`
+/// physical pixels tall whose bottom `bar` pixels the stats bar takes
+/// (never more than half the window).
+fn interface_height(window: f32, bar: f32, ui_scale: f32) -> f32 {
+    (window - bar.clamp(0.0, window * 0.5)) / ui_scale
+}
+
+/// FAF's name for a key (`/lua/keymap/keyNames.lua`: Windows' virtual-key
+/// codes by name). Keys are physical positions (winit's `KeyCode`, US
+/// names), named as a US layout's virtual keys: the key left of 1 is
+/// `Tilde` (VK_OEM_3), the extra key of ISO keyboards `Chevron`
+/// (VK_OEM_102). On Windows the writing keys are named by the layout's
+/// virtual key instead ([`layout_key_name`]), as moho names them, so a FAF
+/// `Game.prefs` binding works on any layout: a Nordic keyboard's `§`
+/// (left of 1) is VK_OEM_5, `Backslash` to FAF.
 fn faf_key_name(k: winit::keyboard::KeyCode) -> Option<&'static str> {
     use winit::keyboard::KeyCode as K;
+    #[cfg(windows)]
+    if let Some(name) = layout_key_name(k) {
+        return Some(name);
+    }
     Some(match k {
         K::KeyA => "A", K::KeyB => "B", K::KeyC => "C", K::KeyD => "D", K::KeyE => "E", K::KeyF => "F", K::KeyG => "G",
         K::KeyH => "H", K::KeyI => "I", K::KeyJ => "J", K::KeyK => "K", K::KeyL => "L", K::KeyM => "M", K::KeyN => "N",
@@ -517,14 +535,70 @@ fn faf_key_name(k: winit::keyboard::KeyCode) -> Option<&'static str> {
         K::Digit5 => "5", K::Digit6 => "6", K::Digit7 => "7", K::Digit8 => "8", K::Digit9 => "9",
         K::F1 => "F1", K::F2 => "F2", K::F3 => "F3", K::F4 => "F4", K::F5 => "F5", K::F6 => "F6",
         K::F7 => "F7", K::F8 => "F8", K::F9 => "F9", K::F10 => "F10", K::F11 => "F11", K::F12 => "F12",
-        K::Escape => "Esc", K::Tab => "Tab", K::Space => "Space", K::Enter => "Enter", K::Backspace => "Backspace",
+        K::Escape => "Esc", K::Tab => "Tab", K::Space => "Space", K::Enter | K::NumpadEnter => "Enter", K::Backspace => "Backspace",
         K::Delete => "Delete", K::Insert => "Insert", K::Home => "Home", K::End => "End", K::PageUp => "PageUp", K::PageDown => "PageDown",
         K::ArrowUp => "UpArrow", K::ArrowDown => "DownArrow", K::ArrowLeft => "LeftArrow", K::ArrowRight => "RightArrow",
         K::Period => "Period", K::Comma => "Comma", K::Slash => "Slash", K::BracketLeft => "LeftBracket", K::BracketRight => "RightBracket",
         K::Minus => "Minus", K::Equal => "Equals", K::Pause => "Pause",
+        K::Backquote => "Tilde", K::Backslash => "Backslash", K::IntlBackslash => "Chevron", K::Semicolon => "Semicolon", K::Quote => "Quote",
         K::NumpadAdd => "NumPlus", K::NumpadSubtract => "NumMinus", K::NumpadMultiply => "NumStar", K::NumpadDivide => "NumSlash",
+        K::Numpad0 => "Num0", K::Numpad1 => "Num1", K::Numpad2 => "Num2", K::Numpad3 => "Num3", K::Numpad4 => "Num4",
+        K::Numpad5 => "Num5", K::Numpad6 => "Num6", K::Numpad7 => "Num7", K::Numpad8 => "Num8", K::Numpad9 => "Num9",
+        K::NumpadDecimal => "NumPeriod",
         _ => return None,
     })
+}
+
+/// FAF's name for a Windows virtual-key code of the keyboard's writing keys
+/// (letters, digits, the OEM punctuation keys; `keyNames.lua`).
+#[cfg(any(windows, test))]
+fn vk_key_name(vk: u32) -> Option<&'static str> {
+    const LETTERS: [&str; 26] = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"];
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    Some(match vk {
+        0x30..=0x39 => DIGITS[(vk - 0x30) as usize],
+        0x41..=0x5A => LETTERS[(vk - 0x41) as usize],
+        0xBA => "Semicolon",
+        0xBB => "Equals",
+        0xBC => "Comma",
+        0xBD => "Minus",
+        0xBE => "Period",
+        0xBF => "Slash",
+        0xC0 => "Tilde",
+        0xDB => "LeftBracket",
+        0xDC => "Backslash",
+        0xDD => "RightBracket",
+        0xDE => "Quote",
+        0xDF => "Backtick",
+        0xE2 => "Chevron",
+        _ => return None,
+    })
+}
+
+/// On Windows, a writing key's name by the virtual key the keyboard layout
+/// gives its position (as moho reads `WM_KEYDOWN`): AZERTY's A is `A`, a
+/// Nordic `§` is `Backslash`. Other keys (F keys, arrows, the numpad) are
+/// the same on every layout.
+#[cfg(windows)]
+fn layout_key_name(k: winit::keyboard::KeyCode) -> Option<&'static str> {
+    use winit::keyboard::KeyCode as K;
+    use winit::platform::scancode::PhysicalKeyExtScancode;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+    let writing = matches!(
+        k,
+        K::Backquote | K::Backslash | K::IntlBackslash | K::BracketLeft | K::BracketRight | K::Comma | K::Equal | K::Minus | K::Period | K::Quote | K::Semicolon | K::Slash
+            | K::IntlRo | K::IntlYen
+            | K::Digit0 | K::Digit1 | K::Digit2 | K::Digit3 | K::Digit4 | K::Digit5 | K::Digit6 | K::Digit7 | K::Digit8 | K::Digit9
+            | K::KeyA | K::KeyB | K::KeyC | K::KeyD | K::KeyE | K::KeyF | K::KeyG | K::KeyH | K::KeyI | K::KeyJ | K::KeyK | K::KeyL | K::KeyM
+            | K::KeyN | K::KeyO | K::KeyP | K::KeyQ | K::KeyR | K::KeyS | K::KeyT | K::KeyU | K::KeyV | K::KeyW | K::KeyX | K::KeyY | K::KeyZ
+    );
+    if !writing {
+        return None;
+    }
+    let scancode = winit::keyboard::PhysicalKey::Code(k).to_scancode()?;
+    // SAFETY: a plain lookup in the thread's keyboard layout.
+    let vk = unsafe { MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK_EX) };
+    vk_key_name(vk)
 }
 
 /// Wheel rotation per notch in interface events (Windows' `WHEEL_DELTA`,
@@ -1175,7 +1249,10 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     // The interface's screen is logical pixels (as the base game's at this
     // window size); its draw list is scaled back up below.
     let ui_scale = s.ui_scale();
-    let _ = vm.set_screen(screen[0] / ui_scale, screen[1] / ui_scale);
+    // Laid out above the stats bar (#302), which egui draws over the
+    // window's bottom; positions are from the top, so the mouse's are the
+    // same. (Only a change lays it out again: `set_screen`.)
+    let _ = vm.set_screen(screen[0] / ui_scale, interface_height(screen[1], s.bar.reserve.height, ui_scale));
     if let Some(h) = &s.second {
         let scale = h.scale_factor.max(0.25);
         let _ = vm.set_head_screen(1, h.size.0 as f32 / scale, h.size.1 as f32 / scale);
@@ -1609,6 +1686,10 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             .or_else(|| s.world.camera().map(|c| c.target))
             .map(Into::into),
     });
+    // (The interface may have selected since the events.)
+    if let Ok(Some(ids)) = vm.take_selection_request() {
+        s.player.selection = ids;
+    }
     // The selection the interface shows: units' data, then FAF's
     // OnSelectionChanged when it changed. Selected units lost (killed, gone
     // from sight) leave `GetSelectedUnits` at once, but the callback for
@@ -1623,6 +1704,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             s.ui_selection_pacing.lost = true;
         } else {
             let started = std::time::Instant::now();
+            vm.set_orders_acked(s.world.orders_acked());
             let _ = vm.update_units(&s.world.interface_units(&s.player.selection));
             let told = if s.player.selection == s.ui_selection && !s.ui_selection_pacing.lost {
                 vm.refresh_selection()
@@ -1637,7 +1719,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         s.ui_selection = s.player.selection.clone();
     }
     // Selections the interface made (FAF's SelectUnits: idle engineers,
-    // selection hotkeys, ...).
+    // selection hotkeys, ...), OnSelectionChanged's own included.
     if let Ok(Some(ids)) = vm.take_selection_request() {
         s.player.selection = ids;
     }
@@ -1773,6 +1855,11 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             tracing::warn!("UI frame: {e}");
         }
     }
+    // Selected in this beat or frame (a user thread): the player's at once,
+    // so the next frame's clicks order these units.
+    if let Ok(Some(ids)) = vm.take_selection_request() {
+        s.player.selection = ids;
+    }
     // The interface (its minimap expanded into the map image and the
     // markers for what the GPU draws on it); the strategic icons go under
     // it from the entity table (`frame_compute.rs`).
@@ -1850,6 +1937,47 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     }
     drop(draw_list_span);
     s.ui_items = items;
+}
+
+/// The interface's pending selection (FAF's `SelectUnits`, which is
+/// synchronous for its Lua) becomes the player's, so a click or key after it
+/// acts on it, not on the one before (#279: a group key then a right click
+/// in one frame ordered the previous selection).
+fn adopt_interface_selection(s: &mut RenderState) {
+    if let Some(vm) = &s.ui {
+        adopt_selection(vm, &mut s.player.selection);
+    }
+}
+
+/// [`adopt_interface_selection`]'s step: `selection` becomes the
+/// interface's pending one, if it has one.
+fn adopt_selection(vm: &rts_core_engine::ui::UserVm, selection: &mut Vec<u32>) {
+    if let Ok(Some(ids)) = vm.take_selection_request() {
+        *selection = ids;
+    }
+}
+
+/// The player's own selection change (a click, a box) told to the
+/// interface at once: FAF's `OnSelectionChanged`, and `GetSelectedUnits()`
+/// for a hotkey's order later in the same frame (#279). As in
+/// [`update_ui`], never held back ([`SelectionPacing`] is for the engine's
+/// own re-runs), but its cost counts towards their pacing.
+fn tell_interface_selection(s: &mut RenderState) {
+    let Some(vm) = &s.ui else { return };
+    if s.player.selection == s.ui_selection {
+        return;
+    }
+    let _s = rts_core_engine::prof_span!("interface selection");
+    let started = std::time::Instant::now();
+    vm.set_orders_acked(s.world.orders_acked());
+    let _ = vm.update_units(&s.world.interface_units(&s.player.selection));
+    if let Err(e) = vm.set_selection(&s.player.selection) {
+        tracing::warn!("UI selection: {e}");
+    }
+    s.ui_selection_pacing.ran(started.elapsed());
+    s.ui_selection = s.player.selection.clone();
+    // (`OnSelectionChanged` may itself select.)
+    adopt_interface_selection(s);
 }
 
 /// Pacing of the selection callbacks the engine makes on its own: FAF's
@@ -2147,6 +2275,12 @@ fn minimap_items(s: &mut RenderState, rect: [f32; 4], cartographic: bool, resour
 fn update_ghosts(s: &mut RenderState) {
     let _s = rts_core_engine::prof_span!("build ghost");
     update_build_ghost(s);
+    // The formation preview: the units' ghosts (and icons, zoomed out) at
+    // their slots, as this frame's cameras see them.
+    (s.frame_input.formation_ghosts, s.frame_input.formation_icons) = match s.formation_preview.facing() {
+        Some(facing) => s.world.formation_marks(&s.formation_preview.slots, facing),
+        None => Default::default(),
+    };
     s.frame_input.interface_meshes = s.ui.as_ref().map(|vm| vm.interface_meshes()).unwrap_or_default();
 }
 
@@ -2343,11 +2477,22 @@ pub fn render_frame(s: &mut RenderState) {
         }
         s.player.prune(&s.world);
         for (ev, mods) in std::mem::take(&mut s.input.events) {
+            // One selection, in the order things happen (#279): what the
+            // interface selected (a control group or idle-engineer key just
+            // before, a user thread) is the selection this event acts on.
+            adopt_interface_selection(s);
             // The interface sees mouse input first; what it takes doesn't
             // reach the scene. Releases reach both (a drag that began in the
             // world ends there too).
             // Right click on a waypoint that converts moves into a patrol:
             // the routes go out as patrols on release.
+            // A left click while the right button is held switches the
+            // formation being placed (moho's world view takes it before
+            // anything else).
+            if matches!(ev, crate::render::player::Event::LeftDown(..)) && s.player.right_held() {
+                s.player.handle(&mut s.world, ev, mods, s.input.cursor);
+                continue;
+            }
             match ev {
                 crate::render::player::Event::RightDown(..) if s.patrol_convert.is_some() => {
                     s.patrol_converting = true;
@@ -2556,7 +2701,31 @@ pub fn render_frame(s: &mut RenderState) {
                     continue;
                 }
             }
+            // (Moves and the wheel never select: no copy for them.)
+            let before = (!matches!(ev, crate::render::player::Event::Move(..) | crate::render::player::Event::Wheel(..))).then(|| s.player.selection.clone());
             s.player.handle(&mut s.world, ev, mods, s.input.cursor);
+            if before.is_some_and(|b| b != s.player.selection) {
+                tell_interface_selection(s);
+            }
+        }
+        adopt_interface_selection(s);
+        // The held right button's formation preview: laid out by the
+        // interface's own `formations.lua` (none without the interface).
+        {
+            // (Turned by where the cursor is, whoever had its moves.)
+            if let Some(at) = s.input.cursor {
+                s.player.aim_drag(&s.world, at);
+            }
+            let request = s.player.formation_preview();
+            let ui = &s.ui;
+            s.formation_preview.update(request, |name, units| match ui.as_ref().map(|vm| vm.formation_layout(name, units)) {
+                Some(Ok(groups)) => groups,
+                Some(Err(e)) => {
+                    tracing::warn!("formation preview: {e}");
+                    None
+                }
+                None => None,
+            });
         }
         // Console commands the interface's key map handed the engine.
         let console = s.ui.as_ref().and_then(|vm| vm.take_console().ok()).unwrap_or_default();
@@ -2580,7 +2749,7 @@ pub fn render_frame(s: &mut RenderState) {
         }
         if let Some(vm) = &s.ui {
             for o in issued {
-                if let Err(e) = vm.command_issued(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.script.as_ref()) {
+                if let Err(e) = vm.command_issued(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.script.as_ref(), o.sent) {
                     tracing::warn!("UI OnCommandIssued: {e}");
                     if !o.queue {
                         let _ = vm.end_command_mode(true);
@@ -2679,11 +2848,12 @@ pub fn render_frame(s: &mut RenderState) {
     let mut smaa = s.settings.smaa;
     let show_debug = s.show_debug;
     let mut show_status = s.show_status;
+    let mut bar_points = 0.0;
     let egui_span = rts_core_engine::prof_span!("egui run");
     let full_output = s.egui_ctx.run_ui(raw_input, |ui| {
         // The stats bar (its button at the right hides it; the same button
         // alone in the corner brings it back).
-        super::status_bar::show(ui, &bar_stats, &control, &mut bar, &mut show_status);
+        bar_points = super::status_bar::show(ui, &bar_stats, &control, &mut bar, &mut show_status);
         if let (Some(hint), Some(at)) = (&cursor_hint, ui.ctx().pointer_hover_pos()) {
             egui::Area::new(egui::Id::new("cursor hint")).fixed_pos(at + egui::vec2(18.0, 18.0)).interactable(false).show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(hint));
@@ -2733,6 +2903,10 @@ pub fn render_frame(s: &mut RenderState) {
 
     s.settings.smaa = smaa;
     s.show_status = show_status;
+    // (`--screenshot` captures leave the bar out: the interface keeps the
+    // whole window, as the real game's would.)
+    let bar_pixels = if s.screenshot.is_some() { 0.0 } else { bar_points * full_output.pixels_per_point };
+    bar.reserve.update(bar_pixels);
     s.bar = bar;
     drop(ui_span);
     // `--screenshot`: save this frame once the sim is far enough along (the
@@ -2823,6 +2997,135 @@ mod follow_middle_tests {
         assert!(gone.is_empty());
     }
 
+}
+
+#[cfg(test)]
+mod interface_height_tests {
+    /// FAF's interface ends where the stats bar starts (#302): a 768 px
+    /// window with a 50 px bar lays it out 718 tall, at 2x 359 logical;
+    /// no bar, the whole window.
+    #[test]
+    fn the_interface_stops_above_the_bar() {
+        assert_eq!(super::interface_height(768.0, 50.0, 1.0), 718.0);
+        assert_eq!(super::interface_height(1536.0, 100.0, 2.0), 718.0);
+        assert_eq!(super::interface_height(768.0, 0.0, 1.0), 768.0);
+        assert_eq!(super::interface_height(100.0, 80.0, 1.0), 50.0, "never under half the window");
+    }
+}
+
+#[cfg(test)]
+mod key_name_tests {
+    use super::{faf_key_name, vk_key_name};
+    use winit::keyboard::KeyCode as K;
+
+    /// The keys FAF's key map names that had no name (#276): the key left
+    /// of 1, the backslash, ISO's extra key, ;, ' and the numpad, by
+    /// `keyNames.lua`.
+    #[cfg(not(windows))]
+    #[test]
+    fn every_faf_key_has_its_name() {
+        let names: Vec<_> = [K::Backquote, K::Backslash, K::IntlBackslash, K::Semicolon, K::Quote, K::Numpad0, K::Numpad9, K::NumpadDecimal, K::NumpadEnter].into_iter().map(faf_key_name).collect();
+        let want = ["Tilde", "Backslash", "Chevron", "Semicolon", "Quote", "Num0", "Num9", "NumPeriod", "Enter"];
+        assert_eq!(names, want.map(Some));
+    }
+
+    /// Windows names keys by the layout's virtual keys, as FAF's
+    /// `Game.prefs` holds them: a Swedish `§` (VK_OEM_5) is `Backslash`.
+    #[test]
+    fn virtual_keys_have_faf_names() {
+        assert_eq!(vk_key_name(0xDC), Some("Backslash"), "VK_OEM_5: Nordic §");
+        assert_eq!(vk_key_name(0xC0), Some("Tilde"), "VK_OEM_3");
+        assert_eq!(vk_key_name(0xE2), Some("Chevron"), "VK_OEM_102");
+        assert_eq!(vk_key_name(0x41), Some("A"));
+        assert_eq!(vk_key_name(0x39), Some("9"));
+        assert_eq!(vk_key_name(0x70), None, "F1: not a writing key");
+        assert_eq!(faf_key_name(K::F1), Some("F1"), "named the same on every layout");
+    }
+}
+
+#[cfg(test)]
+mod selection_order_tests {
+    use crate::render::player::{Event, Mods, PlayerControl};
+    use crate::render::world::World;
+    use rts_core_engine::engine::snapshot::{EntityView, Sighting, ViewKind};
+    use rts_core_engine::ui::{UiWorld, UnitInfo, UserVm};
+
+    /// A selected transport's cargo changing (a unit boarding or leaving)
+    /// refreshes the selection, so FAF's construction panel lists the new
+    /// cargo while it stays selected (it only filled once the load order
+    /// ended, when the queue changed).
+    #[test]
+    fn cargo_boarding_a_selected_transport_refreshes_the_panel() {
+        let Some(data) = rts_core_engine::test_data::require_game("cargo refresh test") else { return };
+        let engine = data.engine();
+        let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
+        vm.init().expect("userInit.lua");
+        let info = |cargo: Vec<u32>| UnitInfo { id: 1, blueprint: "uea0104".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [10.0, 0.0, 10.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(crate::engine::snapshot::UnitDetail { cargo, ..Default::default() }) };
+        vm.update_units(&[info(vec![])]).unwrap();
+        assert!(!vm.update_units(&[info(vec![])]).unwrap(), "nothing changed");
+        assert!(vm.update_units(&[info(vec![5])]).unwrap(), "a unit boarded");
+        assert!(!vm.update_units(&[info(vec![5])]).unwrap(), "still the same cargo");
+        assert!(vm.update_units(&[info(vec![])]).unwrap(), "it got off");
+    }
+
+    /// #279: one selection in event order. A group key selects tank 2 from
+    /// the interface (`SelectUnits`) and a right click follows in the same
+    /// frame: the frame's loop takes the interface's selection before the
+    /// click, so the move goes to tank 2, not to tank 1 selected before.
+    /// Then the player selects by clicking while a request is pending: the
+    /// request is stale and dropped, and `GetSelectedUnits()` (a hotkey's
+    /// order) sees the click's selection at once.
+    #[test]
+    fn a_right_click_orders_the_selection_the_interface_just_made() {
+        let Some(data) = rts_core_engine::test_data::require_game("selection order test") else { return };
+        let engine = data.engine();
+        let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
+        vm.init().expect("userInit.lua");
+        // The game interface (FAF's `OnSelectionChanged` reads its state):
+        // a map and an army, as a session has.
+        use rts_core_engine::engine::sync::SyncValue as V;
+        let s = |x: &str| V::Str(x.into());
+        let size = V::Table(vec![(V::Num(1.0), V::Num(1024.0)), (V::Num(2.0), V::Num(1024.0))]);
+        vm.set_scenario(&V::Table(vec![(s("name"), s("Test Map")), (s("type"), s("skirmish")), (s("size"), size), (s("Options"), V::Table(vec![(s("Victory"), s("sandbox"))]))])).unwrap();
+        vm.set_armies(&[rts_core_engine::engine::snapshot::ArmyInfo { index: 1, name: "ARMY_1".into(), nickname: "Player".into(), faction: 1, human: true, civilian: false }]).unwrap();
+        vm.set_focus_army(1).unwrap();
+        vm.start_hud().expect("game interface");
+        let info = |id| UnitInfo { id, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [10.0, 0.0, 10.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
+        let units = [info(1), info(2)];
+        vm.update_units(&units).unwrap();
+        vm.set_world(UiWorld::from_units(units.to_vec()));
+        // The world: both tanks, and a minimap to right click on (an
+        // order at the ground it shows, with no terrain to pick).
+        let tank = |id, x| EntityView { id, kind: ViewKind::Unit, army: 1, position: [x, 0.0, 10.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let mut w = World::new(640, 480);
+        let map = (1024.0, 1024.0);
+        w.map_size = Some(map);
+        w.blueprint_caps = Some(std::sync::Arc::new(vec![crate::engine::snapshot::caps::MOVE]));
+        w.blueprint_order_categories = Some(std::sync::Arc::new(vec![0]));
+        w.set_entities(vec![tank(1, 10.0), tank(2, 20.0)]);
+        let mut camera = crate::render::minimap::MinimapCamera::default();
+        camera.fit([200.0, 200.0], map);
+        w.minimap = Some(crate::render::minimap::MinimapPointer { rect: [400.0, 0.0, 600.0, 200.0], camera, map });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut p = PlayerControl::new(Some(1), vec![1], Some(tx.into()));
+        vm.set_selection(&[1]).unwrap();
+
+        vm.lua().load("SelectUnits({ GetUnitById(2) })").exec().unwrap();
+        for ev in [Event::RightDown(450.0, 150.0), Event::RightUp(450.0, 150.0)] {
+            super::adopt_selection(&vm, &mut p.selection);
+            p.handle(&mut w, ev, Mods::default(), None);
+        }
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].units, vec![2], "the move goes to the unit the interface selected");
+
+        // A request pending, then the player's click selects tank 1.
+        vm.lua().load("SelectUnits({ GetUnitById(2) })").exec().unwrap();
+        vm.set_selection(&[1]).unwrap();
+        assert_eq!(vm.take_selection_request().unwrap(), None, "the stale request is dropped");
+        let seen: u32 = vm.lua().load("return GetSelectedUnits()[1]:GetEntityId()").eval().unwrap();
+        assert_eq!(seen, 1, "the interface sees the click's selection at once");
+    }
 }
 
 #[cfg(test)]

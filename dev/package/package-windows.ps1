@@ -37,6 +37,9 @@ cargo build --profile $Profile --bin rts-core-engine
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $dir = if ($Profile -eq "dev") { "debug" } else { $Profile }
 $exe = "$env:CARGO_TARGET_DIR\$dir\rts-core-engine.exe"
+# The symbols (line tables: Cargo.toml's dist profile). The exe names its .pdb
+# without a folder, so a crash's backtrace finds it beside the exe.
+$pdb = "$env:CARGO_TARGET_DIR\$dir\rts_core_engine.pdb"
 
 # DXC, the shader compiler DirectX 12 uses when it's beside the program
 # (src/hardware.rs `dx12_compiler_for`; without it, Windows' FXC: ~10 s more to
@@ -78,6 +81,7 @@ $out = "$repo\dist\$name"
 Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $out | Out-Null
 Copy-Item $exe "$out\rts-core-engine.exe"
+Copy-Item $pdb "$out\rts_core_engine.pdb"
 Copy-Item "$dxcFiles\bin\$arch\dxcompiler.dll" "$out\dxcompiler.dll"
 Copy-Item $dx12Shaders "$out\dx12-shaders.bin"
 Copy-Item "$repo\dev\package\README.txt" "$out\README.txt"
@@ -112,6 +116,9 @@ foreach ($m in "dev\vault\maps\stress_63") {
     Copy-Item -Recurse "$repo\$m" "$stress\maps\"
 }
 Copy-Item "$repo\dev\package\stress-tests\README.txt" "$stress\README.txt"
+# No paths from the build machine (home folder, user name) in what ships.
+& $gitBash dev/package/check-build-paths.sh "dist/$name"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 # tar.exe (Windows 10+) writes a standard zip; PowerShell 5's Compress-Archive
 # stores `\` in paths, which unzips as odd file names on macOS and Linux.
 Remove-Item "$out.zip" -ErrorAction SilentlyContinue

@@ -23,6 +23,9 @@ case $(rustc -vV | sed -n 's/^host: //p') in
 esac
 name="rts-core-engine-$version-$commit-linux-$arch"
 export CARGO_TARGET_DIR="$repo/target/package"
+# No build-machine paths in the C/C++ code's debug info. (The symbols stay in
+# the binary on Linux, where a crash's backtrace reads them.)
+. dev/package/build-paths.sh
 
 cargo build --profile "$profile" --bin rts-core-engine
 
@@ -36,5 +39,6 @@ cp LICENSE "$out/LICENSE.txt"
 cp dev/package/launchers/linux/*.sh "$out/"
 cp dev/package/THIRD-PARTY-LICENSES.txt "$out/THIRD-PARTY-LICENSES.txt"
 dev/package/stress-tests.sh "$out/stress-tests"
+dev/package/check-build-paths.sh "$out"
 tar -czf "$out.tar.gz" -C "$repo/dist" "$name"
 echo "$out.tar.gz"

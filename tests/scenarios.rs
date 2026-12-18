@@ -617,6 +617,14 @@ fn attack_stop_distance() {
     scenario("attack_stop_distance", 200);
 }
 
+/// Issue #310: an attack order is in range only when its weapon's whole range
+/// test passes; inside `MinRadius` the unit backs off, outside the heading arc
+/// it turns.
+#[test]
+fn attack_min_radius_and_arc() {
+    scenario("attack_min_radius_and_arc", 420);
+}
+
 #[test]
 fn orders_refused_at_issue() {
     scenario("orders_refused_at_issue", 200);
@@ -1115,6 +1123,16 @@ fn transport_pickup() {
 }
 
 #[test]
+fn transport_capacity() {
+    scenario("transport_capacity", 600);
+}
+
+#[test]
+fn transport_land_to_load() {
+    scenario("transport_land_to_load", 600);
+}
+
+#[test]
 fn transport_flight_height() {
     scenario("transport_flight_height", 600);
 }
@@ -1510,6 +1528,11 @@ fn assist_enhancement() {
 }
 
 #[test]
+fn assist_enhancement_range() {
+    scenario("assist_enhancement_range", 400);
+}
+
+#[test]
 fn build_restriction_check() {
     scenario("build_restriction_check", 100);
 }
@@ -1714,6 +1737,16 @@ fn ferry_beacon() {
 }
 
 #[test]
+fn ferry_queue() {
+    scenario("ferry_queue", 3200);
+}
+
+#[test]
+fn ferry_transport_dies() {
+    scenario("ferry_transport_dies", 900);
+}
+
+#[test]
 fn ferry_service() {
     scenario("ferry_service", 3000);
 }
@@ -1892,4 +1925,14 @@ fn fatboy_seabed_build() {
 #[test]
 fn fatboy_shore_cliff() {
     scenario("fatboy_shore_cliff", 400);
+}
+
+#[test]
+fn attack_layer_change() {
+    scenario("attack_layer_change", 600);
+}
+
+#[test]
+fn attack_chase() {
+    scenario("attack_chase", 600);
 }
