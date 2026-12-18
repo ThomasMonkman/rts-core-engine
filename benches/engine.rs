@@ -1433,6 +1433,14 @@ fn snapshot(c: &mut Criterion) {
     }
     let mut out = Vec::new();
     c.bench_function("snapshot/build 10k entities", |b| b.iter(|| rts_core_engine::engine::snapshot::build(black_box(&world), None, &mut out)));
+    // A big battle's scale (`--bench land`), split over threads as in game.
+    let mut big = EntityWorld::default();
+    for _ in 0..200_000 {
+        let (x, z) = (Fx::from_num((rng.next_u64() % 1024) as i32), Fx::from_num((rng.next_u64() % 1024) as i32));
+        big.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3 { x, y: Fx::ZERO, z }, FxQuat::IDENTITY);
+    }
+    c.bench_function("snapshot/build 200k entities, parallel", |b| b.iter(|| rts_core_engine::engine::snapshot::build_where(black_box(&big), None, &mut out, |_| true)));
+    drop(big);
     // A map-like world: 5k static props (sent once, then as changes) and 1k
     // units; each snapshot builds only the units' views.
     let mut world = EntityWorld::default();
@@ -1471,6 +1479,45 @@ fn poses(c: &mut Criterion) {
             snapshot::attach_poses(&mut views, &ops, &hidden, &mut out);
         })
     });
+    // A big land battle's scale (`--bench land`: 63k tanks): 40k units, each
+    // a turret aim (yaw + pitch), a tread rotator and an idle animator;
+    // split over threads as in game.
+    {
+        use rts_core_engine::engine::sim::manipulator::{Aim, Animator};
+        let mut big = EntityWorld::default();
+        let mut tanks = Manipulators::default();
+        for _ in 0..40_000 {
+            let id = big.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3::default(), FxQuat::IDENTITY);
+            let aim = Aim {
+                weapon_index: 0,
+                label: String::new(),
+                yaw_bone: Some(1),
+                pitch_bone: Some(2),
+                muzzle_bone: None,
+                arc: Default::default(),
+                reset_pose_time: Fx::ZERO,
+                heading: Fx::from_num(0.5),
+                pitch: Fx::ZERO,
+                heading_offset: Fx::ZERO,
+                under_yaw_aim: false,
+                active: true,
+                straight_on_disable: false,
+            };
+            tanks.add(id, ManipulatorKind::Aim(aim));
+            let r = Rotator { bone: Some(3), axis: "y".into(), angle: Fx::from_num(10), goal: None, speed: Fx::ZERO, accel: Fx::ZERO, target_speed: Fx::ZERO, spin: Fx::ZERO };
+            tanks.add(id, ManipulatorKind::Rotator(r));
+            let idle = Animator { clip: None, looping: false, rate: Fx::ONE, time: Fx::ZERO, duration: None, align_with_speed: false, last_orientation: None, turned: false, disabled_bones: Default::default() };
+            tanks.add(id, ManipulatorKind::Animator(idle));
+        }
+        let mut big_views = Vec::new();
+        snapshot::build(&big, None, &mut big_views);
+        c.bench_function("snapshot/poses 120k manipulators of 40k units", |b| {
+            b.iter(|| {
+                snapshot::manipulator_poses(black_box(&tanks), None, &big, |_| 0, &mut ops);
+                snapshot::attach_poses(&mut big_views, &ops, &hidden, &mut out);
+            })
+        });
+    }
     // Slaved rack bones (`RackSlavedToTurret`): 100 battleship-like units,
     // each 24 turning manipulators and 6 slaves copying 3 of them.
     let mut ships = Manipulators::default();

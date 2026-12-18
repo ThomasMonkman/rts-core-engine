@@ -742,6 +742,11 @@ impl Manipulators {
     /// builder arm is still measured from rest, so it and an aim can't both
     /// show.
     pub fn aim_hidden(&self, m: &Manipulator) -> bool {
+        // Only aims and builder arms can be hidden: the others skip the
+        // owner lookup (a set search per manipulator, every snapshot).
+        if !matches!(m.kind, ManipulatorKind::Aim(_) | ManipulatorKind::BuilderArm(_)) {
+            return false;
+        }
         Self::aim_hidden_among(m, self.of(m.owner))
     }
 
