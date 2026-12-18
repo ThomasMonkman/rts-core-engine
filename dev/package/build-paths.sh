@@ -1,4 +1,4 @@
-# Sourced by the package scripts (and dev/package/check-build-paths.sh):
+# Sourced by the package scripts for macOS and Linux:
 # keeps the build machine's paths out of the C/C++ code's debug info.
 #
 # The dist profile's `trim-paths` remaps the paths rustc writes, but the C and
@@ -10,8 +10,8 @@
 # (MSVC's cl.exe has no such option: package-windows.ps1 builds from a short
 # path instead; check-build-paths.sh catches whatever is left.)
 #
-#   . dev/package/build-paths.sh "$repo"
-build_paths_repo=$1
+#   repo=<checkout>; . dev/package/build-paths.sh   (dash passes no arguments to `.`)
+build_paths_repo=${repo:?set repo to the checkout before sourcing}
 build_paths_cargo=${CARGO_HOME:-$HOME/.cargo}
 build_paths_maps="-ffile-prefix-map=$HOME=~"
 # Crates as <registry>/<crate>-<version>/... (the registry's folder may not

@@ -112,8 +112,8 @@ Players send `game.log` (beside the program). Besides the engine's usual lines i
 - **Graphics errors** (`target: graphics`): every wgpu validation error, logged instead of
   crashing (wgpu's default aborts); the first 10 in full, then one in 100. A lost GPU device
   (driver reset, GPU removed) is logged too.
-- **Crashes** (`target: panic`): the message, where, and a backtrace (the `dist` build is
-  stripped, so the backtrace has no function names, but the message names the file and line).
+- **Crashes** (`target: panic`): the message, where, and a backtrace with function names,
+  files and lines, from the symbols shipped with the program (below).
 - **Hitches**: `hitch: the game waited for players' turns` with how long and for whom (each
   wait of 20 ms or more); `hitch: slow in the last 10 s` for sim ticks that overran their
   real-time slot and frames over 100 ms (count, worst, when); `hitch: froze` at once for a
@@ -157,10 +157,24 @@ dev/package/package-linux.sh                 # dist profile
 dev/package/package-linux.sh release         # quicker
 ```
 
-All build into `target/package` so the everyday build cache isn't disturbed. The `dist` profile
-strips symbols (`strip = true`) and remaps source paths (`trim-paths = "all"`, a nightly
-`cargo-features` entry), so no build-machine paths or user names end up in the binary. Each package holds the
-program, `README.txt` (`dev/package/README.txt`: what to install, first start, where settings live),
+All build into `target/package` so the everyday build cache isn't disturbed.
+
+**Symbols.** The `dist` profile keeps line tables (`debug = "line-tables-only"`): function
+names, files and lines, for crash backtraces in `game.log` and for reading a player's crash
+dump. No types or locals (only a debugger needs those, at ~10x the size). Each platform ships
+them where `std`'s backtrace looks: Windows' `rts_core_engine.pdb` beside the exe (the exe
+names it without a folder); macOS's `rts-core-engine.dSYM` beside the binary in
+`Contents/MacOS` (one for both arches, merged with `lipo`; the binary itself is stripped,
+matched to the `.dSYM` by UUID); Linux's inside the binary.
+
+**No build-machine paths.** `trim-paths = "all"` (a nightly `cargo-features` entry) remaps the
+paths rustc writes. The C and C++ that build scripts compile (the vendored Luau, PL_MPEG,
+ring) get `-g` from the same profile and would record absolute paths, so the macOS and Linux
+scripts source `dev/package/build-paths.sh`, which hands clang/GCC `-ffile-prefix-map`s
+for the home folder, the cargo registry and the checkout. Every script then runs
+`dev/package/check-build-paths.sh` on the package folder before zipping: it fails the build
+if any file holds the home folder, the checkout's path or `/<user name>/`. Each package holds the
+program and its symbols, `README.txt` (`dev/package/README.txt`: what to install, first start, where settings live),
 `LICENSE.txt` (a copy of the repository's `LICENSE`, the GNU GPL v3; also what `--license`
 prints) and `THIRD-PARTY-LICENSES.txt`: the licence notices of every Rust crate the program links
 and of the vendored Luau and PL_MPEG. Every package script regenerates it first

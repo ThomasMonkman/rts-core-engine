@@ -31,7 +31,7 @@ export RUSTFLAGS=""
 profile_env=$(echo "$profile" | tr a-z- A-Z_)
 export "CARGO_PROFILE_${profile_env}_SPLIT_DEBUGINFO=packed"
 # No build-machine paths in the C/C++ code's debug info.
-. dev/package/build-paths.sh "$repo"
+. dev/package/build-paths.sh
 
 if [ "$arches" = universal ]; then
     targets="aarch64-apple-darwin x86_64-apple-darwin"

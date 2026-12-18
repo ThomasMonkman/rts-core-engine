@@ -27,14 +27,22 @@ add "$repo"
 # Git for Windows' bash names C:\ /c/: the same folder as C:/...
 case $repo in /[a-zA-Z]/*) add "$(echo "$repo" | sed 's|^/\(.\)/|\1:/|')" ;; esac
 case $HOME in /[a-zA-Z]/*) add "$(echo "$HOME" | sed 's|^/\(.\)/|\1:/|')" ;; esac
-[ -n "$user" ] && add "/$user/"
+# The user name as a folder. Windows-style, case ignored; Unix-style, case
+# kept: the program holds the repository's URL, github.com/ThomasMonkman/...
+[ -n "$user" ] && printf '%s\n' "\\$user\\" >>"$patterns"
+exact=$(mktemp)
+trap 'rm -f "$patterns" "$exact"' EXIT
+[ -n "$user" ] && printf '%s\n' "/$user/" >>"$exact"
 
-if found=$(grep -rlaiF -f "$patterns" "$dir"); then
+found=$( (grep -rlaiF -f "$patterns" "$dir"; grep -rlaF -f "$exact" "$dir") | sort -u)
+if [ -n "$found" ]; then
     echo "error: build-machine paths in the package:" >&2
     echo "$found" | sed 's/^/  /' >&2
-    echo "matches (first 20):" >&2
+    # The strings that hold them, most common first.
     echo "$found" | head -5 | while IFS= read -r f; do
-        grep -aoiF -f "$patterns" "$f" | sort | uniq -c | head -20
+        echo "$f:"
+        LC_ALL=C tr -c '[:print:]' '\n' <"$f" | (grep -iF -f "$patterns"; grep -F -f "$exact") |
+            sed 's/\(.\{160\}\).*/\1.../' | sort | uniq -c | sort -rn | head -40
     done | sed 's/^/  /' >&2
     exit 1
 fi

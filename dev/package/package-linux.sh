@@ -25,7 +25,7 @@ name="rts-core-engine-$version-$commit-linux-$arch"
 export CARGO_TARGET_DIR="$repo/target/package"
 # No build-machine paths in the C/C++ code's debug info. (The symbols stay in
 # the binary on Linux, where a crash's backtrace reads them.)
-. dev/package/build-paths.sh "$repo"
+. dev/package/build-paths.sh
 
 cargo build --profile "$profile" --bin rts-core-engine
 
