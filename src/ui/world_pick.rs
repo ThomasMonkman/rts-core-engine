@@ -2,8 +2,9 @@
 //! `GetMouseWorldPos()` (FAF's radial dragger, ping and marker tools), and
 //! world to screen for a world view (`Project`). The renderer hands over
 //! each world view's camera each frame (`UserVm::set_pick_views`); a point
-//! is where the camera ray through the screen position meets the terrain,
-//! found as the renderer's own picking does (march, then bisect). Interface
+//! is where the camera ray through the screen position meets the terrain or
+//! the water's surface above it (as clicks do), found as the renderer's own
+//! picking does (march, then bisect). Interface
 //! coordinates are physical pixels / `ui_scale`.
 
 use crate::lua_api::shapes;
@@ -40,13 +41,6 @@ pub struct PickView {
 }
 
 impl PickView {
-    fn height_at(&self, x: f32, z: f32) -> f32 {
-        let Some(t) = &self.terrain else { return self.target_y };
-        let xi = (x.max(0.0) as u32).min(t.width);
-        let zi = (z.max(0.0) as u32).min(t.height);
-        t.heights.get((zi * (t.width + 1) + xi) as usize).copied().unwrap_or(self.target_y)
-    }
-
     /// Interface coordinates of world point `p` from the view's top left
     /// (moho's `Project` is in the view's own space; behind the camera: far
     /// off screen the way it points).
@@ -80,12 +74,11 @@ impl PickView {
     }
 
     /// The ground under interface point (x, y) (from the window's top
-    /// left), if any.
+    /// left), if any: over water its surface, not the seabed (real game,
+    /// `probe_engine_stats`: `GetMouseWorldPos` over sea answers the water
+    /// level, 17.5, with the floor at 4.75).
     pub fn ground(&self, x: f32, y: f32) -> Option<Vec3> {
-        match self.march(x, y, |x, z| self.height_at(x, z))? {
-            (p, true) => Some(Vec3::new(p.x, self.height_at(p.x, p.z), p.z)),
-            (p, false) => Some(p),
-        }
+        self.cursor(x, y).map(|(p, _)| p)
     }
 
     /// Where the ray through interface point (x, y) meets the terrain or,
@@ -248,8 +241,8 @@ pub fn ground_at(lua: &Lua, camera: &str, at: Option<(f32, f32)>) -> LuaResult<O
 /// Replaces the `UnProject` / `GetMouseWorldPos` placeholders.
 pub fn register(lua: &Lua) -> LuaResult<()> {
     lua_fn!(lua, global,
-        /// `UnProject(view, {x, y})`: the ground under window point (x, y)
-        /// through the world view's camera; nil when there's no camera yet or
+        /// `UnProject(view, {x, y})`: the ground (the surface over water)
+        /// under window point (x, y) through the world view's camera; nil when there's no camera yet or
         /// the ray misses the world.
         UnProject = |lua, (view, pos): (Loose<Obj<moho::UIWorldView>>, shapes::Vector)| {
             let (x, y) = (pos.get::<f32>(1)?, pos.get::<f32>(2)?);
@@ -267,7 +260,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             }
         })?;
     lua_fn!(lua, global,
-        /// Where the mouse points in the world, through the camera of the world
+        /// Where the mouse points in the world (the surface over water), through the camera of the world
         /// view under it (the origin when unknown, as the placeholder answered).
         GetMouseWorldPos = |lua, ()| {
             let g = lua.globals();
@@ -317,5 +310,18 @@ mod tests {
         let (p, ground) = pick(Some(8.0));
         assert!((p - Vec3::new(10.5, 8.0, 20.0)).length() < 0.01, "{p}");
         assert!((ground - 5.25).abs() < 0.01, "{ground}");
+    }
+
+    #[test]
+    fn a_tilted_view_meets_the_water_not_the_seabed() {
+        // Looking 45 degrees down at (32, 10, 32) on water 10 deep: the
+        // seabed is met 10 further on, which isn't where the mouse points.
+        let at = Vec3::new(32.0, 10.0, 32.0);
+        let view = glam::camera::rh::view::look_at_mat4(at + Vec3::new(0.0, 30.0, 30.0), at, Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 1.0, 1000.0);
+        let terrain = TerrainView { width: 64, height: 64, heights: vec![0.0; 65 * 65], water: Some(10.0), map: None };
+        let v = PickView { camera: "WorldCamera".into(), head: 0, origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 1.0, target_y: 10.0, distance: 42.0, terrain: Some(Arc::new(terrain)) };
+        let p = v.ground(100.0, 100.0).unwrap();
+        assert!((p - at).length() < 0.05, "{p}");
     }
 }

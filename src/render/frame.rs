@@ -2123,7 +2123,7 @@ fn minimap_camera_state(s: &RenderState) -> Option<rts_core_engine::ui::CameraSt
     let size = [m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]];
     Some(rts_core_engine::ui::CameraState {
         name: MINIMAP.to_owned(),
-        focus: [x, s.world.height_at(x, z), z],
+        focus: [x, s.world.surface_at(x, z), z],
         zoom: cam.zoom,
         min: crate::render::minimap::MinimapCamera::MIN_ZOOM,
         max: cam.max_zoom(size, map),
@@ -2149,7 +2149,7 @@ fn minimap_pick_view(s: &RenderState) -> Option<rts_core_engine::ui::world_pick:
         inv_view_proj: view_proj.inverse(),
         screen: size,
         ui_scale: s.head_scale(0),
-        target_y: s.world.height_at(fx, fz),
+        target_y: s.world.surface_at(fx, fz),
         distance: crate::render::minimap::MinimapCamera::EYE_HEIGHT,
         terrain: s.world.terrain_view.clone(),
     })
