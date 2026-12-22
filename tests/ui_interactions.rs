@@ -473,6 +473,7 @@ fn user_decals() {
     let decals = vm.user_decals().unwrap().expect("changed");
     assert_eq!(decals.len(), 1);
     assert_eq!(decals[0].position, [395.0, 20.0, 595.0], "corner-placed about the centre");
+    assert_eq!(decals[0].kind, rts_core_engine::engine::assets::scmap::decal_kind::WATER_ALBEDO, "on the water, not the seabed");
     assert!(vm.user_decals().unwrap().is_none(), "unchanged");
     vm.lua().load("TestDecal:Destroy()").exec().unwrap();
     assert_eq!(vm.user_decals().unwrap().map(|d| d.len()), Some(0));

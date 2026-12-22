@@ -1390,7 +1390,8 @@ impl UserVm {
     }
 
     /// The interface's ground decals when they changed since the last call
-    /// (`None`: unchanged): map decals, corner-placed, albedo.
+    /// (`None`: unchanged): map decals, corner-placed, on the water's surface
+    /// where the ground is under it (the cursor's point is there too).
     pub fn user_decals(&self) -> LuaResult<Option<Vec<crate::engine::assets::scmap::Decal>>> {
         let Some(decals) = decals::take_changed(&self.lua) else { return Ok(None) };
         let mut out = Vec::new();
@@ -1398,7 +1399,7 @@ impl UserVm {
             let Some(tex) = d.texture else { continue };
             let ([x, y, z], [sx, sy, sz]) = (d.position, d.scale);
             out.push(crate::engine::assets::scmap::Decal {
-                kind: crate::engine::assets::scmap::decal_kind::ALBEDO,
+                kind: crate::engine::assets::scmap::decal_kind::WATER_ALBEDO,
                 textures: vec![tex.to_lowercase()],
                 scale: [sx, sy, sz],
                 position: [x - sx / 2.0, y, z - sz / 2.0],
