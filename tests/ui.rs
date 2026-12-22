@@ -945,6 +945,52 @@ fn second_head_shows_camera_head2() {
     assert_eq!(worlds(vm.draw_list().unwrap()).len(), 1, "and leaves head 0");
 }
 
+/// An order's rings on the ground follow the mouse from head to head: each
+/// head's world view makes its own, and the one the mouse left must not
+/// leave its rings behind (both heads show the same ground).
+#[test]
+fn cursor_rings_leave_with_the_mouse() {
+    use rts_core_engine::ui::controls::MouseEvent;
+    let Some(vm) = vm() else { return };
+    vm.set_heads(2);
+    vm.set_screen(1600.0, 900.0).unwrap();
+    vm.set_head_screen(1, 1280.0, 720.0).unwrap();
+    vm.start_hud().expect("game interface");
+    let frames = |n: usize| (0..n).for_each(|_| vm.frame(1.0 / 60.0).unwrap());
+    // (Past the opening, which locks the views' input.)
+    frames(420);
+    // The nuke order's rings, without a launcher to read their sizes from.
+    vm.lua()
+        .load(
+            r#"
+            local left = import('/lua/ui/game/worldview.lua').viewLeft
+            local second = import('/lua/ui/game/multihead.lua').view
+            local ring = function() return { { texture = '/textures/ui/common/game/AreaTargetDecal/nuke_icon_outer.dds', scale = 80 } } end
+            for _, v in { left, second } do
+                v.OnCursorNuke = function(self, id, enabled, changed) self:OnCursorDecals(id, enabled, changed, ring) end
+            end
+            import('/lua/ui/game/commandmode.lua').StartCommandMode('order', { name = 'RULEUCC_Nuke' })
+            "#,
+        )
+        .exec()
+        .unwrap();
+    let mut shown = 0;
+    let mut on = |head: usize| {
+        vm.set_mouse_head(head);
+        vm.mouse(MouseEvent::Move, 700.0, 400.0, Default::default()).unwrap();
+        frames(3);
+        if let Some(d) = vm.user_decals().unwrap() {
+            shown = d.len();
+        }
+        shown
+    };
+    assert_eq!(on(0), 1, "the main view's ring");
+    assert_eq!(on(1), 1, "the second head's ring alone");
+    assert_eq!(on(0), 1, "and back");
+    vm.lua().load("import('/lua/ui/game/commandmode.lua').EndCommandMode(true)").exec().unwrap();
+    assert_eq!(on(0), 0, "the order ended");
+}
+
 /// A selected ACU's overcharge pause reaches `UserUnit:IsOverchargePaused`
 /// (FAF's orders panel greys the overcharge button with it).
 #[test]

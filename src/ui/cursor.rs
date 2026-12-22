@@ -89,6 +89,21 @@ pub fn update(lua: &Lua) -> LuaResult<()> {
     Ok(())
 }
 
+/// The mouse left control `id`: a world view ends its order's cursor, and
+/// its rings on the ground with it. Each view (a second head's, a split
+/// view's, the minimap) has rings of its own and moves them only while the
+/// mouse is on it, so they would stay where the mouse left, showing in every
+/// view beside the next one's. Back on the view, `OnUpdateCursor` makes them
+/// again.
+pub fn leave(lua: &Lua, id: crate::ui::controls::ControlId) -> LuaResult<()> {
+    let Some(view) = crate::ui::controls::world_view(lua, id)? else { return Ok(()) };
+    if let Some(f) = view.get::<Option<LuaFunction>>(UIWorldViewCallbacks::ON_CURSOR)?
+        && let Err(e) = UIWorldViewCallbacks::call_on_cursor(&f, &view, None) {
+        tracing::warn!(target: "lua", "OnCursor failed: {e}");
+    }
+    Ok(())
+}
+
 /// The cursor FAF wants shown.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wanted {

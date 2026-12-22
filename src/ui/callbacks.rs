@@ -96,6 +96,10 @@ callbacks! {
         /// Each frame on the unlocked world view under the mouse, to let it
         /// pick the cursor.
         OnUpdateCursor();
+        /// FAF's own: the order whose cursor and ground rings the view
+        /// shows. Called with nil as the mouse leaves the view, which
+        /// `OnUpdateCursor` no longer reaches.
+        OnCursor(identifier: Option<String>);
         /// As the view is drawn, with the seconds since the last frame: the
         /// debug lines and circles drawn meanwhile show in this view (FAF's
         /// binary patch).
