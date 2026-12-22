@@ -583,10 +583,6 @@ impl World {
         self.active = head.min(self.heads.len() - 1);
     }
 
-    pub fn active_head(&self) -> usize {
-        self.active
-    }
-
     /// The strategic icons head `head` drew last frame.
     /// Meshes' bounds as the renderer loads them (`PresentOut::mesh_bounds`).
     pub fn add_mesh_bounds(&mut self, bounds: &[(u32, [f32; 6])]) {

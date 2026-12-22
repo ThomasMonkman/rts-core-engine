@@ -97,6 +97,7 @@ fn hud() -> Option<UserVm> {
     let terrain = rts_core_engine::engine::snapshot::TerrainView { width: 1024, height: 1024, heights: vec![20.0; 1025 * 1025], water: None, map: None };
     vm.set_pick_views(vec![rts_core_engine::ui::world_pick::PickView {
         camera: "WorldCamera".into(),
+        head: 0,
         origin: [0.0, 0.0],
         view_proj: proj * view,
         inv_view_proj: (proj * view).inverse(),

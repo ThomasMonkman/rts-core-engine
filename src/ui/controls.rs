@@ -699,6 +699,11 @@ pub fn set_mouse_head(lua: &Lua, head: usize) {
     controls(lua).mouse_head = head as i64;
 }
 
+/// The head the mouse is on.
+pub fn mouse_head(lua: &Lua) -> usize {
+    controls(lua).mouse_head as usize
+}
+
 /// The root frame `id` is under (itself, for a root).
 fn root_of(c: &Controls, mut id: ControlId) -> ControlId {
     while let Some(p) = c.map.get(&id).and_then(|ctl| ctl.parent) {

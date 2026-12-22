@@ -174,7 +174,7 @@ fn engine_stats_cursor_is_over_the_sea_floor() {
     let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::new(10.0, 3.0, 20.0), Vec3::NEG_Z);
     let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 1.0, 1000.0);
     let terrain = TerrainView { width: 64, height: 64, heights: vec![3.0; 65 * 65], water: Some(10.0), map: None };
-    vm.set_pick_views(vec![PickView { camera: "WorldCamera".into(), origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 2.0, target_y: 3.0, distance: 50.0, terrain: Some(Arc::new(terrain)) }]);
+    vm.set_pick_views(vec![PickView { camera: "WorldCamera".into(), head: 0, origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 2.0, target_y: 3.0, distance: 50.0, terrain: Some(Arc::new(terrain)) }]);
     vm.lua().load("rawset(_G, '__engine_mouse_x', 50) rawset(_G, '__engine_mouse_y', 50)").exec().unwrap();
     vm.frame(1.0 / 60.0).unwrap();
     let got: f64 = vm.lua().load(elevation).eval().unwrap();
@@ -943,6 +943,39 @@ fn second_head_shows_camera_head2() {
     vm.frame(1.0 / 60.0).unwrap();
     assert!(vm.head_draw_list(1).unwrap().is_empty(), "ClearFrame(1) empties head 1");
     assert_eq!(worlds(vm.draw_list().unwrap()).len(), 1, "and leaves head 0");
+}
+
+/// Each head's world view projects through its own camera whichever head the
+/// mouse is on (FAF places a nuke launch's marker with `Project` in every
+/// view, each frame); what's under the mouse is its head's.
+#[test]
+fn each_head_projects_through_its_own_camera() {
+    use rts_core_engine::ui::world_pick::PickView;
+    let Some(vm) = vm() else { return };
+    vm.set_heads(2);
+    vm.set_screen(1600.0, 900.0).unwrap();
+    vm.set_head_screen(1, 1280.0, 720.0).unwrap();
+    vm.start_hud().expect("game interface");
+    // Straight down on (400, 600) on head 0, on (100, 200) on head 1.
+    let pick = |camera: &str, head: usize, screen: [f32; 2], [x, z]: [f32; 2]| {
+        let at = glam::Vec3::new(x, 0.0, z);
+        let view = glam::camera::rh::view::look_at_mat4(at + glam::Vec3::Y * 80.0, at, glam::Vec3::NEG_Z);
+        let proj = glam::camera::rh::proj::directx::perspective(1.0, screen[0] / screen[1], 1.0, 2000.0);
+        PickView { camera: camera.into(), head, origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen, ui_scale: 1.0, target_y: 0.0, distance: 80.0, terrain: None }
+    };
+    vm.set_pick_views(vec![pick("WorldCamera", 0, [1600.0, 900.0], [400.0, 600.0]), pick("CameraHead2", 1, [1280.0, 720.0], [100.0, 200.0])]);
+    let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5;
+    for head in [0, 1] {
+        vm.set_mouse_head(head);
+        let project = |view: &str, x: f32, z: f32| -> (f32, f32) { vm.lua().load(format!("local p = import('{view}'):Project(Vector({x}, 0, {z})) return p[1], p[2]").replace("import('left')", "import('/lua/ui/game/worldview.lua').viewLeft").replace("import('second')", "import('/lua/ui/game/multihead.lua').view")).eval().unwrap() };
+        let (left, second) = (project("left", 400.0, 600.0), project("second", 100.0, 200.0));
+        assert!(near(left, (800.0, 450.0)), "mouse on head {head}: the main view's centre, got {left:?}");
+        assert!(near(second, (640.0, 360.0)), "mouse on head {head}: the second view's centre, got {second:?}");
+        // The middle of the mouse's own window.
+        let (mx, my, want) = if head == 0 { (800, 450, (400.0, 600.0)) } else { (640, 360, (100.0, 200.0)) };
+        let ground: (f32, f32) = vm.lua().load(format!("rawset(_G, '__engine_mouse_x', {mx}) rawset(_G, '__engine_mouse_y', {my}) local p = GetMouseWorldPos() return p[1], p[3]")).eval().unwrap();
+        assert!(near(ground, want), "under the mouse on head {head}: {ground:?}");
+    }
 }
 
 /// An order's rings on the ground follow the mouse from head to head: each

@@ -263,9 +263,10 @@ pub(super) fn update_cursor(lua: &Lua) -> LuaResult<()> {
     let mouse = (g.raw_get::<Option<f32>>("__engine_mouse_x")?.unwrap_or(0.0), g.raw_get::<Option<f32>>("__engine_mouse_y")?.unwrap_or(0.0));
     // (Found first: no other app data may be borrowed while it's set.)
     drop(nodes(lua)?);
+    let head = super::controls::mouse_head(lua);
     let (key, hit) = {
         let Some(views) = lua.app_data_ref::<super::world_pick::PickViews>() else { return Ok(()) };
-        let Some(view) = views.under(mouse.0, mouse.1) else { return Ok(()) };
+        let Some(view) = views.under(head, mouse.0, mouse.1) else { return Ok(()) };
         let key = CursorKey { mouse, view_proj: view.view_proj, terrain: view.terrain.as_ref().map_or(0, |t| std::sync::Arc::as_ptr(t) as usize) };
         if nodes(lua)?.cursor.as_ref().is_some_and(|(k, _)| *k == key) {
             return Ok(());
