@@ -97,6 +97,7 @@ fn hud() -> Option<UserVm> {
     let terrain = rts_core_engine::engine::snapshot::TerrainView { width: 1024, height: 1024, heights: vec![20.0; 1025 * 1025], water: None, map: None };
     vm.set_pick_views(vec![rts_core_engine::ui::world_pick::PickView {
         camera: "WorldCamera".into(),
+        head: 0,
         origin: [0.0, 0.0],
         view_proj: proj * view,
         inv_view_proj: (proj * view).inverse(),
@@ -473,6 +474,7 @@ fn user_decals() {
     let decals = vm.user_decals().unwrap().expect("changed");
     assert_eq!(decals.len(), 1);
     assert_eq!(decals[0].position, [395.0, 20.0, 595.0], "corner-placed about the centre");
+    assert_eq!(decals[0].kind, rts_core_engine::engine::assets::scmap::decal_kind::WATER_ALBEDO, "on the water, not the seabed");
     assert!(vm.user_decals().unwrap().is_none(), "unchanged");
     vm.lua().load("TestDecal:Destroy()").exec().unwrap();
     assert_eq!(vm.user_decals().unwrap().map(|d| d.len()), Some(0));

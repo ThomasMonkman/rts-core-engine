@@ -22,6 +22,9 @@ use crate::lua_api::{Obj, lua_fn, lua_method};
 pub struct PickView {
     /// The camera's name (`WorldCamera`, `WorldCamera2`, ...).
     pub camera: String,
+    /// The head whose window it is in: each window's points start at its
+    /// own top left.
+    pub head: usize,
     /// The view's top left in the window (physical pixels).
     pub origin: [f32; 2],
     pub view_proj: Mat4,
@@ -142,31 +145,37 @@ impl PickView {
     }
 }
 
-/// Every world view's [`PickView`] this frame, in draw order.
+/// Every world view's [`PickView`] this frame, every head's, in draw order
+/// (a view projects through its own camera wherever the mouse is).
 #[derive(Clone, Default)]
 pub struct PickViews(pub Vec<PickView>);
 
 impl PickViews {
-    /// The view showing `camera`, else the first.
-    fn of(&self, camera: Option<&str>) -> Option<&PickView> {
-        camera.and_then(|c| self.0.iter().find(|v| v.camera.eq_ignore_ascii_case(c))).or(self.0.first())
+    /// The view showing `camera`, else head `head`'s first.
+    fn of(&self, camera: Option<&str>, head: usize) -> Option<&PickView> {
+        camera.and_then(|c| self.0.iter().find(|v| v.camera.eq_ignore_ascii_case(c))).or_else(|| self.first(head))
     }
 
-    /// The topmost view under interface point (x, y), else the first.
-    fn at(&self, x: f32, y: f32) -> Option<&PickView> {
-        self.under(x, y).or(self.0.first())
+    /// Head `head`'s topmost view under interface point (x, y), else its first.
+    fn at(&self, head: usize, x: f32, y: f32) -> Option<&PickView> {
+        self.under(head, x, y).or_else(|| self.first(head))
     }
 
-    /// The topmost view under interface point (x, y), if any.
-    pub fn under(&self, x: f32, y: f32) -> Option<&PickView> {
-        self.0.iter().rev().find(|v| v.contains(x, y))
+    /// Head `head`'s topmost view under interface point (x, y), if any.
+    pub fn under(&self, head: usize, x: f32, y: f32) -> Option<&PickView> {
+        self.0.iter().rev().find(|v| v.head == head && v.contains(x, y))
+    }
+
+    fn first(&self, head: usize) -> Option<&PickView> {
+        self.0.iter().find(|v| v.head == head)
     }
 }
 
 /// World view `view`'s pick view: the one of its camera.
 fn pick_view(lua: &Lua, view: &LuaTable) -> Option<PickView> {
     let camera = super::controls::view_camera(lua, view);
-    lua.app_data_ref::<PickViews>()?.of(camera.as_deref()).cloned()
+    let head = super::controls::mouse_head(lua);
+    lua.app_data_ref::<PickViews>()?.of(camera.as_deref(), head).cloned()
 }
 
 fn vector(lua: &Lua, p: Vec3) -> LuaResult<shapes::Vector> {
@@ -223,14 +232,15 @@ pub fn register_view_methods(lua: &Lua) -> LuaResult<()> {
 /// the first view), or under the mouse through the view it's over, when
 /// `at` is `None`. `None` when there's no view yet or the ray misses.
 pub fn ground_at(lua: &Lua, camera: &str, at: Option<(f32, f32)>) -> LuaResult<Option<Vec3>> {
+    let head = super::controls::mouse_head(lua);
     let views = lua.app_data_ref::<PickViews>();
     let Some(views) = views.as_ref() else { return Ok(None) };
     Ok(match at {
-        Some((x, y)) => views.of(Some(camera)).and_then(|v| v.ground(x, y)),
+        Some((x, y)) => views.of(Some(camera), head).and_then(|v| v.ground(x, y)),
         None => {
             let g = lua.globals();
             let (x, y) = (g.raw_get::<Option<f32>>("__engine_mouse_x")?.unwrap_or(0.0), g.raw_get::<Option<f32>>("__engine_mouse_y")?.unwrap_or(0.0));
-            views.at(x, y).and_then(|v| v.ground(x, y))
+            views.at(head, x, y).and_then(|v| v.ground(x, y))
         }
     })
 }
@@ -245,7 +255,10 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             let (x, y) = (pos.get::<f32>(1)?, pos.get::<f32>(2)?);
             let hit = match view.into_inner() {
                 LuaValue::Table(view) => pick_view(lua, &view),
-                _ => lua.app_data_ref::<PickViews>().and_then(|v| v.of(None).cloned()),
+                _ => {
+                    let head = super::controls::mouse_head(lua);
+                    lua.app_data_ref::<PickViews>().and_then(|v| v.of(None, head).cloned())
+                }
             }
             .and_then(|v| v.ground(x, y));
             match hit {
@@ -259,7 +272,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         GetMouseWorldPos = |lua, ()| {
             let g = lua.globals();
             let (x, y) = (g.raw_get::<Option<f32>>("__engine_mouse_x")?.unwrap_or(0.0), g.raw_get::<Option<f32>>("__engine_mouse_y")?.unwrap_or(0.0));
-            let hit = lua.app_data_ref::<PickViews>().and_then(|v| v.at(x, y)?.ground(x, y));
+            let head = super::controls::mouse_head(lua);
+            let hit = lua.app_data_ref::<PickViews>().and_then(|v| v.at(head, x, y)?.ground(x, y));
             vector(lua, hit.unwrap_or(Vec3::ZERO))
         })?;
     Ok(())
@@ -277,7 +291,7 @@ mod tests {
         let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::new(10.0, 3.0, 20.0), Vec3::NEG_Z);
         let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 1.0, 1000.0);
         let terrain = TerrainView { width: 64, height: 64, heights: vec![3.0; 65 * 65], water: None, map: None };
-        let v = PickView { camera: "WorldCamera".into(), origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 2.0, target_y: 3.0, distance: 50.0, terrain: Some(Arc::new(terrain)) };
+        let v = PickView { camera: "WorldCamera".into(), head: 0, origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 2.0, target_y: 3.0, distance: 50.0, terrain: Some(Arc::new(terrain)) };
         let p = v.ground(50.0, 50.0).unwrap();
         assert!((p - Vec3::new(10.0, 3.0, 20.0)).length() < 0.1, "{p}");
     }
@@ -294,7 +308,7 @@ mod tests {
         let heights = (0..65 * 65).map(|i| (i % 65) as f32 * 0.5).collect::<Vec<_>>();
         let pick = |water| {
             let terrain = TerrainView { width: 64, height: 64, heights: heights.clone(), water, map: None };
-            let v = PickView { camera: "WorldCamera".into(), origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 2.0, target_y: 5.0, distance: 50.0, terrain: Some(Arc::new(terrain)) };
+            let v = PickView { camera: "WorldCamera".into(), head: 0, origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 2.0, target_y: 5.0, distance: 50.0, terrain: Some(Arc::new(terrain)) };
             v.cursor(50.0, 50.0).unwrap()
         };
         let (p, ground) = pick(None);

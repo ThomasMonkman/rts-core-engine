@@ -699,6 +699,11 @@ pub fn set_mouse_head(lua: &Lua, head: usize) {
     controls(lua).mouse_head = head as i64;
 }
 
+/// The head the mouse is on.
+pub fn mouse_head(lua: &Lua) -> usize {
+    controls(lua).mouse_head as usize
+}
+
 /// The root frame `id` is under (itself, for a root).
 fn root_of(c: &Controls, mut id: ControlId) -> ControlId {
     while let Some(p) = c.map.get(&id).and_then(|ctl| ctl.parent) {
@@ -2424,6 +2429,14 @@ pub fn hovered_world_view(lua: &Lua) -> LuaResult<Option<LuaTable>> {
     object(lua, id)
 }
 
+/// World view `id`'s script object (`None`: another control, or gone).
+pub fn world_view(lua: &Lua, id: ControlId) -> LuaResult<Option<LuaTable>> {
+    if !matches!(controls(lua).map.get(&id).map(|c| &c.kind), Some(Kind::WorldView(_))) {
+        return Ok(None);
+    }
+    object(lua, id)
+}
+
 /// An event for `id`: a world view's own `HandleEvent` only (its input
 /// goes on to the world, not up its parents), any other control's bubbling
 /// up as usual.
@@ -2521,6 +2534,7 @@ pub fn mouse(lua: &Lua, ev: MouseEvent, x: f32, y: f32, mods: Modifiers) -> LuaR
         if let Some(p) = previous.filter(|p| controls(lua).map.contains_key(p)) {
             let e = event_table(lua, "MouseExit", x, y, mods, 0.0, 0)?;
             deliver(lua, p, &e)?;
+            super::cursor::leave(lua, p)?;
         }
         lua.set_named_registry_value("user.hover", hovered)?;
         if let Some(h) = hovered {
