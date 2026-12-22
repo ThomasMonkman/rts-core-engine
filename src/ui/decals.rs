@@ -3,11 +3,11 @@
 //! renderer takes them when they change (`UserVm::user_decals`).
 //! Render-thread only.
 //!
-//! A decal lives as long as its script object, as in moho: FAF keeps its
-//! cursor rings only in weak-valued `TrashBag`s (`OnCursorDecals`), so the
-//! collector can take the object while the ring is shown, and then nothing
-//! could move or destroy it. The object holds a [`GcHandle`] whose `Drop`
-//! (run by the collector) queues the id; the next access removes the decal.
+//! A decal lives until `Destroy`, and its script object with it ([`OBJECTS`]
+//! holds it): FAF keeps its cursor rings only in weak-valued `TrashBag`s
+//! (`OnCursorDecals`) and makes them once per order mode, so an object the
+//! collector could take would either leave its ring drawn with nothing to
+//! move or destroy it, or take the ring away while the order is still on.
 
 use std::collections::BTreeMap;
 
@@ -16,10 +16,12 @@ use mlua::prelude::*;
 use crate::engine::api::moho;
 use crate::lua_api::shapes::{Loose, Vector, Vector2};
 use crate::lua_api::{Obj, lua_fn, lua_method};
-use crate::ui::gc_handle::{Collected, GcHandle};
 
-/// The field of a decal's script object holding its [`GcHandle`].
+/// The field of a decal's script object holding its id.
 const ID: &str = "_decal";
+
+/// The registry's table of the script objects of the decals there are, by id.
+const OBJECTS: &str = "engine user decal objects";
 
 /// A decal: drawn once it has a texture.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,36 +38,24 @@ struct Decals {
     next_id: u32,
     /// Changed since the renderer last took them.
     changed: bool,
-    collected: Collected,
 }
 
 impl Default for Decals {
     fn default() -> Self {
-        Self { by_id: BTreeMap::new(), next_id: 0, changed: true, collected: Collected::default() }
+        Self { by_id: BTreeMap::new(), next_id: 0, changed: true }
     }
 }
 
-/// The decals, less those whose script object has been collected.
 fn state(lua: &Lua) -> mlua::AppDataRefMut<'_, Decals> {
     if lua.app_data_ref::<Decals>().is_none() {
         lua.set_app_data(Decals::default());
     }
-    let mut s = lua.app_data_mut::<Decals>().expect("just set");
-    for id in s.collected.take() {
-        // Already gone when it was destroyed first.
-        if s.by_id.remove(&id).is_some() {
-            s.changed = true;
-        }
-    }
-    s
+    lua.app_data_mut::<Decals>().expect("just set")
 }
 
 /// A decal object's id (0, no decal, for one never created).
 fn id_of(this: &LuaTable) -> LuaResult<u32> {
-    Ok(match this.raw_get::<Option<LuaAnyUserData>>(ID)? {
-        Some(ud) => ud.borrow::<GcHandle>().map_or(0, |h| h.id),
-        None => 0,
-    })
+    Ok(this.raw_get::<Option<u32>>(ID)?.unwrap_or(0))
 }
 
 /// The textured decals in the order they were made, when any decal changed
@@ -117,19 +107,21 @@ fn vector(v: LuaValue, what: &str) -> LuaResult<Option<[f32; 3]>> {
 
 pub fn register(lua: &Lua) -> LuaResult<()> {
     lua.set_app_data(Decals::default());
+    lua.set_named_registry_value(OBJECTS, lua.create_table()?)?;
     lua_fn!(lua, global,
         /// Gives a new `UserDecal` its decal: at the origin, of size 1, not
         /// drawn until it has a texture.
         _c_CreateDecal = |lua, (decal, _spec): (Obj<moho::UserDecal>, Loose<Option<LuaTable>>)| {
-            let handle = {
+            let id = {
                 let mut s = state(lua);
                 s.next_id += 1;
                 let id = s.next_id;
                 s.by_id.insert(id, Decal { texture: None, position: [0.0; 3], scale: [1.0; 3] });
                 s.changed = true;
-                s.collected.handle(id)
+                id
             };
-            decal.raw_set(ID, lua.create_userdata(handle)?)
+            decal.raw_set(ID, id)?;
+            lua.named_registry_value::<LuaTable>(OBJECTS)?.raw_set(id, &*decal)
         })?;
     lua_method!(lua, moho::UserDecal,
         /// The texture drawn (nil: none, the decal isn't drawn).
@@ -166,11 +158,17 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             edit(lua, &this, |d| d.scale = s)
         })?;
     lua_method!(lua, moho::UserDecal,
+        /// Removes it, and lets the collector have its script object.
         Destroy = |lua, this: Obj<moho::UserDecal>| {
             let id = id_of(&this)?;
-            let mut s = state(lua);
-            if s.by_id.remove(&id).is_some() {
-                s.changed = true;
+            let removed = {
+                let mut s = state(lua);
+                let removed = s.by_id.remove(&id).is_some();
+                s.changed |= removed;
+                removed
+            };
+            if removed {
+                lua.named_registry_value::<LuaTable>(OBJECTS)?.raw_set(id, LuaNil)?;
             }
             Ok(())
         })?;
@@ -205,26 +203,29 @@ mod tests {
         state(lua).by_id.len()
     }
 
-    /// FAF's cursor rings are held only by weak `TrashBag`s: once their
-    /// object is collected the ring must go, not stay drawn where it was.
+    /// FAF's cursor rings are held only by weak `TrashBag`s, made once when
+    /// the order mode starts: a collection must neither take a ring still
+    /// shown nor leave one the bag can't move and destroy (issue #188).
     #[test]
-    fn a_collected_decal_is_removed() {
+    fn a_weakly_held_decal_lives_until_destroyed() {
         let lua = vm();
         lua.load(
-            "local bag = setmetatable({}, {__mode = 'v'}) \
+            "bag = setmetatable({}, {__mode = 'v'}) \
              local d = UserDecal() d:SetTexture('/textures/ring.dds') d:SetPosition({1, 2, 3}) \
-             table.insert(bag, d) \
-             kept = UserDecal() kept:SetTexture('/textures/ring.dds')",
+             table.insert(bag, d)",
         )
         .exec()
         .unwrap();
-        assert_eq!(take_changed(&lua).map(|d| d.len()), Some(2));
-        lua.load("collectgarbage()").exec().unwrap();
-        let after = take_changed(&lua).expect("a decal went, so the decals changed");
-        assert_eq!(after.len(), 1, "only the decal still referenced is drawn");
-        // The one left still works.
-        lua.load("kept:SetPosition({4, 5, 6})").exec().unwrap();
+        assert_eq!(take_changed(&lua).map(|d| d.len()), Some(1));
+        lua.load("collectgarbage() collectgarbage()").exec().unwrap();
+        assert_eq!(take_changed(&lua), None, "the ring stays");
+        lua.load("bag[1]:SetPosition({4, 5, 6})").exec().unwrap();
         assert_eq!(take_changed(&lua).unwrap()[0].position, [4.0, 5.0, 6.0]);
+        // Destroyed, it goes, and its object is the collector's again.
+        lua.load("bag[1]:Destroy()").exec().unwrap();
+        assert_eq!(take_changed(&lua).map(|d| d.len()), Some(0));
+        lua.load("collectgarbage() collectgarbage()").exec().unwrap();
+        assert!(lua.load("return bag[1] == nil").eval::<bool>().unwrap(), "the object is collected");
     }
 
     /// Destroying a decal and then collecting its object removes it once

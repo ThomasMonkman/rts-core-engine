@@ -1,10 +1,10 @@
 //! An engine object's id as its script object holds it, for interface
 //! objects that live as long as their script object (as moho's do): the
 //! collector dropping the [`GcHandle`] queues the id on its [`Collected`],
-//! and the owner removes the object the next time it is reached. FAF keeps
-//! some of these only in weak-valued `TrashBag`s (its cursor decals), so
-//! without this a collected object would stay drawn with nothing left to
-//! move or destroy it.
+//! and the owner removes the object the next time it is reached. Without
+//! this a collected object would stay drawn with nothing left to move or
+//! destroy it. (Not for `UserDecal`, which FAF holds only weakly while it
+//! is shown: see `ui::decals`.)
 
 use std::cell::RefCell;
 use std::rc::Rc;
