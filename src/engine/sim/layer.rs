@@ -161,6 +161,13 @@ pub fn floats_on_water(bp: &mlua::Table) -> mlua::Result<bool> {
     Ok(LayerMask::build_caps(bp)?.contains(LayerMask::WATER))
 }
 
+/// A structure blueprint that may be built under water, on the seabed
+/// (extractors, storage, HARMS), so not [`floats_on_water`].
+pub fn stands_under_water(bp: &mlua::Table) -> mlua::Result<bool> {
+    let caps = LayerMask::build_caps(bp)?;
+    Ok(!caps.contains(LayerMask::WATER) && caps.intersects(LayerMask::SEABED | LayerMask::SUB))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -274,7 +274,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
 mod tests {
     use super::*;
 
-    /// A `WorldMesh` goes with its script object, as a `UserDecal` does.
+    /// A `WorldMesh` goes with its script object.
     #[test]
     fn a_collected_world_mesh_is_removed() {
         let lua = Lua::new();

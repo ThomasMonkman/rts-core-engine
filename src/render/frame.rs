@@ -1411,28 +1411,28 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         .chain(minimap_camera_state(s))
         .collect();
     let _ = vm.set_camera_states(&states);
-    // Each view's camera (on the cursor's head), for the interface's
-    // projections and picks.
-    let pick_scale = s.head_scale(s.world.active_head());
-    let picks = s
-        .world
-        .views()
-        .iter()
-        .filter_map(|v| {
+    // Each view's camera, on every head, for the interface's projections
+    // and picks: a view's controls (FAF's pings) are placed through its own
+    // camera while the mouse is on another head.
+    let picks = [0, 1]
+        .into_iter()
+        .flat_map(|head| s.world.head_views(head).iter().map(move |v| (head, v)))
+        .filter_map(|(head, v)| {
             let cam = s.world.cameras.get(&v.camera)?;
             Some(rts_core_engine::ui::world_pick::PickView {
                 camera: v.camera.clone(),
+                head,
                 origin: [v.rect[0], v.rect[1]],
                 view_proj: cam.view_proj(),
                 inv_view_proj: cam.view_proj().inverse(),
                 screen: v.size(),
-                ui_scale: pick_scale,
+                ui_scale: s.head_scale(head),
                 target_y: cam.target.y,
                 distance: cam.eye_distance(),
                 terrain: s.world.terrain_view.clone(),
             })
         })
-        .chain(minimap_pick_view(s, pick_scale))
+        .chain(minimap_pick_view(s))
         .collect();
     vm.set_pick_views(picks);
     // The lobby launched a game: the engine starts it, and the game gets a
@@ -2123,7 +2123,7 @@ fn minimap_camera_state(s: &RenderState) -> Option<rts_core_engine::ui::CameraSt
     let size = [m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]];
     Some(rts_core_engine::ui::CameraState {
         name: MINIMAP.to_owned(),
-        focus: [x, s.world.height_at(x, z), z],
+        focus: [x, s.world.surface_at(x, z), z],
         zoom: cam.zoom,
         min: crate::render::minimap::MinimapCamera::MIN_ZOOM,
         max: cam.max_zoom(size, map),
@@ -2136,18 +2136,20 @@ fn minimap_camera_state(s: &RenderState) -> Option<rts_core_engine::ui::CameraSt
 /// The minimap's view for the interface's projections (`Project` on the
 /// minimap: FAF's pings on it) and picks: straight down through its
 /// camera, on top of the world views.
-fn minimap_pick_view(s: &RenderState, ui_scale: f32) -> Option<rts_core_engine::ui::world_pick::PickView> {
-    let m = s.world.minimap.as_ref().filter(|_| s.world.active_head() == 0)?;
+fn minimap_pick_view(s: &RenderState) -> Option<rts_core_engine::ui::world_pick::PickView> {
+    let m = s.world.minimap.as_ref()?;
     let (size, [fx, fz]) = ([m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]], m.camera.focus);
     let view_proj = m.camera.view_proj(size);
     Some(rts_core_engine::ui::world_pick::PickView {
         camera: MINIMAP.to_owned(),
+        // (The minimap is on the main window only.)
+        head: 0,
         origin: [m.rect[0], m.rect[1]],
         view_proj,
         inv_view_proj: view_proj.inverse(),
         screen: size,
-        ui_scale,
-        target_y: s.world.height_at(fx, fz),
+        ui_scale: s.head_scale(0),
+        target_y: s.world.surface_at(fx, fz),
         distance: crate::render::minimap::MinimapCamera::EYE_HEIGHT,
         terrain: s.world.terrain_view.clone(),
     })
