@@ -2447,7 +2447,7 @@ fn build_placement_ghost() {
     h.ticks(2);
     let bp = h.world.blueprints.as_ref().unwrap().iter().position(|b| b == "ueb0101").unwrap() as u32;
     let mesh = h.world.blueprint_meshes.as_ref().unwrap()[bp as usize];
-    assert_ne!(mesh.0, u32::MAX, "the land factory's mesh is sent for placement");
+    assert_ne!(mesh.mesh, u32::MAX, "the land factory's mesh is sent for placement");
     h.scene.record_all_bones = false;
     if let Some(c) = h.world.camera_mut() {
         c.target = Vec3::new(672.0, 18.0, 366.0);
@@ -3069,6 +3069,33 @@ fn queued_builds_ghost_unselected() {
     assert_eq!(builds.len(), 2, "the shared order once, ARMY_2's not at all: {builds:?}");
     assert!(builds.iter().all(|b| b.position[0] < 450.0), "{builds:?}");
     assert_eq!(h.scene.queued_ghosts(), 2, "both drawn with nothing selected");
+}
+
+/// Over water a queued build's ghost stands where the structure will: a
+/// naval factory on the surface, mass storage on the seabed.
+#[test]
+fn queued_ghosts_over_water_stand_where_they_are_built() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            "local e = CreateUnitHPR('uel0105', 'ARMY_1', 372, GetTerrainHeight(372, 590), 590, 0, 0, 0)
+             IssueBuildMobile({ e }, Vector(410, 0, 336), 'ueb0103', {})
+             IssueBuildMobile({ e }, Vector(430, 0, 336), 'ueb1106', {})",
+        )
+        .exec()
+        .expect("spawn");
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
+    h.ticks(3);
+    h.settle();
+    h.ticks(2);
+    let ghosts = h.scene.queued_ghost_positions();
+    let at = |x: f32| *ghosts.iter().find(|p| (p.x - x).abs() < 3.0).unwrap_or_else(|| panic!("a ghost near {x}: {ghosts:?}"));
+    let (factory, storage) = (at(410.0), at(430.0));
+    let (surface, seabed) = (h.scene.surface_at(factory.x, factory.z), h.scene.height_at(storage.x, storage.z));
+    assert!(surface - h.scene.height_at(factory.x, factory.z) > 5.0, "deep water there");
+    assert_eq!(factory.y, surface, "the factory floats");
+    assert_eq!(storage.y, seabed, "storage is on the seabed");
 }
 
 /// An order just given draws at once, before the sim has it: a build's

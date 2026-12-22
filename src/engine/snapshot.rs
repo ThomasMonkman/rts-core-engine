@@ -898,6 +898,22 @@ pub struct OrderMarker {
     pub movable: bool,
 }
 
+/// What a blueprint's build ghost draws ([`Snapshot::blueprint_meshes`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GhostMesh {
+    /// The mesh's render index (`u32::MAX`: none, or not a buildable
+    /// blueprint).
+    pub mesh: u32,
+    pub scale: f32,
+    /// Over water it's built on the seabed, not the surface
+    /// (`layer::stands_under_water`).
+    pub under_water: bool,
+}
+
+impl GhostMesh {
+    const NONE: Self = Self { mesh: u32::MAX, scale: 1.0, under_water: false };
+}
+
 /// A queued mobile build whose structure isn't started ([`DebugData::queued_builds`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QueuedBuild {
@@ -987,10 +1003,8 @@ pub struct Snapshot {
     /// Timed splats made since the last delivered snapshot (FAF's tread
     /// marks and footprints): the renderer lays and fades them.
     pub splats: Vec<GroundSplat>,
-    /// Each structure blueprint's mesh render index and scale (same index;
-    /// `u32::MAX` for none and for other blueprints): the build placement
-    /// ghost.
-    pub blueprint_meshes: Option<Arc<Vec<(u32, f32)>>>,
+    /// Each buildable blueprint's [`GhostMesh`] (same index).
+    pub blueprint_meshes: Option<Arc<Vec<GhostMesh>>>,
     /// Each blueprint's selection bracket: `SelectionSizeX`, `SelectionSizeZ`,
     /// `SelectionThickness`, `SelectionCenterOffsetX/Y/Z` (same index; zeros
     /// without them).
@@ -2381,7 +2395,7 @@ fn blueprint_lifebars(lua: &mlua::Lua, ids: &[String]) -> Vec<[f32; 3]> {
 /// aircraft, as the ghost. Civilian and campaign units are left out (several
 /// name meshes the game data lacks). Registers the meshes (render-side
 /// numbering, not sim state); the renderer loads one only when it draws it.
-fn blueprint_meshes(lua: &mlua::Lua, ids: &[String]) -> Vec<(u32, f32)> {
+fn blueprint_meshes(lua: &mlua::Lua, ids: &[String]) -> Vec<GhostMesh> {
     use mlua::prelude::*;
     let bps: Option<LuaTable> = lua.globals().raw_get("__blueprints").ok().flatten();
     let domain = crate::engine::api::categories::domain(lua).ok();
@@ -2390,16 +2404,17 @@ fn blueprint_meshes(lua: &mlua::Lua, ids: &[String]) -> Vec<(u32, f32)> {
         .enumerate()
         .map(|(i, id)| {
             if !built.iter().any(|s| s.contains(i as u32)) {
-                return (u32::MAX, 1.0);
+                return GhostMesh::NONE;
             }
             bps.as_ref()
                 .and_then(|b| b.raw_get::<Option<LuaTable>>(id.as_str()).ok().flatten())
                 .and_then(|bp| {
                     let mesh = crate::engine::api::mesh::render_index_for(lua, &bp).ok().flatten()?;
                     let scale = crate::engine::api::entity::blueprint_scale(&bp).map_or(1.0, |s| s.to_num::<f32>());
-                    Some((mesh, scale))
+                    let under_water = crate::engine::sim::layer::stands_under_water(&bp).unwrap_or(false);
+                    Some(GhostMesh { mesh, scale, under_water })
                 })
-                .unwrap_or((u32::MAX, 1.0))
+                .unwrap_or(GhostMesh::NONE)
         })
         .collect()
 }

@@ -181,7 +181,7 @@ pub struct FrameInput {
     pub blueprint_icons: Option<Arc<Vec<String>>>,
     pub blueprint_icon_zoom: Option<Arc<Vec<f32>>>,
     pub blueprint_icon_layer: Option<Arc<Vec<u8>>>,
-    pub blueprint_meshes: Option<Arc<Vec<(u32, f32)>>>,
+    pub blueprint_meshes: Option<Arc<Vec<crate::engine::snapshot::GhostMesh>>>,
     pub blueprint_selection: Option<Arc<Vec<[f32; 6]>>>,
     pub blueprint_skirts: Option<Arc<Vec<Option<[f32; 4]>>>>,
     pub blueprint_ranges: Option<Arc<Vec<Vec<(u8, f32, f32)>>>>,
@@ -339,7 +339,7 @@ pub struct World {
     pub blueprint_icons: Option<Arc<Vec<String>>>,
     pub blueprint_icon_zoom: Option<Arc<Vec<f32>>>,
     pub blueprint_icon_layer: Option<Arc<Vec<u8>>>,
-    pub blueprint_meshes: Option<Arc<Vec<(u32, f32)>>>,
+    pub blueprint_meshes: Option<Arc<Vec<crate::engine::snapshot::GhostMesh>>>,
     pub blueprint_selection: Option<Arc<Vec<[f32; 6]>>>,
     /// Each blueprint's pick and drag-selection box fields ([`Snapshot::blueprint_pick`]).
     pub blueprint_pick: Option<Arc<Vec<[f32; 5]>>>,

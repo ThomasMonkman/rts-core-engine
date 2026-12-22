@@ -1943,9 +1943,9 @@ impl Scene {
                     Some((c, node, false)) if c == q.command => Vec3::from_array(node),
                     _ => Vec3::from_array(q.position),
                 };
-                let Some(&(mesh, scale)) = meshes.get(q.blueprint as usize).filter(|&&(m, _)| m != u32::MAX) else { continue };
-                let position = Vec3::new(at.x, self.height_at(at.x, at.z), at.z);
-                self.queued_ghost_models.push((mesh, Mat4::from_translation(position) * Mat4::from_scale(Vec3::splat(scale))));
+                let Some(ghost) = meshes.get(q.blueprint as usize).filter(|g| g.mesh != u32::MAX) else { continue };
+                let model = self.build_ghost_model(ghost, at);
+                self.queued_ghost_models.push((ghost.mesh, model));
             }
         }
         self.queued_ghost_models.sort_by_key(|&(mesh, _)| mesh);
@@ -1967,11 +1967,12 @@ impl Scene {
         self.ghost_draw = None;
         let ghosts = self.input.template_ghosts.iter().map(|g| (g, false)).chain(self.input.ghost.iter().map(|g| (g, true)));
         for (g, placing) in ghosts {
-            let Some((mesh, scale)) = self.input.blueprint_meshes.as_ref().and_then(|m| m.get(g.blueprint as usize).copied()).filter(|&(m, _)| m != u32::MAX) else { continue };
+            let Some(ghost) = self.input.blueprint_meshes.as_ref().and_then(|m| m.get(g.blueprint as usize).copied()).filter(|g| g.mesh != u32::MAX) else { continue };
+            let mesh = ghost.mesh;
             if self.stage.models.get(mesh).is_none() {
                 continue;
             }
-            let model = Mat4::from_translation(g.position) * Mat4::from_scale(Vec3::splat(scale));
+            let model = self.build_ghost_model(&ghost, g.position);
             let slot = self.authored.len() as u32;
             if placing {
                 self.ghost_draw = Some((mesh, slot));
@@ -1987,8 +1988,8 @@ impl Scene {
         self.formation_ghost_models.clear();
         if let Some(meshes) = self.input.blueprint_meshes.as_deref() {
             for g in &self.input.formation_ghosts {
-                let Some(&(mesh, scale)) = meshes.get(g.blueprint as usize).filter(|&&(m, _)| m != u32::MAX) else { continue };
-                self.formation_ghost_models.push((mesh, g.model(scale)));
+                let Some(ghost) = meshes.get(g.blueprint as usize).filter(|g| g.mesh != u32::MAX) else { continue };
+                self.formation_ghost_models.push((ghost.mesh, g.model(ghost.scale)));
             }
         }
         self.formation_ghost_models.sort_by_key(|&(mesh, _)| mesh);
@@ -2626,6 +2627,14 @@ impl Scene {
         }
     }
 
+    /// Where a build ghost at `at` stands: at the height the sim makes the
+    /// structure at, on the water's surface (a naval factory) or the seabed
+    /// (storage), whichever way the site was picked.
+    fn build_ghost_model(&self, ghost: &crate::engine::snapshot::GhostMesh, at: Vec3) -> Mat4 {
+        let y = if ghost.under_water { self.height_at(at.x, at.z) } else { self.surface_at(at.x, at.z) };
+        Mat4::from_translation(Vec3::new(at.x, y, at.z)) * Mat4::from_scale(Vec3::splat(ghost.scale))
+    }
+
     /// Terrain height at (x, z) (nearest sample).
     pub fn height_at(&self, x: f32, z: f32) -> f32 {
         let Some(t) = &self.terrain_view else { return 0.0 };
@@ -2829,6 +2838,11 @@ impl Scene {
         self.queued_ghost_draws.iter().map(|(_, r)| r.len()).sum()
     }
 
+    /// Where each queued build's ghost stands (tests).
+    #[cfg(test)]
+    pub fn queued_ghost_positions(&self) -> Vec<Vec3> {
+        self.queued_ghost_models.iter().map(|(_, m)| m.w_axis.truncate()).collect()
+    }
 
     /// The entity table's passes (what each view shows this frame), and fog
     /// of war's vision circles, blended (and binned, once a tick): before anything draws
