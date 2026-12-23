@@ -363,13 +363,10 @@ fn issue_orders(player: &mut PlayerControl, w: &World, vm: &UserVm) {
     }
     // The interface hears every order given (moho's OnCommandIssued), as
     // a window's does (`frame.rs`).
-    for o in std::mem::take(&mut player.issued) {
-        if let Err(e) = vm.command_issued(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.script.as_ref(), o.sent) {
-            tracing::warn!("UI OnCommandIssued: {e}");
-            if !o.queue {
-                let _ = vm.end_command_mode(true);
-            }
-        }
+    if super::player::tell_issued(vm, &std::mem::take(&mut player.issued))
+        && let Err(e) = vm.refresh_selection()
+    {
+        tracing::warn!("UI selection refresh: {e}");
     }
 }
 

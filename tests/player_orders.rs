@@ -2811,3 +2811,42 @@ fn a_paused_sim_answers_the_renderers_requests() {
     assert!(!more, "answered once");
     assert_eq!((tick_now(&engine), engine.checksum()), before, "the sim stood still");
 }
+
+/// The construction panel's queue edit on an engineer: its structures are
+/// entries like a factory's builds. Taking off the one it is building stops
+/// it there (the structure is left as far as it got) and it goes on to the
+/// next.
+#[test]
+fn an_engineers_queued_structures_can_be_taken_off() {
+    let Some((mut engine, _tanks, _)) = setup() else { return };
+    let eng: u32 = engine.sim_lua().load("return tonumber(CreateUnitHPR('uel0105', 'ARMY_1', 400, GetTerrainHeight(400, 604), 604, 0, 0, 0):GetEntityId())").eval().unwrap();
+    let build = |bp: &str, x: f64| PlayerCommand { kind: CommandKind::BuildMobile, queue: true, blueprint: Some(bp.into()), count: 1, ..move_to(1, &[eng], x, 610.0) };
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 0, build("ueb1101", 400.0));
+    send(&engine, t, 1, build("ueb2101", 410.0));
+    send(&engine, t, 2, build("ueb1101", 420.0));
+    let blueprints = |e: &engine::Engine| -> Vec<String> { e.sim_lua().app_data_ref::<Commands>().unwrap().queue(eng).filter_map(|c| c.blueprint.clone()).collect() };
+    let started = |e: &engine::Engine, bp: &str| e.sim_lua().app_data_ref::<EntityWorld>().unwrap().iter().filter(|x| !x.destroyed && x.cold.blueprint_id == bp).count();
+    for _ in 0..200 {
+        engine.tick().unwrap();
+        if started(&engine, "ueb1101") == 1 {
+            break;
+        }
+    }
+    assert_eq!(blueprints(&engine), ["ueb1101", "ueb2101", "ueb1101"]);
+    let edit = |index| PlayerCommand { toggle: Some(rts_core_engine::engine::sim::input::Toggle::BuildCount(index, -1)), kind: CommandKind::Stop, queue: true, target: CommandTarget::None, ..move_to(1, &[eng], 0.0, 0.0) };
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 0, edit(3));
+    send(&engine, t, 1, edit(1));
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    assert_eq!(blueprints(&engine), ["ueb2101"]);
+    assert_eq!(started(&engine, "ueb1101"), 1, "the first is left as it was (to decay)");
+    for _ in 0..300 {
+        engine.tick().unwrap();
+        if started(&engine, "ueb2101") == 1 {
+            break;
+        }
+    }
+    assert_eq!(started(&engine, "ueb2101"), 1, "on to the next");
+}

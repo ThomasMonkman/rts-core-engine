@@ -223,6 +223,24 @@ pub struct Commands {
     builds: std::collections::BTreeSet<CommandId>,
 }
 
+/// The entries the interface shows a queue's builds as
+/// (`SetCurrentFactoryForQueueDisplay`), front first: runs of builds of the
+/// same blueprint, given as (id, kind, blueprint). A factory's builds and
+/// upgrades, and an engineer's structures: moho's (MohoEngine.dll
+/// 0x103fde10) takes command types 7, 8 and 0x1b. What
+/// `IncreaseBuildCountInQueue` / `DecreaseBuildCountInQueue` index.
+pub fn build_groups<'a, T>(queue: impl Iterator<Item = (T, CommandKind, Option<&'a str>)>) -> Vec<Vec<T>> {
+    let mut groups: Vec<(&str, Vec<T>)> = Vec::new();
+    for (id, kind, blueprint) in queue {
+        let (CommandKind::BuildFactory | CommandKind::BuildMobile | CommandKind::Upgrade, Some(bp)) = (kind, blueprint) else { continue };
+        match groups.last_mut() {
+            Some((last, ids)) if *last == bp => ids.push(id),
+            _ => groups.push((bp, vec![id])),
+        }
+    }
+    groups.into_iter().map(|(_, ids)| ids).collect()
+}
+
 impl Commands {
     /// Adds command `c` (id `id`) to the map and the build index.
     fn insert_command(&mut self, id: CommandId, c: Command) {
@@ -561,19 +579,10 @@ impl Commands {
         self.sync(unit);
     }
 
-    /// `unit`'s factory queue as the interface shows it: runs of factory
-    /// builds and upgrades of the same blueprint, front first, each with its
-    /// command ids (`SetCurrentFactoryForQueueDisplay`'s entries).
+    /// `unit`'s build queue as the interface shows it ([`build_groups`]),
+    /// each entry with its command ids.
     fn build_groups(&self, unit: EntityId) -> Vec<Vec<CommandId>> {
-        let mut groups: Vec<(String, Vec<CommandId>)> = Vec::new();
-        for c in self.queue(unit) {
-            let (CommandKind::BuildFactory | CommandKind::Upgrade, Some(bp)) = (c.kind, c.blueprint.as_ref()) else { continue };
-            match groups.last_mut() {
-                Some((last, ids)) if last == bp => ids.push(c.id),
-                _ => groups.push((bp.clone(), vec![c.id])),
-            }
-        }
-        groups.into_iter().map(|(_, ids)| ids).collect()
+        build_groups(self.queue(unit).map(|c| (c.id, c.kind, c.blueprint.as_deref())))
     }
 
     /// Makes command `id` `unit`'s alone (a copy, if other units share it),
@@ -878,6 +887,16 @@ mod tests {
         assert_eq!(counts(&c, 1), [("".into(), 0), ("scout".into(), 5)], "the build in progress goes too");
         c.change_build_count(1, 7, -1);
         assert_eq!(counts(&c, 1).len(), 2, "no such entry: nothing");
+        // An engineer's structures are entries too (moho's
+        // `DecreaseBuildCountInQueue` takes any kind, Increase only a
+        // factory's builds).
+        for bp in ["power", "power", "mex"] {
+            c.issue(&[5, 6], CommandKind::BuildMobile, ground, Some(bp.into()), 1);
+        }
+        c.change_build_count(5, 1, -1);
+        c.change_build_count(5, 2, 3);
+        assert_eq!(counts(&c, 5), [("power".into(), 1), ("mex".into(), 1)]);
+        assert_eq!(counts(&c, 6).len(), 3, "the other engineer keeps its orders");
     }
 
     #[test]

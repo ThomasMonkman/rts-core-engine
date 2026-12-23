@@ -622,9 +622,9 @@ fn issued_orders_end_command_mode() {
     let start = "import('/lua/ui/game/commandmode.lua').StartCommandMode('order', { name = 'RULEUCC_Attack' })";
     vm.lua().load(start).exec().unwrap();
     let at = CommandTarget::Ground(FxVec3::from_f64(100.0, 10.0, 100.0));
-    vm.command_issued(CommandKind::Attack, at, true, None, &[], None, 1).unwrap();
+    vm.command_issued(CommandKind::Attack, at, true, None, 1, &[], None, 1).unwrap();
     assert!(vm.command_mode().unwrap().is_some(), "a queued order keeps the mode");
-    vm.command_issued(CommandKind::Attack, at, false, None, &[], None, 1).unwrap();
+    vm.command_issued(CommandKind::Attack, at, false, None, 1, &[], None, 1).unwrap();
     assert_eq!(vm.command_mode().unwrap(), None, "an order ends it");
 }
 
@@ -2089,7 +2089,7 @@ fn issued_orders_leave_feedback_markers() {
     vm.start_hud().expect("game interface");
     vm.frame(1.0 / 60.0).unwrap();
     let at = CommandTarget::Ground(FxVec3::from_f64(100.0, 10.0, 120.0));
-    vm.command_issued(CommandKind::Move, at, false, None, &[], None, 1).unwrap();
+    vm.command_issued(CommandKind::Move, at, false, None, 1, &[], None, 1).unwrap();
     let meshes = vm.interface_meshes();
     let marker = meshes.iter().find(|m| m.mesh.eq_ignore_ascii_case("/meshes/game/Move_lod0.scm")).unwrap_or_else(|| panic!("a move marker: {meshes:?}"));
     assert_eq!(marker.shader, "CommandFeedback");
@@ -2923,7 +2923,7 @@ fn enhancement_orders_reach_the_enhancement_queue() {
     vm.frame(1.0 / 60.0).unwrap();
     let text = rts_core_engine::engine::sim::lua_data::LuaData::string;
     let script = rts_core_engine::engine::sim::lua_data::LuaData::Table(vec![(text("Enhancement"), text("AdvancedEngineering")), (text("TaskName"), text("EnhanceTask"))]);
-    vm.command_issued(CommandKind::Script, CommandTarget::None, false, None, &[42], Some(&script), 1).unwrap();
+    vm.command_issued(CommandKind::Script, CommandTarget::None, false, None, 1, &[42], Some(&script), 1).unwrap();
     let queued: Option<String> = vm
         .lua()
         .load("local q = import('/lua/ui/notify/enhancementqueue.lua').getEnhancementQueue()['42'] return q and q[1] and q[1].Name")
@@ -2949,7 +2949,7 @@ fn assisting_a_tech2_extractor_caps_it_with_storages() {
     // The order table as FAF's exe hands it over (FAF probe probe_guardcmd):
     // the guarded unit's blueprint, its id and position.
     vm.lua().load("local cm = import('/lua/ui/game/commandmode.lua') local f = cm.OnCommandIssued cm.OnCommandIssued = function(c) SeenCommand = c return f(c) end").exec().unwrap();
-    vm.command_issued(CommandKind::Guard, CommandTarget::Entity(43), false, None, &[42], None, 1).unwrap();
+    vm.command_issued(CommandKind::Guard, CommandTarget::Entity(43), false, None, 1, &[42], None, 1).unwrap();
     let seen: String = vm.lua().load("local c = SeenCommand return c.Blueprint .. ' ' .. c.Target.Type .. ' ' .. c.Target.EntityId .. ' ' .. c.Target.Position[1]").eval().unwrap();
     assert_eq!(seen, "ueb1202 Entity 43 110");
     let callbacks: Vec<_> = vm.take_orders().unwrap().into_iter().filter_map(|o| o.callback.map(|c| (c.func, o.units))).collect();
@@ -2998,7 +2998,7 @@ impl UpgradingAcu {
         use rts_core_engine::engine::sim::lua_data::LuaData;
         let text = LuaData::string;
         let script = LuaData::Table(vec![(text("Enhancement"), text(enhancement)), (text("TaskName"), text("EnhanceTask"))]);
-        self.vm.command_issued(CommandKind::Script, CommandTarget::None, queue, None, &[42], Some(&script), sent).unwrap();
+        self.vm.command_issued(CommandKind::Script, CommandTarget::None, queue, None, 1, &[42], Some(&script), sent).unwrap();
     }
 
     /// A snapshot that has run the first `acked` commands, the commander
@@ -3046,11 +3046,89 @@ fn enhancement_orders_stay_queued_until_the_sim_confirms() {
     acu.snapshot(2, 2);
     assert_eq!(acu.state(), "AdvancedEngineering,Shield | Script,Script");
     // An unqueued order replaces the queue at once; the sim refuses it.
-    acu.vm.command_issued(rts_core_engine::engine::sim::command::CommandKind::Script, rts_core_engine::engine::sim::command::CommandTarget::None, false, None, &[42], None, 3).unwrap();
+    acu.vm.command_issued(rts_core_engine::engine::sim::command::CommandKind::Script, rts_core_engine::engine::sim::command::CommandTarget::None, false, None, 1, &[42], None, 3).unwrap();
     assert_eq!(acu.state().split(" | ").nth(1), Some("Script"), "an unqueued order replaces the queue");
     acu.vm.set_orders_acked(3);
     acu.vm.update_units(&[UpgradingAcu::info(2)]).unwrap();
     assert_eq!(acu.state().split(" | ").nth(1), Some("Script,Script"), "the refused order goes, though the sim's queue is as it was");
+}
+
+/// The construction panel shows an engineer's queued structures (moho's
+/// build queue takes mobile builds too), those just ordered included,
+/// though a paused sim has run none of them; the same for a factory's builds
+/// and the panel's edits of its queue.
+#[test]
+fn build_queues_show_orders_the_sim_has_not_run() {
+    use rts_core_engine::engine::sim::command::{CommandKind as K, CommandTarget as T};
+    use rts_core_engine::engine::{sim::math::FxVec3, snapshot::UnitDetail};
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    vm.set_screen(1280.0, 720.0).unwrap();
+    vm.set_focus_army(1).unwrap();
+    vm.start_hud().expect("game interface");
+    let unit = |id: u32, bp: &str, commands: &[(K, &str, u32)]| {
+        let commands = commands.iter().map(|&(k, bp, n)| (k as u8, Some(bp.to_owned()), n, [100.0, 20.0, 200.0])).collect();
+        UnitInfo { id, blueprint: bp.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(UnitDetail { id, commands, ..Default::default() }) }
+    };
+    let units = [unit(42, "uel0105", &[(K::BuildMobile, "ueb1101", 1)]), unit(43, "ueb0101", &[(K::BuildFactory, "uel0201", 3)])];
+    let mut world = rts_core_engine::ui::UiWorld::from_units(units.to_vec());
+    std::sync::Arc::get_mut(world.latest.as_mut().unwrap()).unwrap().entities[1].kind = rts_core_engine::engine::snapshot::ViewKind::Structure;
+    vm.set_world(world);
+    vm.update_units(&units).unwrap();
+    vm.lua().load("ShownQueues = {} local gm = import('/lua/ui/game/gamemain.lua') local f = gm.OnQueueChanged gm.OnQueueChanged = function(q) table.insert(ShownQueues, q) return f(q) end").exec().unwrap();
+    let shown = |id: u32| -> String {
+        vm.lua().load("local out = {} for _, e in SetCurrentFactoryForQueueDisplay(__engine_unit(...)) or {} do table.insert(out, e.id .. ' ' .. e.count) end return table.concat(out, ', ')").call(id).unwrap()
+    };
+    let heard = || -> i64 { vm.lua().load("return table.getn(ShownQueues)").eval().unwrap() };
+    let at = T::Ground(FxVec3::from_f64(110.0, 20.0, 200.0));
+    let give = |kind, target, queue, bp: Option<&str>, count, unit, sent| {
+        let changed = vm.command_issued(kind, target, queue, bp, count, &[unit], None, sent).unwrap();
+        vm.check_queue().unwrap();
+        changed
+    };
+    assert_eq!(shown(42), "ueb1101 1", "what the sim has");
+    give(K::BuildMobile, at, true, Some("ueb1101"), 1, 42, 1);
+    give(K::BuildMobile, at, true, Some("ueb1103"), 1, 42, 2);
+    assert_eq!(heard(), 2, "FAF's panel hears of each");
+    assert_eq!(shown(42), "ueb1101 2, ueb1103 1");
+    // The game resumes: the sim runs the first, then the second.
+    vm.set_orders_acked(1);
+    vm.update_units(&[unit(42, "uel0105", &[(K::BuildMobile, "ueb1101", 1), (K::BuildMobile, "ueb1101", 1)])]).unwrap();
+    assert_eq!(shown(42), "ueb1101 2, ueb1103 1");
+    give(K::Move, at, false, None, 0, 42, 3);
+    assert_eq!(shown(42), "", "a move in place of the builds");
+
+    assert_eq!(shown(43), "uel0201 3");
+    assert!(!give(K::Move, at, false, None, 0, 43, 4));
+    assert!(give(K::Upgrade, T::None, true, Some("ueb0201"), 1, 43, 5), "what it may build changed: the panel's tabs follow");
+    give(K::BuildFactory, T::None, true, Some("uel0202"), 5, 43, 6);
+    assert_eq!(shown(43), "uel0201 3, ueb0201 1, uel0202 5", "a rally order leaves a factory's builds");
+    let before = heard();
+    vm.build_count_changed(&[43], 1, -1, 7).unwrap();
+    vm.build_count_changed(&[43], 3, 2, 8).unwrap();
+    vm.check_queue().unwrap();
+    assert_eq!(heard(), before + 1, "the edits of a frame are told together");
+    assert_eq!(shown(43), "uel0201 2, ueb0201 1, uel0202 7");
+    // The sim has run them all, and refused the upgrade.
+    vm.set_orders_acked(8);
+    vm.update_units(&[unit(43, "ueb0101", &[(K::BuildFactory, "uel0201", 2)])]).unwrap();
+    assert_eq!(shown(43), "uel0201 2");
+    // A unit the snapshots have no details of (deselected, another seat's)
+    // is let go of its orders all the same.
+    let mut bare = unit(44, "uel0105", &[]);
+    bare.detail = None;
+    let snapshot = |acked: u64| {
+        let mut world = rts_core_engine::ui::UiWorld::from_units(vec![bare.clone()]);
+        std::sync::Arc::get_mut(world.latest.as_mut().unwrap()).unwrap().local_acked = acked;
+        vm.set_world(world);
+    };
+    snapshot(8);
+    vm.update_units(std::slice::from_ref(&bare)).unwrap();
+    give(K::BuildMobile, at, true, Some("ueb1101"), 1, 44, 9);
+    snapshot(8);
+    assert_eq!(shown(44), "ueb1101 1", "not run yet");
+    snapshot(9);
+    assert_eq!(shown(44), "", "run");
 }
 
 /// #325: upgrades clicked one after another. The sim confirms the first

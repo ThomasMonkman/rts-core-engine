@@ -2755,14 +2755,7 @@ pub fn render_frame(s: &mut RenderState) {
             s.pending_orders.add(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.sent, s.world.blueprints.as_deref().map(|b| b.as_slice()), s.world.blueprint_skirts.as_deref().map(|b| b.as_slice()), |id| s.world.drawn_position(id));
         }
         if let Some(vm) = &s.ui {
-            for o in issued {
-                if let Err(e) = vm.command_issued(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.script.as_ref(), o.sent) {
-                    tracing::warn!("UI OnCommandIssued: {e}");
-                    if !o.queue {
-                        let _ = vm.end_command_mode(true);
-                    }
-                }
-            }
+            s.ui_selection_pacing.refresh |= crate::render::player::tell_issued(vm, &issued);
         }
         if let Some((x, z)) = s.player.focus.take() {
             let y = s.world.look_at_height(x, z);

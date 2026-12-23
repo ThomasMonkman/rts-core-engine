@@ -255,9 +255,9 @@ function __engine_unit(id)
     return o
 end
 
---- The factory build queue the construction panel shows: its factory build
---- and upgrade orders stacked by blueprint ({id, count}, front first; the
---- sim groups them the same way, `Commands::build_groups`).
+--- The build queue the construction panel shows: a factory's builds and
+--- upgrades, an engineer's structures, stacked by blueprint ({id, count},
+--- front first; the sim groups them the same way, `command::build_groups`).
 -- The factory whose queue the construction panel shows, and that queue's
 -- last shape: when the engine's data changes it, FAF hears OnQueueChanged.
 local queueFactory, queueShape
@@ -265,7 +265,7 @@ local function factoryQueue(id)
     local out = {}
     local u = id and data[id]
     for _, c in (u and u.queue) or {} do
-        if (c.type == 'BuildFactory' or c.type == 'Upgrade') and c.blueprintId then
+        if (c.type == 'BuildFactory' or c.type == 'BuildMobile' or c.type == 'Upgrade') and c.blueprintId then
             local last = out[table.getn(out)]
             local n = math.max(c.count or 1, 1)
             if last and last.id == c.blueprintId then
@@ -301,8 +301,8 @@ function ClearCurrentFactoryForQueueDisplay()
 end
 -- The construction panel's queue edits: the shown factory's entry `index`
 -- gets `count` more (its last build) or fewer (from its back; reaching the
--- build in progress cancels it). The panel shows the change with the next
--- unit data.
+-- build in progress cancels it). The panel shows the change once it is sent
+-- (`UserVm::build_count_changed`).
 local function changeBuildCount(index, delta)
     local unit = queueFactory and GetUnitById(tostring(queueFactory))
     if not unit or not index or delta == 0 then return end
@@ -310,7 +310,8 @@ local function changeBuildCount(index, delta)
 end
 function IncreaseBuildCountInQueue(index, count) changeBuildCount(index, math.floor(count or 1)) end
 function DecreaseBuildCountInQueue(index, count) changeBuildCount(index, -math.floor(count or 1)) end
--- Called by the engine after new unit data (`UserVm::update_units`).
+-- Called by the engine after new unit data and after the player's orders
+-- (`UserVm::check_queue`).
 function __engine_check_queue()
     if not queueFactory then return end
     local q = factoryQueue(queueFactory)
@@ -321,27 +322,9 @@ function __engine_check_queue()
     end
 end
 
--- An order the player just gave, in its units' queues until the sim's
--- confirm it (moho's UserUnit queue has it at once; ours come a snapshot or
--- a lockstep turn later). FAF reads it straight from OnCommandIssued: an
--- enhancement order's IntegrateEnhancements counts the queue's Script
--- commands against its enhancement queue and drops the ones it can't find.
--- Called by the engine (`UserVm::command_issued`), which keeps it there until
--- the sim has run the order (`UserVm::update_units`).
-function __engine_predict_command(ids, kind, clear)
-    for _, id in ids do
-        local u = fresh(id)
-        if u then
-            local q = {}
-
-            if not clear then
-                for _, c in u.queue or {} do table.insert(q, c) end
-            end
-            table.insert(q, { type = kind, ID = table.getn(q) + 1, x = u.x, y = u.y, z = u.z, predicted = true })
-            u.queue = q
-        end
-    end
-end
+-- Unit `id`'s data, for the engine to put the player's orders in ahead of
+-- the sim (`UserVm::command_issued`).
+__engine_unit_fresh = fresh
 
 -- Toggles as the selected units have them (the first unit's state).
 local function first(units) local u = units and units[1] return u and data[u._id] end

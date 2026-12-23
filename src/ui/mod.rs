@@ -27,6 +27,7 @@ pub mod net_lobby;
 pub mod orders;
 pub mod overlays;
 pub mod player_bot;
+mod predicted;
 pub mod prefs;
 pub mod replay;
 pub mod selection;
@@ -51,6 +52,7 @@ use crate::engine::api;
 use crate::lua_api::lua_fn;
 use crate::engine::lua::script_cache::ScriptCache;
 use crate::engine::vfs::Vfs;
+use predicted::PredictedOrders;
 
 /// User-layer moho classes and their bases (FAF's `/engine/User/*.lua`).
 pub const USER_CLASSES: &[(&str, &[&str])] = &[
@@ -406,22 +408,33 @@ struct FrameRate {
     elapsed: f32,
 }
 
-/// Orders predicted at issue ([`UserVm::command_issued`]) that the sim
-/// hasn't run yet, by unit, oldest first. They stay in the unit's queue,
-/// after what the sim's has, until a snapshot acknowledges them one by one
-/// ([`OrdersAcked`]). Not by time, nor all at once when the queue changes:
-/// the sim confirms the first of two upgrades clicked in turn while the
-/// second is still on its way, and a paused game confirms none; FAF's
-/// panel drops for good every upgrade it doesn't find an order for (#325).
-#[derive(Default)]
-struct PredictedOrders(std::collections::BTreeMap<u32, Vec<PredictedOrder>>);
-
-/// One of [`PredictedOrders`].
-struct PredictedOrder {
-    /// It replaces the unit's queue (not shift-queued).
-    clear: bool,
-    /// Commands sent by then, this one's included (`OrderSender::sent`).
-    sent: u64,
+/// Writes `queue` as unit data `t`'s command queue; whether its upgrades
+/// changed.
+fn write_queue(lua: &Lua, t: &LuaTable, queue: &[predicted::Order]) -> LuaResult<bool> {
+    let q = lua.create_table_with_capacity(queue.len(), 0)?;
+    for (i, (kind, bp, count, at)) in queue.iter().enumerate() {
+        let c = lua.create_table_with_capacity(0, 6)?;
+        let name = crate::engine::sim::command::CommandKind::from_u8(*kind).map_or("None".to_string(), |k| format!("{k:?}"));
+        c.raw_set("type", name)?;
+        c.raw_set("ID", i + 1)?;
+        if let Some(bp) = bp {
+            c.raw_set("blueprintId", bp.as_str())?;
+        }
+        c.raw_set("count", *count)?;
+        c.raw_set("x", at[0])?;
+        c.raw_set("y", at[1])?;
+        c.raw_set("z", at[2])?;
+        q.raw_set(i + 1, c)?;
+    }
+    t.raw_set("queue", q)?;
+    let upgrade = crate::engine::sim::command::CommandKind::Upgrade as u8;
+    let upgrades: Vec<String> = queue.iter().filter(|(k, ..)| *k == upgrade).filter_map(|(_, bp, ..)| bp.clone()).collect();
+    let old: Option<Vec<String>> = t.raw_get("upgrades")?;
+    let changed = old.unwrap_or_default() != upgrades;
+    if changed {
+        t.raw_set("upgrades", upgrades)?;
+    }
+    Ok(changed)
 }
 
 /// The local commands the sim has run as of the snapshot the units' data
@@ -1162,7 +1175,7 @@ impl UserVm {
         let (k_focus, k_fuel, k_fire_state, k_script_bits, k_paused, k_overcharge_paused, k_creator, k_auto_mode, k_auto_surface, k_submerged, k_stunned, k_guarding) = (key("focus")?, key("fuel")?, key("fireState")?, key("scriptBits")?, key("paused")?, key("overchargePaused")?, key("creator")?, key("autoMode")?, key("autoSurface")?, key("submerged")?, key("stunned")?, key("guarding")?);
         let acked = self.lua.app_data_ref::<OrdersAcked>().map_or(0, |a| a.0);
         // (Moved out and back, as no Lua runs in between: no allocation.)
-        let mut predicted = self.lua.app_data_mut::<PredictedOrders>().map(|mut p| std::mem::take(&mut p.0)).unwrap_or_default();
+        let mut predicted = self.lua.app_data_mut::<PredictedOrders>().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
         let mut awaiting = self.lua.remove_app_data::<AwaitingDetails>();
         for u in units {
             let (t, fresh) = write_unit_basics(&self.lua, &data, u)?;
@@ -1175,55 +1188,12 @@ impl UserVm {
                 let changed = |part: &dyn Fn(&crate::engine::snapshot::UnitDetail) -> bool| p.is_none_or(|p| !part(p));
                 // Orders predicted at issue (`command_issued`) the sim has
                 // run by now (or refused): its queue tells.
-                let mut settled = false;
-                if let Some(orders) = predicted.get_mut(&u.id) {
-                    let before = orders.len();
-                    orders.retain(|o| o.sent > acked);
-                    settled = orders.len() != before;
-                    if orders.is_empty() {
-                        predicted.remove(&u.id);
-                    }
-                }
+                let settled = predicted.settle(u.id, acked);
                 if changed(&|p| p.commands == d.commands) || settled {
-                    let q = self.lua.create_table_with_capacity(d.commands.len(), 0)?;
-                    for (i, (kind, bp, count, at)) in d.commands.iter().enumerate() {
-                        let c = self.lua.create_table_with_capacity(0, 6)?;
-                        let name = crate::engine::sim::command::CommandKind::from_u8(*kind).map_or("None".to_string(), |k| format!("{k:?}"));
-                        c.raw_set("type", name)?;
-                        c.raw_set("ID", i + 1)?;
-                        if let Some(bp) = bp {
-                            c.raw_set("blueprintId", bp.as_str())?;
-                        }
-                        c.raw_set("count", *count)?;
-                        c.raw_set("x", at[0])?;
-                        c.raw_set("y", at[1])?;
-                        c.raw_set("z", at[2])?;
-                        q.raw_set(i + 1, c)?;
-                    }
-                    // Those still on their way, after it (as
-                    // `__engine_predict_command` put them, units.lua).
-                    for o in predicted.get(&u.id).into_iter().flatten() {
-                        if o.clear {
-                            q.clear()?;
-                        }
-                        let c = self.lua.create_table_with_capacity(0, 6)?;
-                        c.raw_set("type", "Script")?;
-                        c.raw_set("ID", q.raw_len() + 1)?;
-                        c.raw_set("x", u.position[0])?;
-                        c.raw_set("y", u.position[1])?;
-                        c.raw_set("z", u.position[2])?;
-                        c.raw_set("predicted", true)?;
-                        q.raw_push(c)?;
-                    }
-                    t.raw_set("queue", q)?;
-                    // Its queued upgrades: what it may build includes theirs.
-                    let upgrade = crate::engine::sim::command::CommandKind::Upgrade as u8;
-                    let upgrades: Vec<String> = d.commands.iter().filter(|(k, ..)| *k == upgrade).filter_map(|(_, bp, ..)| bp.clone()).collect();
-                    let old: Option<Vec<String>> = t.raw_get("upgrades")?;
-                    if old.unwrap_or_default() != upgrades {
-                        command_data_changed = true;
-                        t.raw_set("upgrades", upgrades)?;
-                    }
+                    // Those still on their way after it; its queued
+                    // upgrades: what it may build includes theirs.
+                    let queue = if predicted.has(u.id) { std::borrow::Cow::Owned(predicted.queue(u.id, &d.commands)) } else { std::borrow::Cow::Borrowed(&d.commands[..]) };
+                    command_data_changed |= write_queue(&self.lua, &t, &queue)?;
                 }
                 // A factory's command queue (its rally orders): what moho's
                 // `UserUnit:GetCommandQueue` gives for a FACTORY (units.lua),
@@ -1307,11 +1277,7 @@ impl UserVm {
         if let Some(a) = awaiting.filter(|a| a.seen.len() < a.ids.len() || command_data_changed) {
             self.lua.set_app_data(a);
         }
-        match self.lua.app_data_mut::<PredictedOrders>() {
-            Some(mut p) => p.0 = predicted,
-            None if !predicted.is_empty() => drop(self.lua.set_app_data(PredictedOrders(predicted))),
-            None => {}
-        }
+        self.lua.set_app_data(predicted);
         // A selected factory's rally orders arrived (details come a snapshot
         // after the selection; moho has them at once) or moved: FAF shows
         // rally flags from the selection callback, so run that part again.
@@ -1321,12 +1287,79 @@ impl UserVm {
                 tracing::warn!("UI rally points: {e}");
             }
         }
-        // The shown factory's queue changed: FAF's OnQueueChanged.
+        self.check_queue()?;
+        Ok(command_data_changed)
+    }
+
+    /// Tells the interface when the shown build queue changed (FAF's
+    /// `OnQueueChanged`): after new unit data, and after the player's orders
+    /// of a frame have all been told ([`Self::command_issued`]).
+    pub fn check_queue(&self) -> LuaResult<()> {
         if let Some(f) = self.lua.globals().raw_get::<Option<LuaFunction>>("__engine_check_queue")?
             && let Err(e) = f.call::<()>(()) {
             tracing::warn!("UI OnQueueChanged: {e}");
         }
-        Ok(command_data_changed)
+        Ok(())
+    }
+
+    /// Something just done to `units`' queues shows in them at once
+    /// ([`predicted`]; `sent`: `OrderSender::sent` by then). True when what
+    /// one may build changed (an upgrade queued), as [`Self::update_units`].
+    fn predict(&self, units: &[u32], change: &predicted::Change, sent: u64) -> LuaResult<bool> {
+        use crate::engine::sim::command::CommandKind as K;
+        let shown = |k: u8| matches!(K::from_u8(k), Some(K::BuildMobile | K::BuildFactory | K::Upgrade | K::Script));
+        let fresh: LuaFunction = self.lua.globals().raw_get("__engine_unit_fresh")?;
+        if self.lua.app_data_ref::<PredictedOrders>().is_none() {
+            self.lua.set_app_data(PredictedOrders::default());
+        }
+        let mut upgrades_changed = false;
+        for &u in units {
+            // Orders the panels don't show matter only where they replace
+            // some that they do (a big army's moves cost next to nothing).
+            if let predicted::Change::Order { order, .. } = change
+                && !shown(order.0)
+            {
+                let queued = self.lua.app_data_ref::<WrittenDetails>().is_some_and(|w| w.0.get(&u).is_some_and(|d| d.commands.iter().any(|c| shown(c.0))));
+                if !queued && !self.lua.app_data_ref::<PredictedOrders>().is_some_and(|p| p.has(u)) {
+                    continue;
+                }
+                // A structure's ground move is a rally order: it leaves the
+                // builds alone (`player_input`).
+                let rally = matches!(K::from_u8(order.0), Some(K::Move | K::FormMove | K::AggressiveMove | K::FormAggressiveMove | K::Patrol));
+                if rally && self.is_structure(u) {
+                    continue;
+                }
+            }
+            let Some(t) = fresh.call::<Option<LuaTable>>(u)? else { continue };
+            let mut change = change.clone();
+            // (An order with no place of its own is at its unit.)
+            if let predicted::Change::Order { order, .. } = &mut change
+                && order.3 == [0.0; 3]
+            {
+                order.3 = [t.raw_get("x")?, t.raw_get("y")?, t.raw_get("z")?];
+            }
+            let queue = {
+                let mut p = self.lua.app_data_mut::<PredictedOrders>().expect("just set");
+                p.add(u, change, sent);
+                let written = self.lua.app_data_ref::<WrittenDetails>();
+                p.queue(u, written.as_ref().and_then(|w| w.0.get(&u)).map_or(&[], |d| d.commands.as_slice()))
+            };
+            upgrades_changed |= write_queue(&self.lua, &t, &queue)?;
+        }
+        Ok(upgrades_changed)
+    }
+
+    fn is_structure(&self, unit: u32) -> bool {
+        self.lua.app_data_ref::<UiWorld>().is_some_and(|w| {
+            let entities = w.entities();
+            entities.binary_search_by_key(&unit, |e| e.id).is_ok_and(|i| entities[i].kind == crate::engine::snapshot::ViewKind::Structure)
+        })
+    }
+
+    /// The construction panel's edit of `units`' build queues, sent
+    /// (`Toggle::BuildCount`; `sent` as [`Self::command_issued`]'s).
+    pub fn build_count_changed(&self, units: &[u32], index: u16, delta: i32, sent: u64) -> LuaResult<bool> {
+        self.predict(units, &predicted::Change::Count { index: usize::from(index), delta }, sent)
     }
 
     /// The unit whose build queue the construction panel shows
@@ -1362,6 +1395,9 @@ impl UserVm {
             }
         }
         self.lua.set_app_data(world);
+        if let Err(e) = self.settle_undetailed() {
+            tracing::warn!("UI unit queues: {e}");
+        }
         let beat = match self.lua.app_data_mut::<HeldUnits>() {
             Some(mut h) => {
                 h.beat += 1;
@@ -1373,6 +1409,28 @@ impl UserVm {
             && let Err(e) = f.call::<()>(beat) {
             tracing::warn!("UI units beat: {e}");
         }
+    }
+
+    /// Units with predicted orders the snapshot has no details of (not
+    /// selected any more, or the player bot's other seats'): those the sim
+    /// has run leave their queues here, as nothing else will bring them up
+    /// to date ([`Self::update_units`] does the rest).
+    fn settle_undetailed(&self) -> LuaResult<()> {
+        let Some(mut predicted) = self.lua.app_data_mut::<PredictedOrders>().filter(|p| !p.is_empty()) else { return Ok(()) };
+        let acked = self.lua.app_data_ref::<OrdersAcked>().map_or(0, |a| a.0);
+        let detailed: std::collections::BTreeSet<u32> = self.lua.app_data_ref::<UiWorld>().map(|w| w.details().iter().map(|d| d.id).collect()).unwrap_or_default();
+        let data: LuaTable = self.lua.globals().raw_get("__engine_unit_data")?;
+        let written = self.lua.app_data_ref::<WrittenDetails>();
+        for u in predicted.units() {
+            if detailed.contains(&u) || !predicted.settle(u, acked) {
+                continue;
+            }
+            if let Some(t) = data.raw_get::<Option<LuaTable>>(u)? {
+                let sim = written.as_ref().and_then(|w| w.0.get(&u)).map_or(&[][..], |d| d.commands.as_slice());
+                write_queue(&self.lua, &t, &predicted.queue(u, sim))?;
+            }
+        }
+        Ok(())
     }
 
     /// The active build template's structures (blueprint, x / z offset from
@@ -1579,7 +1637,7 @@ impl UserVm {
 
         if let Some(mut p) = self.lua.app_data_mut::<PredictedOrders>() {
             for id in ids {
-                p.0.remove(id);
+                p.remove(*id);
             }
         }
         Ok(())
@@ -2230,26 +2288,29 @@ impl UserVm {
     /// `OnCommandIssued(command)`, FAF's `commandmode.lua`: ends command
     /// mode unless shift-queued, per-type follow-ups, command feedback).
     /// `sent`: commands sent by then, this one's included
-    /// (`OrderSender::sent`).
+    /// (`OrderSender::sent`). True when what a unit may build changed, as
+    /// [`Self::update_units`].
     #[allow(clippy::too_many_arguments)]
-    pub fn command_issued(&self, kind: crate::engine::sim::command::CommandKind, target: crate::engine::sim::command::CommandTarget, queue: bool, blueprint: Option<&str>, units: &[u32], script: Option<&crate::engine::sim::lua_data::LuaData>, sent: u64) -> LuaResult<()> {
+    pub fn command_issued(&self, kind: crate::engine::sim::command::CommandKind, target: crate::engine::sim::command::CommandTarget, queue: bool, blueprint: Option<&str>, count: u32, units: &[u32], script: Option<&crate::engine::sim::lua_data::LuaData>, sent: u64) -> LuaResult<bool> {
         let cmd = self.user_command(kind, target, queue, blueprint, units, script)?;
-        // A script order (an enhancement) is in its units' queues before
-        // FAF hears of it, as moho's are (units.lua).
-        if kind == crate::engine::sim::command::CommandKind::Script {
-            if let Some(f) = self.lua.globals().raw_get::<Option<LuaFunction>>("__engine_predict_command")? {
-                f.call::<()>((units, "Script", !queue))?;
+        // It is in its units' queues before FAF hears of it, as moho's are:
+        // an enhancement order's `IntegrateEnhancements` counts the queue's
+        // Script commands against its enhancement queue and drops the ones
+        // it can't find.
+        let at = match target {
+            crate::engine::sim::command::CommandTarget::Ground(p) => {
+                let (x, y, z) = p.to_f64();
+                [x as f32, y as f32, z as f32]
             }
-            let mut predicted = self.lua.remove_app_data::<PredictedOrders>().unwrap_or_default();
-            for &u in units {
-                predicted.0.entry(u).or_default().push(PredictedOrder { clear: !queue, sent });
-            }
-            self.lua.set_app_data(predicted);
-        }
+            _ => [0.0; 3],
+        };
+        let order = (kind as u8, blueprint.map(str::to_lowercase), count, at);
+        let clear = !queue || kind == crate::engine::sim::command::CommandKind::Stop;
+        let upgrades_changed = self.predict(units, &predicted::Change::Order { order, clear }, sent)?;
         let import: LuaFunction = self.lua.globals().get("import")?;
         let cm: LuaTable = import.call(callbacks::Commandmode::PATH)?;
         callbacks::Commandmode::on_command_issued(&cm, cmd)?;
-        Ok(())
+        Ok(upgrades_changed)
     }
 
     /// A click on the world at `at` in the script command mode
