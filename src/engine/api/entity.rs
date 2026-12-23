@@ -503,12 +503,6 @@ pub fn objects_table<C>(lua: &Lua, ids: &[EntityId]) -> LuaResult<shapes::List<O
     Ok(shapes::List::new(t))
 }
 
-/// Instantiates `import(module)[class]` (FAF class factories create the
-/// instance table), binds it to entity `id` and registers it.
-pub(crate) fn create_object(lua: &Lua, id: EntityId, module: &str, class: &str) -> LuaResult<LuaTable> {
-    instantiate(lua, id, &script_class(lua, module, class)?)
-}
-
 /// `import(module)[class]`: a script class table.
 pub(crate) fn script_class(lua: &Lua, module: &str, class: &str) -> LuaResult<LuaTable> {
     let import: LuaFunction = lua.globals().get("import")?;
@@ -517,6 +511,38 @@ pub(crate) fn script_class(lua: &Lua, module: &str, class: &str) -> LuaResult<Lu
         LuaValue::Table(t) => Ok(t),
         _ => Err(LuaError::runtime(format!("script class '{class}' not found in '{module}'"))),
     }
+}
+
+/// The script class of a blueprint of `kind`: `import(module)[class]`, or
+/// when that can't be had (the module isn't there, fails to load, or doesn't
+/// define the class) the kind's base class, with true. Moho's lookup
+/// (MohoEngine.dll 0x1025bf00..0x1025c4b4) does the same: `Unit` of
+/// `/lua/sim/unit.lua`, `Projectile` of `/lua/sim/projectile.lua` or `Prop`
+/// of `/lua/sim/prop.lua`, warning unless the module just isn't there
+/// (0x1025c1f2). So a unit whose script a mod broke is a plain `Unit` that
+/// can be hit, killed and reclaimed. Moho goes on to the bare engine class
+/// when the base is missing too; ours raises.
+///
+/// Ask before the entity is made: an entity with no script object can't be
+/// killed or destroyed by anything.
+pub(crate) fn blueprint_script_class(lua: &Lua, kind: BlueprintKind, module: &str, class: &str) -> LuaResult<(LuaTable, bool)> {
+    let error = match script_class(lua, module, class) {
+        Ok(t) => return Ok((t, false)),
+        Err(e) => e,
+    };
+    let (base_module, base_class) = match kind {
+        BlueprintKind::Unit => ("/lua/sim/unit.lua", "Unit"),
+        BlueprintKind::Projectile => ("/lua/sim/projectile.lua", "Projectile"),
+        BlueprintKind::Prop => ("/lua/sim/prop.lua", "Prop"),
+        _ => return Err(error),
+    };
+    let there = lua
+        .app_data_ref::<std::sync::Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>()
+        .is_none_or(|vfs| crate::engine::api::disk_get_file_info::lookup(&vfs.read().expect("VFS poisoned"), module).is_some());
+    if there {
+        tracing::warn!(target: "lua", "Problems loading '{class}' of module '{module}'. Falling back to '{base_class}' in '{base_module}': {error}");
+    }
+    Ok((script_class(lua, base_module, base_class)?, true))
 }
 
 /// An instance of script class `class_table` (FAF class factories create
@@ -596,6 +622,7 @@ pub fn spawn_prop(lua: &Lua, bp_path: &str, position: FxVec3, orientation: FxQua
     let class: String = bp.get::<Option<String>>("ScriptClass")?.unwrap_or_else(|| "Prop".into());
     let skeleton = crate::engine::api::mesh::skeleton_for(lua, &bp)?;
     let render_mesh = crate::engine::api::mesh::render_index_for(lua, &bp)?;
+    let (class_table, _) = blueprint_script_class(lua, BlueprintKind::Prop, &module, &class)?;
     let id = world(lua).spawn(EntityKind::Prop, BlueprintKind::Prop, bp_id, None, position, orientation);
     // Props have their blueprint's box from the start, as units do: FAF's
     // `Prop` never sets one but reads it back (`CacheAndRemoveCollisionExtents`),
@@ -615,7 +642,7 @@ pub fn spawn_prop(lua: &Lua, bp_path: &str, position: FxVec3, orientation: FxQua
             _ => None,
         };
     }
-    let obj = create_object(lua, id, &module, &class)?;
+    let obj = instantiate(lua, id, &class_table)?;
     EntityCallbacks::on_create(lua, &obj, bp_path)?;
     Ok(Obj::new(obj))
 }

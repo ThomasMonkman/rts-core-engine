@@ -69,6 +69,13 @@ fn crowd_settles() {
     scenario("crowd_settles", 1800);
 }
 
+/// Units and projectiles whose script is broken get the base class
+/// instead of an entity nothing can kill.
+#[test]
+fn broken_script() {
+    scenario("broken_script", 400);
+}
+
 #[test]
 fn tree_push() {
     scenario("tree_push", 120);
