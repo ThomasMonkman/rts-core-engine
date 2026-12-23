@@ -2461,6 +2461,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5031,6 +5033,7 @@ dependencies = [
  "glam",
  "globset",
  "if-addrs",
+ "image",
  "inventory",
  "iroh",
  "lazy-regex",
