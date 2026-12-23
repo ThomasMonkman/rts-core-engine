@@ -2212,6 +2212,23 @@ fn lua_table_shims(c: &mut Criterion) {
         g.bench_function(if shimmed { "shim" } else { "luau" }, |b| b.iter(|| chunk.call::<f64>(()).unwrap()));
     }
     g.finish();
+    // A table the library never touched (a constructor's, a query's result):
+    // the shim counts to its first nil.
+    let mut g = c.benchmark_group("lua_call/table getn untouched");
+    for n in [3u32, 100, 1000] {
+        for shimmed in [false, true] {
+            let lua = Lua::new();
+            if shimmed {
+                api::shims::register(&lua).unwrap();
+            }
+            let chunk = lua
+                .load(format!("local getn, t = table.getn, {{}} for i = 1, {n} do t[i] = i end return function() return getn(t) end"))
+                .eval::<LuaFunction>()
+                .unwrap();
+            g.bench_with_input(BenchmarkId::new(if shimmed { "shim" } else { "luau" }, n), &n, |b, _| b.iter(|| chunk.call::<f64>(()).unwrap()));
+        }
+    }
+    g.finish();
 }
 
 /// Building a unit query's result list (`entity::objects_table`, behind
