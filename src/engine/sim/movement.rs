@@ -1742,7 +1742,14 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     if p.kind == MotionKind::Air && !p.winged && data.layer == crate::engine::sim::layer::Layer::Air {
         // What its weapons are shooting at: a unit, else a ground point
         // (attack-ground orders), which it circles all the same.
-        let chases = !immobile && !order_first;
+        // Only under an order: idle, it holds its place and its weapons fire
+        // from there. What makes an idle one go for a target is a weapon
+        // with `AutoInitiateAttackCommand`, through the attack order that
+        // starts (`api::weapon`). Any weapon's target used to do it, so a
+        // group of idle Wailers swayed about under passing fighters, each
+        // after whatever its anti-air missiles (no such flag) had picked.
+        let idle = cmd.is_none() && data.navigator_goal.is_none();
+        let chases = !immobile && !order_first && !idle;
         // An attack order's target, not what the weapons picked on the way:
         // it closes on that target and circles it at weapon range. The real
         // game's Novax ordered onto a generator 66 away circled it at 17-28
@@ -1774,7 +1781,6 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         // its ring (probe_rf_novax); circling all the way, ours crawled in
         // under the circle's speed cap while it climbed.
         let aim = aim.filter(|&(at, _)| ordered.is_none() || state.circle.is_some() || dist2(pos, at) <= aim_range);
-        let idle = cmd.is_none() && data.navigator_goal.is_none();
         // Idle, it steers for where it would be a second on at the speed it
         // had when its orders ran out (or it stopped circling), and slows
         // onto that point under its controller: the real game's Novax and
@@ -1786,7 +1792,9 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         let v = velocity(e);
         let coast = FxVec3 { x: pos.x + v.x, y: pos.y, z: pos.z + v.z };
         let state = if state.circle.is_some() && aim.is_none() { MotionState { hold: None, ..state } } else { state };
-        let (hover_state, search) = landing_state(p, state, pos, coast, idle && aim.is_none(), idle, env.tick.unwrap_or(0));
+        // (Its weapons busy, it stays up: inferred.)
+        let busy = || env.air_targets.and_then(|m| m.get(&unit)).and_then(|t| world.get(*t)).is_some_and(|t| !t.destroyed && !t.cold.killed);
+        let (hover_state, search) = landing_state(p, state, pos, coast, idle && !busy(), idle, env.tick.unwrap_or(0));
         // (Moho's state numbers are one past our bit index: its
         // `IsUnitState(8)` here is `TransportLoading`.)
         static LOADING: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| crate::engine::sim::unit_state::UnitStates::index("TransportLoading").expect("state"));
@@ -3021,8 +3029,8 @@ const SETTLED: Fx = Fx::lit("0.05");
 /// - vertically, force KLift x (followed ground + elevation - height) -
 ///   KLiftDamping x vertical speed, the followed ground moving at most
 ///   `LiftFactor` x 0.1 a tick (half going down);
-/// - with its weapons on a target (an attack order's own target, whatever
-///   they shoot on the way), or building / repairing / reclaiming /
+/// - with its weapons on a target under an order (an attack order's own
+///   target, whatever they shoot on the way; idle, it holds its place), or building / repairing / reclaiming /
 ///   capturing, it circles (`CalcCirclingOrientation` 0x1029c7a0): every
 ///   U[F, 2F) s (`CirclingFlightChangeFrequency`) it re-rolls the
 ///   direction (`CirclingDirChange`), a radius ratio in

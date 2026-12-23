@@ -62,6 +62,13 @@ fn bounded_props() {
     scenario("bounded_props", 30);
 }
 
+/// A crowd that has arrived stays still (ships boxed in by their neighbours,
+/// idle gunships firing at a passing plane).
+#[test]
+fn crowd_settles() {
+    scenario("crowd_settles", 1800);
+}
+
 #[test]
 fn tree_push() {
     scenario("tree_push", 120);
