@@ -1288,12 +1288,18 @@ mod tests {
                 let (tx, mut link) = crate::engine::sim::input::channel();
                 let mut ok = true;
                 let mut due_at: Vec<u64> = Vec::new();
+                // Commands not sent yet, and those sent for a turn we run.
+                // (Not simply TICKS - 2: on a slow machine the delay adapts.)
+                let (mut held, mut to_run) = (0, 0);
                 for tick in 1..=TICKS {
                     // As `player_input::take_networked_input`.
                     let _ = tx.send(speed_command((tick % 3) as i32));
                     let local = link.drain(None);
+                    held += local.len();
                     if let Some(sched) = l.tick(&lua, tick, local) {
                         link.mark_scheduled(sched);
+                        let sent = std::mem::take(&mut held);
+                        to_run += if sched <= TICKS { sent } else { 0 };
                     }
                     let due = lua.app_data_mut::<CommandStream>().unwrap().take_due(tick);
                     due_at.extend(due.iter().filter(|s| s.client == id - 1).map(|s| s.tick));
@@ -1302,13 +1308,14 @@ mod tests {
                     ok &= due_at.iter().all(|&t| t >= 3);
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                let _ = done_tx.send((id, ok, due_at.len()));
+                let _ = done_tx.send((id, ok, due_at.len(), to_run));
             });
         }
         for _ in 0..2 {
-            let (id, ok, ran) = done_rx.recv_timeout(Duration::from_secs(20)).expect("stalled");
+            let (id, ok, ran, to_run) = done_rx.recv_timeout(Duration::from_secs(20)).expect("stalled");
             assert!(ok, "peer {id}: acked differs from what came due");
-            assert_eq!(ran as u64, TICKS - 2, "peer {id}: the last two wait for their turns");
+            assert!(ran > 0, "peer {id}: nothing ran");
+            assert_eq!(ran, to_run, "peer {id}: the last ones wait for their turns");
         }
         for n in nets {
             n.close();

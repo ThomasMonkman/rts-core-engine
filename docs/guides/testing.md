@@ -233,6 +233,10 @@ runner has no graphics card; the workflow installs `mesa-vulkan-drivers` and set
 `RTS_REQUIRE_GPU=1`, so a missing adapter fails rather than skips). On Windows it skips without an
 adapter. `--no-fail-fast` reports every failing suite.
 
+When a test program crashes on Windows (`STATUS_ACCESS_VIOLATION` and no failing test named), the
+"Crash stacks (Windows)" step prints every thread's stack, and the run keeps a `crash-dumps-<platform>`
+artifact for 30 days: the memory dump, the program and its symbols, to open in WinDbg or Visual Studio.
+
 The player downloads are built by a separate workflow: [packaging.md](packaging.md#builds-in-ci-and-releases).
 
 `.github/workflows/deny.yml` checks the dependencies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny),

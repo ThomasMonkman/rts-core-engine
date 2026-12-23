@@ -27,7 +27,7 @@ env:
   RTS_SKIP_DATA_TESTS: "1"
   # A fresh CI checkout gains nothing from incremental builds.
   CARGO_INCREMENTAL: "0"
-  # No debug info: the test binaries with it fill the runner's ~14 GB disk
+  # No debug info (Windows: line tables, below): the test binaries with it fill the runner's ~14 GB disk
   # (the linker dies with a bus error) and take longer to link. The test
   # profile zeroes debug info here too: the `[profile.test]` stanza's
   # line-tables default is overridden by this env var to keep the runner's
@@ -104,6 +104,15 @@ jobs:
             $llvm | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
           }
 
+      # Line tables on Windows, for the stacks of a crash below: without them
+      # the symbols name only public functions, and private ones get a
+      # neighbour's name. (Before the cache, whose key has these.)
+      - name: Line tables (Windows)
+        if: matrix.leg.os == 'windows'
+        run: |
+          echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_TEST_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+
       # The pinned nightly from rust-toolchain.toml.
       - name: Toolchain
         run: rustup toolchain install
@@ -119,10 +128,73 @@ jobs:
       - name: Build tests
         run: cargo test --workspace --no-run
 
+      # A test program that dies (an access violation, not a failing test) says
+      # nothing about where: have Windows Error Reporting write its memory
+      # (DumpType 2: all of it) to a folder, kept below.
+      - name: Keep crash dumps (Windows)
+        if: matrix.leg.os == 'windows'
+        shell: pwsh
+        run: |
+          $dumps = "$env:RUNNER_TEMP\crash-dumps"
+          New-Item -ItemType Directory -Force $dumps | Out-Null
+          $wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting'
+          New-Item -Force "$wer\LocalDumps" | Out-Null
+          New-ItemProperty -Force "$wer\LocalDumps" -Name DumpFolder -PropertyType ExpandString -Value $dumps | Out-Null
+          New-ItemProperty -Force "$wer\LocalDumps" -Name DumpType -PropertyType DWord -Value 2 | Out-Null
+          New-ItemProperty -Force "$wer\LocalDumps" -Name DumpCount -PropertyType DWord -Value 5 | Out-Null
+          New-ItemProperty -Force $wer -Name Disabled -PropertyType DWord -Value 0 | Out-Null
+          New-ItemProperty -Force $wer -Name DontShowUI -PropertyType DWord -Value 1 | Out-Null
+
       # Plain cargo test, as run locally: unit tests, every suite in tests/
       # and doctests. --no-fail-fast reports every failing suite, not just the first.
       - name: Tests
+        if: matrix.leg.os != 'windows'
         run: cargo test --workspace --no-fail-fast
+
+      # From PowerShell with a clear error mode: programs inherit it, and with
+      # SEM_NOGPFAULTERRORBOX set (as the runner has it) a crash leaves no dump.
+      - name: Tests (Windows)
+        if: matrix.leg.os == 'windows'
+        shell: pwsh
+        run: |
+          $kernel32 = Add-Type -PassThru -Name Kernel32 -Namespace Win32 -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);'
+          $kernel32::SetErrorMode(0) | Out-Null
+          cargo test --workspace --no-fail-fast
+          exit $LASTEXITCODE
+
+      # Each dump with its program and symbols, and every thread's stack in the log.
+      - name: Crash stacks (Windows)
+        id: crash
+        if: failure() && matrix.leg.os == 'windows'
+        shell: pwsh
+        run: |
+          $dumps = "$env:RUNNER_TEMP\crash-dumps"
+          $found = @(Get-ChildItem $dumps -Filter *.dmp -ErrorAction SilentlyContinue)
+          if (-not $found) { Write-Host 'No crash dumps: a test failed without crashing.'; exit 0 }
+          "found=true" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
+          $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\$arch\cdb.exe"
+          foreach ($dump in $found) {
+            # <program>.exe.<pid>.dmp
+            $exe = $dump.Name -replace '\.\d+\.dmp$', ''
+            $program = Get-ChildItem target\debug -Recurse -Filter $exe | Select-Object -First 1
+            if ($program) { Copy-Item $program.FullName, "$($program.DirectoryName)\*.pdb" $dumps -ErrorAction Continue }
+            if (Test-Path $cdb) {
+              Write-Host "::group::$($dump.Name)"
+              & $cdb -z $dump.FullName -y $dumps -i $dumps -c '.ecxr; kn 60; ~*kn 40; q' 2>&1 | Tee-Object "$($dump.FullName).txt"
+              Write-Host '::endgroup::'
+            } else {
+              Write-Host "No cdb at ${cdb}: open $($dump.Name) from the crash-dumps artifact."
+            }
+          }
+          exit 0
+
+      - uses: actions/upload-artifact@v7
+        if: failure() && steps.crash.outputs.found == 'true'
+        with:
+          name: crash-dumps-${{ matrix.leg.name }}
+          path: ${{ runner.temp }}/crash-dumps
+          retention-days: 30
 
       # Type-checks the benches without a second, release build.
       - name: Benches compile
