@@ -1,9 +1,10 @@
 -- Moho vector helpers. Implemented in Luau on purpose: for leaf math like this
 -- a Luau call is ~3x faster than a native callback (measured: VDist3 32ns vs
 -- 95ns per call), and only IEEE basic ops + sqrt are used, so results are
--- bit-identical across platforms.
+-- bit-identical across platforms. `x ^ 0.5` is Luau's inline C sqrt
+-- (lvmexecute.cpp, LOP_POWK), without the call `math.sqrt` costs.
 local vector_mt = ...
-local sqrt, setmetatable = math.sqrt, setmetatable
+local setmetatable = setmetatable
 
 function VAdd(a, b)
     return setmetatable({ a[1] + b[1], a[2] + b[2], a[3] + b[3] }, vector_mt)
@@ -19,7 +20,7 @@ end
 
 function VDist2(x1, y1, x2, y2)
     local dx, dy = x1 - x2, y1 - y2
-    return sqrt(dx * dx + dy * dy)
+    return (dx * dx + dy * dy) ^ 0.5
 end
 
 function VDist2Sq(x1, y1, x2, y2)
@@ -35,7 +36,7 @@ function VDist3(a, b)
     if a == nil then a = zero end
     if b == nil then b = zero end
     local dx, dy, dz = a[1] - b[1], a[2] - b[2], a[3] - b[3]
-    return sqrt(dx * dx + dy * dy + dz * dz)
+    return (dx * dx + dy * dy + dz * dz) ^ 0.5
 end
 
 function VDist3Sq(a, b)
