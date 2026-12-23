@@ -87,7 +87,7 @@ fn ask_for_install(overrides: &install::Overrides, mut missing: Box<install::Mis
 
 /// Our own log targets: the library crate, this binary and the custom
 /// targets the code logs under. They keep TRACE.
-const OWN_TARGETS: &[&str] = &["rts_core_engine", "engine", "lua", "graphics", "gpu_passes", "panic"];
+const OWN_TARGETS: &[&str] = &["rts_core_engine", "engine", "lua", "graphics", "gpu_passes", "panic", "memory"];
 
 /// The log filter: TRACE for our own targets, WARN for every other crate.
 /// Dependencies log per event-loop wake or per packet at TRACE (calloop and
@@ -847,7 +847,7 @@ mod tests {
             assert!(!f.would_enable(noisy, &Level::INFO), "{noisy} at INFO should be off");
             assert!(f.would_enable(noisy, &Level::WARN), "{noisy} at WARN should stay on");
         }
-        for own in ["rts_core_engine::sim::tick", "rts_core_engine", "engine", "lua", "graphics", "gpu_passes", "panic"] {
+        for own in ["rts_core_engine::sim::tick", "rts_core_engine", "engine", "lua", "graphics", "gpu_passes", "panic", "memory"] {
             assert!(f.would_enable(own, &Level::TRACE), "{own} at TRACE should be on");
         }
     }
