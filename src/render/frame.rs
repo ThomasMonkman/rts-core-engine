@@ -826,7 +826,7 @@ fn ground_target(p: glam::Vec3) -> CommandTarget {
 fn end_command_drag(s: &mut RenderState, at: (f64, f64)) {
     let Some(drag) = s.command_drag.take() else { return };
     s.frame_input.command_drag = None;
-    let allowed = |bp: &str, p: glam::Vec3| placement_answer(&s.world.placement, 0, bp, p).0 && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, p));
+    let allowed = |bp: &str, p: glam::Vec3| placement_allows(&s.world.placement, 0, bp, p) && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, p));
     if let Some((target, p)) = drag.to.filter(|_| drag.moved)
         && drag.marker.blueprint.as_deref().is_none_or(|bp| allowed(bp, p)) {
         s.player.retarget(&s.world, drag.owner, drag.marker.command, target);
@@ -844,7 +844,7 @@ fn end_command_drag(s: &mut RenderState, at: (f64, f64)) {
 /// Build mode (FAF's command mode `build`): the structure's mesh as a
 /// ghost under the cursor, snapped to the footprint grid, and the sim asked
 /// whether it may go there (answered a snapshot later; the ghost shows the
-/// latest answer for that structure).
+/// latest answer for that structure). Its outline is always there.
 fn update_build_ghost(s: &mut RenderState) {
     let builds = template_builds(s);
     let dragged_site = s.command_drag.as_ref().filter(|d| d.moved).and_then(|d| Some((d.marker.blueprint.clone()?, d.to.as_ref()?.1)));
@@ -879,9 +879,9 @@ fn update_build_ghost(s: &mut RenderState) {
         .iter()
         .enumerate()
         .filter_map(|(i, (bp, position))| {
-            let blueprint = s.world.blueprints.as_ref()?.iter().position(|b| b == bp)? as u32;
-            let (ok, site) = placement_answer(&s.world.placement, i, bp, *position);
-            let ok = ok && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, *position));
+            let index = s.world.blueprints.as_ref()?.iter().position(|b| b == bp)?;
+            let (blueprint, site) = (index as u32, ghost_outline(s.world.blueprint_skirts.as_deref().map(Vec::as_slice), index, *position));
+            let ok = placement_allows(&s.world.placement, i, bp, *position) && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, *position));
             Some(crate::render::scene::Ghost { blueprint, position: *position, color: if ok { GHOST_OK } else { GHOST_BLOCKED }, site })
         })
         .collect();
@@ -890,19 +890,20 @@ fn update_build_ghost(s: &mut RenderState) {
 }
 
 /// The sim's latest verdict on spot `i` of the placement query (blueprint
-/// `bp` at `position`): whether it may be built there, and its skirt. The
-/// answer for exactly that spot if there is one, else the same slot's from a
-/// snapshot ago (the cursor moved since: its skirt moved here); no answer
-/// yet: allowed, no skirt.
-fn placement_answer(answers: &[(String, [f32; 3], Option<[f32; 4]>, bool)], i: usize, bp: &str, position: glam::Vec3) -> (bool, Option<[f32; 4]>) {
+/// `bp` at `position`): whether it may be built there. The answer for
+/// exactly that spot if there is one, else the same slot's from a snapshot
+/// ago (the cursor moved since); no answer yet: allowed.
+fn placement_allows(answers: &[(String, [f32; 3], Option<[f32; 4]>, bool)], i: usize, bp: &str, position: glam::Vec3) -> bool {
     let here = |a: &&(String, [f32; 3], Option<[f32; 4]>, bool)| a.0 == bp && (a.1[0] - position.x).abs() < 1e-3 && (a.1[2] - position.z).abs() < 1e-3;
-    if let Some(a) = answers.iter().find(here) {
-        return (a.3, a.2);
-    }
-    match answers.get(i).filter(|a| a.0 == bp) {
-        Some((_, at, site, ok)) => (*ok, site.map(|[x0, z0, x1, z1]| [x0 - at[0] + position.x, z0 - at[2] + position.z, x1 - at[0] + position.x, z1 - at[2] + position.z])),
-        None => (true, None),
-    }
+    answers.iter().find(here).or_else(|| answers.get(i).filter(|a| a.0 == bp)).is_none_or(|a| a.3)
+}
+
+/// The outline of blueprint `index`'s ghost at `position`: its build skirt
+/// there, from the snapshot's list. Not from the sim's answer for the spot,
+/// which comes a snapshot later, and not at all until the sim gets to it.
+fn ghost_outline(skirts: Option<&[Option<[f32; 4]>]>, index: usize, position: glam::Vec3) -> Option<[f32; 4]> {
+    let [x0, z0, x1, z1] = (*skirts?.get(index)?)?;
+    Some([position.x + x0, position.z + z0, position.x + x1, position.z + z1])
 }
 
 /// The structures of `builds` the sim allows where they are (red ghosts
@@ -912,7 +913,7 @@ fn placeable(s: &RenderState, builds: Vec<(String, glam::Vec3)>) -> Vec<(String,
     builds
         .into_iter()
         .enumerate()
-        .filter(|(i, (bp, p))| placement_answer(&s.world.placement, *i, bp, *p).0 && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, *p)))
+        .filter(|(i, (bp, p))| placement_allows(&s.world.placement, *i, bp, *p) && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, *p)))
         .map(|(_, b)| b)
         .collect()
 }
@@ -3197,5 +3198,26 @@ mod projectile_follow_tests {
         let mut follows = Vec::new();
         start_follows(&mut tracks, &mut follows, &[CameraFollow { launcher: 7, projectile: 40, timeout: 2.0 }]);
         assert_eq!((tracks[0].1.clone(), follows.len()), (vec![3], 0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A build ghost keeps its outline wherever it moves, with no answer
+    /// from the sim for its spot (a paused game gives none by itself); only
+    /// red or green waits for one, the slot's last standing until then.
+    #[test]
+    fn a_build_ghost_has_its_outline_without_the_sims_answer() {
+        let skirts = [None, Some([-3.0, -3.0, 3.0, 5.0])];
+        let at = glam::Vec3::new(40.0, 20.0, 50.0);
+        assert_eq!(ghost_outline(Some(&skirts), 1, at), Some([37.0, 47.0, 43.0, 55.0]));
+        assert_eq!(ghost_outline(Some(&skirts), 0, at), None, "a mobile unit has no skirt");
+        assert!(placement_allows(&[], 0, "ueb1101", at), "not answered: allowed");
+        let answers = [("ueb1101".to_owned(), [10.0, 20.0, 10.0], None, false), ("ueb1101".to_owned(), [40.0, 20.0, 50.0], None, true)];
+        assert!(placement_allows(&answers, 0, "ueb1101", at), "that spot's own answer");
+        assert!(!placement_allows(&answers, 0, "ueb1101", at + glam::Vec3::X), "else the slot's last");
+        assert!(placement_allows(&answers, 0, "ueb0101", at), "never another structure's");
     }
 }
