@@ -1936,3 +1936,9 @@ fn attack_layer_change() {
 fn attack_chase() {
     scenario("attack_chase", 600);
 }
+
+/// Units assisting a structure assist what its upgrade turns it into.
+#[test]
+fn assist_after_upgrade() {
+    scenario("assist_after_upgrade", 12000);
+}
