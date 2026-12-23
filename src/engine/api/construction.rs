@@ -814,10 +814,10 @@ fn start(lua: &Lua, builder: EntityId, order: BuildOrder, command: CommandId, gu
         return Ok(());
     }
     let army = entity::world(lua).get(builder).and_then(|e| e.army).unwrap_or(0);
-    // On the ground, or on the water surface for a structure that floats
-    // (a naval factory; an underwater extractor sits on the seabed).
+    // On the ground, or on the water surface for what floats (a naval
+    // factory, an Atlantis; an underwater extractor sits on the seabed).
     let floats = order == BuildOrder::Mobile
-        && crate::engine::sim::layer::floats_on_water(&entity::blueprint_table(lua, crate::engine::api::blueprints::BlueprintKind::Unit, &bp.to_lowercase())?)?;
+        && crate::engine::sim::layer::built_on_surface(&entity::blueprint_table(lua, crate::engine::api::blueprints::BlueprintKind::Unit, &bp.to_lowercase())?)?;
     let site = match lua.app_data_ref::<crate::engine::sim::terrain::Terrain>() {
         Some(t) if order == BuildOrder::Mobile => FxVec3 { y: if floats { t.surface_at(site.x, site.z) } else { t.height_at(site.x, site.z) }, ..site },
         _ => site,

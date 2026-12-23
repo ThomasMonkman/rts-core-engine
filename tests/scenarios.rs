@@ -1937,6 +1937,13 @@ fn attack_chase() {
     scenario("attack_chase", 600);
 }
 
+/// An Atlantis an engineer builds is on the water throughout, not on the
+/// seabed until its first order.
+#[test]
+fn built_on_water() {
+    scenario("built_on_water", 3000);
+}
+
 /// Units assisting a structure assist what its upgrade turns it into.
 #[test]
 fn assist_after_upgrade() {
