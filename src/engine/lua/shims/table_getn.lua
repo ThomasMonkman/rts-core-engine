@@ -19,7 +19,7 @@
 -- to nil, the next insert is t[4]). The engine's own code empties queues
 -- that script fills with `table.insert`, and nothing can be lost in an
 -- empty table.
-local rawget, rawset, type, select, next = rawget, rawset, type, select, next
+local rawget, rawset, type, select, next, move = rawget, rawset, type, select, next, table.move
 local sizes = setmetatable({}, { __mode = "k" })
 -- Tables whose size `setn` gave: kept even when empty (probed: `setn(t, 3)`
 -- on an empty table makes getn 3).
@@ -95,8 +95,8 @@ function table.insert(t, ...)
         e = pos
     end
     if field then rawset(t, "n", e) else sizes[t] = e end
-    for i = e - 1, pos, -1 do
-        rawset(t, i + 1, rawget(t, i))
+    if pos < e then
+        move(t, pos, e - 1, pos + 1)
     end
     rawset(t, pos, v)
 end
@@ -117,8 +117,10 @@ function table.remove(t, pos)
     if field then rawset(t, "n", s - 1) else sizes[t] = s - 1 end
     pos = pos or s
     local r = rawget(t, pos)
-    for i = pos, s - 1 do
-        rawset(t, i, rawget(t, i + 1))
+    -- (Luau's own move, raw too: AI-Uveso's pathfinder takes entries out of
+    -- the middle of a queue of thousands at every step.)
+    if pos < s then
+        move(t, pos + 1, s, pos)
     end
     rawset(t, s, nil)
     return r

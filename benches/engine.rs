@@ -2229,6 +2229,18 @@ fn lua_table_shims(c: &mut Criterion) {
         }
     }
     g.finish();
+    // Taking from the front and putting back there, as a script's queue does.
+    let mut g = c.benchmark_group("lua_call/table remove+insert front");
+    for n in [4u32, 100, 5000] {
+        let lua = Lua::new();
+        api::shims::register(&lua).unwrap();
+        let chunk = lua
+            .load(format!("local t = {{}} for i = 1, {n} do table.insert(t, i) end return function() table.insert(t, 1, table.remove(t, 1)) end"))
+            .eval::<LuaFunction>()
+            .unwrap();
+        g.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| b.iter(|| chunk.call::<()>(()).unwrap()));
+    }
+    g.finish();
 }
 
 /// Building a unit query's result list (`entity::objects_table`, behind
