@@ -84,6 +84,9 @@ pub struct RenderState {
     pub ui_failed: bool,
     /// Snapshot tick the UI last had its beat for.
     pub ui_tick: u64,
+    /// Snapshots taken when the UI last read one (`World::snapshots`): a
+    /// paused sim offers its tick again with what the UI asked for.
+    pub ui_snapshots: u64,
     /// Mouse buttons held, as bits (1 << button), for the interface.
     pub ui_buttons: u8,
     /// The selection the interface holds (`GetSelectedUnits`).
@@ -666,6 +669,7 @@ impl RenderState {
             ui_booting: None,
             ui_failed: false,
             ui_tick: 0,
+            ui_snapshots: 0,
             ui_buttons: 0,
             ui_selection: Vec::new(),
             ui_selection_pacing: Default::default(),

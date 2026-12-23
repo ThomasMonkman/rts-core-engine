@@ -1464,7 +1464,12 @@ impl Scene {
                 self.table = Some(table);
                 self.stage.models.want_clips(&tick.new_clips);
                 let snap = tick.snapshot;
-                self.arrivals.push_back((arrived, snap.tick));
+                // (A tick offered again, while paused, is no new arrival.)
+                let again = self.latest.as_ref().is_some_and(|l| l.tick == snap.tick) && !snap.new_session;
+                if !again {
+                    self.arrivals.push_back((arrived, snap.tick));
+                    self.arrived = arrived;
+                }
                 while self.arrivals.len() > 2 && arrived.duration_since(self.arrivals[0].0).as_secs_f32() > 1.0 {
                     self.arrivals.pop_front();
                 }
@@ -1472,7 +1477,6 @@ impl Scene {
                 // entity, effect and projectile vectors.
                 let _d = rts_core_engine::prof_span!("snapshot: replace (drop old)");
                 self.previous = self.latest.replace(snap);
-                self.arrived = arrived;
             }
             if self.pending.is_empty() || self.table.is_none() || self.emitter.is_none() {
                 return;

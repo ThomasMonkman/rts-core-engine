@@ -61,6 +61,8 @@ struct Driver {
     player_bot: Option<rts_core_engine::ui::player_bot::PlayerBot>,
     ghosts: super::frame::GhostChecks,
     ui_tick: u64,
+    /// Snapshots taken when it last read one (`World::snapshots`).
+    ui_snapshots: u64,
     selection: Vec<u32>,
     alliances: Option<Arc<Vec<(u32, u32, rts_core_engine::engine::sim::army::Alliance)>>>,
     army_display: Option<Arc<Vec<rts_core_engine::engine::snapshot::ArmyDisplay>>>,
@@ -92,6 +94,7 @@ pub fn run(rx: Receiver<Snapshot>, request: SharedDebugRequest, handled: Sender<
         player_bot: options.player_bot,
         ghosts: Default::default(),
         ui_tick: u64::MAX,
+        ui_snapshots: 0,
         selection: Vec::new(),
         alliances: None,
         army_display: None,
@@ -250,7 +253,9 @@ impl Driver {
             self.selection = self.player.selection.clone();
         }
         let beat = w.tick != self.ui_tick;
-        if beat {
+        // (A paused tick offered again: `frame::update_ui`.)
+        if beat || w.snapshots != self.ui_snapshots {
+            self.ui_snapshots = w.snapshots;
             vm.set_world(w.ui_world());
             if let Some(d) = &w.deposits {
                 vm.set_deposits(d.clone());
@@ -269,7 +274,7 @@ impl Driver {
                 tracing::warn!("UI selection refresh: {e}");
             }
             self.ui_tick = w.tick;
-            if let Err(e) = vm.beat(w.sim_tick, &w.economy) {
+            if beat && let Err(e) = vm.beat(w.sim_tick, &w.economy) {
                 tracing::warn!("UI beat: {e}");
             }
         }

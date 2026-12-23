@@ -82,6 +82,11 @@ impl Drop for Engine {
     }
 }
 
+/// How often a paused sim offers its tick again to a renderer that wants
+/// something else of it: as often as ticks would come, so a pause costs both
+/// threads no more than the game running does.
+const PAUSED_ANSWER_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl Engine {
     /// An engine on the files `init_path` mounts, and with `vault` a FAF vault
     /// folder's maps too (`<vault>/maps/<name>` at `/maps/<name>`, as FAF's
@@ -612,6 +617,8 @@ impl Engine {
         let mut slow_ticks = crate::diagnostics::Hitches::new("sim tick");
         // (The sim's Lua heap for the memory log line, while this runs.)
         let _heap = crate::diagnostics::SessionHeap;
+        // While paused: when the tick was last offered again for a request.
+        let mut answered = std::time::Instant::now();
         loop {
             self.sync_net_pause(&control);
             let tick = self.sim_lua.app_data_ref::<sim::scheduler::Scheduler>().map_or(0, |s| s.tick());
@@ -647,8 +654,14 @@ impl Engine {
                     self.serve_save_requests();
                 }
                 // (Or a renderer that started over, asking for the world
-                // again: no tick comes to bring it.)
-                if tick >= control.hold_at() || snapshot::resync_wanted(&self.sim_lua) {
+                // again, or that wants something else of this tick: another
+                // unit's queue, a build ghost's spot. No tick comes to bring
+                // it. No more often than ticks would.)
+                let asked = answered.elapsed() >= PAUSED_ANSWER_EVERY && snapshot::request_changed(&self.sim_lua);
+                if asked {
+                    answered = std::time::Instant::now();
+                }
+                if tick >= control.hold_at() || asked || snapshot::resync_wanted(&self.sim_lua) {
                     snapshot::republish(&self.sim_lua);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));

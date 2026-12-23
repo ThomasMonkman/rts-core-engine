@@ -693,7 +693,7 @@ impl Pacer {
 
 /// What the renderer wants beyond the basics (written by the renderer,
 /// read at publish time; it only shapes the snapshot, never the sim).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DebugRequest {
     /// The entity shown in the inspector.
     pub selected: Option<u32>,
@@ -1285,6 +1285,8 @@ pub struct SnapshotSink {
     pose_ops: Vec<(u32, Pose)>,
     hidden: Vec<(u32, u32)>,
     request: SharedDebugRequest,
+    /// The request the last snapshot sent answered ([`request_changed`]).
+    answered: DebugRequest,
     /// Last grid overlay sent (key: what it shows + source version).
     grid_key: Option<(u8, u32, u32)>,
     grid: Option<Arc<GridOverlay>>,
@@ -1353,7 +1355,7 @@ pub fn channel() -> (SnapshotSink, Receiver<Snapshot>, SharedDebugRequest) {
 
 impl SnapshotSink {
     fn new(tx: SyncSender<Snapshot>, in_flight: Arc<std::sync::atomic::AtomicUsize>, request: SharedDebugRequest) -> Self {
-        SnapshotSink { in_flight, tx, tick: 0, terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, grid_key: None, grid: None, fog: Default::default(), seat_fog: Default::default(), sent_game_over: false, resyncing: false, consumer: None }
+        SnapshotSink { in_flight, tx, tick: 0, terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, answered: Default::default(), grid_key: None, grid: None, fog: Default::default(), seat_fog: Default::default(), sent_game_over: false, resyncing: false, consumer: None }
     }
 
     /// The same channel to the renderer for another session, with nothing
@@ -3275,7 +3277,8 @@ pub fn publish(lua: &mlua::Lua, started: std::time::Instant) {
 
 /// Offers the current tick's snapshot again (no tick advance): while the sim
 /// is held (`--screenshot-tick`), so a snapshot dropped on a full channel
-/// still reaches the renderer.
+/// still reaches the renderer, and while it is paused, when the renderer
+/// wants more of it ([`request_changed`]).
 pub fn republish(lua: &mlua::Lua) {
     let _frozen = has_sink(lua).then(|| crate::engine::lua::heap_snapshot::FrozenGcids::new(lua));
     offer(lua, None, false);
@@ -3286,6 +3289,15 @@ pub fn republish(lua: &mlua::Lua) {
 /// snapshot again for that.
 pub fn resync_wanted(lua: &mlua::Lua) -> bool {
     lua.app_data_ref::<SnapshotSink>().is_some_and(|s| s.resyncing || s.request.lock().is_ok_and(|r| r.resync))
+}
+
+/// The renderer wants something else than the last snapshot answered
+/// ([`DebugRequest`]: units selected, Shift held, a build ghost moved): a
+/// paused sim offers its tick again with the answer, as moho's paused
+/// interface reads its units directly. Not in lockstep with a consumer,
+/// which gets one snapshot a tick.
+pub fn request_changed(lua: &mlua::Lua) -> bool {
+    lua.app_data_ref::<SnapshotSink>().is_some_and(|s| s.consumer.is_none() && s.request.lock().is_ok_and(|r| *r != s.answered))
 }
 
 /// A renderer is attached.
@@ -3598,6 +3610,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     match sent {
         Ok(()) => {
             sink.delivered();
+            sink.answered = request;
             // Only mark one-off data as delivered once it actually went out.
             if terrain_version.is_some() {
                 sink.terrain_version = terrain_version;

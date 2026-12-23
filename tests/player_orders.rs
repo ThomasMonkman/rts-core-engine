@@ -2765,3 +2765,49 @@ fn attack_formation_is_wider_and_growth_deeper() {
     let (w, d) = extent("AttackFormation", 90.0);
     assert!((w - attack_d).abs() < 0.01 && (d - attack_w).abs() < 0.01, "turned: {w:.2} x {d:.2}");
 }
+
+/// While paused the sim still answers what the renderer asks of it (a unit
+/// just selected: its orders and details; a build ghost's spot), with the
+/// same tick offered again: nothing in the sim moves on. A request that
+/// stays the same brings no more snapshots.
+#[test]
+fn a_paused_sim_answers_the_renderers_requests() {
+    let Some((mut engine, tanks, _)) = setup() else { return };
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 0, move_to(1, &tanks[..1], 420.0, 640.0));
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    let (sink, rx, request) = engine::snapshot::channel();
+    engine.set_snapshot_sink(sink);
+    engine.tick().unwrap();
+    let control = engine::snapshot::SimControl::new(100);
+    control.set_paused(true);
+    engine.set_sim_control(control.clone());
+    let before = (tick_now(&engine), engine.checksum());
+    let tank = tanks[0];
+    let renderer = std::thread::spawn(move || {
+        let next = |wait: u64| {
+            let mut s = rx.recv_timeout(std::time::Duration::from_millis(wait)).ok()?;
+            drop(s.ticket.take());
+            Some(s)
+        };
+        while next(300).is_some() {}
+        {
+            let mut r = request.lock().unwrap();
+            r.selection = vec![tank];
+            r.placement = vec![("ueb1101".into(), [420.0, 20.0, 600.0])];
+        }
+        let answer = next(5000);
+        let more = next(500).is_some();
+        control.close();
+        (answer, more)
+    });
+    engine.run_realtime().unwrap();
+    let (answer, more) = renderer.join().unwrap();
+    let s = answer.expect("an answer while paused");
+    assert!(s.debug.orders.iter().any(|(u, m)| *u == tank && !m.is_empty()), "the tank's orders");
+    assert!(s.debug.units.iter().any(|d| d.id == tank && !d.commands.is_empty()), "and its details");
+    assert!(s.placement.iter().any(|p| p.0 == "ueb1101" && p.2.is_some()), "the ghost's outline: {:?}", s.placement);
+    assert!(!more, "answered once");
+    assert_eq!((tick_now(&engine), engine.checksum()), before, "the sim stood still");
+}

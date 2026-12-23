@@ -1798,8 +1798,12 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         }
         Err(e) => tracing::warn!("UI orders: {e}"),
     }
-    // A new sim tick: the UI's beat.
-    if s.world.tick != s.ui_tick {
+    // A new sim tick: the UI's beat. A paused sim offers its tick again
+    // when asked for more of it (a unit just selected, its queue): the units
+    // are read again, but no time passed, so Lua gets no beat.
+    let beat = s.world.tick != s.ui_tick;
+    if beat || s.world.snapshots != s.ui_snapshots {
+        s.ui_snapshots = s.world.snapshots;
         let _s = rts_core_engine::prof_span!("interface beat");
         // The snapshots, for GetUnitById and the selection queries (a
         // unit's data is made when Lua asks); units the interface holds
@@ -1845,7 +1849,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         }
         s.ui_tick = s.world.tick;
         let _s = rts_core_engine::prof_span!("beat: Lua (OnBeat)");
-        if let Err(e) = vm.beat(s.world.sim_tick, &s.world.economy) {
+        if beat && let Err(e) = vm.beat(s.world.sim_tick, &s.world.economy) {
             tracing::warn!("UI beat: {e}");
         }
     }
