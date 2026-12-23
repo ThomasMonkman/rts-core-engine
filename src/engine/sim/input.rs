@@ -183,6 +183,7 @@ impl CommandStream {
 /// it is drawing ahead of the sim is in a snapshot (or never will be).
 pub struct InputLink {
     rx: Receiver<PlayerCommand>,
+    moves: std::sync::Arc<std::sync::Mutex<Moves>>,
     next_seq: u32,
     /// Commands taken off the channel so far.
     received: u64,
@@ -201,8 +202,13 @@ impl InputLink {
         if limit.is_some_and(|l| self.received >= l) {
             return None;
         }
-        let command = self.rx.try_recv().ok()?;
+        let mut moves = self.moves.lock().unwrap_or_else(|e| e.into_inner());
+        let mut command = self.rx.try_recv().ok()?;
         self.received += 1;
+        moves.taken = self.received;
+        if let Some(target) = moves.targets.remove(&self.received) {
+            command.target = target;
+        }
         Some(command)
     }
 
@@ -250,12 +256,23 @@ impl InputLink {
     }
 }
 
+/// Orders still in the channel whose target the player has changed since
+/// ([`OrderSender::amend`]), by number: changed as the sim's end takes them,
+/// before they are stamped, sent to anyone or recorded.
+#[derive(Debug, Default)]
+struct Moves {
+    /// Commands the [`InputLink`] has taken: too late for those.
+    taken: u64,
+    targets: BTreeMap<u64, CommandTarget>,
+}
+
 /// The renderer's end of the local client's input channel: counts what it
 /// sends (the [`InputLink`] counts what it takes, in the same order).
 #[derive(Clone, Debug)]
 pub struct OrderSender {
     tx: Sender<PlayerCommand>,
     sent: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    moves: std::sync::Arc<std::sync::Mutex<Moves>>,
 }
 
 impl OrderSender {
@@ -272,11 +289,25 @@ impl OrderSender {
     pub fn sent(&self) -> u64 {
         self.sent.load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    /// Commands `numbers` (the first sent is 1) go to `target` instead: an
+    /// order dragged elsewhere before the sim has taken it, as any given
+    /// while the game is paused is. False, and nothing changed, once the sim
+    /// has: it is one of its orders then, moved by a command of its own
+    /// ([`PlayerCommand::retarget`]).
+    pub fn amend(&self, numbers: std::ops::RangeInclusive<u64>, target: CommandTarget) -> bool {
+        let mut moves = self.moves.lock().unwrap_or_else(|e| e.into_inner());
+        if *numbers.start() <= moves.taken {
+            return false;
+        }
+        moves.targets.extend(numbers.map(|n| (n, target)));
+        true
+    }
 }
 
 impl From<Sender<PlayerCommand>> for OrderSender {
     fn from(tx: Sender<PlayerCommand>) -> Self {
-        Self { tx, sent: Default::default() }
+        Self { tx, sent: Default::default(), moves: Default::default() }
     }
 }
 
@@ -287,7 +318,8 @@ pub struct Disconnected;
 /// A connected (sender for the renderer, link for the sim) pair.
 pub fn channel() -> (OrderSender, InputLink) {
     let (tx, rx) = std::sync::mpsc::channel();
-    (OrderSender { tx, sent: Default::default() }, InputLink { rx, next_seq: 0, received: 0, scheduled: Default::default(), acked: 0 })
+    let moves = std::sync::Arc::<std::sync::Mutex<Moves>>::default();
+    (OrderSender { tx, sent: Default::default(), moves: moves.clone() }, InputLink { rx, moves, next_seq: 0, received: 0, scheduled: Default::default(), acked: 0 })
 }
 
 /// Records applied commands as replay lines (`--record`, the default
@@ -531,6 +563,24 @@ mod tests {
         assert_eq!(link.acked(11), 3, "held back: not scheduled yet");
         link.mark_scheduled(12);
         assert_eq!((link.acked(11), link.acked(12)), (3, 4));
+    }
+
+    /// An order still in the channel (a paused game's) goes where it was
+    /// dragged to since; one the sim has taken doesn't.
+    #[test]
+    fn an_order_not_yet_taken_can_be_moved() {
+        let (tx, mut link) = channel();
+        tx.send(cmd(1)).unwrap();
+        assert_eq!(link.drain(None).len(), 1);
+        for _ in 0..3 {
+            tx.send(cmd(1)).unwrap();
+        }
+        let to = |x: i32| CommandTarget::Ground(FxVec3 { x: Fx::from_num(x), ..FxVec3::default() });
+        assert!(!tx.amend(1..=2, to(1)), "the first is taken");
+        assert!(tx.amend(2..=3, to(2)) && tx.amend(3..=3, to(3)));
+        let taken: Vec<CommandTarget> = link.drain(None).into_iter().map(|c| c.target).collect();
+        assert_eq!(taken, [to(2), to(3), cmd(1).target]);
+        assert!(!tx.amend(4..=4, to(4)));
     }
 
     /// In lockstep with a headless interface the sim takes only the

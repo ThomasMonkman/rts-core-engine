@@ -157,10 +157,10 @@ pub struct FrameInput {
     /// for the meshes (`formation_preview`).
     pub formation_ghosts: Vec<crate::render::formation_preview::FormationGhost>,
     pub formation_icons: Vec<crate::render::ui::IconQuad>,
-    /// A waypoint being dragged (or let go, until the sim's move shows): its
-    /// command, where its node is now, and whether the button is still held
-    /// (a build's site then shows as the placement ghost).
-    pub command_drag: Option<(u32, [f32; 3], bool)>,
+    /// A waypoint being dragged: its command, and where its node is now (a
+    /// build's site shows as the placement ghost). Let go, it is
+    /// [`Self::pending_orders`]'.
+    pub command_drag: Option<(u32, [f32; 3])>,
     /// Order feedback and rally flags from the interface.
     pub interface_meshes: Vec<rts_core_engine::ui::world_mesh::InterfaceMesh>,
     /// The interface's ground decals (range rings under the cursor).
@@ -382,6 +382,9 @@ pub struct World {
     /// listener last sent.
     audio: Option<crate::audio::Audio>,
     listener: Option<crate::audio::Listener>,
+    /// Snapshots taken this session: a paused sim offers its tick again when
+    /// the renderer asks more of it, with nothing else to tell it by.
+    pub snapshots: u64,
     /// Sim time per tick (ms, smoothed) and recent snapshot arrivals.
     pub tick_ms: f32,
     arrivals: std::collections::VecDeque<(Instant, u64)>,
@@ -480,6 +483,7 @@ impl World {
             campaign_mode: false,
             audio: crate::audio::Audio::installed(),
             listener: None,
+            snapshots: 0,
             tick_ms: 0.0,
             arrivals: Default::default(),
             alpha: 1.0,
@@ -943,9 +947,14 @@ impl World {
                 let extra = self.pending_sync.len() - 600;
                 self.pending_sync.drain(..extra);
             }
-            self.tick_ms = if self.tick_ms == 0.0 { snap.tick_ms } else { self.tick_ms * 0.9 + snap.tick_ms * 0.1 };
             let arrived = Instant::now();
-            self.arrivals.push_back((arrived, snap.tick));
+            self.snapshots += 1;
+            // (A tick offered again, while paused, is no new arrival: it
+            // cost no tick, and motion goes on from when it first came.)
+            if self.arrivals.back().is_none_or(|&(_, tick)| tick != snap.tick) {
+                self.tick_ms = if self.tick_ms == 0.0 { snap.tick_ms } else { self.tick_ms * 0.9 + snap.tick_ms * 0.1 };
+                self.arrivals.push_back((arrived, snap.tick));
+            }
             // The props stay in the snapshot too: the heads' scenes keep
             // their own copies from it.
             rts_core_engine::engine::snapshot::apply_props(&mut self.props, &snap);

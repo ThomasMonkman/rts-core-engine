@@ -345,12 +345,29 @@ pub fn bc7_override(vfs: &crate::engine::vfs::Vfs, path: &str) -> Option<String>
 }
 
 /// A UI image: a `.dds` (decoded to RGBA), or a `.png` (FAF's interface
-/// uses a few, e.g. the hotbuild key label background) as one RGBA level.
+/// uses a few, e.g. the hotbuild key label background), `.jpg` or `.bmp`
+/// (mods' icons) as one RGBA level. Told apart by what they hold, as the
+/// game's loader (D3DX) does: a file's name and its case don't matter.
 pub fn read_image(b: &[u8]) -> io::Result<Texture> {
     if b.starts_with(b"\x89PNG") {
         return read_png(b);
     }
+    if let Some(format) = other_format(b) {
+        let image = image::load_from_memory_with_format(b, format).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?.into_rgba8();
+        return Ok(Texture { width: image.width(), height: image.height(), format: Format::Rgba8, levels: vec![image.into_raw()] });
+    }
     read(b, false)
+}
+
+/// JPEG or BMP, by the first bytes.
+fn other_format(b: &[u8]) -> Option<image::ImageFormat> {
+    if b.starts_with(b"\xFF\xD8\xFF") {
+        Some(image::ImageFormat::Jpeg)
+    } else if b.starts_with(b"BM") {
+        Some(image::ImageFormat::Bmp)
+    } else {
+        None
+    }
 }
 
 /// Width and height from an image's header, without decoding it.
@@ -363,7 +380,7 @@ pub fn image_size(b: &[u8]) -> Option<(u32, u32)> {
     if b.starts_with(b"\x89PNG") {
         return Some((word(16, true)?, word(20, true)?));
     }
-    None
+    image::ImageReader::with_format(io::Cursor::new(b), other_format(b)?).into_dimensions().ok()
 }
 
 fn read_png(b: &[u8]) -> io::Result<Texture> {
@@ -410,6 +427,25 @@ pub fn read_cube(b: &[u8], keep_compressed: bool) -> io::Result<Option<[Texture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mods' icons are often JPEGs (the mod manager showed them blank) and
+    /// sometimes BMPs, whatever their extension's case.
+    #[test]
+    fn jpeg_and_bmp_images_decode() {
+        let rgb = image::RgbImage::from_pixel(24, 16, image::Rgb([200, 40, 30]));
+        for format in [image::ImageFormat::Jpeg, image::ImageFormat::Bmp] {
+            let mut b = io::Cursor::new(Vec::new());
+            rgb.write_to(&mut b, format).unwrap();
+            let b = b.into_inner();
+            assert_eq!(image_size(&b), Some((24, 16)), "{format:?}");
+            let t = read_image(&b).unwrap_or_else(|e| panic!("{format:?}: {e}"));
+            assert_eq!((t.width, t.height, t.format, t.levels[0].len()), (24, 16, Format::Rgba8, 24 * 16 * 4), "{format:?}");
+            let px = &t.levels[0][..4];
+            assert!(px.iter().zip([200u8, 40, 30, 255]).all(|(a, b)| a.abs_diff(b) <= 4), "{format:?}: {px:?}");
+        }
+        assert!(read_image(b"\xFF\xD8\xFFjunk").is_err());
+        assert_eq!(image_size(b"\xFF\xD8\xFFjunk"), None);
+    }
 
     fn header(w: u32, h: u32, mips: u32, fourcc: &[u8; 4]) -> Vec<u8> {
         let mut b = vec![0u8; 128];

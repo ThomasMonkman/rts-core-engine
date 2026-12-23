@@ -1348,6 +1348,76 @@ fn queued_upgrades_carry_on_to_the_next_tier() {
     assert_eq!(being_upgraded(&engine, "ueb1302"), [false], "finished");
 }
 
+/// A structure still going up takes the orders FAF lets it (`CQUEMOV`, its
+/// exe patch): an extractor's upgrade, a tower's target. They wait until it
+/// is finished. One without the category (a power generator) takes none.
+#[test]
+fn a_structure_being_built_queues_its_upgrade() {
+    let Some((mut engine, _tanks, enemy)) = setup() else { return };
+    engine
+        .sim_lua()
+        .load(
+            r#"
+            local b = ArmyBrains[1]
+            b:__engine_SetStorage('MASS', 50000) b:__engine_SetStorage('ENERGY', 500000)
+            b:GiveResource('MASS', 50000) b:GiveResource('ENERGY', 500000)
+            for i, bp in { 'ueb1103', 'ueb2101', 'ueb1101' } do
+                local x, z = 384 + i * 10, 610
+                if bp == 'ueb1103' then
+                    local best
+                    for _, m in import('/lua/sim/scenarioutilities.lua').GetMarkers() do
+                        local d = m.type == 'Mass' and VDist2(m.position[1], m.position[3], 440, 640)
+                        if d and (not best or d < best) then
+                            best, x, z = d, m.position[1], m.position[3]
+                        end
+                    end
+                end
+                local eng = CreateUnitHPR('uel0105', 'ARMY_1', x, GetTerrainHeight(x, z + 6), z + 6, 0, 0, 0)
+                IssueBuildMobile({ eng }, Vector(x, GetTerrainHeight(x, z), z), bp, {})
+            end
+            "#,
+        )
+        .exec()
+        .unwrap();
+    let one = rts_core_engine::engine::sim::math::Fx::ONE;
+    let find = |e: &engine::Engine, bp: &str| -> Option<(u32, bool)> { e.sim_lua().app_data_ref::<EntityWorld>().unwrap().iter().find(|x| !x.destroyed && x.cold.blueprint_id == bp).map(|x| (x.id, x.fraction_complete >= one)) };
+    let order = |unit: u32, kind, target, bp: Option<&str>| PlayerCommand { kind, target, queue: true, blueprint: bp.map(Into::into), count: 1, ..move_to(1, &[unit], 0.0, 0.0) };
+    let kinds = |e: &engine::Engine, id: u32| -> Vec<CommandKind> { e.sim_lua().app_data_ref::<Commands>().unwrap().queue(id).map(|c| c.kind).collect() };
+    // Each ordered as soon as it is started.
+    let mut taken: Vec<(&str, Vec<CommandKind>)> = Vec::new();
+    for _ in 0..400 {
+        engine.tick().unwrap();
+        for bp in ["ueb1103", "ueb2101", "ueb1101"] {
+            let Some((id, finished)) = find(&engine, bp).filter(|_| taken.iter().all(|t| t.0 != bp)) else { continue };
+            let command = match bp {
+                "ueb1103" => order(id, CommandKind::Upgrade, CommandTarget::None, Some("ueb1202")),
+                _ => order(id, CommandKind::Attack, CommandTarget::Entity(enemy), None),
+            };
+            let t = tick_now(&engine) + 1;
+            send(&engine, t, 0, command);
+            engine.tick().unwrap();
+            engine.tick().unwrap();
+            assert!(!finished && find(&engine, bp).is_some_and(|(_, finished)| !finished), "{bp} still going up");
+            taken.push((bp, kinds(&engine, id)));
+        }
+        if taken.len() == 3 {
+            break;
+        }
+    }
+    taken.sort_by_key(|t| t.0);
+    assert_eq!(taken, [("ueb1101", vec![]), ("ueb1103", vec![CommandKind::Upgrade]), ("ueb2101", vec![CommandKind::Attack])], "ueb1101 has no CQUEMOV");
+    let mut started_early = false;
+    for _ in 0..4000 {
+        engine.tick().unwrap();
+        started_early |= find(&engine, "ueb1202").is_some() && find(&engine, "ueb1103").is_some_and(|(_, finished)| !finished);
+        if find(&engine, "ueb1202").is_some_and(|(_, finished)| finished) {
+            break;
+        }
+    }
+    assert!(!started_early, "the upgrade waits for the extractor");
+    assert!(find(&engine, "ueb1202").is_some_and(|(_, finished)| finished) && find(&engine, "ueb1103").is_none(), "then it upgrades");
+}
+
 /// Next-tier units queued on an upgrading factory: a T1 land factory
 /// upgrading to T2 is given a T2 tank; the T2 factory builds it.
 #[test]
@@ -2694,4 +2764,89 @@ fn attack_formation_is_wider_and_growth_deeper() {
     // Facing east: the same front runs along z.
     let (w, d) = extent("AttackFormation", 90.0);
     assert!((w - attack_d).abs() < 0.01 && (d - attack_w).abs() < 0.01, "turned: {w:.2} x {d:.2}");
+}
+
+/// While paused the sim still answers what the renderer asks of it (a unit
+/// just selected: its orders and details; a build ghost's spot), with the
+/// same tick offered again: nothing in the sim moves on. A request that
+/// stays the same brings no more snapshots.
+#[test]
+fn a_paused_sim_answers_the_renderers_requests() {
+    let Some((mut engine, tanks, _)) = setup() else { return };
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 0, move_to(1, &tanks[..1], 420.0, 640.0));
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    let (sink, rx, request) = engine::snapshot::channel();
+    engine.set_snapshot_sink(sink);
+    engine.tick().unwrap();
+    let control = engine::snapshot::SimControl::new(100);
+    control.set_paused(true);
+    engine.set_sim_control(control.clone());
+    let before = (tick_now(&engine), engine.checksum());
+    let tank = tanks[0];
+    let renderer = std::thread::spawn(move || {
+        let next = |wait: u64| {
+            let mut s = rx.recv_timeout(std::time::Duration::from_millis(wait)).ok()?;
+            drop(s.ticket.take());
+            Some(s)
+        };
+        while next(300).is_some() {}
+        {
+            let mut r = request.lock().unwrap();
+            r.selection = vec![tank];
+            r.placement = vec![("ueb1101".into(), [420.0, 20.0, 600.0])];
+        }
+        let answer = next(5000);
+        let more = next(500).is_some();
+        control.close();
+        (answer, more)
+    });
+    engine.run_realtime().unwrap();
+    let (answer, more) = renderer.join().unwrap();
+    let s = answer.expect("an answer while paused");
+    assert!(s.debug.orders.iter().any(|(u, m)| *u == tank && !m.is_empty()), "the tank's orders");
+    assert!(s.debug.units.iter().any(|d| d.id == tank && !d.commands.is_empty()), "and its details");
+    assert!(s.placement.iter().any(|p| p.0 == "ueb1101" && p.2.is_some()), "the ghost's outline: {:?}", s.placement);
+    assert!(!more, "answered once");
+    assert_eq!((tick_now(&engine), engine.checksum()), before, "the sim stood still");
+}
+
+/// The construction panel's queue edit on an engineer: its structures are
+/// entries like a factory's builds. Taking off the one it is building stops
+/// it there (the structure is left as far as it got) and it goes on to the
+/// next.
+#[test]
+fn an_engineers_queued_structures_can_be_taken_off() {
+    let Some((mut engine, _tanks, _)) = setup() else { return };
+    let eng: u32 = engine.sim_lua().load("return tonumber(CreateUnitHPR('uel0105', 'ARMY_1', 400, GetTerrainHeight(400, 604), 604, 0, 0, 0):GetEntityId())").eval().unwrap();
+    let build = |bp: &str, x: f64| PlayerCommand { kind: CommandKind::BuildMobile, queue: true, blueprint: Some(bp.into()), count: 1, ..move_to(1, &[eng], x, 610.0) };
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 0, build("ueb1101", 400.0));
+    send(&engine, t, 1, build("ueb2101", 410.0));
+    send(&engine, t, 2, build("ueb1101", 420.0));
+    let blueprints = |e: &engine::Engine| -> Vec<String> { e.sim_lua().app_data_ref::<Commands>().unwrap().queue(eng).filter_map(|c| c.blueprint.clone()).collect() };
+    let started = |e: &engine::Engine, bp: &str| e.sim_lua().app_data_ref::<EntityWorld>().unwrap().iter().filter(|x| !x.destroyed && x.cold.blueprint_id == bp).count();
+    for _ in 0..200 {
+        engine.tick().unwrap();
+        if started(&engine, "ueb1101") == 1 {
+            break;
+        }
+    }
+    assert_eq!(blueprints(&engine), ["ueb1101", "ueb2101", "ueb1101"]);
+    let edit = |index| PlayerCommand { toggle: Some(rts_core_engine::engine::sim::input::Toggle::BuildCount(index, -1)), kind: CommandKind::Stop, queue: true, target: CommandTarget::None, ..move_to(1, &[eng], 0.0, 0.0) };
+    let t = tick_now(&engine) + 1;
+    send(&engine, t, 0, edit(3));
+    send(&engine, t, 1, edit(1));
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    assert_eq!(blueprints(&engine), ["ueb2101"]);
+    assert_eq!(started(&engine, "ueb1101"), 1, "the first is left as it was (to decay)");
+    for _ in 0..300 {
+        engine.tick().unwrap();
+        if started(&engine, "ueb2101") == 1 {
+            break;
+        }
+    }
+    assert_eq!(started(&engine, "ueb2101"), 1, "on to the next");
 }

@@ -185,12 +185,19 @@ pub struct Issued {
     /// Shift-queued (FAF's `Clear` is the opposite).
     pub queue: bool,
     pub blueprint: Option<String>,
+    /// How many of it (a factory's build).
+    pub count: u32,
     pub units: Vec<u32>,
+    /// Not an order: a setting that edits its units' build queues
+    /// (`Toggle::BuildCount`), in its place among the orders.
+    pub toggle: Option<crate::engine::sim::input::Toggle>,
     /// A script order's `LuaParams` (`TaskName`, `Enhancement`, ...).
     pub script: Option<LuaData>,
     /// Commands sent by then, this one's included (`OrderSender::sent`): a
     /// snapshot whose `local_acked` reaches it has had its tick run.
     pub sent: u64,
+    /// How many of those are this order (one per army of its units).
+    pub commands: u64,
 }
 
 /// The held right button's formation placement (moho's session formation
@@ -220,6 +227,38 @@ pub struct FormationPreviewRequest {
     pub formation: &'static str,
     pub anchor: Vec3,
     pub facing: i32,
+}
+
+/// Tells the interface of each order given (moho's `OnCommandIssued`; FAF
+/// ends command mode there unless it was shift-queued) and each build queue
+/// edit, in the order given, then of the shown build queue once. True when
+/// what a selected unit may build changed (`UserVm::update_units`).
+pub fn tell_issued(vm: &rts_core_engine::ui::UserVm, issued: &[Issued]) -> bool {
+    let mut changed = false;
+    for o in issued {
+        if let Some(crate::engine::sim::input::Toggle::BuildCount(index, delta)) = o.toggle {
+            match vm.build_count_changed(&o.units, index, delta, o.sent) {
+                Ok(c) => changed |= c,
+                Err(e) => tracing::warn!("UI build count: {e}"),
+            }
+            continue;
+        }
+        match vm.command_issued(o.kind, o.target, o.queue, o.blueprint.as_deref(), o.count, &o.units, o.script.as_ref(), o.sent) {
+            Ok(c) => changed |= c,
+            Err(e) => {
+                tracing::warn!("UI OnCommandIssued: {e}");
+                if !o.queue {
+                    let _ = vm.end_command_mode(true);
+                }
+            }
+        }
+    }
+    if !issued.is_empty()
+        && let Err(e) = vm.check_queue()
+    {
+        tracing::warn!("UI build queue: {e}");
+    }
+    changed
 }
 
 /// The heading (radians, 0 = +z) of rotation `[x, y, z, w]`: where its +z
@@ -1042,6 +1081,7 @@ impl PlayerControl {
                 by_army.entry(e.army).or_default().push(id);
             }
         }
+        let commands = by_army.len() as u64;
         let mut sent = Vec::new();
         for (army, units) in by_army {
             sent.extend_from_slice(&units);
@@ -1052,7 +1092,7 @@ impl PlayerControl {
         if !sent.is_empty() {
             sent.sort_unstable();
             let count = self.orders.as_ref().map_or(0, OrderSender::sent);
-            self.issued.push(Issued { kind: CommandKind::Script, target, queue, blueprint: None, units: sent, script: Some(script), sent: count });
+            self.issued.push(Issued { kind: CommandKind::Script, target, queue, blueprint: None, count: 0, units: sent, toggle: None, script: Some(script), sent: count, commands });
         }
     }
 
@@ -1071,8 +1111,15 @@ impl PlayerControl {
                 by_army.entry(e.army).or_default().push(id);
             }
         }
+        let commands = by_army.len() as u64;
+        let mut sent = Vec::new();
         for (army, units) in by_army {
+            sent.extend_from_slice(&units);
             let _ = tx.send(PlayerCommand { army, kind: CommandKind::Stop, units, target: CommandTarget::None, queue: true, formation: None, facing: None, blueprint: None, count: 0, toggle: Some(toggle), script: None, callback: None, category: None, retarget: None, spawn: None });
+        }
+        if matches!(toggle, crate::engine::sim::input::Toggle::BuildCount(..)) && !sent.is_empty() {
+            let number = tx.sent();
+            self.issued.push(Issued { kind: CommandKind::Stop, target: CommandTarget::None, queue: true, blueprint: None, count: 0, units: sent, toggle: Some(toggle), script: None, sent: number, commands });
         }
     }
 
@@ -1174,11 +1221,19 @@ impl PlayerControl {
 
     /// Moves queued command `command` (an order of `owner`'s) to `target`:
     /// its waypoint or build site dragged in the command graph (moho's
-    /// `SetCommandTarget` / `SetCommandCells`).
-    pub fn retarget(&mut self, scene: &World, owner: u32, command: u32, target: CommandTarget) {
-        let Some(tx) = &self.orders else { return };
-        let Some(army) = Self::view(scene, owner).filter(|e| self.commandable(scene, e)).map(|e| e.army) else { return };
-        let _ = tx.send(PlayerCommand { army, kind: CommandKind::Stop, units: Vec::new(), target, queue: true, formation: None, facing: None, blueprint: None, count: 0, toggle: None, script: None, callback: None, category: None, retarget: Some(command), spawn: None });
+    /// `SetCommandTarget` / `SetCommandCells`). `OrderSender::sent` with it,
+    /// if it was sent.
+    pub fn retarget(&mut self, scene: &World, owner: u32, command: u32, target: CommandTarget) -> Option<u64> {
+        let tx = self.orders.as_ref()?;
+        let army = Self::view(scene, owner).filter(|e| self.commandable(scene, e)).map(|e| e.army)?;
+        tx.send(PlayerCommand { army, kind: CommandKind::Stop, units: Vec::new(), target, queue: true, formation: None, facing: None, blueprint: None, count: 0, toggle: None, script: None, callback: None, category: None, retarget: Some(command), spawn: None }).ok()?;
+        Some(tx.sent())
+    }
+
+    /// Commands `numbers` go to `target` instead, if the sim hasn't taken
+    /// them yet ([`OrderSender::amend`]).
+    pub fn amend(&self, numbers: std::ops::RangeInclusive<u64>, target: CommandTarget) -> bool {
+        self.orders.as_ref().is_some_and(|tx| tx.amend(numbers, target))
     }
 
     /// Sends one command per army among `ids` (an observer may hold several).
@@ -1192,6 +1247,7 @@ impl PlayerControl {
                 by_army.entry(e.army).or_default().push(id);
             }
         }
+        let commands = by_army.len() as u64;
         for (army, units) in by_army {
             sent.extend_from_slice(&units);
             let _ = tx.send(PlayerCommand { army, kind, units, target, queue, formation: formation.clone(), facing, blueprint: blueprint.map(String::from), count, toggle: None, script: None, callback: None, category: None, retarget: None, spawn: None });
@@ -1201,8 +1257,8 @@ impl PlayerControl {
         // there (`OnCommandIssued` -> `SimCallback CheatSpawnUnit`).
         if !sent.is_empty() || kind == CommandKind::BuildMobile {
             sent.sort_unstable();
-            let count = self.orders.as_ref().map_or(0, OrderSender::sent);
-            self.issued.push(Issued { kind, target, queue, blueprint: blueprint.map(String::from), units: sent, script: None, sent: count });
+            let number = self.orders.as_ref().map_or(0, OrderSender::sent);
+            self.issued.push(Issued { kind, target, queue, blueprint: blueprint.map(String::from), count, units: sent, toggle: None, script: None, sent: number, commands });
         }
     }
 }

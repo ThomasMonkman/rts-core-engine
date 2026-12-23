@@ -166,6 +166,9 @@ xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 glam = { version = "0.33", features = ["bytemuck"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 png = "0.18.1"
+# JPEG and BMP interface images (mods' icons: src/engine/assets/dds.rs). Already
+# built for arboard, with more formats.
+image = { version = "0.25", default-features = false, features = ["jpeg", "bmp"] }
 clap = { version = "4.6.1", features = ["derive"] }
 texpresso = { version = "2.0.2", features = ["rayon"] }
 bcdec_rs = "0.2.1"

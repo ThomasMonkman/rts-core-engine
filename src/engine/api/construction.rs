@@ -814,10 +814,10 @@ fn start(lua: &Lua, builder: EntityId, order: BuildOrder, command: CommandId, gu
         return Ok(());
     }
     let army = entity::world(lua).get(builder).and_then(|e| e.army).unwrap_or(0);
-    // On the ground, or on the water surface for a structure that floats
-    // (a naval factory; an underwater extractor sits on the seabed).
+    // On the ground, or on the water surface for what floats (a naval
+    // factory, an Atlantis; an underwater extractor sits on the seabed).
     let floats = order == BuildOrder::Mobile
-        && crate::engine::sim::layer::floats_on_water(&entity::blueprint_table(lua, crate::engine::api::blueprints::BlueprintKind::Unit, &bp.to_lowercase())?)?;
+        && crate::engine::sim::layer::built_on_surface(&entity::blueprint_table(lua, crate::engine::api::blueprints::BlueprintKind::Unit, &bp.to_lowercase())?)?;
     let site = match lua.app_data_ref::<crate::engine::sim::terrain::Terrain>() {
         Some(t) if order == BuildOrder::Mobile => FxVec3 { y: if floats { t.surface_at(site.x, site.z) } else { t.height_at(site.x, site.z) }, ..site },
         _ => site,
@@ -2344,18 +2344,21 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     // upgrade (a T3 upgrade queued on a T1 extractor, a factory's next-tier
     // units) move to the new structure, as in FA, and a factory's rally
     // orders (its factory command queue) replace the new one's
-    // (MohoEngine.dll `NotifyUpgrade` 0x102aa830). Moving selection / control
+    // (MohoEngine.dll `NotifyUpgrade` 0x102aa830); its guards guard the new
+    // structure. Moving selection / control
     // groups (user side) is presumably moho's too; not done yet (inferred).
     lua_fn!(lua, global,
         /// An upgrade from `from` to `to` completes (FAF calls it just before
         /// destroying `from`): the orders queued behind it move to `to`, and
-        /// `to` takes `from`'s factory command queue (its rally orders).
+        /// `to` takes `from`'s factory command queue (its rally orders), and
+        /// the units guarding `from` guard `to`.
         NotifyUpgrade = |lua, (from, to): (Obj<moho::Unit>, Obj<moho::Unit>)| {
             let (from, to) = (from.id()?, to.id()?);
             let to_bp = entity::world(lua).get(to).map(|e| e.cold.blueprint_id.clone()).unwrap_or_default();
             if let Some(mut c) = lua.app_data_mut::<Commands>() {
                 c.hand_over(from, to, &to_bp);
                 c.copy_factory_queue(from, to);
+                c.move_guards(from, to);
             }
             if let Some(mut p) = lua.app_data_mut::<crate::engine::sim::presentation::Presentation>() {
                 p.upgrades.push((from, to));

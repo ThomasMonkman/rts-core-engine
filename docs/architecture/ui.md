@@ -150,6 +150,12 @@ like any other input, and recorded in replays ([sim.md](sim.md)).
 - **Orders.** FAF's `Issue*` globals queue orders, which the renderer turns into player commands
   (`UserVm::take_orders`, `ui::command_kind`). Orders that need a target arm FAF's command mode, and
   the next left click on the world gives them (`PlayerControl::issue_mode`).
+- **Queues ahead of the sim** (`ui/predicted.rs`): moho's `UserUnit` queue has an order the moment it
+  is given; ours comes with a later snapshot, and with none while the game is paused. So builds,
+  upgrades, script orders, what replaces them and the panel's build count edits are replayed over the
+  sim's queue until a snapshot's `local_acked` covers each: `GetCommandQueue`, the build queue
+  (`SetCurrentFactoryForQueueDisplay`: a factory's builds and an engineer's structures) and
+  `OnQueueChanged` go by the result. Never sim state.
 - **Unit settings** (`SetFireState`, `SetPaused`, `ToggleScriptBit`) are commands carrying a
   `Toggle`, applied through each unit's own Lua methods, so FAF's callbacks run.
 - **`SimCallback({Func, Args})`** (pings, diplomacy, give units, the cheat menu, ...) converts `Args`

@@ -766,9 +766,16 @@ fn off_deposit(world: &crate::render::world::World, vm: &rts_core_engine::ui::Us
 /// units/blips in the same army"; off one, it stays put).
 fn update_command_drag(s: &mut RenderState) {
     let Some(mut drag) = s.command_drag.take() else {
-        s.frame_input.command_drag = command_moved(s).map(|(command, node)| (command, node, false));
+        s.frame_input.command_drag = None;
         return;
     };
+    // An order given just before the drag began, and the sim's by now: the
+    // drag goes on with that one.
+    if s.pending_orders.drawn_ahead(drag.marker.command)
+        && let Some(known) = s.world.latest.as_ref().and_then(|l| s.pending_orders.now_known(drag.owner, &drag.marker, &l.debug.orders))
+    {
+        drag.marker = known;
+    }
     if let Some((x, y)) = s.input.cursor {
         drag.cursor_at((x, y));
         let (px, py) = (x as f32, y as f32);
@@ -788,32 +795,8 @@ fn update_command_drag(s: &mut RenderState) {
             (None, None) => s.world.ground_at(px, py).map(|g| (ground_target(g), g)),
         };
     }
-    s.frame_input.command_drag = drag.to.as_ref().filter(|_| drag.moved).map(|(_, p)| (drag.marker.command, p.to_array(), true));
+    s.frame_input.command_drag = drag.to.as_ref().filter(|_| drag.moved).map(|(_, p)| (drag.marker.command, p.to_array()));
     s.command_drag = Some(drag);
-}
-
-/// Snapshot ticks a let-go order keeps drawing where it went while the sim
-/// hasn't shown the move (it refused it, or it's still on its way).
-const MOVE_SHOW_TICKS: u64 = 30;
-
-/// The order last let go and where it went, while the latest snapshot
-/// still shows it where it was: done once the snapshot has it there (or on
-/// that unit), the order is gone, or [`MOVE_SHOW_TICKS`] passed (counted in
-/// sim ticks, so a paused game keeps it).
-fn command_moved(s: &mut RenderState) -> Option<(u32, [f32; 3])> {
-    let (command, target, node, since) = s.command_moved?;
-    let latest = s.world.latest.as_ref()?;
-    let marker = latest.debug.orders.iter().flat_map(|(_, marks)| marks).find(|m| m.command == command);
-    let shown = match (marker, target) {
-        (None, _) => true,
-        (Some(m), CommandTarget::Entity(id)) => m.target == Some(id),
-        (Some(m), _) => (m.node[0] - node[0]).abs() < 0.25 && (m.node[2] - node[2]).abs() < 0.25,
-    };
-    if shown || latest.tick > since + MOVE_SHOW_TICKS {
-        s.command_moved = None;
-        return None;
-    }
-    Some((command, node))
 }
 
 fn ground_target(p: glam::Vec3) -> CommandTarget {
@@ -826,12 +809,17 @@ fn ground_target(p: glam::Vec3) -> CommandTarget {
 fn end_command_drag(s: &mut RenderState, at: (f64, f64)) {
     let Some(drag) = s.command_drag.take() else { return };
     s.frame_input.command_drag = None;
-    let allowed = |bp: &str, p: glam::Vec3| placement_answer(&s.world.placement, 0, bp, p).0 && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, p));
+    let allowed = |bp: &str, p: glam::Vec3| placement_allows(&s.world.placement, 0, bp, p) && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, p));
     if let Some((target, p)) = drag.to.filter(|_| drag.moved)
         && drag.marker.blueprint.as_deref().is_none_or(|bp| allowed(bp, p)) {
-        s.player.retarget(&s.world, drag.owner, drag.marker.command, target);
-        let tick = s.world.latest.as_ref().map_or(0, |l| l.tick);
-        s.command_moved = Some((drag.marker.command, target, p.to_array(), tick));
+        let (command, node) = (drag.marker.command, p.to_array());
+        if s.pending_orders.drawn_ahead(command) {
+            // Still on its way (any order given while paused is): it goes
+            // there instead. (Taken by the sim this moment: it stays.)
+            s.pending_orders.move_pending(command, target, node, |numbers| s.player.amend(numbers, target));
+        } else if let Some(sent) = s.player.retarget(&s.world, drag.owner, command, target) {
+            s.pending_orders.order_moved(command, target, node, sent);
+        }
     }
     if let Some(vm) = &s.ui {
         let (ux, uy) = s.ui_point(at.0, at.1);
@@ -844,7 +832,7 @@ fn end_command_drag(s: &mut RenderState, at: (f64, f64)) {
 /// Build mode (FAF's command mode `build`): the structure's mesh as a
 /// ghost under the cursor, snapped to the footprint grid, and the sim asked
 /// whether it may go there (answered a snapshot later; the ghost shows the
-/// latest answer for that structure).
+/// latest answer for that structure). Its outline is always there.
 fn update_build_ghost(s: &mut RenderState) {
     let builds = template_builds(s);
     let dragged_site = s.command_drag.as_ref().filter(|d| d.moved).and_then(|d| Some((d.marker.blueprint.clone()?, d.to.as_ref()?.1)));
@@ -879,9 +867,9 @@ fn update_build_ghost(s: &mut RenderState) {
         .iter()
         .enumerate()
         .filter_map(|(i, (bp, position))| {
-            let blueprint = s.world.blueprints.as_ref()?.iter().position(|b| b == bp)? as u32;
-            let (ok, site) = placement_answer(&s.world.placement, i, bp, *position);
-            let ok = ok && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, *position));
+            let index = s.world.blueprints.as_ref()?.iter().position(|b| b == bp)?;
+            let (blueprint, site) = (index as u32, ghost_outline(s.world.blueprint_skirts.as_deref().map(Vec::as_slice), index, *position));
+            let ok = placement_allows(&s.world.placement, i, bp, *position) && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, *position));
             Some(crate::render::scene::Ghost { blueprint, position: *position, color: if ok { GHOST_OK } else { GHOST_BLOCKED }, site })
         })
         .collect();
@@ -890,19 +878,20 @@ fn update_build_ghost(s: &mut RenderState) {
 }
 
 /// The sim's latest verdict on spot `i` of the placement query (blueprint
-/// `bp` at `position`): whether it may be built there, and its skirt. The
-/// answer for exactly that spot if there is one, else the same slot's from a
-/// snapshot ago (the cursor moved since: its skirt moved here); no answer
-/// yet: allowed, no skirt.
-fn placement_answer(answers: &[(String, [f32; 3], Option<[f32; 4]>, bool)], i: usize, bp: &str, position: glam::Vec3) -> (bool, Option<[f32; 4]>) {
+/// `bp` at `position`): whether it may be built there. The answer for
+/// exactly that spot if there is one, else the same slot's from a snapshot
+/// ago (the cursor moved since); no answer yet: allowed.
+fn placement_allows(answers: &[(String, [f32; 3], Option<[f32; 4]>, bool)], i: usize, bp: &str, position: glam::Vec3) -> bool {
     let here = |a: &&(String, [f32; 3], Option<[f32; 4]>, bool)| a.0 == bp && (a.1[0] - position.x).abs() < 1e-3 && (a.1[2] - position.z).abs() < 1e-3;
-    if let Some(a) = answers.iter().find(here) {
-        return (a.3, a.2);
-    }
-    match answers.get(i).filter(|a| a.0 == bp) {
-        Some((_, at, site, ok)) => (*ok, site.map(|[x0, z0, x1, z1]| [x0 - at[0] + position.x, z0 - at[2] + position.z, x1 - at[0] + position.x, z1 - at[2] + position.z])),
-        None => (true, None),
-    }
+    answers.iter().find(here).or_else(|| answers.get(i).filter(|a| a.0 == bp)).is_none_or(|a| a.3)
+}
+
+/// The outline of blueprint `index`'s ghost at `position`: its build skirt
+/// there, from the snapshot's list. Not from the sim's answer for the spot,
+/// which comes a snapshot later, and not at all until the sim gets to it.
+fn ghost_outline(skirts: Option<&[Option<[f32; 4]>]>, index: usize, position: glam::Vec3) -> Option<[f32; 4]> {
+    let [x0, z0, x1, z1] = (*skirts?.get(index)?)?;
+    Some([position.x + x0, position.z + z0, position.x + x1, position.z + z1])
 }
 
 /// The structures of `builds` the sim allows where they are (red ghosts
@@ -912,7 +901,7 @@ fn placeable(s: &RenderState, builds: Vec<(String, glam::Vec3)>) -> Vec<(String,
     builds
         .into_iter()
         .enumerate()
-        .filter(|(i, (bp, p))| placement_answer(&s.world.placement, *i, bp, *p).0 && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, *p)))
+        .filter(|(i, (bp, p))| placement_allows(&s.world.placement, *i, bp, *p) && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, *p)))
         .map(|(_, b)| b)
         .collect()
 }
@@ -1520,13 +1509,16 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     // The selection's order waypoint nearest the cursor, within 12 pixels
     // (while one is dragged, that one); none while the graph is hidden.
     let shown = orders_shown(s);
+    // (With those just given or moved, which the sim may not have run.)
+    let latest = s.world.latest.as_ref().map(|l| l.debug.orders.as_slice()).unwrap_or(&[]);
+    let ahead = (shown && !s.pending_orders.is_empty()).then(|| s.pending_orders.apply(latest));
+    let orders = ahead.as_deref().unwrap_or(latest);
     s.hover_command = match &s.command_drag {
         Some(d) => Some((d.owner, d.to.as_ref().map_or_else(|| d.marker.clone(), |(_, p)| crate::render::player::moved_marker(&d.marker, p.to_array())))),
         None => rollover.filter(|_| shown).and_then(|(x, y)| {
             let (view, cam) = s.world.view_at(x as f32, y as f32)?;
-            let latest = s.world.latest.as_ref()?;
             let mut best: Option<(f32, u32, &rts_core_engine::engine::snapshot::OrderMarker)> = None;
-            for (unit, marks) in &latest.debug.orders {
+            for (unit, marks) in orders {
                 for m in marks {
                     let Some(p) = view.project(cam, glam::Vec3::from_array(m.node)) else { continue };
                     let d2 = (p[0] - x as f32).powi(2) + (p[1] - y as f32).powi(2);
@@ -1546,7 +1538,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     s.patrol_convert = highlight
         .as_ref()
         .filter(|_| s.command_drag.is_none() && s.player.mode == crate::render::player::Mode::Normal && mouse_order == Some(rts_core_engine::engine::sim::command::CommandKind::Move))
-        .and_then(|&(_, kind, command, _)| crate::render::player::patrol_routes(&s.player.selection, &s.world.latest.as_ref()?.debug.orders, kind, command));
+        .and_then(|&(_, kind, command, _)| crate::render::player::patrol_routes(&s.player.selection, orders, kind, command));
     let _ = vm.set_convert_to_patrol(s.patrol_convert.is_some());
     let _ = vm.set_highlight_command(highlight);
     let _ = vm.set_mouse_order(mouse_order);
@@ -1798,8 +1790,12 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         }
         Err(e) => tracing::warn!("UI orders: {e}"),
     }
-    // A new sim tick: the UI's beat.
-    if s.world.tick != s.ui_tick {
+    // A new sim tick: the UI's beat. A paused sim offers its tick again
+    // when asked for more of it (a unit just selected, its queue): the units
+    // are read again, but no time passed, so Lua gets no beat.
+    let beat = s.world.tick != s.ui_tick;
+    if beat || s.world.snapshots != s.ui_snapshots {
+        s.ui_snapshots = s.world.snapshots;
         let _s = rts_core_engine::prof_span!("interface beat");
         // The snapshots, for GetUnitById and the selection queries (a
         // unit's data is made when Lua asks); units the interface holds
@@ -1845,7 +1841,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
         }
         s.ui_tick = s.world.tick;
         let _s = rts_core_engine::prof_span!("beat: Lua (OnBeat)");
-        if let Err(e) = vm.beat(s.world.sim_tick, &s.world.economy) {
+        if beat && let Err(e) = vm.beat(s.world.sim_tick, &s.world.economy) {
             tracing::warn!("UI beat: {e}");
         }
     }
@@ -2747,17 +2743,10 @@ pub fn render_frame(s: &mut RenderState) {
         let issued = std::mem::take(&mut s.player.issued);
         // Drawn at once, ahead of the sim (`pending_orders`).
         for o in &issued {
-            s.pending_orders.add(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.sent, s.world.blueprints.as_deref().map(|b| b.as_slice()), s.world.blueprint_skirts.as_deref().map(|b| b.as_slice()), |id| s.world.drawn_position(id));
+            s.pending_orders.add(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.sent, o.commands, s.world.blueprints.as_deref().map(|b| b.as_slice()), s.world.blueprint_skirts.as_deref().map(|b| b.as_slice()), |id| Some((s.world.drawn_position(id)?, s.world.entity(id).is_some_and(|e| e.kind.is_unit()))));
         }
         if let Some(vm) = &s.ui {
-            for o in issued {
-                if let Err(e) = vm.command_issued(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.script.as_ref(), o.sent) {
-                    tracing::warn!("UI OnCommandIssued: {e}");
-                    if !o.queue {
-                        let _ = vm.end_command_mode(true);
-                    }
-                }
-            }
+            s.ui_selection_pacing.refresh |= crate::render::player::tell_issued(vm, &issued);
         }
         if let Some((x, z)) = s.player.focus.take() {
             let y = s.world.look_at_height(x, z);
@@ -3193,5 +3182,26 @@ mod projectile_follow_tests {
         let mut follows = Vec::new();
         start_follows(&mut tracks, &mut follows, &[CameraFollow { launcher: 7, projectile: 40, timeout: 2.0 }]);
         assert_eq!((tracks[0].1.clone(), follows.len()), (vec![3], 0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A build ghost keeps its outline wherever it moves, with no answer
+    /// from the sim for its spot (a paused game gives none by itself); only
+    /// red or green waits for one, the slot's last standing until then.
+    #[test]
+    fn a_build_ghost_has_its_outline_without_the_sims_answer() {
+        let skirts = [None, Some([-3.0, -3.0, 3.0, 5.0])];
+        let at = glam::Vec3::new(40.0, 20.0, 50.0);
+        assert_eq!(ghost_outline(Some(&skirts), 1, at), Some([37.0, 47.0, 43.0, 55.0]));
+        assert_eq!(ghost_outline(Some(&skirts), 0, at), None, "a mobile unit has no skirt");
+        assert!(placement_allows(&[], 0, "ueb1101", at), "not answered: allowed");
+        let answers = [("ueb1101".to_owned(), [10.0, 20.0, 10.0], None, false), ("ueb1101".to_owned(), [40.0, 20.0, 50.0], None, true)];
+        assert!(placement_allows(&answers, 0, "ueb1101", at), "that spot's own answer");
+        assert!(!placement_allows(&answers, 0, "ueb1101", at + glam::Vec3::X), "else the slot's last");
+        assert!(placement_allows(&answers, 0, "ueb0101", at), "never another structure's");
     }
 }
