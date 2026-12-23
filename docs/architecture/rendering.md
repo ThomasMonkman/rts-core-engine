@@ -200,7 +200,11 @@ the tick they'd have run) and each snapshot carries how many have had their
 tick run (`Snapshot::local_acked`). Once that reaches an order's count, the
 order is in that same snapshot (the real one draws that frame, no gap, no
 double) or the sim refused it (nothing draws). A paused game keeps it until
-the tick runs; a session ending clears it. Neither count is sim state (not
+the tick runs; a session ending clears it. Its waypoint or site can be dragged
+like any other: a command the sim hasn't taken off the channel is changed
+there (`OrderSender::amend`, before it is stamped or recorded), and an order
+of the sim's that was moved draws where it was let go until the snapshot
+that covers the move (`PendingOrders::order_moved`). Neither count is sim state (not
 saved, checksummed or recorded). Drawn ahead, a waypoint has no ETA label.
 Only the viewing player's side's orders show (allies included): a selected
 enemy has no command graph, inspector path or queue for the interface;

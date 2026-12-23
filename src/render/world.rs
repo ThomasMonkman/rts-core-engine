@@ -157,10 +157,10 @@ pub struct FrameInput {
     /// for the meshes (`formation_preview`).
     pub formation_ghosts: Vec<crate::render::formation_preview::FormationGhost>,
     pub formation_icons: Vec<crate::render::ui::IconQuad>,
-    /// A waypoint being dragged (or let go, until the sim's move shows): its
-    /// command, where its node is now, and whether the button is still held
-    /// (a build's site then shows as the placement ghost).
-    pub command_drag: Option<(u32, [f32; 3], bool)>,
+    /// A waypoint being dragged: its command, and where its node is now (a
+    /// build's site shows as the placement ghost). Let go, it is
+    /// [`Self::pending_orders`]'.
+    pub command_drag: Option<(u32, [f32; 3])>,
     /// Order feedback and rally flags from the interface.
     pub interface_meshes: Vec<rts_core_engine::ui::world_mesh::InterfaceMesh>,
     /// The interface's ground decals (range rings under the cursor).

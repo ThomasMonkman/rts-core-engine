@@ -196,6 +196,8 @@ pub struct Issued {
     /// Commands sent by then, this one's included (`OrderSender::sent`): a
     /// snapshot whose `local_acked` reaches it has had its tick run.
     pub sent: u64,
+    /// How many of those are this order (one per army of its units).
+    pub commands: u64,
 }
 
 /// The held right button's formation placement (moho's session formation
@@ -1079,6 +1081,7 @@ impl PlayerControl {
                 by_army.entry(e.army).or_default().push(id);
             }
         }
+        let commands = by_army.len() as u64;
         let mut sent = Vec::new();
         for (army, units) in by_army {
             sent.extend_from_slice(&units);
@@ -1089,7 +1092,7 @@ impl PlayerControl {
         if !sent.is_empty() {
             sent.sort_unstable();
             let count = self.orders.as_ref().map_or(0, OrderSender::sent);
-            self.issued.push(Issued { kind: CommandKind::Script, target, queue, blueprint: None, count: 0, units: sent, toggle: None, script: Some(script), sent: count });
+            self.issued.push(Issued { kind: CommandKind::Script, target, queue, blueprint: None, count: 0, units: sent, toggle: None, script: Some(script), sent: count, commands });
         }
     }
 
@@ -1108,6 +1111,7 @@ impl PlayerControl {
                 by_army.entry(e.army).or_default().push(id);
             }
         }
+        let commands = by_army.len() as u64;
         let mut sent = Vec::new();
         for (army, units) in by_army {
             sent.extend_from_slice(&units);
@@ -1115,7 +1119,7 @@ impl PlayerControl {
         }
         if matches!(toggle, crate::engine::sim::input::Toggle::BuildCount(..)) && !sent.is_empty() {
             let number = tx.sent();
-            self.issued.push(Issued { kind: CommandKind::Stop, target: CommandTarget::None, queue: true, blueprint: None, count: 0, units: sent, toggle: Some(toggle), script: None, sent: number });
+            self.issued.push(Issued { kind: CommandKind::Stop, target: CommandTarget::None, queue: true, blueprint: None, count: 0, units: sent, toggle: Some(toggle), script: None, sent: number, commands });
         }
     }
 
@@ -1217,11 +1221,19 @@ impl PlayerControl {
 
     /// Moves queued command `command` (an order of `owner`'s) to `target`:
     /// its waypoint or build site dragged in the command graph (moho's
-    /// `SetCommandTarget` / `SetCommandCells`).
-    pub fn retarget(&mut self, scene: &World, owner: u32, command: u32, target: CommandTarget) {
-        let Some(tx) = &self.orders else { return };
-        let Some(army) = Self::view(scene, owner).filter(|e| self.commandable(scene, e)).map(|e| e.army) else { return };
-        let _ = tx.send(PlayerCommand { army, kind: CommandKind::Stop, units: Vec::new(), target, queue: true, formation: None, facing: None, blueprint: None, count: 0, toggle: None, script: None, callback: None, category: None, retarget: Some(command), spawn: None });
+    /// `SetCommandTarget` / `SetCommandCells`). `OrderSender::sent` with it,
+    /// if it was sent.
+    pub fn retarget(&mut self, scene: &World, owner: u32, command: u32, target: CommandTarget) -> Option<u64> {
+        let tx = self.orders.as_ref()?;
+        let army = Self::view(scene, owner).filter(|e| self.commandable(scene, e)).map(|e| e.army)?;
+        tx.send(PlayerCommand { army, kind: CommandKind::Stop, units: Vec::new(), target, queue: true, formation: None, facing: None, blueprint: None, count: 0, toggle: None, script: None, callback: None, category: None, retarget: Some(command), spawn: None }).ok()?;
+        Some(tx.sent())
+    }
+
+    /// Commands `numbers` go to `target` instead, if the sim hasn't taken
+    /// them yet ([`OrderSender::amend`]).
+    pub fn amend(&self, numbers: std::ops::RangeInclusive<u64>, target: CommandTarget) -> bool {
+        self.orders.as_ref().is_some_and(|tx| tx.amend(numbers, target))
     }
 
     /// Sends one command per army among `ids` (an observer may hold several).
@@ -1235,6 +1247,7 @@ impl PlayerControl {
                 by_army.entry(e.army).or_default().push(id);
             }
         }
+        let commands = by_army.len() as u64;
         for (army, units) in by_army {
             sent.extend_from_slice(&units);
             let _ = tx.send(PlayerCommand { army, kind, units, target, queue, formation: formation.clone(), facing, blueprint: blueprint.map(String::from), count, toggle: None, script: None, callback: None, category: None, retarget: None, spawn: None });
@@ -1245,7 +1258,7 @@ impl PlayerControl {
         if !sent.is_empty() || kind == CommandKind::BuildMobile {
             sent.sort_unstable();
             let number = self.orders.as_ref().map_or(0, OrderSender::sent);
-            self.issued.push(Issued { kind, target, queue, blueprint: blueprint.map(String::from), count, units: sent, toggle: None, script: None, sent: number });
+            self.issued.push(Issued { kind, target, queue, blueprint: blueprint.map(String::from), count, units: sent, toggle: None, script: None, sent: number, commands });
         }
     }
 }

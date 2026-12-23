@@ -766,9 +766,16 @@ fn off_deposit(world: &crate::render::world::World, vm: &rts_core_engine::ui::Us
 /// units/blips in the same army"; off one, it stays put).
 fn update_command_drag(s: &mut RenderState) {
     let Some(mut drag) = s.command_drag.take() else {
-        s.frame_input.command_drag = command_moved(s).map(|(command, node)| (command, node, false));
+        s.frame_input.command_drag = None;
         return;
     };
+    // An order given just before the drag began, and the sim's by now: the
+    // drag goes on with that one.
+    if s.pending_orders.drawn_ahead(drag.marker.command)
+        && let Some(known) = s.world.latest.as_ref().and_then(|l| s.pending_orders.now_known(drag.owner, &drag.marker, &l.debug.orders))
+    {
+        drag.marker = known;
+    }
     if let Some((x, y)) = s.input.cursor {
         drag.cursor_at((x, y));
         let (px, py) = (x as f32, y as f32);
@@ -788,32 +795,8 @@ fn update_command_drag(s: &mut RenderState) {
             (None, None) => s.world.ground_at(px, py).map(|g| (ground_target(g), g)),
         };
     }
-    s.frame_input.command_drag = drag.to.as_ref().filter(|_| drag.moved).map(|(_, p)| (drag.marker.command, p.to_array(), true));
+    s.frame_input.command_drag = drag.to.as_ref().filter(|_| drag.moved).map(|(_, p)| (drag.marker.command, p.to_array()));
     s.command_drag = Some(drag);
-}
-
-/// Snapshot ticks a let-go order keeps drawing where it went while the sim
-/// hasn't shown the move (it refused it, or it's still on its way).
-const MOVE_SHOW_TICKS: u64 = 30;
-
-/// The order last let go and where it went, while the latest snapshot
-/// still shows it where it was: done once the snapshot has it there (or on
-/// that unit), the order is gone, or [`MOVE_SHOW_TICKS`] passed (counted in
-/// sim ticks, so a paused game keeps it).
-fn command_moved(s: &mut RenderState) -> Option<(u32, [f32; 3])> {
-    let (command, target, node, since) = s.command_moved?;
-    let latest = s.world.latest.as_ref()?;
-    let marker = latest.debug.orders.iter().flat_map(|(_, marks)| marks).find(|m| m.command == command);
-    let shown = match (marker, target) {
-        (None, _) => true,
-        (Some(m), CommandTarget::Entity(id)) => m.target == Some(id),
-        (Some(m), _) => (m.node[0] - node[0]).abs() < 0.25 && (m.node[2] - node[2]).abs() < 0.25,
-    };
-    if shown || latest.tick > since + MOVE_SHOW_TICKS {
-        s.command_moved = None;
-        return None;
-    }
-    Some((command, node))
 }
 
 fn ground_target(p: glam::Vec3) -> CommandTarget {
@@ -829,9 +812,14 @@ fn end_command_drag(s: &mut RenderState, at: (f64, f64)) {
     let allowed = |bp: &str, p: glam::Vec3| placement_allows(&s.world.placement, 0, bp, p) && !s.ui.as_ref().is_some_and(|vm| off_deposit(&s.world, vm, bp, p));
     if let Some((target, p)) = drag.to.filter(|_| drag.moved)
         && drag.marker.blueprint.as_deref().is_none_or(|bp| allowed(bp, p)) {
-        s.player.retarget(&s.world, drag.owner, drag.marker.command, target);
-        let tick = s.world.latest.as_ref().map_or(0, |l| l.tick);
-        s.command_moved = Some((drag.marker.command, target, p.to_array(), tick));
+        let (command, node) = (drag.marker.command, p.to_array());
+        if s.pending_orders.drawn_ahead(command) {
+            // Still on its way (any order given while paused is): it goes
+            // there instead. (Taken by the sim this moment: it stays.)
+            s.pending_orders.move_pending(command, target, node, |numbers| s.player.amend(numbers, target));
+        } else if let Some(sent) = s.player.retarget(&s.world, drag.owner, command, target) {
+            s.pending_orders.order_moved(command, target, node, sent);
+        }
     }
     if let Some(vm) = &s.ui {
         let (ux, uy) = s.ui_point(at.0, at.1);
@@ -1521,13 +1509,16 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     // The selection's order waypoint nearest the cursor, within 12 pixels
     // (while one is dragged, that one); none while the graph is hidden.
     let shown = orders_shown(s);
+    // (With those just given or moved, which the sim may not have run.)
+    let latest = s.world.latest.as_ref().map(|l| l.debug.orders.as_slice()).unwrap_or(&[]);
+    let ahead = (shown && !s.pending_orders.is_empty()).then(|| s.pending_orders.apply(latest));
+    let orders = ahead.as_deref().unwrap_or(latest);
     s.hover_command = match &s.command_drag {
         Some(d) => Some((d.owner, d.to.as_ref().map_or_else(|| d.marker.clone(), |(_, p)| crate::render::player::moved_marker(&d.marker, p.to_array())))),
         None => rollover.filter(|_| shown).and_then(|(x, y)| {
             let (view, cam) = s.world.view_at(x as f32, y as f32)?;
-            let latest = s.world.latest.as_ref()?;
             let mut best: Option<(f32, u32, &rts_core_engine::engine::snapshot::OrderMarker)> = None;
-            for (unit, marks) in &latest.debug.orders {
+            for (unit, marks) in orders {
                 for m in marks {
                     let Some(p) = view.project(cam, glam::Vec3::from_array(m.node)) else { continue };
                     let d2 = (p[0] - x as f32).powi(2) + (p[1] - y as f32).powi(2);
@@ -1547,7 +1538,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     s.patrol_convert = highlight
         .as_ref()
         .filter(|_| s.command_drag.is_none() && s.player.mode == crate::render::player::Mode::Normal && mouse_order == Some(rts_core_engine::engine::sim::command::CommandKind::Move))
-        .and_then(|&(_, kind, command, _)| crate::render::player::patrol_routes(&s.player.selection, &s.world.latest.as_ref()?.debug.orders, kind, command));
+        .and_then(|&(_, kind, command, _)| crate::render::player::patrol_routes(&s.player.selection, orders, kind, command));
     let _ = vm.set_convert_to_patrol(s.patrol_convert.is_some());
     let _ = vm.set_highlight_command(highlight);
     let _ = vm.set_mouse_order(mouse_order);
@@ -2752,7 +2743,7 @@ pub fn render_frame(s: &mut RenderState) {
         let issued = std::mem::take(&mut s.player.issued);
         // Drawn at once, ahead of the sim (`pending_orders`).
         for o in &issued {
-            s.pending_orders.add(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.sent, s.world.blueprints.as_deref().map(|b| b.as_slice()), s.world.blueprint_skirts.as_deref().map(|b| b.as_slice()), |id| s.world.drawn_position(id));
+            s.pending_orders.add(o.kind, o.target, o.queue, o.blueprint.as_deref(), &o.units, o.sent, o.commands, s.world.blueprints.as_deref().map(|b| b.as_slice()), s.world.blueprint_skirts.as_deref().map(|b| b.as_slice()), |id| Some((s.world.drawn_position(id)?, s.world.entity(id).is_some_and(|e| e.kind.is_unit()))));
         }
         if let Some(vm) = &s.ui {
             s.ui_selection_pacing.refresh |= crate::render::player::tell_issued(vm, &issued);

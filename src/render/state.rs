@@ -1,7 +1,6 @@
 use crate::debug_ui::DebugUiState;
 use std::sync::{Arc, Mutex};
 use winit::window::Window;
-use rts_core_engine::engine::sim::command::CommandTarget;
 
 pub struct RenderState {
     pub window: Arc<Window>,
@@ -127,11 +126,8 @@ pub struct RenderState {
     /// and the one being dragged.
     pub hover_command: Option<(u32, rts_core_engine::engine::snapshot::OrderMarker)>,
     pub command_drag: Option<crate::render::player::CommandDrag>,
-    /// A dragged order let go and sent: (command, where it went, its node
-    /// there, the snapshot tick then). It draws there until a snapshot shows
-    /// the move (the sim takes it a tick or more later).
-    pub command_moved: Option<(u32, CommandTarget, [f32; 3], u64)>,
-    /// Orders just given, drawn until a snapshot shows them.
+    /// Orders just given or dragged elsewhere, drawn until a snapshot shows
+    /// it.
     pub pending_orders: crate::render::pending_orders::PendingOrders,
     /// The window resized since the interface was last told.
     pub ui_resized: bool,
@@ -683,7 +679,6 @@ impl RenderState {
             patrol_converting: false,
             hover_command: None,
             command_drag: None,
-            command_moved: None,
             pending_orders: Default::default(),
             tracks: Vec::new(),
             projectile_follows: Vec::new(),
