@@ -2193,6 +2193,11 @@ fn lua_call_overhead(c: &mut Criterion) {
         g.bench_function(f, |b| b.iter(|| chunk.call::<()>(()).unwrap()));
     }
     g.finish();
+    let chunk = lua
+        .load("local f = VDist2 return function() for i = 1, 1000 do f(i, 2, 4, 6) end end")
+        .eval::<LuaFunction>()
+        .unwrap();
+    c.bench_function("lua_call/VDist2 x1000", |b| b.iter(|| chunk.call::<()>(()).unwrap()));
 }
 
 /// The Lua 5.0 table-size shims (`lua/shims/table_getn.lua`) against
