@@ -1899,6 +1899,12 @@ fn staging_lands() {
     scenario("staging_lands", 440);
 }
 
+/// Planes a full air staging pad has no room for wait in the air.
+#[test]
+fn staging_waits() {
+    scenario("staging_waits", 2000);
+}
+
 /// The same on the base game's own files, whose blueprints lack what FAF's
 /// loader adds: planes circled its pads and never came down (issue #343).
 #[test]
