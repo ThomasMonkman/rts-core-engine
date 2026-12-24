@@ -167,6 +167,8 @@ pub fn run_tick(lua: &Lua) -> LuaResult<()> {
 /// tick, then creation order), then every pending fork in FIFO order,
 /// including forks created while draining.
 pub fn run_due(lua: &Lua) -> LuaResult<()> {
+    // Globals scripts have replaced since the last tick.
+    crate::engine::lua::fast_builtins::refresh(lua);
     // One at a time: a thread may `ResumeThread` another due later this tick.
     // Platoons emptied meanwhile end at the start of the next tick's pass
     // (`end_emptied_platoons`), not between these resumes: a state machine

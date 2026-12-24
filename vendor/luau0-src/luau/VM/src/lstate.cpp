@@ -2,6 +2,8 @@
 // This code is based on Lua 5.x implementation licensed under MIT License; see lua_LICENSE.txt for details
 #include "lstate.h"
 
+#include <string.h> // RTS-CORE-ENGINE FASTBUILTIN
+
 #include "ltable.h"
 #include "lstring.h"
 #include "lfunc.h"
@@ -197,6 +199,8 @@ lua_State* lua_newstate(lua_Alloc f, void* ud)
     g->protoidnext = 0;
     g->rts_internaldtor = NULL;
     g->rts_gcidfrozen = 0;
+    memset(g->rts_fastbuiltin, 0, sizeof(g->rts_fastbuiltin));
+    memset(g->rts_builtin, 0, sizeof(g->rts_builtin));
     L->gcid = 0; // the main thread
     g->gray = NULL;
     g->grayagain = NULL;

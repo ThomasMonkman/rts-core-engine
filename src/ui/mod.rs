@@ -571,6 +571,7 @@ impl UserVm {
     /// load without compiling again.
     pub fn with_cache(vfs: Arc<RwLock<Vfs>>, cache: Arc<ScriptCache>) -> LuaResult<Self> {
         let lua = Lua::new();
+        crate::engine::lua::fast_builtins::enable(&lua);
         lua.set_compiler(crate::engine::lua::script_cache::compiler());
         lua.set_app_data(fonts::Fonts::new(vfs.clone()));
         // The process's audio (windowed runs install one), else silence.

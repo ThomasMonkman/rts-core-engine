@@ -2,6 +2,8 @@
 // This code is based on Lua 5.x implementation licensed under MIT License; see lua_LICENSE.txt for details
 #include "lapi.h"
 
+#include "Luau/Bytecode.h" // RTS-CORE-ENGINE FASTBUILTIN
+
 #include "lstate.h"
 #include "lstring.h"
 #include "ltable.h"
@@ -1413,6 +1415,105 @@ uintptr_t lua_encodepointer(lua_State* L, uintptr_t p)
 {
     global_State* g = L->global;
     return uintptr_t((g->ptrenckey[0] * p + g->ptrenckey[2]) ^ (g->ptrenckey[1] * p + g->ptrenckey[3]));
+}
+
+// RTS-CORE-ENGINE FASTBUILTIN: see lua.h.
+static const struct
+{
+    int id;
+    const char* lib;
+    const char* name;
+} kRtsBuiltins[] = {
+    {LBF_TYPE, NULL, "type"},
+    {LBF_TYPEOF, NULL, "typeof"},
+    {LBF_RAWGET, NULL, "rawget"},
+    {LBF_RAWSET, NULL, "rawset"},
+    {LBF_RAWEQUAL, NULL, "rawequal"},
+    {LBF_RAWLEN, NULL, "rawlen"},
+    {LBF_GETMETATABLE, NULL, "getmetatable"},
+    {LBF_SETMETATABLE, NULL, "setmetatable"},
+    {LBF_TONUMBER, NULL, "tonumber"},
+    {LBF_TOSTRING, NULL, "tostring"},
+    {LBF_ASSERT, NULL, "assert"},
+    {LBF_MATH_ABS, "math", "abs"},
+    {LBF_MATH_ACOS, "math", "acos"},
+    {LBF_MATH_ASIN, "math", "asin"},
+    {LBF_MATH_ATAN2, "math", "atan2"},
+    {LBF_MATH_ATAN, "math", "atan"},
+    {LBF_MATH_CEIL, "math", "ceil"},
+    {LBF_MATH_COSH, "math", "cosh"},
+    {LBF_MATH_COS, "math", "cos"},
+    {LBF_MATH_DEG, "math", "deg"},
+    {LBF_MATH_EXP, "math", "exp"},
+    {LBF_MATH_FLOOR, "math", "floor"},
+    {LBF_MATH_FMOD, "math", "fmod"},
+    {LBF_MATH_FREXP, "math", "frexp"},
+    {LBF_MATH_LDEXP, "math", "ldexp"},
+    {LBF_MATH_LOG10, "math", "log10"},
+    {LBF_MATH_LOG, "math", "log"},
+    {LBF_MATH_MAX, "math", "max"},
+    {LBF_MATH_MIN, "math", "min"},
+    {LBF_MATH_MODF, "math", "modf"},
+    {LBF_MATH_POW, "math", "pow"},
+    {LBF_MATH_RAD, "math", "rad"},
+    {LBF_MATH_SINH, "math", "sinh"},
+    {LBF_MATH_SIN, "math", "sin"},
+    {LBF_MATH_SQRT, "math", "sqrt"},
+    {LBF_MATH_TANH, "math", "tanh"},
+    {LBF_MATH_TAN, "math", "tan"},
+    {LBF_MATH_CLAMP, "math", "clamp"},
+    {LBF_MATH_SIGN, "math", "sign"},
+    {LBF_MATH_ROUND, "math", "round"},
+    {LBF_BIT32_ARSHIFT, "bit32", "arshift"},
+    {LBF_BIT32_BAND, "bit32", "band"},
+    {LBF_BIT32_BNOT, "bit32", "bnot"},
+    {LBF_BIT32_BOR, "bit32", "bor"},
+    {LBF_BIT32_BXOR, "bit32", "bxor"},
+    {LBF_BIT32_BTEST, "bit32", "btest"},
+    {LBF_BIT32_EXTRACT, "bit32", "extract"},
+    {LBF_BIT32_LROTATE, "bit32", "lrotate"},
+    {LBF_BIT32_LSHIFT, "bit32", "lshift"},
+    {LBF_BIT32_REPLACE, "bit32", "replace"},
+    {LBF_BIT32_RROTATE, "bit32", "rrotate"},
+    {LBF_BIT32_RSHIFT, "bit32", "rshift"},
+    {LBF_BIT32_COUNTLZ, "bit32", "countlz"},
+    {LBF_BIT32_COUNTRZ, "bit32", "countrz"},
+    {LBF_BIT32_BYTESWAP, "bit32", "byteswap"},
+    {LBF_STRING_BYTE, "string", "byte"},
+    {LBF_STRING_CHAR, "string", "char"},
+    {LBF_STRING_LEN, "string", "len"},
+    {LBF_STRING_SUB, "string", "sub"},
+    {LBF_TABLE_INSERT, "table", "insert"},
+    {LBF_TABLE_UNPACK, "table", "unpack"},
+    {LBF_TABLE_UNPACK, NULL, "unpack"}, // the compiler takes both names
+    {LBF_SELECT_VARARG, NULL, "select"},
+};
+
+void lua_rts_fastbuiltins(lua_State* L)
+{
+    global_State* g = L->global;
+    static_assert(sizeof(kRtsBuiltins) / sizeof(kRtsBuiltins[0]) <= 256, "rts_builtin holds one per entry");
+    uint8_t replaced[256] = {};
+    // Raw reads that make no object (gcids must not depend on this).
+    int i = 0;
+    for (const auto& b : kRtsBuiltins)
+    {
+        LuaTable* t = L->gt;
+        if (b.lib)
+        {
+            const TValue* lib = luaH_getstr(t, luaS_new(L, b.lib));
+            t = ttistable(lib) ? hvalue(lib) : NULL;
+        }
+        const TValue* f = t ? luaH_getstr(t, luaS_new(L, b.name)) : luaO_nilobject;
+        lua_CFunction c = ttisfunction(f) && clvalue(f)->isC ? clvalue(f)->c.f : NULL;
+        lua_CFunction& own = g->rts_builtin[i++];
+        if (!own)
+            own = c;
+        // An id with two names is only taken while both are the library's.
+        replaced[b.id] |= !c || c != own;
+    }
+    for (const auto& b : kRtsBuiltins)
+        g->rts_fastbuiltin[b.id] = !replaced[b.id];
 }
 
 // RTS-CORE-ENGINE DEBUGNAME: see lua.h.

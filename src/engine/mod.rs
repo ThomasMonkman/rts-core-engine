@@ -127,6 +127,7 @@ impl Engine {
 
         let _s = crate::prof_span!("sim vm + engine API");
         let sim_lua = Lua::new();
+        lua::fast_builtins::enable(&sim_lua);
         sim_lua.set_compiler(lua::script_cache::compiler());
         // Collections only at fixed points, the same on every machine.
         sim::gc::manual(&sim_lua);
