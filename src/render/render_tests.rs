@@ -3114,8 +3114,8 @@ fn orders_draw_before_the_sim_has_them() {
     let sent = h.world.latest.as_ref().map_or(0, |l| l.local_acked) + 1;
     let (bps, skirts) = (h.world.blueprints.clone(), h.world.blueprint_skirts.clone());
     let mut pending = crate::render::pending_orders::PendingOrders::default();
-    pending.add(CommandKind::BuildMobile, at(400.0, 610.0), false, Some("ueb1101"), &[id], sent, bps.as_deref().map(|b| b.as_slice()), skirts.as_deref().map(|b| b.as_slice()), |id| h.world.drawn_position(id));
-    pending.add(CommandKind::Move, at(420.0, 640.0), true, None, &[id], sent, None, None, |id| h.world.drawn_position(id));
+    pending.add(CommandKind::BuildMobile, at(400.0, 610.0), false, Some("ueb1101"), &[id], sent, 1, bps.as_deref().map(|b| b.as_slice()), skirts.as_deref().map(|b| b.as_slice()), |id| Some((h.world.drawn_position(id)?, true)));
+    pending.add(CommandKind::Move, at(420.0, 640.0), true, None, &[id], sent, 1, None, None, |id| Some((h.world.drawn_position(id)?, true)));
     h.input.pending_orders = pending;
     // A frame, no sim tick: the ghost shows; the move's waypoint only with
     // the graph shown.
@@ -3128,6 +3128,12 @@ fn orders_draw_before_the_sim_has_them() {
     let mut kinds: Vec<u8> = h.scene.graph(0).expect("view prepared").waypoints.iter().map(|w| w.kind).collect();
     kinds.sort_unstable();
     assert_eq!(kinds, vec![CommandKind::Move as u8, CommandKind::BuildMobile as u8], "both waypoints, ahead of the sim");
+    // Dragged elsewhere, still no tick (a paused game): its ghost moves.
+    let command = h.input.pending_orders.builds().next().expect("the build").0;
+    assert!(h.input.pending_orders.move_pending(command, at(410.0, 610.0), [410.0, 20.0, 610.0], |_| true));
+    h.frame();
+    let ghosts = h.scene.queued_ghost_positions();
+    assert!(ghosts.len() == 1 && (ghosts[0].x - 410.0).abs() < 1.0, "{ghosts:?}");
 }
 
 /// The snapshot that first acknowledges a local command (`local_acked`) is

@@ -62,6 +62,20 @@ fn bounded_props() {
     scenario("bounded_props", 30);
 }
 
+/// A crowd that has arrived stays still (ships boxed in by their neighbours,
+/// idle gunships firing at a passing plane).
+#[test]
+fn crowd_settles() {
+    scenario("crowd_settles", 1800);
+}
+
+/// Units and projectiles whose script is broken get the base class
+/// instead of an entity nothing can kill.
+#[test]
+fn broken_script() {
+    scenario("broken_script", 400);
+}
+
 #[test]
 fn tree_push() {
     scenario("tree_push", 120);
@@ -1935,4 +1949,17 @@ fn attack_layer_change() {
 #[test]
 fn attack_chase() {
     scenario("attack_chase", 600);
+}
+
+/// An Atlantis an engineer builds is on the water throughout, not on the
+/// seabed until its first order.
+#[test]
+fn built_on_water() {
+    scenario("built_on_water", 3000);
+}
+
+/// Units assisting a structure assist what its upgrade turns it into.
+#[test]
+fn assist_after_upgrade() {
+    scenario("assist_after_upgrade", 12000);
 }

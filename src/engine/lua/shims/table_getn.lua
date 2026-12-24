@@ -9,16 +9,17 @@
 -- AI code leans on it: it empties slots by hand, walks `1..getn`, and
 -- expects to reach everything it ever inserted (M28's zone unit lists; with
 -- Luau's length the entries past the first gap were never visited again).
--- Elements move raw, as in Lua 5.0. Not replicated: for a table the library
--- has never touched, Lua 5.0 counts up to the first nil (`{1, 2, nil, 4}`
--- is 2 there; `{'a','b','c'}` with [1] set to nil is 0), where this uses
--- Luau's length; and `getn` of a string gives its length (the real one
--- raises). One departure on purpose: a table left with nothing in it at all
+-- For a table the library has never touched it counts up to the first nil
+-- (`{1, 2, nil, 4}` is 2; `{'a','b','c'}` with [1] set to nil is 0), where
+-- Luau's length may be past the hole. BlackOps Unleashed takes the middle of
+-- a unit's three LODs out by hand, and FAF walks `1..getn` of what is left.
+-- Elements move raw, as in Lua 5.0. Not replicated: `getn` of a string gives
+-- its length (the real one raises). One departure on purpose: a table left with nothing in it at all
 -- counts as empty again (Lua 5.0 keeps its old size: three inserts, all set
 -- to nil, the next insert is t[4]). The engine's own code empties queues
 -- that script fills with `table.insert`, and nothing can be lost in an
 -- empty table.
-local rawget, rawset, type, select, next = rawget, rawset, type, select, next
+local rawget, rawset, type, select, next, move = rawget, rawset, type, select, next, table.move
 local sizes = setmetatable({}, { __mode = "k" })
 -- Tables whose size `setn` gave: kept even when empty (probed: `setn(t, 3)`
 -- on an empty table makes getn 3).
@@ -34,6 +35,20 @@ local function recorded(t)
     return s
 end
 
+-- Entries before the first nil. (Luau's length has one after it, or is the
+-- array's end, so the first nil is never further on.)
+local function count(t)
+    local n = #t
+    if type(t) == "table" then
+        for i = 1, n do
+            if rawget(t, i) == nil then
+                return i - 1
+            end
+        end
+    end
+    return n
+end
+
 function table.getn(t)
     if t.n ~= nil then
         local n = rawget(t, "n")
@@ -41,7 +56,7 @@ function table.getn(t)
             return n
         end
     end
-    return recorded(t) or #t
+    return recorded(t) or count(t)
 end
 
 function table.setn(t, n)
@@ -64,7 +79,7 @@ function table.insert(t, ...)
         field = type(s) == "number"
     end
     if not field then
-        s = recorded(t) or #t
+        s = recorded(t) or count(t)
     end
     local e = s + 1
     if select("#", ...) == 1 then
@@ -80,8 +95,8 @@ function table.insert(t, ...)
         e = pos
     end
     if field then rawset(t, "n", e) else sizes[t] = e end
-    for i = e - 1, pos, -1 do
-        rawset(t, i + 1, rawget(t, i))
+    if pos < e then
+        move(t, pos, e - 1, pos + 1)
     end
     rawset(t, pos, v)
 end
@@ -94,7 +109,7 @@ function table.remove(t, pos)
         field = type(s) == "number"
     end
     if not field then
-        s = recorded(t) or #t
+        s = recorded(t) or count(t)
     end
     if s <= 0 then
         return
@@ -102,8 +117,10 @@ function table.remove(t, pos)
     if field then rawset(t, "n", s - 1) else sizes[t] = s - 1 end
     pos = pos or s
     local r = rawget(t, pos)
-    for i = pos, s - 1 do
-        rawset(t, i, rawget(t, i + 1))
+    -- (Luau's own move, raw too: AI-Uveso's pathfinder takes entries out of
+    -- the middle of a queue of thousands at every step.)
+    if pos < s then
+        move(t, pos + 1, s, pos)
     end
     rawset(t, s, nil)
     return r

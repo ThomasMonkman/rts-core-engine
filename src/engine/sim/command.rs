@@ -223,6 +223,24 @@ pub struct Commands {
     builds: std::collections::BTreeSet<CommandId>,
 }
 
+/// The entries the interface shows a queue's builds as
+/// (`SetCurrentFactoryForQueueDisplay`), front first: runs of builds of the
+/// same blueprint, given as (id, kind, blueprint). A factory's builds and
+/// upgrades, and an engineer's structures: moho's (MohoEngine.dll
+/// 0x103fde10) takes command types 7, 8 and 0x1b. What
+/// `IncreaseBuildCountInQueue` / `DecreaseBuildCountInQueue` index.
+pub fn build_groups<'a, T>(queue: impl Iterator<Item = (T, CommandKind, Option<&'a str>)>) -> Vec<Vec<T>> {
+    let mut groups: Vec<(&str, Vec<T>)> = Vec::new();
+    for (id, kind, blueprint) in queue {
+        let (CommandKind::BuildFactory | CommandKind::BuildMobile | CommandKind::Upgrade, Some(bp)) = (kind, blueprint) else { continue };
+        match groups.last_mut() {
+            Some((last, ids)) if *last == bp => ids.push(id),
+            _ => groups.push((bp, vec![id])),
+        }
+    }
+    groups.into_iter().map(|(_, ids)| ids).collect()
+}
+
 impl Commands {
     /// Adds command `c` (id `id`) to the map and the build index.
     fn insert_command(&mut self, id: CommandId, c: Command) {
@@ -561,19 +579,10 @@ impl Commands {
         self.sync(unit);
     }
 
-    /// `unit`'s factory queue as the interface shows it: runs of factory
-    /// builds and upgrades of the same blueprint, front first, each with its
-    /// command ids (`SetCurrentFactoryForQueueDisplay`'s entries).
+    /// `unit`'s build queue as the interface shows it ([`build_groups`]),
+    /// each entry with its command ids.
     fn build_groups(&self, unit: EntityId) -> Vec<Vec<CommandId>> {
-        let mut groups: Vec<(String, Vec<CommandId>)> = Vec::new();
-        for c in self.queue(unit) {
-            let (CommandKind::BuildFactory | CommandKind::Upgrade, Some(bp)) = (c.kind, c.blueprint.as_ref()) else { continue };
-            match groups.last_mut() {
-                Some((last, ids)) if last == bp => ids.push(c.id),
-                _ => groups.push((bp.clone(), vec![c.id])),
-            }
-        }
-        groups.into_iter().map(|(_, ids)| ids).collect()
+        build_groups(self.queue(unit).map(|c| (c.id, c.kind, c.blueprint.as_deref())))
     }
 
     /// Makes command `id` `unit`'s alone (a copy, if other units share it),
@@ -633,10 +642,11 @@ impl Commands {
         self.sync(unit);
     }
 
-    /// An upgrade completes: `from`'s orders after its current one (the
-    /// upgrade itself) move to the end of `to`'s queue, so a structure
-    /// carries on with what was queued behind the upgrade (the next tier's
-    /// upgrade, a factory's next-tier units). Upgrades to `to_bp`, what `to`
+    /// An upgrade completes: `from`'s orders but the upgrade itself move to
+    /// the end of `to`'s queue, so a structure carries on with what was
+    /// queued behind the upgrade (the next tier's upgrade, a factory's
+    /// next-tier units), and an assisting factory, which upgrades from
+    /// behind its Guard, with the Guard. Upgrades to `to_bp`, what `to`
     /// already is, are dropped: FAF's construction panel queues the whole
     /// chain (T2, T3) when T3 is clicked on an extractor already upgrading
     /// to T2.
@@ -644,9 +654,11 @@ impl Commands {
         if from == to {
             return;
         }
+        // (The upgrade, when current, is left for its job to end.)
+        let upgrading = self.current(from).is_some_and(|c| c.kind == CommandKind::Upgrade);
         let rest: Vec<CommandId> = match self.queues.get_mut(&from) {
-            Some(q) if q.len() > 1 => q.drain(1..).collect(),
-            _ => return,
+            Some(q) => q.drain(usize::from(upgrading)..).collect(),
+            None => return,
         };
         let (stale, rest): (Vec<CommandId>, Vec<CommandId>) = rest
             .into_iter()
@@ -665,6 +677,24 @@ impl Commands {
         self.queues.entry(to).or_default().extend(rest);
         self.sync(from);
         self.sync(to);
+    }
+
+    /// An upgrade completes: the units guarding `from` guard `to`
+    /// (`NotifyUpgrade`, MohoEngine.dll 0x102aabd2..0x102aac1a, calls
+    /// `SetGuardedUnit(to)` on each). Each one's own order changes target
+    /// where it stands (the guard task's `SetTarget` on its command,
+    /// 0x101feb0e..0x101feb81), so the orders behind it stay and the task
+    /// runs on. As there, only guards under way move: one still queued
+    /// behind something else ends with the old structure, unless it shares
+    /// its order with one that is.
+    pub fn move_guards(&mut self, from: EntityId, to: EntityId) {
+        if from == to {
+            return;
+        }
+        let guards: Vec<CommandId> = self.units_doing(&[CommandKind::Guard]).into_iter().filter_map(|u| self.current(u)).filter(|c| c.target == CommandTarget::Entity(from)).map(|c| c.id).collect();
+        for id in guards {
+            self.set_target(id, CommandTarget::Entity(to));
+        }
     }
 
     /// Empties `unit`'s queue (`IssueClearCommands`).
@@ -857,6 +887,16 @@ mod tests {
         assert_eq!(counts(&c, 1), [("".into(), 0), ("scout".into(), 5)], "the build in progress goes too");
         c.change_build_count(1, 7, -1);
         assert_eq!(counts(&c, 1).len(), 2, "no such entry: nothing");
+        // An engineer's structures are entries too (moho's
+        // `DecreaseBuildCountInQueue` takes any kind, Increase only a
+        // factory's builds).
+        for bp in ["power", "power", "mex"] {
+            c.issue(&[5, 6], CommandKind::BuildMobile, ground, Some(bp.into()), 1);
+        }
+        c.change_build_count(5, 1, -1);
+        c.change_build_count(5, 2, 3);
+        assert_eq!(counts(&c, 5), [("power".into(), 1), ("mex".into(), 1)]);
+        assert_eq!(counts(&c, 6).len(), 3, "the other engineer keeps its orders");
     }
 
     #[test]
@@ -875,6 +915,25 @@ mod tests {
         assert_eq!(c.units_doing(&[CommandKind::Upgrade]), vec![1, 7]);
         c.remove_units(&[1]);
         assert!(c.is_done(t2) && !c.is_done(t3));
+    }
+
+    /// An assisting factory upgrades from behind its Guard: the Guard goes
+    /// over too. Units guarding the old structure guard the new one, their
+    /// orders in place.
+    #[test]
+    fn upgrade_keeps_guards() {
+        let mut c = Commands::default();
+        let guard = c.issue(&[1], CommandKind::Guard, CommandTarget::Entity(9), None, 1);
+        let up = c.issue(&[1], CommandKind::Upgrade, CommandTarget::None, Some("t2".into()), 1);
+        let assist = c.issue(&[3, 4], CommandKind::Guard, CommandTarget::Entity(1), None, 1);
+        let then = c.issue(&[3], CommandKind::Move, CommandTarget::Ground(FxVec3::default()), None, 1);
+        c.hand_over(1, 7, "t2");
+        c.move_guards(1, 7);
+        assert_eq!(c.queue(7).map(|x| x.id).collect::<Vec<_>>(), vec![guard]);
+        assert!(c.is_done(up) && c.current(1).is_none());
+        assert_eq!(c.get(guard).unwrap().target, CommandTarget::Entity(9), "a guard on something else stays on it");
+        assert_eq!(c.get(assist).unwrap().target, CommandTarget::Entity(7));
+        assert_eq!(c.queue(3).map(|x| x.id).collect::<Vec<_>>(), vec![assist, then]);
     }
 
     #[test]

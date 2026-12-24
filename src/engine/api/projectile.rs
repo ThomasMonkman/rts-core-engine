@@ -4,7 +4,7 @@ use crate::lua_api::shapes;
 use mlua::prelude::*;
 
 use crate::engine::api::blueprints::BlueprintKind;
-use crate::engine::api::entity::{blueprint_table, entity_id, instantiate, script_class, world};
+use crate::engine::api::entity::{blueprint_table, blueprint_script_class, entity_id, instantiate, world};
 use crate::engine::api::callbacks::ProjectileCallbacks;
 use crate::engine::api::moho;
 use crate::lua_api::{MohoClass, Obj, Status, lua_method};
@@ -290,8 +290,10 @@ pub(crate) struct LaunchBlueprint {
     module: String,
     class: String,
     category_index: Option<u32>,
-    /// `import(module)[class]`, taken on the first launch's `create_object`
-    /// (where it always was: a module's first import runs its file).
+    /// `import(module)[class]`, taken on the first launch, once its entity
+    /// is made (where it always was: a module's first import runs its file).
+    /// Never the base class a broken script falls back to: a game loaded
+    /// from a keyframe tries the script again, so the saved one must too.
     class_table: std::cell::RefCell<Option<LuaTable>>,
 }
 
@@ -349,12 +351,12 @@ pub(crate) fn launch_blueprint(lua: &Lua, bp_path: &str) -> LuaResult<Launchable
 }
 
 /// `import(module)[class]` for a launch's first use of its blueprint's
-/// class. A module already imported, defining the class, is read from
+/// class, or the base class and true ([`blueprint_script_class`]). A module already imported, defining the class, is read from
 /// `__modules` as FAF's `import` would return it, without calling into Lua:
 /// mlua's calls make objects, and a game loaded from a keyframe (whose
 /// cache starts empty) would make them where the saved game, its cache
 /// full, made none (`tests/keyframes.rs`).
-fn launch_class(lua: &Lua, module: &str, class: &str) -> LuaResult<LuaTable> {
+fn launch_class(lua: &Lua, module: &str, class: &str) -> LuaResult<(LuaTable, bool)> {
     let modules = lua.globals().raw_get::<Option<LuaTable>>("__modules")?;
     let loaded = match &modules {
         Some(m) => match m.raw_get::<Option<LuaTable>>(module)? {
@@ -366,8 +368,8 @@ fn launch_class(lua: &Lua, module: &str, class: &str) -> LuaResult<LuaTable> {
     // (Raw: a module's metatable reaches the globals, and mlua protects a
     // `get` through one with a call.)
     match loaded.map(|m| m.raw_get::<LuaValue>(class)).transpose()? {
-        Some(LuaValue::Table(t)) => Ok(t),
-        _ => script_class(lua, module, class),
+        Some(LuaValue::Table(t)) => Ok((t, false)),
+        _ => blueprint_script_class(lua, BlueprintKind::Projectile, module, class),
     }
 }
 
@@ -500,8 +502,10 @@ pub(crate) fn spawn_launched(lua: &Lua, launcher: EntityId, b: Launchable, posit
     let class_table = match class_table {
         Some(t) => t,
         None => {
-            let t = launch_class(lua, &b.module, &b.class)?;
-            *b.class_table.borrow_mut() = Some(t.clone());
+            let (t, fallback) = launch_class(lua, &b.module, &b.class)?;
+            if !fallback {
+                *b.class_table.borrow_mut() = Some(t.clone());
+            }
             t
         }
     };

@@ -716,7 +716,6 @@ fn root_of(c: &Controls, mut id: ControlId) -> ControlId {
 /// renderer decodes the preview image stored in the map).
 pub const SCMAP_PREVIEW: &str = "#scmap:";
 
-/// Width and height of a `.dds` / `.png` texture from its header (0, 0 if it won't read).
 /// `GetTextureDimensions`: the size less the 1-pixel border, as a bitmap
 /// with that texture is (`probe_api_spot`: 4 x 32 gives `2 30`).
 pub fn texture_dimensions(lua: &Lua, path: &str) -> (u32, u32) {
@@ -724,6 +723,7 @@ pub fn texture_dimensions(lua: &Lua, path: &str) -> (u32, u32) {
     (w.saturating_sub(2), h.saturating_sub(2))
 }
 
+/// Width and height of a texture from its header (0, 0 if it won't read).
 fn texture_size(lua: &Lua, path: &str) -> (u32, u32) {
     let Some(vfs) = lua.app_data_ref::<std::sync::Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>().map(|v| v.clone()) else { return (0, 0) };
     let Ok(bytes) = vfs.read().map_err(|_| ()).and_then(|v| v.read(&path.to_lowercase()).map_err(|_| ())) else { return (0, 0) };

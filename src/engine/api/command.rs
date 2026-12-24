@@ -296,7 +296,11 @@ fn repeats_skip(kind: CommandKind) -> bool {
 /// (0x102ca420) before it clears the unit's queue, for the interface's
 /// orders and scripts' `Issue*` alike: a refused unit is left out and keeps
 /// its orders. The checks, in moho's order:
-/// - any order: a unit being built that isn't a `FACTORY`;
+/// - any order: a unit being built that isn't a `FACTORY`, nor `CQUEMOV`
+///   (FAF's exe patch, FA-Binary-Patches `section/BuildUnit.cpp`; its
+///   blueprints name what takes orders while it goes up: extractors and
+///   radars for their upgrade, defences, experimentals). They wait until it
+///   is finished (`orders::held`);
 /// - a clearing order the unit is already carrying out alone (the same
 ///   type, target and units: [`repeats_skip`]);
 /// - a clearing order other than Stop to a unit `Enhancing` (state 38);
@@ -335,7 +339,7 @@ pub(crate) fn refuses(lua: &Lua, unit: EntityId, kind: CommandKind, target: Comm
         d.named.get(name).zip(index).is_some_and(|(s, i)| s.contains(i))
     };
     let mobile = u.motion_params.kind != crate::engine::sim::movement::MotionKind::None;
-    if e.fraction_complete < Fx::ONE && !is(unit, "FACTORY") {
+    if e.fraction_complete < Fx::ONE && !is(unit, "FACTORY") && !is(unit, "CQUEMOV") {
         return true;
     }
     if clear && repeats_skip(kind) {

@@ -1464,7 +1464,12 @@ impl Scene {
                 self.table = Some(table);
                 self.stage.models.want_clips(&tick.new_clips);
                 let snap = tick.snapshot;
-                self.arrivals.push_back((arrived, snap.tick));
+                // (A tick offered again, while paused, is no new arrival.)
+                let again = self.latest.as_ref().is_some_and(|l| l.tick == snap.tick) && !snap.new_session;
+                if !again {
+                    self.arrivals.push_back((arrived, snap.tick));
+                    self.arrived = arrived;
+                }
                 while self.arrivals.len() > 2 && arrived.duration_since(self.arrivals[0].0).as_secs_f32() > 1.0 {
                     self.arrivals.pop_front();
                 }
@@ -1472,7 +1477,6 @@ impl Scene {
                 // entity, effect and projectile vectors.
                 let _d = rts_core_engine::prof_span!("snapshot: replace (drop old)");
                 self.previous = self.latest.replace(snap);
-                self.arrived = arrived;
             }
             if self.pending.is_empty() || self.table.is_none() || self.emitter.is_none() {
                 return;
@@ -1933,16 +1937,15 @@ impl Scene {
         self.queued_ghost_models.clear();
         if let (Some(latest), Some(meshes)) = (&self.latest, self.input.blueprint_meshes.as_deref()) {
             // (A site being dragged shows as the placement ghost; let go,
-            // it's where it went.)
+            // it's where it went, whether or not the sim has moved it yet.)
             let dragged = self.input.command_drag;
             // And builds just ordered, ahead of the sim (`pending_orders`).
-            let pending = self.input.pending_orders.builds().map(|(blueprint, position)| crate::engine::snapshot::QueuedBuild { command: u32::MAX, blueprint, position });
+            let pending = self.input.pending_orders.builds().map(|(command, blueprint, position)| crate::engine::snapshot::QueuedBuild { command, blueprint, position });
             for q in latest.debug.queued_builds.iter().copied().chain(pending) {
-                let at = match dragged {
-                    Some((c, _, true)) if c == q.command => continue,
-                    Some((c, node, false)) if c == q.command => Vec3::from_array(node),
-                    _ => Vec3::from_array(q.position),
-                };
+                if dragged.is_some_and(|(c, _)| c == q.command) {
+                    continue;
+                }
+                let at = Vec3::from_array(self.input.pending_orders.moved_to(q.command).unwrap_or(q.position));
                 let Some(ghost) = meshes.get(q.blueprint as usize).filter(|g| g.mesh != u32::MAX) else { continue };
                 let model = self.build_ghost_model(ghost, at);
                 self.queued_ghost_models.push((ghost.mesh, model));
@@ -2268,7 +2271,7 @@ impl Scene {
             let pending = (self.input.show_orders && !self.input.pending_orders.is_empty()).then(|| self.input.pending_orders.apply(orders));
             let orders = pending.as_deref().unwrap_or(orders);
             // A waypoint being dragged draws where it's going.
-            let dragged: Option<Vec<(u32, Vec<rts_core_engine::engine::snapshot::OrderMarker>)>> = self.input.command_drag.map(|(command, node, _)| {
+            let dragged: Option<Vec<(u32, Vec<rts_core_engine::engine::snapshot::OrderMarker>)>> = self.input.command_drag.map(|(command, node)| {
                 orders.iter().map(|(u, marks)| (*u, marks.iter().map(|m| if m.command == command { super::player::moved_marker(m, node) } else { m.clone() }).collect())).collect()
             });
             let orders = dragged.as_deref().unwrap_or(orders);

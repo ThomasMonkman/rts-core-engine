@@ -5,7 +5,7 @@ use mlua::prelude::*;
 
 use crate::engine::api::army::resolve_army;
 use crate::engine::api::blueprints::BlueprintKind;
-use crate::engine::api::entity::{blueprint_table, create_object, entity_id, world};
+use crate::engine::api::entity::{blueprint_script_class, blueprint_table, entity_id, instantiate, world};
 use crate::engine::api::callbacks::{AIBrainCallbacks, UnitCallbacks};
 use crate::engine::api::moho;
 use crate::lua_api::{lua_fn, lua_method, MohoClass, Obj, Status};
@@ -381,6 +381,7 @@ pub fn spawn_unit_built_by(
         Some(list) => list.sequence_values::<String>().filter_map(Result::ok).map(|name| skeleton.as_ref().and_then(|s| s.find(&name))).collect(),
         None => Vec::new(),
     };
+    let (class_table, _) = blueprint_script_class(lua, BlueprintKind::Unit, &module, &class)?;
     let id = world(lua).spawn(EntityKind::Unit, BlueprintKind::Unit, bp_id.clone(), Some(army), position, orientation);
     let intel = crate::engine::api::entity::intel_from_blueprint(&bp)?;
     // Health from the blueprint (moho does this on creation).
@@ -694,7 +695,7 @@ pub fn spawn_unit_built_by(
     // A factory's starting rally, as moho's constructor gives it (before
     // the scripts run).
     crate::engine::api::construction::initial_rally(lua, id)?;
-    let obj = create_object(lua, id, &module, &class)?;
+    let obj = instantiate(lua, id, &class_table)?;
     UnitCallbacks::on_pre_create(lua, &obj, &bp_id)?;
     crate::engine::api::weapon::create_weapons(lua, &obj, id, &bp)?;
     // Before `OnCreate` (FAF's `Unit.OnLayerChange` checks for old == 'None'

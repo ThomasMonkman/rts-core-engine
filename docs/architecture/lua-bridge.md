@@ -30,6 +30,8 @@ A file that's missing raises `Unable to find file <path>`, as the real `doscript
 ### `import`
 `import(path)` is FAF's own Lua (`/lua/system/import.lua`), built on our `doscript(path, env)`. It makes a module table whose metatable falls back to `_G`, runs the file in it, and caches it. Each module gets its own environment, so its globals don't leak into `_G`. Every caller gets the **same** table, which class inheritance depends on.
 
+A unit, projectile or prop whose script module is missing, fails to load or doesn't define its class gets the base `Unit`, `Projectile` or `Prop` instead, with a warning, as in moho (`entity::blueprint_script_class`). A mod's broken hook then makes a plain unit that can still be killed, not an entity without a script object.
+
 ### Reloading changed files
 `--enable-disk-watch` (the game's `/EnableDiskWatch`) watches the VFS's folder mounts (`src/engine/disk_watch.rs`). When a file already in the VFS changes, its cached source and bytecode are dropped and it joins a change log. Each consumer reads the log from its own cursor:
 - **Scripts**: each VM calls every function in its `__diskwatch` table with the lowercase VFS path. FAF's `import.lua` registers `dirty_module` there: it runs the module's `__moduleinfo.OnDirty`, then removes it and every module that imported it from `__modules`, so the next `import` runs the new file (and `OnReload` gets the new module). A changed hook file reloads the script it hooks.

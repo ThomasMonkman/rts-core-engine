@@ -2193,6 +2193,11 @@ fn lua_call_overhead(c: &mut Criterion) {
         g.bench_function(f, |b| b.iter(|| chunk.call::<()>(()).unwrap()));
     }
     g.finish();
+    let chunk = lua
+        .load("local f = VDist2 return function() for i = 1, 1000 do f(i, 2, 4, 6) end end")
+        .eval::<LuaFunction>()
+        .unwrap();
+    c.bench_function("lua_call/VDist2 x1000", |b| b.iter(|| chunk.call::<()>(()).unwrap()));
 }
 
 /// The Lua 5.0 table-size shims (`lua/shims/table_getn.lua`) against
@@ -2210,6 +2215,35 @@ fn lua_table_shims(c: &mut Criterion) {
             .eval::<LuaFunction>()
             .unwrap();
         g.bench_function(if shimmed { "shim" } else { "luau" }, |b| b.iter(|| chunk.call::<f64>(()).unwrap()));
+    }
+    g.finish();
+    // A table the library never touched (a constructor's, a query's result):
+    // the shim counts to its first nil.
+    let mut g = c.benchmark_group("lua_call/table getn untouched");
+    for n in [3u32, 100, 1000] {
+        for shimmed in [false, true] {
+            let lua = Lua::new();
+            if shimmed {
+                api::shims::register(&lua).unwrap();
+            }
+            let chunk = lua
+                .load(format!("local getn, t = table.getn, {{}} for i = 1, {n} do t[i] = i end return function() return getn(t) end"))
+                .eval::<LuaFunction>()
+                .unwrap();
+            g.bench_with_input(BenchmarkId::new(if shimmed { "shim" } else { "luau" }, n), &n, |b, _| b.iter(|| chunk.call::<f64>(()).unwrap()));
+        }
+    }
+    g.finish();
+    // Taking from the front and putting back there, as a script's queue does.
+    let mut g = c.benchmark_group("lua_call/table remove+insert front");
+    for n in [4u32, 100, 5000] {
+        let lua = Lua::new();
+        api::shims::register(&lua).unwrap();
+        let chunk = lua
+            .load(format!("local t = {{}} for i = 1, {n} do table.insert(t, i) end return function() table.insert(t, 1, table.remove(t, 1)) end"))
+            .eval::<LuaFunction>()
+            .unwrap();
+        g.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| b.iter(|| chunk.call::<()>(()).unwrap()));
     }
     g.finish();
 }

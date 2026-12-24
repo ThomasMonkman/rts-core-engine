@@ -499,7 +499,12 @@ pub fn blocked_at_goal(world: &EntityWorld, index: &Index, unit: EntityId, goal:
 /// from each, times the other's mass share (all of it against an
 /// `Immobile` unit). A neighbour gets its share when it resolves its own
 /// side (every moving unit is in `active`).
-fn resolve(world: &EntityWorld, index: &Index, m: EntityId, fresh: bool, out: &mut Vec<Push>) {
+///
+/// A unit at rest sliding off a pile (`fresh`, or still pushed) is pushed by
+/// the overlap alone, unless it's `new`: with the half-radius floor, one
+/// boxed in by its neighbours was kicked off each in turn, `max_push` a tick
+/// back and forth for good. By the overlap it settles between them.
+fn resolve(world: &EntityWorld, index: &Index, m: EntityId, new: bool, fresh: bool, out: &mut Vec<Push>) {
     out.clear();
     let Some((p, r, m_fixed)) = body(world, m) else { return };
     if m_fixed {
@@ -508,12 +513,13 @@ fn resolve(world: &EntityWorld, index: &Index, m: EntityId, fresh: bool, out: &m
     let Some(u) = world.get(m).and_then(|e| e.unit.as_deref()) else { return };
     let m_mass = mass_of(world, m);
     let g = &u.motion_params.ground;
-    let half_radius = g.size_x.max(g.size_z) / 2;
+    let at_rest = u.motion_state.speed == Fx::ZERO;
+    let floor = if at_rest && !new { Fx::ZERO } else { g.size_x.max(g.size_z) / 2 };
     let kick = u.motion_state.speed.abs().min(u.motion_params.max_speed) / 10;
     // A unit sliding off a pile it stopped on (stopped, still pushed) keeps
     // checking the units at rest it slides into, so it ends clear of them
     // rather than on the next one.
-    let fresh = fresh || (u.motion_state.speed == Fx::ZERO && u.motion_state.push != (Fx::ZERO, Fx::ZERO));
+    let fresh = new || fresh || (at_rest && u.motion_state.push != (Fx::ZERO, Fx::ZERO));
     // Its own command (from the index: the bodies near active units include
     // the active units themselves), and whether it's a travel order (squads
     // on others, boarding or working, still push).
@@ -552,7 +558,7 @@ fn resolve(world: &EntityWorld, index: &Index, m: EntityId, fresh: bool, out: &m
         } else {
             (-Fx::ONE, Fx::ZERO)
         };
-        let push = overlap.max(half_radius).saturating_add(kick);
+        let push = overlap.max(floor).saturating_add(kick);
         let mine = if b.fixed { push } else { push.saturating_mul(share(m_mass, b.mass)) };
         sx += ux * mine;
         sz += uz * mine;
@@ -595,10 +601,10 @@ pub fn step(world: &EntityWorld, commands: &Commands, movers: &[EntityId], arriv
             .par_iter_mut()
             .with_min_len(64)
             .zip(movers.par_iter())
-            .for_each_init(|| crate::prof_span!("avoidance resolve (worker)"), |_, (out, &m)| resolve(world, index, m, m >= fresh_from || arrived.binary_search(&m).is_ok(), out));
+            .for_each_init(|| crate::prof_span!("avoidance resolve (worker)"), |_, (out, &m)| resolve(world, index, m, m >= fresh_from, arrived.binary_search(&m).is_ok(), out));
     } else {
         for (out, &m) in per_mover.iter_mut().zip(movers) {
-            resolve(world, index, m, m >= fresh_from || arrived.binary_search(&m).is_ok(), out);
+            resolve(world, index, m, m >= fresh_from, arrived.binary_search(&m).is_ok(), out);
         }
     }
     let _s = crate::prof_span!("avoidance merge");
@@ -770,6 +776,30 @@ mod tests {
         assert!(dist(&w, a, b) > 1.0, "slid on apart: {}", dist(&w, a, b));
         assert!((sum(&w) - before).abs() < Fx::from_num(1e-6), "symmetric");
         assert_eq!((push_of(&w, a), push_of(&w, b)), ((Fx::ZERO, Fx::ZERO), (Fx::ZERO, Fx::ZERO)), "at rest again");
+    }
+
+    /// Stopped in a gap a little too small for it, a unit settles there
+    /// rather than bouncing from one neighbour to the other.
+    #[test]
+    fn a_unit_boxed_in_by_units_at_rest_settles() {
+        let mut w = EntityWorld::default();
+        let (left, right) = (unit(&mut w, 9.1, 10.0), unit(&mut w, 11.0, 10.0));
+        let mid = unit(&mut w, 30.0, 10.0);
+        for id in [left, right, mid] {
+            let g = &mut w.get_mut(id).unwrap().unit.as_mut().unwrap().motion_params.ground;
+            (g.size_x, g.size_z) = (Fx::from_num(3), Fx::from_num(3));
+        }
+        let (c, mut s) = (Commands::default(), Scratch::default());
+        // Seen once apart, then it comes to rest between them.
+        step(&w, &c, &[], &[], usize::MAX, &mut s);
+        apply(&mut w, &mut s, None, None);
+        w.set_position(mid, FxVec3::from_f64(10.0, 0.0, 10.0));
+        step(&w, &c, &[], &[mid], usize::MAX, &mut s);
+        apply(&mut w, &mut s, None, None);
+        run_with(&mut w, &mut s, &[], 30);
+        assert!(s.is_settled(w.id_end()), "at rest");
+        assert_eq!(push_of(&w, mid), (Fx::ZERO, Fx::ZERO));
+        assert!(dist(&w, mid, left) > 0.85 && dist(&w, mid, right) > 0.85, "between them");
     }
 
     #[test]

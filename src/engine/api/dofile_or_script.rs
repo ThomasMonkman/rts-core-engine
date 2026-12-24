@@ -180,6 +180,7 @@ fn load_file_from_vfs(
     };
 
     debug!(path = path, "doscript: exec");
+    crate::engine::lua::fast_builtins::refresh(lua);
     let mut chunk = lua.load(&*bytecode).set_name(path);
     if let Some(env) = env {
         give_translation_helpers(lua, &env)?;

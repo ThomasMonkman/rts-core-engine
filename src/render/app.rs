@@ -518,7 +518,7 @@ fn apply_cursor(s: &mut super::state::RenderState, event_loop: &ActiveEventLoop)
                 .entry(format!("{}@{scale}", t.path))
                 .or_insert_with(|| {
                     let bytes = vfs.as_ref().and_then(|v| v.read().ok()?.read(&t.path.to_lowercase()).ok())?;
-                    let tex = rts_core_engine::engine::assets::dds::read(&bytes, false).ok()?;
+                    let tex = rts_core_engine::engine::assets::dds::read_image(&bytes).ok()?;
                     let (rgba, w, h) = scale_rgba(tex.levels.first()?, tex.width, tex.height, scale);
                     let (w, h) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
                     let hot = |v: f32, max: u16| ((v * scale).max(0.0) as u16).min(max.saturating_sub(1));

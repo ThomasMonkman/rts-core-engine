@@ -45,4 +45,24 @@ mod tests {
         assert!((r.0 - 1.0).abs() < 1e-12 && r.1.abs() < 1e-12, "{r:?}");
         assert_eq!((r.2, r.3, r.4), (-4.0, -8.0, 2.0));
     }
+
+    /// `^ 0.5` in the shims is the exact square root, bit for bit.
+    #[test]
+    fn distances_are_the_exact_square_root() {
+        let lua = mlua::Lua::new();
+        super::super::register(&lua).unwrap();
+        let bad: u32 = lua
+            .load(
+                "local bad = 0
+                 for i = 1, 20000 do
+                     local x, y, z = i * 0.37, i * i * 1.0e-3, 1 / i
+                     if VDist2(x, y, 0, 0) ~= math.sqrt(x * x + y * y) then bad += 1 end
+                     if VDist3({ x, y, z }, { 0, 0, 0 }) ~= math.sqrt(x * x + y * y + z * z) then bad += 1 end
+                 end
+                 return bad",
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(bad, 0);
+    }
 }
