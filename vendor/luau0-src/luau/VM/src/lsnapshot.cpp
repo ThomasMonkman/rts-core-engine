@@ -347,7 +347,11 @@ struct lua_SnapshotWriter
             b.raw(extra, 4);
             break;
         case LUA_TLIGHTUSERDATA:
-            light = true;
+            // A `for k, v in pairs(t)` loop's place in its table
+            // (LOP_FORGLOOP) is an index, not an address: a loaded table has
+            // the same layout, so the loop carries on from there.
+            if (extra[0] != LU_TAG_ITERATOR)
+                light = true;
             b.raw(&v.p, 8);
             b.u8(uint8_t(extra[0]));
             break;
