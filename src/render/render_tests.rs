@@ -3646,6 +3646,70 @@ fn table_strategic_icons_draw_between_the_items() {
     assert_eq!(px(325, 240), [255, 255, 255]);
 }
 
+/// The pause and stun badges draw on a unit zoomed in (no strategic icon
+/// there) and over its icon zoomed out; an enemy shows only the stun, unless observing.
+#[test]
+fn badges_draw_on_paused_and_stunned_units() {
+    use rts_core_engine::ui::controls::DrawItem;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let lua = |h: &Harness, code: &str| h.engine.sim_lua().load(code).exec().expect("sim code");
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let (w, ht) = (640u32, 480u32);
+    // The pixels the icons draw over black, this frame.
+    let draw = |h: &mut Harness, viewer: Option<u32>| -> Vec<u8> {
+        h.frame();
+        let mut ui = h.icon_renderer();
+        let items = [DrawItem::Quad { rect: [0.0, 0.0, 640.0, 480.0], texture: None, uv: [0.0, 0.0, 1.0, 1.0], color: [0.0, 0.0, 0.0, 1.0], tiled: false }];
+        h.scene.compute.forget_icons();
+        h.scene.sync_icons(&h.device, &h.queue, &mut ui);
+        ui.prepare(&h.device, &h.queue, &[&items], super::ui::WorldIcons { at: 1, views: 1 }, [w as f32, ht as f32]);
+        h.scene.compute.sync_entries(&h.device, &h.queue, &ui);
+        h.input.overlays.rules.viewer = viewer;
+        h.frame();
+        let target = h.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("badge test"),
+            size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &super::ui::target_view_formats(format),
+        });
+        let view = target.create_view(&Default::default());
+        let mut enc = h.device.create_command_encoder(&Default::default());
+        h.scene.compute.encode(&mut enc);
+        ui.draw(&h.device, &mut enc, &target, h.scene.compute.icon_pass().as_ref());
+        h.queue.submit([enc.finish()]);
+        texture_levels(h, &view).remove(0)
+    };
+    for (viewer, army, pause) in [(Some(1), 1, true), (Some(1), 2, false), (None, 2, true)] {
+        lua(&h, &format!("local old = rawget(_G, 'BadgeUnit') if old then old:Destroy() end rawset(_G, 'BadgeUnit', CreateUnitHPR('uel0105', 'ARMY_{army}', 512, GetTerrainHeight(512, 512), 512, 0, 0, 0))"));
+        h.ticks(3);
+        for (zoom, icon) in [(30.0, false), (400.0, true)] {
+            if let Some(c) = h.world.camera_mut() {
+                c.target = Vec3::new(512.0, 18.0, 512.0);
+                c.zoom = zoom;
+            }
+            let plain = draw(&mut h, viewer);
+            // (Lifebars are drawn here too: compare with the unit as it was.)
+            let changed = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();
+            lua(&h, "BadgeUnit:SetPaused(true)");
+            h.ticks(2);
+            let paused = draw(&mut h, viewer);
+            lua(&h, "BadgeUnit:SetPaused(false) BadgeUnit:SetStunned(0.5)");
+            h.ticks(2);
+            let stunned = draw(&mut h, viewer);
+            // The stun runs out.
+            h.ticks(6);
+            let after = draw(&mut h, viewer);
+            assert_eq!(changed(&plain, &paused) > 10, pause, "viewer {viewer:?}, army {army}, icon {icon}: the pause badge ({} pixels)", changed(&plain, &paused));
+            assert!(changed(&plain, &stunned) > 10, "army {army}, icon {icon}: the stun badge ({} pixels)", changed(&plain, &stunned));
+            assert_eq!(changed(&plain, &after), 0, "army {army}, icon {icon}: gone after");
+        }
+    }
+}
+
 /// Icons piled on each other draw the same picture with their occluders
 /// (`icons.wesl`: the texels under a later icon's opaque ones are never
 /// shaded) as every icon drawn whole in order: two armies' units packed
