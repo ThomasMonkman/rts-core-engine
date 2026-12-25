@@ -320,6 +320,10 @@ pub struct WeaponState {
     /// The current target came from the unit's attack order (dropped when
     /// the order stops forcing it).
     pub target_from_order: bool,
+    /// The attacker was stopped (`api::orders::attacker_stop`) while this
+    /// weapon had a target: its script hears `OnLostTarget` on the next
+    /// step, unless it takes a new target in it.
+    pub stopped: bool,
     /// The script set a ground point (`SetTargetGround`) since the last
     /// update: it survives that update's target scan.
     #[serde(default)]
@@ -542,6 +546,7 @@ impl WeaponState {
             collide_friendly: false,
             firing_randomness: Fx::ZERO,
             target_from_order: false,
+            stopped: false,
             ground_set: false,
             order_seen: None,
             need_prep: false,
@@ -1809,6 +1814,11 @@ fn advance_target(
     // 0x101c5e40, 0x102afd20; FAF probe probe_aimtiming: a tank keeps its
     // target and turns after it as it moves).
     let enabled = w.enabled;
+    // A stop order emptied its target since the last step (moho's
+    // `SetTarget(empty)`, so `OnLostTarget`: a continuous beam goes off).
+    if std::mem::take(&mut w.stopped) && w.target.is_none() {
+        push(&mut events, WeaponEventKind::LostTarget);
+    }
     // The stun ended this tick: the weapon fires at once on the target the
     // stun took from it (`probe_re3_wpn_a` `stun.*`: real shots land on the
     // tick `IsStunned` turns false).
@@ -3047,6 +3057,35 @@ mod tests {
         w.get_mut(me).unwrap().unit.as_deref_mut().unwrap().fire_state = 0;
         step(&mut ws, &w, None, None, &mut out);
         assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(enemy)), "off hold fire: found on the next step");
+    }
+
+    /// A stopped attacker's weapon hears `OnLostTarget` once, when nothing
+    /// else takes the target's place: a continuous beam is switched off by it.
+    #[test]
+    fn a_stop_order_tells_the_weapon_it_lost_its_target() {
+        let mut w = EntityWorld::default();
+        let me = unit(&mut w, 1, 0.0, 0.0);
+        let mut ws = Weapons::default();
+        gun(&mut ws, me);
+        let mut out = Vec::new();
+        ws.get_mut(me, 1).stopped = true;
+        for _ in 0..5 {
+            step(&mut ws, &w, None, None, &mut out);
+        }
+        assert_eq!(out.iter().filter(|e| e.kind == WeaponEventKind::LostTarget).count(), 1, "{out:?}");
+        // With an enemy in range it goes straight to that one and hears nothing of a loss.
+        let enemy = unit(&mut w, 2, 5.0, 0.0);
+        out.clear();
+        for _ in 0..5 {
+            step(&mut ws, &w, None, None, &mut out);
+        }
+        assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(enemy)));
+        out.clear();
+        let g = ws.get_mut(me, 1);
+        (g.target, g.stopped, g.check_countdown) = (None, true, 0);
+        step(&mut ws, &w, None, None, &mut out);
+        assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(enemy)));
+        assert!(!out.iter().any(|e| e.kind == WeaponEventKind::LostTarget), "{out:?}");
     }
 
     /// Hold fire drops a searched target (moho's target task sets an empty
