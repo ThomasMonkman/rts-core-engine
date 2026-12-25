@@ -41,6 +41,11 @@ const FUEL_SHIFT: u32 = 23u;
 const FUEL_FULL: u32 = 510u;
 const FUEL_NONE: u32 = 511u;
 
+// `table::badges`: the top bits of `mesh_tick`, over the tick itself.
+const BADGE_PAUSED: u32 = 0x40000000u;
+const BADGE_STUNNED: u32 = 0x80000000u;
+const MESH_TICK: u32 = 0x3fffffffu;
+
 const KIND_UNIT: u32 = 0u;
 const KIND_STRUCTURE: u32 = 1u;
 const KIND_PROJECTILE: u32 = 3u;
@@ -104,7 +109,8 @@ struct Frame {
     // x = the game tick the frame shows, with its fraction (a mesh's age
     // counts from it).
     time: vec4<f32>,
-    // x = mesh families.
+    // x = mesh families, y and z = the pause and the stun badge's icon
+    // entries (NONE: no texture), w = 1 when some unit has a badge.
     tables: vec4<u32>,
     // The lifebars' rule (`bar_shown`): x = BARS_* bits, y = the slot of
     // the unit under the cursor (NONE).
@@ -248,6 +254,22 @@ fn bar_shown(f: Frame, v: CullView, flags: u32, mesh: u32, slot: u32, at: vec3<f
         return false;
     }
     return metric / max(length(v.lod.xyz), 1e-6) < LIFEBAR_LOD;
+}
+
+// The badges `v` shows on an entity (BADGE_* bits of its `mesh_tick`), over
+// its strategic icon, or alone where the view shows none (zoomed in): moho's
+// rule (MohoEngine.dll 0x10420632..0x104209e5). The pause badge is for the
+// player's own and allied units (every unit when observing), the stun one for
+// any unit in sight.
+fn badges_shown(f: Frame, v: CullView, flags: u32, mesh_tick: u32) -> u32 {
+    let has = mesh_tick & (BADGE_PAUSED | BADGE_STUNNED);
+    if (has == 0u || (flags & ALIVE) == 0u || v.kind.x == VIEW_OFF || row_sighting(flags) != SIGHTING_SEEN) {
+        return 0u;
+    }
+    let army = row_army(flags);
+    let word = select(f.allies_low, f.allies_high, army >= 128u)[(army >> 5u) & 3u];
+    let friendly = (f.bars.x & BARS_OBSERVER) != 0u || (word & (1u << (army & 31u))) != 0u;
+    return select(has & BADGE_STUNNED, has, friendly);
 }
 
 // A blueprint's strategic icon (`frame_compute::BlueprintRow`): its own

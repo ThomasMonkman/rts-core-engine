@@ -108,6 +108,23 @@ pub mod order_flags {
     /// it an attack on the ground, not an attack-move (MohoEngine.dll
     /// 0x103e7960 reads UserUnit +0x1b8).
     pub const GROUND_FIRE: u8 = 4;
+    /// Paused, or with an ability switched off: what moho draws its pause
+    /// badge for (`switched_off`).
+    pub const PAUSED: u8 = 8;
+    /// Stunned now.
+    pub const STUNNED: u8 = 16;
+}
+
+/// Is `u` paused, or one of its toggles off? Moho's pause badge
+/// (MohoEngine.dll 0x104206e6..0x104207a3): the shield's script bit clear,
+/// or the jamming, intel, production, stealth, generic or cloak one set
+/// (those bits switch theirs off), each only with its toggle cap. The weapon
+/// and special toggles don't count.
+fn switched_off(u: &crate::engine::sim::entity::UnitData) -> bool {
+    const SHIELD: u32 = 1;
+    const OFF_WHEN_SET: u32 = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 8;
+    let bits = u.script_bits as u32;
+    u.paused || u.toggle_caps & SHIELD & !bits != 0 || u.toggle_caps & bits & OFF_WHEN_SET != 0
 }
 
 /// [`Snapshot::blueprint_order_categories`] bits: the categories moho's
@@ -1456,7 +1473,8 @@ pub fn fx_f32(v: crate::engine::sim::math::Fx) -> f32 {
     v.to_bits() as f32 * (1.0 / 4_294_967_296.0)
 }
 
-fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::engine::sim::category::CategorySet>) -> EntityView {
+/// `tick`: the sim's now (a stun lasts until one).
+fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::engine::sim::category::CategorySet>, tick: u64) -> EntityView {
     let kind = match e.kind {
         EntityKind::Unit if e.cold.killed => ViewKind::Dying,
         EntityKind::Unit if e.category_index.zip(structure).is_some_and(|(i, s)| s.contains(i)) => ViewKind::Structure,
@@ -1510,7 +1528,9 @@ fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::eng
             let upgrading = *UPGRADING.get_or_init(|| crate::engine::sim::unit_state::UnitStates::mask(&["Upgrading"]));
             (if u.capturable { order_flags::CAPTURABLE } else { 0 })
                 | (if u.states.any(upgrading) { order_flags::UPGRADING } else { 0 })
-                | if u.fire_state == 2 { order_flags::GROUND_FIRE } else { 0 }
+                | (if u.fire_state == 2 { order_flags::GROUND_FIRE } else { 0 })
+                | (if switched_off(u) { order_flags::PAUSED } else { 0 })
+                | if u.stunned_until > tick { order_flags::STUNNED } else { 0 }
         }),
     }
 }
@@ -1519,6 +1539,7 @@ fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::eng
 pub fn build(
     world: &EntityWorld,
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     out: &mut Vec<EntityView>,
 ) {
     out.clear();
@@ -1527,7 +1548,7 @@ pub fn build(
     // in parallel measured 3x slower in game: rayon's wake + unindexed
     // collect for ~150 us of work.)
     out.reserve(world.len());
-    out.extend(world.iter().filter(|e| !e.destroyed && drawn(e) && !stored(e)).map(|e| view_of(e, structure)));
+    out.extend(world.iter().filter(|e| !e.destroyed && drawn(e) && !stored(e)).map(|e| view_of(e, structure, tick)));
 }
 
 /// Shield entities are drawn only while their bubble mesh is on (FAF sets
@@ -1546,6 +1567,7 @@ fn stored(e: &crate::engine::sim::entity::Entity) -> bool {
 pub fn build_where(
     world: &EntityWorld,
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     out: &mut Vec<EntityView>,
     pick: impl Fn(&crate::engine::sim::entity::Entity) -> bool + Sync,
 ) {
@@ -1554,7 +1576,7 @@ pub fn build_where(
     let keep = |e: &&crate::engine::sim::entity::Entity| !e.destroyed && drawn(e) && !stored(e) && pick(e);
     let all = world.as_slice();
     if !parallel(all.len(), VIEWS_PARALLEL_MIN) {
-        out.extend(all.iter().filter(keep).map(|e| view_of(e, structure)));
+        out.extend(all.iter().filter(keep).map(|e| view_of(e, structure, tick)));
         return;
     }
     // Chunks in parallel, appended in id order.
@@ -1562,7 +1584,7 @@ pub fn build_where(
         .par_chunks(VIEWS_CHUNK)
         .map(|chunk| {
             let _s = crate::prof_span!("snapshot entities (worker)");
-            chunk.iter().filter(keep).map(|e| view_of(e, structure)).collect()
+            chunk.iter().filter(keep).map(|e| view_of(e, structure, tick)).collect()
         })
         .collect();
     out.reserve(chunks.iter().map(Vec::len).sum());
@@ -3130,6 +3152,7 @@ fn world_views(
     weapons: Option<&crate::engine::sim::weapon::Weapons>,
     clips: (&mut std::collections::HashMap<String, u32>, &mut Vec<String>),
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     out: &mut WorldViews,
 ) {
     let WorldViews { ops, hidden, entities, poses } = out;
@@ -3157,7 +3180,7 @@ fn world_views(
         },
         || {
             let _s = crate::prof_span!("snapshot entities");
-            build_where(world, structure, entities, |_| true);
+            build_where(world, structure, tick, entities, |_| true);
         },
     );
     crate::prof_plot!("snapshot hidden bones", hidden.len());
@@ -3197,6 +3220,7 @@ fn world_views_serial(
     weapons: Option<&crate::engine::sim::weapon::Weapons>,
     clips: (&mut std::collections::HashMap<String, u32>, &mut Vec<String>),
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     out: &mut WorldViews,
 ) {
     let WorldViews { ops, hidden, entities, poses } = out;
@@ -3215,7 +3239,7 @@ fn world_views_serial(
         ops.sort_by_key(|(owner, _)| *owner);
     }
     let posed = |id: u32| ops.binary_search_by_key(&id, |(o, _)| *o).is_ok() || hidden.binary_search_by_key(&id, |(o, _)| *o).is_ok();
-    build_where(world, structure, entities, |e| e.kind != EntityKind::Prop || posed(e.id));
+    build_where(world, structure, tick, entities, |e| e.kind != EntityKind::Prop || posed(e.id));
     attach_poses(entities, ops, hidden, poses);
 }
 
@@ -3235,6 +3259,7 @@ fn check_against_serial(
     weapons: Option<&crate::engine::sim::weapon::Weapons>,
     clips: (&mut std::collections::HashMap<String, u32>, &mut Vec<String>),
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     presentation: Option<&crate::engine::sim::presentation::Presentation>,
     beams: Option<&crate::engine::api::beam::Beams>,
     built: &WorldViews,
@@ -3245,7 +3270,7 @@ fn check_against_serial(
     static CHECKED: AtomicU64 = AtomicU64::new(0);
     FORCE_SERIAL.store(true, Ordering::Relaxed);
     let mut serial = WorldViews { ops: Vec::new(), hidden: Vec::new(), entities: Vec::new(), poses: Vec::new() };
-    world_views_serial(world, owners, manips, weapons, clips, structure, &mut serial);
+    world_views_serial(world, owners, manips, weapons, clips, structure, tick, &mut serial);
     let (mut serial_effects, mut serial_curves) = (Vec::new(), Vec::new());
     if let Some(p) = presentation {
         effect_views_with(world, p, beams, &mut serial_effects, &mut serial_curves);
@@ -3368,6 +3393,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
         let presentation = lua.app_data_ref::<crate::engine::sim::presentation::Presentation>();
         let beams = lua.app_data_ref::<crate::engine::api::beam::Beams>();
+        let tick_now = snap.sim_tick;
         let mut out = WorldViews { ops: std::mem::take(&mut sink.pose_ops), hidden: std::mem::take(&mut sink.hidden), entities: Vec::new(), poses: Vec::new() };
         let (mut effects, mut curves) = (Vec::new(), Vec::new());
         {
@@ -3378,7 +3404,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             // built side by side (each splits further when large), so the
             // sim thread doesn't wait for one after the other.
             rayon::join(
-                || world_views(world, owners.as_deref_mut(), manips, weapons, (&mut *clip_ids, &mut *clips), structure, &mut out),
+                || world_views(world, owners.as_deref_mut(), manips, weapons, (&mut *clip_ids, &mut *clips), structure, tick_now, &mut out),
                 || {
                     if let Some(p) = presentation {
                         let _s = crate::prof_span!("snapshot effects");
@@ -3387,7 +3413,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
                 },
             );
             if check_enabled() {
-                check_against_serial(world, owners, manips, weapons, (clip_ids, clips), structure, presentation, beams, &out, &effects, &curves);
+                check_against_serial(world, owners, manips, weapons, (clip_ids, clips), structure, tick_now, presentation, beams, &out, &effects, &curves);
             }
         }
         crate::prof_plot!("snapshot effects", effects.len());
@@ -3422,12 +3448,12 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             );
             if !sink.sent_props {
                 let mut props = Vec::new();
-                build_where(world, structure, &mut props, |e| e.kind == EntityKind::Prop);
+                build_where(world, structure, snap.sim_tick, &mut props, |e| e.kind == EntityKind::Prop);
                 snap.props = Some(Arc::new(props));
             } else {
                 snap.prop_changes = prop_ids
                     .iter()
-                    .map(|&id| (id, world.get(id).filter(|e| !e.destroyed && e.kind == EntityKind::Prop).map(|e| view_of(e, structure))))
+                    .map(|&id| (id, world.get(id).filter(|e| !e.destroyed && e.kind == EntityKind::Prop).map(|e| view_of(e, structure, tick_now))))
                     .collect();
             }
         }
@@ -3864,11 +3890,11 @@ mod viz_tests {
         (v.focus, v.allies, v.enemies, v.neutrals) = (VisionMode::Never, VisionMode::Never, VisionMode::Never, VisionMode::Never);
         world.get_mut(partly).unwrap().cold.viz.enemies = VisionMode::Never;
         let mut out = Vec::new();
-        super::build(&world, None, &mut out);
+        super::build(&world, None, 0, &mut out);
         let ids: Vec<u32> = out.iter().map(|v| v.id).collect();
         assert_eq!(ids, vec![shown, partly]);
         out.clear();
-        super::build_where(&world, None, &mut out, |_| true);
+        super::build_where(&world, None, 0, &mut out, |_| true);
         assert_eq!(out.iter().map(|v| v.id).collect::<Vec<_>>(), vec![shown, partly]);
     }
 
@@ -3882,7 +3908,7 @@ mod viz_tests {
         let killed = world.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3::default(), FxQuat::IDENTITY);
         world.get_mut(killed).unwrap().cold.killed = true;
         let mut out = Vec::new();
-        super::build(&world, None, &mut out);
+        super::build(&world, None, 0, &mut out);
         let kinds: Vec<(u32, ViewKind)> = out.iter().map(|v| (v.id, v.kind)).collect();
         assert_eq!(kinds, vec![(alive, ViewKind::Unit), (killed, ViewKind::Dying)]);
         // Only the live one reaches the interface.
@@ -3991,6 +4017,23 @@ mod parallel_build_tests {
     use crate::engine::sim::manipulator::{ManipulatorKind, Manipulators, Rotator};
     use crate::engine::sim::math::{Fx, FxQuat, FxVec3};
 
+    /// Moho's pause badge: paused, its shield toggled off (bit clear), or
+    /// another toggle's bit set; only with the toggle's cap, and never the
+    /// weapon or special toggle's.
+    #[test]
+    fn switched_off_reads_the_toggles_as_moho() {
+        let unit = |paused, toggle_caps, script_bits| super::switched_off(&crate::engine::sim::entity::UnitData { paused, toggle_caps, script_bits, ..Default::default() });
+        assert!(!unit(false, 0, 0) && unit(true, 0, 0), "paused");
+        assert!(unit(false, 1, 0) && !unit(false, 1, 1), "the shield: on while its bit is set");
+        for bit in [2, 3, 4, 5, 6, 8] {
+            assert!(unit(false, 1 << bit, 1 << bit) && !unit(false, 1 << bit, 0), "toggle {bit}: off while its bit is set");
+            assert!(!unit(false, 0, 1 << bit), "toggle {bit} without its cap");
+        }
+        for bit in [1, 7] {
+            assert!(!unit(false, 1 << bit, 1 << bit), "the weapon and special toggles");
+        }
+    }
+
     /// The entity side built in parallel (hidden bones, pose ops and views
     /// side by side, props dropped after) is the serial build, field for
     /// field: units, props posed and not, wrecks in a copied pose, bones
@@ -4029,10 +4072,10 @@ mod parallel_build_tests {
             let (mut clip_ids, mut clips) = (Default::default(), Vec::new());
             let mut out = WorldViews { ops: Vec::new(), hidden: Vec::new(), entities: Vec::new(), poses: Vec::new() };
             if parallel {
-                world_views(&world, Some(&mut owners), Some(&manips), None, (&mut clip_ids, &mut clips), None, &mut out);
+                world_views(&world, Some(&mut owners), Some(&manips), None, (&mut clip_ids, &mut clips), None, 0, &mut out);
             } else {
                 FORCE_SERIAL.store(true, std::sync::atomic::Ordering::Relaxed);
-                world_views_serial(&world, Some(&mut owners), Some(&manips), None, (&mut clip_ids, &mut clips), None, &mut out);
+                world_views_serial(&world, Some(&mut owners), Some(&manips), None, (&mut clip_ids, &mut clips), None, 0, &mut out);
                 FORCE_SERIAL.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             format!("{:?}\n{:?}\n{:?}\n{:?}", out.ops, out.hidden, out.entities, out.poses)

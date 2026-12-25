@@ -2057,7 +2057,7 @@ fn unselected_acu_work_progress_follows_the_sim() {
     // snapshot for `GetUnitById`, the held ones refreshed; none selected.
     let mut views: Vec<EntityView> = Vec::new();
     let mut beat = |engine: &engine::Engine| {
-        snapshot::build(&engine.sim_lua().app_data_ref::<EntityWorld>().unwrap(), None, &mut views);
+        snapshot::build(&engine.sim_lua().app_data_ref::<EntityWorld>().unwrap(), None, 0, &mut views);
         let one_blueprint = views.iter().map(|e| EntityView { blueprint: 0, ..*e }).collect();
         vm.set_world(rts_core_engine::ui::UiWorld::from_views(one_blueprint, vec!["uel0001".into()]));
         vm.refresh_held_units(&[]).unwrap();

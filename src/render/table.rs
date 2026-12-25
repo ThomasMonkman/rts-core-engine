@@ -75,7 +75,8 @@ pub struct Row {
     /// Work progress (low) and shield strength (high), unorm16; a shield of
     /// `0xffff`: none.
     pub work_shield: u32,
-    /// The sim tick the entity took this mesh (timed effect techniques).
+    /// The sim tick the entity took this mesh (timed effect techniques),
+    /// under the [`badges`] bits.
     pub mesh_tick: u32,
     /// `[0..2]`: this tick's tread scroll (two `f32`s as bits). `[2]`: the
     /// entity's block of the pose ops ([`NO_BLOCK`]: it has none): its
@@ -126,6 +127,25 @@ pub mod flags {
     pub const FUEL_SHIFT: u32 = 23;
     pub const FUEL_FULL: u32 = 510;
     pub const FUEL_NONE: u32 = 511;
+}
+
+/// The top bits of [`Row::mesh_tick`]: the badges moho draws on a unit
+/// (`table.wesl` `badges_shown`).
+pub mod badges {
+    /// Paused or switched off, and stunned (`snapshot::order_flags`).
+    pub const PAUSED: u32 = 1 << 30;
+    pub const STUNNED: u32 = 1 << 31;
+    /// The mesh's tick under them (over three years of game).
+    pub const TICK: u32 = PAUSED - 1;
+}
+
+/// The badges of `e`: a finished unit's, not one's inside its builder.
+fn badge_bits(e: &EntityView) -> u32 {
+    use crate::engine::snapshot::order_flags as of;
+    if !matches!(e.kind, ViewKind::Unit | ViewKind::Structure) || e.build < 1.0 || e.in_builder {
+        return 0;
+    }
+    (if e.order_flags & of::PAUSED != 0 { badges::PAUSED } else { 0 }) | if e.order_flags & of::STUNNED != 0 { badges::STUNNED } else { 0 }
 }
 
 /// `fuel` ([`EntityView::fuel`]) as [`flags::FUEL_SHIFT`]'s 9 bits: a
@@ -216,7 +236,7 @@ fn pack(e: &EntityView, named: bool) -> Row {
         blueprint: e.blueprint,
         health_build: unorm16(e.health) | unorm16(e.build) << 16,
         work_shield: unorm16(e.work) | if e.shield < 0.0 { 0xffff } else { unorm16(e.shield).min(0xfffe) } << 16,
-        mesh_tick: 0,
+        mesh_tick: badge_bits(e),
         extra: [e.scroll[2].to_bits(), e.scroll[3].to_bits(), NO_BLOCK, f16_bits(e.half[0]) | f16_bits(e.half[2]) << 16],
     }
 }
@@ -424,6 +444,8 @@ pub struct Tick {
     pub new_clips: Vec<(u32, u32)>,
     /// Units, structures, projectiles and props in it (the status bar's).
     pub counts: [usize; 4],
+    /// Some unit has a badge ([`badges`]).
+    pub badged: bool,
 }
 
 /// The props changed since the last job (`snapshot::apply_props` on the
@@ -918,7 +940,7 @@ impl Table {
         }
         let mut row = pack(v, false);
         let old = self.rows.mirror[slot as usize];
-        row.mesh_tick = if old.flags != 0 && old.mesh == row.mesh { old.mesh_tick } else { sim_tick };
+        row.mesh_tick = if old.flags != 0 && old.mesh == row.mesh { old.mesh_tick } else { sim_tick & badges::TICK };
         self.rows.store(slot as usize, row, self.seq);
         self.props_dirty = true;
     }
@@ -1063,6 +1085,7 @@ impl Table {
         let mut new_blueprints = Vec::new();
         let mut new_clips = Vec::new();
         let mut counts = [0usize; 4];
+        let mut badged = false;
         // Per family: its entries in the mesh order, and whether any is not
         // a prop.
         let mut family_counts = std::mem::take(&mut self.family_counts);
@@ -1151,7 +1174,7 @@ impl Table {
                 }
                 if is_new {
                     row.flags |= flags::NEW;
-                    row.mesh_tick = snap.sim_tick as u32;
+                    row.mesh_tick |= snap.sim_tick as u32 & badges::TICK;
                     if e.kind == ViewKind::Projectile
                         && row.extra[2] == NO_BLOCK
                         && let Ok(l) = snap.launches.binary_search_by_key(&e.id, |l| l.0) {
@@ -1160,8 +1183,9 @@ impl Table {
                         row.extra = [from[0].to_bits(), from[1].to_bits(), from[2].to_bits(), row.extra[3]];
                     }
                 } else {
-                    row.mesh_tick = if old.mesh == row.mesh { old.mesh_tick } else { snap.sim_tick as u32 };
+                    row.mesh_tick |= (if old.mesh == row.mesh { old.mesh_tick } else { snap.sim_tick as u32 }) & badges::TICK;
                 }
+                badged |= row.mesh_tick & !badges::TICK != 0;
                 self.rows.store(slot as usize, *row, seq);
                 match e.kind {
                     ViewKind::Unit => counts[0] += 1,
@@ -1171,7 +1195,7 @@ impl Table {
                     ViewKind::Dying | ViewKind::Other => {}
                 }
                 // (Or carry a lifebar: the same passes list those.)
-                if (row.flags & flags::NAMED != 0 && in_icon_order(e, true)) || row.flags & flags::BAR != 0 {
+                if (row.flags & flags::NAMED != 0 && in_icon_order(e, true)) || row.flags & flags::BAR != 0 || row.mesh_tick & !badges::TICK != 0 {
                     order.push(slot);
                     let bp = e.blueprint as usize;
                     if e.kind != ViewKind::Projectile {
@@ -1361,7 +1385,7 @@ impl Table {
         ids.clear();
         ids.extend_from_slice(&next);
         let ring = (grown || !std::mem::replace(&mut self.announced, true)).then(|| Ring { rows: self.rows.buffers.clone(), ops: self.ops.buffers.clone(), icon_order: self.icon_order.clone(), mesh_order: self.mesh_order.clone(), vision: self.vision.clone() });
-        let tick = Tick { seq, slots: self.rows.mirror.len() as u32, icons: order.len() as u32, vision, grid: Arc::new(grid), ids, new_blueprints, ring, snapshot: snapshot.clone(), families: family_ticks, order_entities, new_clips, counts };
+        let tick = Tick { seq, slots: self.rows.mirror.len() as u32, icons: order.len() as u32, vision, grid: Arc::new(grid), ids, new_blueprints, ring, snapshot: snapshot.clone(), families: family_ticks, order_entities, new_clips, counts, badged };
         self.free.append(&mut self.freed);
         self.last = Some(snapshot.clone());
         (self.ids, self.next_ids, self.fresh, self.before, self.packed, self.order, self.mesh, self.pairs, self.cells, self.family_counts) = (next, last, fresh, before, packed, order, mesh, pairs, cells, family_counts);
