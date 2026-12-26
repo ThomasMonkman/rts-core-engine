@@ -18,6 +18,7 @@ pub mod controls;
 pub mod cursor;
 pub mod decals;
 mod engine_stats;
+pub mod icon_mods;
 pub mod fonts;
 pub mod gc_handle;
 pub mod input;
@@ -547,6 +548,21 @@ fn overlay_color(s: &str) -> [f32; 4] {
     if s.len() >= 8 { [c(16), c(8), c(0), c(24)] } else { [c(16), c(8), c(0), 0.0] }
 }
 
+/// The mods the player selected (the `active_mods` preference): a set of
+/// uids (FAF's `uidSet`), or a list of them. In no order.
+fn selected_mods(lua: &Lua) -> LuaResult<Vec<String>> {
+    let selected: Option<LuaTable> = lua.load("return GetPreference('active_mods')").set_name("=[engine active mods]").eval()?;
+    let mut uids = Vec::new();
+    for pair in selected.iter().flat_map(|s| s.pairs::<LuaValue, LuaValue>()) {
+        match pair? {
+            (LuaValue::String(uid), v) if v.as_boolean() != Some(false) && !v.is_nil() => uids.push(uid.to_str()?.to_owned()),
+            (LuaValue::Integer(_) | LuaValue::Number(_), LuaValue::String(uid)) => uids.push(uid.to_str()?.to_owned()),
+            _ => {}
+        }
+    }
+    Ok(uids)
+}
+
 /// App data: this interface is a game's (its session's mods are active).
 struct GameSession;
 
@@ -904,6 +920,7 @@ impl UserVm {
         let vfs = self.lua.app_data_ref::<Arc<RwLock<Vfs>>>().map(|v| v.clone()).ok_or_else(|| LuaError::runtime("no VFS"))?;
         let vfs = vfs.read().map_err(|_| LuaError::runtime("VFS poisoned"))?;
         mods::activate(&self.lua, &vfs, &all)?;
+        icon_mods::choose(&self.lua, &vfs, session)?;
         self.lua.set_app_data(GameSession);
         Ok(())
     }
@@ -921,7 +938,7 @@ impl UserVm {
             let session_init = self.lua.app_data_ref::<GameSession>().is_some() && vfs.contains("/lua/SessionInit.lua");
             (crate::engine::mods::script_source(&self.lua, &vfs, "lua/RuleInit.lua").map_err(LuaError::external)?, session_init)
         };
-        crate::engine::lua::execute::exec_lua_string(&self.lua, &String::from_utf8_lossy(&code), "lua/RuleInit.lua")?;
+        icon_mods::with_pre_game_data(&self.lua, || crate::engine::lua::execute::exec_lua_string(&self.lua, &String::from_utf8_lossy(&code), "lua/RuleInit.lua"))?;
         api::blueprints::apply_defaults(&self.lua, true)?;
         api::categories::build(&self.lua)?;
         tracing::info!(ms = started.elapsed().as_millis() as u64, "user layer blueprints loaded");
@@ -1980,23 +1997,19 @@ impl UserVm {
         })))
     }
 
+    /// The strategic icons the player's icon mods gave units, by blueprint
+    /// id (`<mod>/<icon>`), once [`Self::init`] has loaded the blueprints.
+    pub fn mod_icons(&self) -> LuaResult<std::collections::BTreeMap<String, String>> {
+        icon_mods::chosen(&self.lua)
+    }
+
     /// The sim mods the player selected (the `active_mods` preference, as
     /// FAF's Mods Manager sets it; `mods.lua` `GetSelectedSimMods`): the
     /// installed ones, UI-only ones left out (the game's interface adds
     /// those itself, `SessionInit.lua`). Read afresh at each call, so a
     /// change of selection counts from the next session.
     pub fn selected_sim_mods(&self) -> LuaResult<Vec<String>> {
-        let selected: Option<LuaTable> = self.lua.load("return GetPreference('active_mods')").set_name("=[engine active mods]").eval()?;
-        let Some(selected) = selected else { return Ok(Vec::new()) };
-        // A set of uids (FAF's `uidSet`), or a list of them.
-        let mut uids = Vec::new();
-        for pair in selected.pairs::<LuaValue, LuaValue>() {
-            match pair? {
-                (LuaValue::String(uid), v) if v.as_boolean() != Some(false) && !v.is_nil() => uids.push(uid.to_str()?.to_owned()),
-                (LuaValue::Integer(_) | LuaValue::Number(_), LuaValue::String(uid)) => uids.push(uid.to_str()?.to_owned()),
-                _ => {}
-            }
-        }
+        let uids = selected_mods(&self.lua)?;
         if uids.is_empty() {
             return Ok(uids);
         }

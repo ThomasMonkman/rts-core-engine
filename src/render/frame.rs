@@ -1137,6 +1137,10 @@ fn update_ui(s: &mut RenderState, dt: f32) {
             });
             match vm.and_then(|vm| vm.init().map(|_| vm)) {
                 Ok(vm) => {
+                    s.world.set_mod_icons(vm.mod_icons().unwrap_or_else(|e| {
+                        tracing::warn!("icon mods: {e}");
+                        Default::default()
+                    }));
                     // The second head, decided by the first interface's
                     // profile (Secondary Adapter takes a restart in FAF),
                     // and every interface told of it before it starts.
