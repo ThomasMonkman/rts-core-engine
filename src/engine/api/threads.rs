@@ -104,7 +104,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             // Free the coroutine's stack now. A running thread can't be closed;
             // it is simply never resumed again once it yields.
             if thread.status() != LuaThreadStatus::Running {
-                let _ = close.call::<LuaMultiValue>(thread);
+                let _ = close.call::<LuaMultiValue>(thread.clone());
+                free_stack(&thread);
             }
             Ok(())
         })?;
@@ -153,6 +154,21 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             Ok(())
         })?;
     Ok(())
+}
+
+unsafe extern "C" {
+    fn lua_rts_threaddone(co: *mut mlua::ffi::lua_State);
+}
+
+/// Frees a finished thread's stack now, instead of at the next collection:
+/// scripts fork thousands of short threads a tick in a big fight, and their
+/// stacks were nearly half of the garbage. The thread object itself stays
+/// (scripts keep it in tables) and still reads as dead. Does nothing to a
+/// thread that isn't finished.
+fn free_stack(thread: &LuaThread) {
+    // SAFETY: a thread's pointer is its `lua_State`, which `thread` keeps
+    // alive, and this is the VM's own OS thread.
+    unsafe { lua_rts_threaddone(thread.to_pointer() as *mut _) }
 }
 
 /// Starts a tick and runs its Lua threads ([`run_due`]): the interface's
@@ -244,8 +260,9 @@ fn resume(lua: &Lua, id: TaskId) -> LuaResult<()> {
         drop(s);
         if parked {
             let close: LuaFunction = lua.globals().raw_get::<LuaTable>("coroutine")?.raw_get("close")?;
-            let _ = close.call::<LuaMultiValue>(thread);
+            let _ = close.call::<LuaMultiValue>(thread.clone());
         }
+        free_stack(&thread);
         return Ok(());
     }
 }
@@ -380,6 +397,63 @@ mod tests {
     /// `CLuaTask::Execute` (0x100bb8e0): a bare yield, a non-number or a
     /// negative count ends the thread (it doesn't park until `ResumeThread`);
     /// `WaitTicks(0)` runs it again at once, before the next thread.
+    /// A finished thread's stack goes at once, and nothing a script or the
+    /// engine can do with the dead thread shows it.
+    #[test]
+    fn a_finished_threads_stack_is_freed_at_once() {
+        let lua = sim_vm();
+        lua.gc_stop();
+        lua.load(
+            "kept, args = {}, {}
+             for i = 1, 3000 do kept[i] = false end
+             function deep(n) if n > 0 then return (deep(n - 1)) end return 0 end
+             function spawn()
+                 for i = 1, 1000 do
+                     kept[i] = ForkThread(function() deep(30) end)
+                     kept[i + 1000] = ForkThread(function() local up = i args[i] = function() return up end WaitTicks(50) end)
+                     kept[i + 2000] = ForkThread(function() deep(3) error('no') end)
+                 end
+             end",
+        )
+        .exec()
+        .unwrap();
+        lua.load("for i = 1, 1000 do args[i] = false end").exec().unwrap();
+        // One thread's stack and calls: 45 slots of 16 bytes, 8 of 40.
+        let one = 45.0 * 16.0 + 8.0 * 40.0;
+        // What Lua has in use (`used_memory` counts the pages it holds).
+        let used = || lua.load("return gcinfo() * 1024").eval::<f64>().unwrap();
+        lua.load("spawn()").exec().unwrap();
+        tick(&lua);
+        let waiting = used();
+        lua.load("for i = 1001, 2000 do KillThread(kept[i]) end").exec().unwrap();
+        let killed = used();
+        assert!(killed + 990.0 * one <= waiting, "killed threads kept their stacks: {waiting} -> {killed}");
+        lua.load(
+            "for i = 1, 2000 do
+                 local t = kept[i]
+                 assert(coroutine.status(t) == 'dead')
+                 local ok, err = coroutine.resume(t, 1, 2, 3)
+                 assert(not ok and err == 'cannot resume dead coroutine')
+                 assert(debug.traceback(t) == '')
+                 KillThread(t) ResumeThread(t)
+                 assert(coroutine.close(t) == true and coroutine.status(t) == 'dead')
+             end
+             for i = 1, 1000 do assert(args[i]() == i) end
+             for i = 2001, 3000 do assert(coroutine.status(kept[i]) == 'dead') end",
+        )
+        .exec()
+        .unwrap();
+        // Used again by the engine, one gets a stack of its own.
+        let t: LuaThread = lua.load("return kept[1]").eval().unwrap();
+        t.reset(lua.load("return function(a) deep(40) return a + 1 end").eval().unwrap()).unwrap();
+        assert_eq!(t.resume::<i64>(41).unwrap(), 42);
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        lua.load("kept = nil").exec().unwrap();
+        drop(t);
+        lua.gc_collect().unwrap();
+    }
+
     #[test]
     fn yield_edge_cases() {
         let lua = sim_vm();

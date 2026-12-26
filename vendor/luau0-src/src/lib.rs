@@ -338,6 +338,7 @@ pub const _MOHO_PATCHED_SOURCES: &[&str] = &[
     include_str!("../luau/VM/src/ltable.cpp"),
     include_str!("../luau/VM/src/lstate.cpp"),
     include_str!("../luau/VM/src/lstate.h"),
+    include_str!("../luau/VM/src/ldo.cpp"),
     include_str!("../luau/VM/src/lobject.h"),
     include_str!("../luau/VM/src/lfunc.cpp"),
     include_str!("../luau/VM/src/ludata.cpp"),
