@@ -4770,3 +4770,37 @@ fn mods_manager_search_from_the_lobby() {
     }
     assert_eq!(listed(), 1, "typing 'brew' leaves BrewLAN");
 }
+
+/// An icon mod the player selected gives its units other strategic icons in
+/// the interface's blueprints, by FAF's own `mod_icons.lua` rules (a list,
+/// and a function given the units); one not selected changes nothing.
+#[test]
+fn an_icon_mod_changes_strategic_icons() {
+    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else { return };
+    let vault = std::env::temp_dir().join(format!("icon_mods_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&vault);
+    for (folder, uid, icons) in [
+        ("Big Icons", "big-1", "UnitIconAssignments = { { BlueprintId = 'UEL0001', IconSet = 'icon_big' } }\nfunction ScriptedIconAssignments(units, projectiles, icons)\n local out = {}\n for id, bp in units do if id == 'ueb0101' and table.getn(icons) == 1 then table.insert(out, { BlueprintId = id, IconSet = bp.StrategicIconName }) end end\n return out\nend"),
+        ("other", "other-1", "UnitIconAssignments = { { BlueprintId = 'UAL0001', IconSet = 'icon_other' } }"),
+    ] {
+        let dir = vault.join("mods").join(folder);
+        std::fs::create_dir_all(dir.join("custom-strategic-icons")).unwrap();
+        std::fs::write(dir.join("custom-strategic-icons/icon_big_rest.dds"), "").unwrap();
+        std::fs::write(dir.join("mod_info.lua"), format!("name = '{folder}'\nuid = '{uid}'\nversion = 1\nauthor = 'me'\nui_only = true\n")).unwrap();
+        std::fs::write(dir.join("mod_icons.lua"), icons).unwrap();
+    }
+    let engine = data.engine_with_vault(Some(&vault));
+    let all = Arc::new(engine::mods::discover(&engine.vfs.read().unwrap()));
+    let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
+    vm.lua().load("SetPreference('active_mods', { ['big-1'] = true })").exec().unwrap();
+    vm.activate_session_mods(&engine::mods::SessionMods { all, ..Default::default() }).expect("mods");
+    vm.init().expect("init");
+    let icons = vm.mod_icons().expect("icons");
+    assert_eq!(icons.keys().collect::<Vec<_>>(), ["ueb0101", "uel0001"]);
+    assert_eq!(icons["uel0001"], "big icons/icon_big");
+    assert!(icons["ueb0101"].starts_with("big icons/icon_factory"), "{icons:?}");
+    assert!(engine.vfs.read().unwrap().contains("/textures/ui/common/game/strategicicons/big icons/icon_big_rest.dds"));
+    let left: bool = vm.lua().load("return DiskFindFiles('/preferences', 'Game.prefs')[1] == nil").eval().unwrap();
+    assert!(left, "the pre-game data is only there while blueprints load");
+    let _ = std::fs::remove_dir_all(&vault);
+}

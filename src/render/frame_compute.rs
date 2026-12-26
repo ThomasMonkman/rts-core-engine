@@ -723,7 +723,8 @@ impl FrameCompute {
             let bp = bp as usize;
             let Some(name) = names.get(bp).filter(|n| !n.is_empty()) else { continue };
             rows[bp].full = ui.icon_entry(name);
-            rows[bp].contact = ui.icon_entry(super::overlays::unidentified_icon(name, layer_of(bp) == super::overlays::AIR_LAYER));
+            let own = input.sim_icons.as_ref().and_then(|n| n.get(bp)).unwrap_or(name);
+            rows[bp].contact = ui.icon_entry(super::overlays::unidentified_icon(own, layer_of(bp) == super::overlays::AIR_LAYER));
         }
         self.projectile_base = rows.len() as u32;
         rows.extend(projectiles.iter().map(|icon| match icon {
