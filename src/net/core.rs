@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use super::link::{Link, MTU, Packet};
 use super::transport::{self, Transport};
+use super::udp_recv::TimedUdp;
 use super::wire::{MAX_FRAME, ModEntry, Msg, PROTOCOL, PathKind, PeerAddr, PeerPing};
 
 /// FAF's `gamecreate.lua` default when the port is left to the engine.
@@ -367,8 +368,7 @@ impl NetCore {
 
     fn open_inner(port: u16, name: &str, uid: &str, iroh: bool, fixed_id: Option<u32>) -> Result<Arc<NetCore>, String> {
         let socket = bind(port)?;
-        socket.set_read_timeout(Some(POLL)).map_err(|e| e.to_string())?;
-        let transport = Transport::new(socket, iroh);
+        let transport = Transport::new(TimedUdp::new(socket, POLL).map_err(|e| e.to_string())?, iroh);
         let port = transport.local_port().map_err(|e| e.to_string())?;
         let nonce = {
             // Any value unlikely to repeat across restarts (not sim state).
@@ -1441,7 +1441,6 @@ mod tests {
     impl FakePeer {
         fn new(nonce: u32) -> FakePeer {
             let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-            socket.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
             FakePeer { socket, link: Link::new(Instant::now()), nonce }
         }
 

@@ -13,7 +13,8 @@
 //! the same on every machine.
 //!
 //! A collection stops the sim for its whole length, which grows with the
-//! heap, so its mark phase runs on rayon's pool ([`parallel`]).
+//! heap, so its mark phase and the clearing of weak tables run on rayon's
+//! pool ([`parallel`]).
 
 use std::ffi::{c_int, c_void};
 

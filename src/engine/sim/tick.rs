@@ -195,14 +195,20 @@ pub fn step(lua: &Lua) -> LuaResult<()> {
     if let Some(mut p) = lua.app_data_mut::<crate::engine::sim::presentation::Presentation>() {
         p.expire_decals(now);
     }
-    // Lua garbage at fixed ticks only (`sim::gc`), its own stage.
-    if crate::engine::sim::gc::due(now) {
-        enter(Phase::LuaGc);
-    }
-    contain(lua, tick, crate::engine::sim::gc::tick(lua, now))?;
     // Renderer attached (windowed only): hand it this tick's state.
     enter(Phase::Snapshot);
     crate::engine::snapshot::publish(lua, started);
+    // Lua garbage at fixed ticks only (`sim::gc`), its own stage. After the
+    // snapshot, so the renderer has the tick while the sim collects: the
+    // pause comes out of the wait for the next tick, not out of the picture.
+    if crate::engine::sim::gc::due(now) {
+        enter(Phase::LuaGc);
+        // (For the status bar only.)
+        #[allow(clippy::disallowed_methods)]
+        let collecting = std::time::Instant::now();
+        contain(lua, tick, crate::engine::sim::gc::tick(lua, now))?;
+        crate::engine::snapshot::spent_after(lua, collecting.elapsed());
+    }
     enter(Phase::Idle);
     crate::engine::tracy::sim_tick_mark();
     if let Some(wd) = &wd {

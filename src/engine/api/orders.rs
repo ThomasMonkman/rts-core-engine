@@ -100,7 +100,7 @@ pub(crate) fn attacker_stop(lua: &Lua, unit: EntityId) {
     let indices: Vec<u32> = weapons.of(unit).iter().map(|w| w.index).collect();
     for i in indices {
         let w = weapons.get_mut(unit, i);
-        w.target = None;
+        w.stopped |= w.target.take().is_some();
         w.target_from_order = false;
         w.check_countdown = 0;
     }

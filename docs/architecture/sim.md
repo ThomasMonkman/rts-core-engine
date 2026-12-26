@@ -29,8 +29,8 @@ real game and what is inferred) are in the module comments of its file, listed b
 | Destroy | the destroy queue: the `OnDestroy` of everything destroyed this tick, first destroyed first (moho's end-of-beat drain) | `api/entity.rs` (`run_destroy_queue`) |
 | Sync | the `Sync` table for the interface | `engine/sync.rs` |
 | Compact | destroyed entities removed; their effects end | `sim/entity.rs` |
-| LuaGc | the Lua garbage collection, at fixed ticks only | `sim/gc.rs` |
 | Snapshot | the state handed to the renderer (windowed runs only) | `engine/snapshot/` |
+| LuaGc | the Lua garbage collection, at fixed ticks only; after the snapshot, so its pause comes out of the wait for the next tick | `sim/gc.rs` |
 
 The stage names are the ones in the log's `stage ms` lines and in Tracy.
 

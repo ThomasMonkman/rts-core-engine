@@ -198,6 +198,7 @@ void luaD_reallocstack(lua_State* L, int newsize, int fornewci)
         luaD_throw(L, LUA_ERRMEM);
     }
 
+    luaE_ownstack(L); // RTS-CORE-ENGINE THREADDONE
     TValue* oldstack = L->stack;
     int realsize = newsize + EXTRA_STACK;
     LUAU_ASSERT(L->stack_last - L->stack == L->stacksize - EXTRA_STACK);
@@ -212,6 +213,7 @@ void luaD_reallocstack(lua_State* L, int newsize, int fornewci)
 
 void luaD_reallocCI(lua_State* L, int newsize)
 {
+    luaE_ownstack(L); // RTS-CORE-ENGINE THREADDONE
     CallInfo* oldci = L->base_ci;
     luaM_reallocarray(L, L->base_ci, L->size_ci, newsize, CallInfo, L->memcat);
     L->size_ci = newsize;

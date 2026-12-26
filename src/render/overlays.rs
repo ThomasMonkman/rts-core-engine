@@ -386,6 +386,10 @@ pub(crate) fn icon_half_size((w, h): (u32, u32), icon_scale: f32, display: f32) 
     ((w / 2) as f32 * icon_scale * display, (h / 2) as f32 * icon_scale * display)
 }
 
+/// The badges on paused (or switched off) and stunned units (`PauseRest`,
+/// `StunnedRest` in `/lua/ui/game/strategicIcons.lua`).
+pub(crate) const BADGES: [&str; 2] = ["/textures/ui/common/game/strategicicons/pause_rest.dds", "/textures/ui/common/game/strategicicons/stunned_rest.dds"];
+
 /// The land contact's shape (also when a contact's unit has no icon).
 pub(crate) const LAND_CONTACT: &str = "icon_land_generic";
 

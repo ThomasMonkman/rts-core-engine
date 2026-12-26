@@ -472,6 +472,7 @@ pub struct Scene {
     ring: Option<(super::table::Ring, u64)>,
     tick_slots: u32,
     tick_icons: u32,
+    tick_badged: bool,
     tick_ids: Arc<Vec<(u32, u32)>>,
     seen_blueprints: Vec<u32>,
     /// Scratch for the draw lists: a bit per mesh asset and list.
@@ -1046,6 +1047,7 @@ impl Scene {
             ring: None,
             tick_slots: 0,
             tick_icons: 0,
+            tick_badged: false,
             tick_ids: Arc::default(),
             seen_blueprints: Vec::new(),
             views_gpu: Vec::new(),
@@ -1255,7 +1257,7 @@ impl Scene {
     /// are behind it. Returns the ids' list they held before.
     fn commit_compute(&mut self, device: &wgpu::Device) -> Option<Arc<Vec<(u32, u32)>>> {
         let (ring, ring_generation) = self.ring.as_ref().map(|(r, n)| (r, *n))?;
-        let tick = super::frame_compute::Committed { ring, ring_generation, seq: self.tick_seq, slots: self.tick_slots, icons: self.tick_icons, meshes: self.order_entities.len() as u32, ids: &self.tick_ids, seen: &self.seen_blueprints };
+        let tick = super::frame_compute::Committed { ring, ring_generation, seq: self.tick_seq, slots: self.tick_slots, icons: self.tick_icons, badged: self.tick_badged, meshes: self.order_entities.len() as u32, ids: &self.tick_ids, seen: &self.seen_blueprints };
         self.compute.commit(device, &tick)
     }
 
@@ -1450,7 +1452,7 @@ impl Scene {
                     self.seen_blueprints.dedup();
                 }
                 let before = std::mem::replace(&mut self.tick_ids, Arc::new(std::mem::take(&mut tick.ids)));
-                (self.tick_slots, self.tick_icons) = (tick.slots, tick.icons);
+                (self.tick_slots, self.tick_icons, self.tick_badged) = (tick.slots, tick.icons, tick.badged);
                 self.grid = tick.grid;
                 self.counts = tick.counts;
                 (self.mesh_families, self.order_entities, self.tick_seq) = (tick.families, tick.order_entities, tick.seq);

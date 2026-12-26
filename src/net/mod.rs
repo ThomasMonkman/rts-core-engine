@@ -3,6 +3,8 @@
 //! - [`link`]: a reliable, ordered channel to one peer over UDP.
 //! - [`transport`]: where packets go: the UDP socket, or iroh (internet
 //!   join codes: no port forwarding).
+//! - [`udp_recv`]: waiting for a packet without a socket read timeout,
+//!   which corrupts memory on Windows.
 //! - [`conditioner`]: latency, jitter and loss on demand (testing).
 //! - [`core`]: the lobby mesh (host, join, every client connected to every
 //!   other) and its events.
@@ -30,6 +32,7 @@ pub mod map_download;
 pub mod mod_download;
 pub mod replay_stream;
 pub mod transport;
+pub mod udp_recv;
 pub mod vault;
 pub mod wire;
 

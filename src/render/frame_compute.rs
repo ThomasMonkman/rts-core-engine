@@ -418,6 +418,10 @@ pub struct FrameCompute {
     projectile_base: u32,
     entries_epoch: u64,
     land_contact: u32,
+    /// The pause and the stun badge's icon entries, and whether some unit
+    /// has one this tick.
+    badges: [u32; 2],
+    badged: bool,
     atlas: f32,
 }
 
@@ -430,6 +434,8 @@ pub struct Committed<'a> {
     pub seq: u64,
     pub slots: u32,
     pub icons: u32,
+    /// Some unit has a badge (`table::badges`).
+    pub badged: bool,
     /// Entries of the mesh order.
     pub meshes: u32,
     /// (id, slot) of its entities, in id order.
@@ -579,6 +585,8 @@ impl FrameCompute {
             projectile_base: 0,
             entries_epoch: u64::MAX,
             land_contact: NO_ENTRY,
+            badges: [NO_ENTRY; 2],
+            badged: false,
             atlas: 1.0,
         }
     }
@@ -623,6 +631,7 @@ impl FrameCompute {
             self.binds = None;
         }
         (self.seq, self.slots, self.icons, self.meshes) = (tick.seq, tick.slots, tick.icons, tick.meshes);
+        self.badged = tick.badged;
         let before = std::mem::replace(&mut self.ids, tick.ids.clone());
         if self.seen.len() != tick.seen.len() {
             self.seen.clear();
@@ -677,6 +686,14 @@ impl FrameCompute {
         remade
     }
 
+    /// Another interface renderer's atlas from now on: its entries are not
+    /// the ones the tables were written with.
+    #[cfg(test)]
+    pub fn forget_icons(&mut self) {
+        self.blueprints_stale = true;
+        self.entries_epoch = u64::MAX;
+    }
+
     /// The blueprint icon table, written when an entity of a blueprint not
     /// seen before can show an icon, or the sim's tables are new: each seen
     /// blueprint's own icon and contact shape as entries of the interface's
@@ -706,7 +723,8 @@ impl FrameCompute {
             let bp = bp as usize;
             let Some(name) = names.get(bp).filter(|n| !n.is_empty()) else { continue };
             rows[bp].full = ui.icon_entry(name);
-            rows[bp].contact = ui.icon_entry(super::overlays::unidentified_icon(name, layer_of(bp) == super::overlays::AIR_LAYER));
+            let own = input.blueprint_contacts.as_ref().and_then(|n| n.get(bp)).unwrap_or(name);
+            rows[bp].contact = ui.icon_entry(super::overlays::unidentified_icon(own, layer_of(bp) == super::overlays::AIR_LAYER));
         }
         self.projectile_base = rows.len() as u32;
         rows.extend(projectiles.iter().map(|icon| match icon {
@@ -724,6 +742,7 @@ impl FrameCompute {
             }
         }
         self.land_contact = ui.icon_entry(super::overlays::LAND_CONTACT);
+        self.badges = super::overlays::BADGES.map(|path| ui.texture_entry(path));
         if Self::write_table(device, queue, &mut self.blueprints, "entity table: blueprint icons", bytemuck::cast_slice(&rows)) {
             self.binds = None;
         }
@@ -890,7 +909,7 @@ impl FrameCompute {
             lists: [self.words(), self.visible_per_view(), self.land_contact, self.projectile_base],
             meshes: [self.meshes, self.mesh_words(), p.world_views as u32, self.asset_count],
             time: [p.time, 0.0, 0.0, 0.0],
-            tables: [self.family_count, 0, 0, 0],
+            tables: [self.family_count, self.badges[0], self.badges[1], self.badged as u32],
             bars: [p.bars.on as u32 | (p.bars.show_attached as u32) << 1 | (p.bars.force_enemy as u32) << 2 | (p.bars.observer as u32) << 3, p.bars.hovered.and_then(|id| self.slot_of(id)).unwrap_or(u32::MAX), 0, 0],
             allies: p.bars.allies,
         };

@@ -179,6 +179,7 @@ pub struct FrameInput {
     /// The sim's blueprint tables (`Snapshot::blueprints` and the rest).
     pub blueprints: Option<Arc<Vec<String>>>,
     pub blueprint_icons: Option<Arc<Vec<String>>>,
+    pub blueprint_contacts: Option<Arc<Vec<String>>>,
     pub blueprint_icon_zoom: Option<Arc<Vec<f32>>>,
     pub blueprint_icon_layer: Option<Arc<Vec<u8>>>,
     pub blueprint_meshes: Option<Arc<Vec<crate::engine::snapshot::GhostMesh>>>,
@@ -219,6 +220,7 @@ impl Default for FrameInput {
             army_ramp: Arc::new(Vec::new()),
             blueprints: None,
             blueprint_icons: None,
+            blueprint_contacts: None,
             blueprint_icon_zoom: None,
             blueprint_icon_layer: None,
             blueprint_meshes: None,
@@ -336,7 +338,16 @@ pub struct World {
     pub blueprint_selection_priority: Option<Arc<Vec<u8>>>,
     /// Per blueprint (same index): `UNSELECTABLE`, never picked.
     pub blueprint_unselectable: Option<Arc<Vec<bool>>>,
+    /// The strategic icon each blueprint shows: the sim's, or an icon mod's
+    /// (`mod_icons`).
     pub blueprint_icons: Option<Arc<Vec<String>>>,
+    /// The sim's names alone.
+    sim_icons: Option<Arc<Vec<String>>>,
+    /// What a contact's shape follows (`Snapshot::blueprint_contacts`),
+    /// whatever an icon mod shows.
+    pub blueprint_contacts: Option<Arc<Vec<String>>>,
+    /// The player's icon mods' choices by blueprint id (`UserVm::mod_icons`).
+    mod_icons: std::collections::BTreeMap<String, String>,
     pub blueprint_icon_zoom: Option<Arc<Vec<f32>>>,
     pub blueprint_icon_layer: Option<Arc<Vec<u8>>>,
     pub blueprint_meshes: Option<Arc<Vec<crate::engine::snapshot::GhostMesh>>>,
@@ -456,7 +467,10 @@ impl World {
             blueprint_transport: None,
             blueprint_selection_priority: None,
             blueprint_unselectable: None,
+            mod_icons: Default::default(),
             blueprint_icons: None,
+            sim_icons: None,
+            blueprint_contacts: None,
             blueprint_icon_zoom: None,
             blueprint_icon_layer: None,
             blueprint_meshes: None,
@@ -822,8 +836,13 @@ impl World {
                 c.lod_scale = self.default_lod;
                 self.cameras.insert(super::camera::MAIN, c);
             }
+            let mut icons_changed = false;
+            if let Some(c) = snap.blueprint_contacts.take() {
+                self.blueprint_contacts = Some(c);
+            }
             if let Some(i) = snap.blueprint_icons.take() {
-                self.blueprint_icons = Some(i);
+                self.sim_icons = Some(i);
+                icons_changed = true;
             }
             if let Some(z) = snap.blueprint_icon_zoom.take() {
                 self.blueprint_icon_zoom = Some(z);
@@ -895,6 +914,10 @@ impl World {
             if let Some(b) = snap.blueprints.take() {
                 self.blueprint_names = Some(Arc::new(b.iter().map(|s| Arc::from(s.as_str())).collect()));
                 self.blueprints = Some(b);
+                icons_changed = true;
+            }
+            if icons_changed {
+                self.apply_mod_icons();
             }
             if let Some(d) = snap.deposits.take() {
                 self.deposits = Some(d);
@@ -1011,6 +1034,7 @@ impl World {
         input.army_ramp = self.army_ramp.clone();
         input.blueprints = self.blueprints.clone();
         input.blueprint_icons = self.blueprint_icons.clone();
+        input.blueprint_contacts = self.blueprint_contacts.clone();
         input.blueprint_icon_zoom = self.blueprint_icon_zoom.clone();
         input.blueprint_icon_layer = self.blueprint_icon_layer.clone();
         input.blueprint_meshes = self.blueprint_meshes.clone();
@@ -1146,6 +1170,22 @@ impl World {
         hit
     }
 
+    /// The strategic icons the player's icon mods choose, for this and every
+    /// later blueprint table.
+    pub fn set_mod_icons(&mut self, icons: std::collections::BTreeMap<String, String>) {
+        self.mod_icons = icons;
+        self.apply_mod_icons();
+    }
+
+    fn apply_mod_icons(&mut self) {
+        self.blueprint_icons = match (&self.sim_icons, &self.blueprints) {
+            (Some(own), Some(ids)) if !self.mod_icons.is_empty() => {
+                Some(Arc::new(own.iter().enumerate().map(|(i, name)| ids.get(i).and_then(|id| self.mod_icons.get(id)).unwrap_or(name).clone()).collect()))
+            }
+            (own, _) => own.clone(),
+        };
+    }
+
     /// Blueprint `bp`'s icon sizes (resting, selected, its contact
     /// shape's resting; a width of 0: no icon), read once.
     fn icon_sizes(&self, bp: u32) -> [(u32, u32); 3] {
@@ -1164,9 +1204,10 @@ impl World {
             Some(None) => {
                 let s = match names.get(bp as usize).filter(|n| !n.is_empty()) {
                     Some(name) => {
+                        let own = self.blueprint_contacts.as_ref().and_then(|n| n.get(bp as usize)).unwrap_or(name);
                         let air = layers.and_then(|l| l.get(bp as usize)).copied() == Some(super::overlays::AIR_LAYER);
                         let full = super::overlays::icon_info_of(&mut sizes.info, self.vfs.as_ref(), name).sizes;
-                        let contact = super::overlays::icon_info_of(&mut sizes.info, self.vfs.as_ref(), super::overlays::unidentified_icon(name, air)).sizes;
+                        let contact = super::overlays::icon_info_of(&mut sizes.info, self.vfs.as_ref(), super::overlays::unidentified_icon(own, air)).sizes;
                         [full[0], full[2], contact[0]]
                     }
                     None => NONE,
@@ -1544,5 +1585,28 @@ mod pick_timing {
             best = best.min(t.elapsed());
         }
         eprintln!("pick over 48k: {best:?}");
+    }}
+
+#[cfg(test)]
+mod icon_mod_tests {
+    /// An icon mod changes the icon shown, whether it is known before or
+    /// after the sim's names, and not the sim's own names.
+    #[test]
+    fn an_icon_mod_changes_the_icon_shown() {
+        use std::sync::Arc;
+        let mods = || std::collections::BTreeMap::from([("ueb2305".to_string(), "mod/icon_nuke".to_string())]);
+        let sim = vec!["icon_land1_directfire".to_string(), "icon_structure2_missile".to_string()];
+        let mut w = super::World::new(64, 64);
+        w.set_mod_icons(mods());
+        assert!(w.blueprint_icons.is_none());
+        w.blueprints = Some(Arc::new(vec!["uel0201".into(), "ueb2305".into()]));
+        w.sim_icons = Some(Arc::new(sim.clone()));
+        w.apply_mod_icons();
+        assert_eq!(**w.blueprint_icons.as_ref().unwrap(), ["icon_land1_directfire", "mod/icon_nuke"]);
+        assert_eq!(**w.sim_icons.as_ref().unwrap(), sim);
+        w.set_mod_icons(Default::default());
+        assert_eq!(**w.blueprint_icons.as_ref().unwrap(), sim);
+        w.set_mod_icons(mods());
+        assert_eq!(w.blueprint_icons.as_ref().unwrap()[1], "mod/icon_nuke");
     }
 }

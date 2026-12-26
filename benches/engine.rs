@@ -1432,14 +1432,14 @@ fn snapshot(c: &mut Criterion) {
         world.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3 { x, y: Fx::ZERO, z }, FxQuat::IDENTITY);
     }
     let mut out = Vec::new();
-    c.bench_function("snapshot/build 10k entities", |b| b.iter(|| rts_core_engine::engine::snapshot::build(black_box(&world), None, &mut out)));
+    c.bench_function("snapshot/build 10k entities", |b| b.iter(|| rts_core_engine::engine::snapshot::build(black_box(&world), None, 0, &mut out)));
     // A big battle's scale (`--bench land`), split over threads as in game.
     let mut big = EntityWorld::default();
     for _ in 0..200_000 {
         let (x, z) = (Fx::from_num((rng.next_u64() % 1024) as i32), Fx::from_num((rng.next_u64() % 1024) as i32));
         big.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3 { x, y: Fx::ZERO, z }, FxQuat::IDENTITY);
     }
-    c.bench_function("snapshot/build 200k entities, parallel", |b| b.iter(|| rts_core_engine::engine::snapshot::build_where(black_box(&big), None, &mut out, |_| true)));
+    c.bench_function("snapshot/build 200k entities, parallel", |b| b.iter(|| rts_core_engine::engine::snapshot::build_where(black_box(&big), None, 0, &mut out, |_| true)));
     drop(big);
     // A map-like world: 5k static props (sent once, then as changes) and 1k
     // units; each snapshot builds only the units' views.
@@ -1450,7 +1450,7 @@ fn snapshot(c: &mut Criterion) {
         world.spawn(kind, bk, String::new(), Some(1), FxVec3 { x, y: Fx::ZERO, z }, FxQuat::IDENTITY);
     }
     c.bench_function("snapshot/build dynamic, 5k props + 1k units", |b| {
-        b.iter(|| rts_core_engine::engine::snapshot::build_where(black_box(&world), None, &mut out, |e| e.kind != EntityKind::Prop))
+        b.iter(|| rts_core_engine::engine::snapshot::build_where(black_box(&world), None, 0, &mut out, |e| e.kind != EntityKind::Prop))
     });
 }
 
@@ -1472,7 +1472,7 @@ fn poses(c: &mut Criterion) {
         }
     }
     let (mut views, hidden, mut ops, mut out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    snapshot::build(&world, None, &mut views);
+    snapshot::build(&world, None, 0, &mut views);
     c.bench_function("snapshot/poses 3000 manipulators", |b| {
         b.iter(|| {
             snapshot::manipulator_poses(black_box(&manips), None, &world, |_| 0, &mut ops);
@@ -1510,7 +1510,7 @@ fn poses(c: &mut Criterion) {
             tanks.add(id, ManipulatorKind::Animator(idle));
         }
         let mut big_views = Vec::new();
-        snapshot::build(&big, None, &mut big_views);
+        snapshot::build(&big, None, 0, &mut big_views);
         c.bench_function("snapshot/poses 120k manipulators of 40k units", |b| {
             b.iter(|| {
                 snapshot::manipulator_poses(black_box(&tanks), None, &big, |_| 0, &mut ops);

@@ -2057,7 +2057,7 @@ fn unselected_acu_work_progress_follows_the_sim() {
     // snapshot for `GetUnitById`, the held ones refreshed; none selected.
     let mut views: Vec<EntityView> = Vec::new();
     let mut beat = |engine: &engine::Engine| {
-        snapshot::build(&engine.sim_lua().app_data_ref::<EntityWorld>().unwrap(), None, &mut views);
+        snapshot::build(&engine.sim_lua().app_data_ref::<EntityWorld>().unwrap(), None, 0, &mut views);
         let one_blueprint = views.iter().map(|e| EntityView { blueprint: 0, ..*e }).collect();
         vm.set_world(rts_core_engine::ui::UiWorld::from_views(one_blueprint, vec!["uel0001".into()]));
         vm.refresh_held_units(&[]).unwrap();
@@ -3529,6 +3529,90 @@ fn pip_requests_follow_the_focus_army() {
     assert_eq!(shown(&format!("PiP.Reasons.acu_death = {{ zoom = 40 }} {}", send(&[request(2, "acu_death", 7), request(4, "mod_event", 8)]))), 2, "observers see every side, and a mod's reason");
 }
 
+/// A popup keeps its distance from the screen's edges when the screen
+/// changes size: where it opens by itself, and where a player dragged it
+/// (from the nearest edges); so does the next one to open there.
+#[test]
+fn pip_popups_stay_by_their_edge_when_the_screen_resizes() {
+    use rts_core_engine::ui::controls::{Modifiers, MouseEvent};
+    let Some(vm) = vm() else { return };
+    vm.set_screen(1280.0, 720.0).unwrap();
+    vm.set_focus_army(1).unwrap();
+    vm.start_hud().expect("game interface");
+    // (The score panel, which the popup lines up with, slides in and out.)
+    let settle = || (0..180).for_each(|_| vm.frame(1.0 / 60.0).unwrap());
+    settle();
+    vm.lua().load("import('/lua/ui/game/score.lua').ToggleScoreControl(true)").exec().unwrap();
+    settle();
+    let show = || vm.lua().load("import('/lua/ui/game/pip.lua').Show { id = 'test', position = { 100, 20, 100 }, title = 'Test' }").exec().unwrap();
+    // The popup's left, top, right, bottom, then the screen's right and bottom.
+    let edges = || -> [f32; 6] {
+        vm.frame(1.0 / 60.0).unwrap();
+        vm.lua().load("local p = import('/lua/ui/game/pip.lua').Popups()[1] local f = GetFrame(0) return { p.Left(), p.Top(), p.Right(), p.Bottom(), f.Right(), f.Bottom() }").eval().unwrap()
+    };
+    let near = |a: [f32; 4], b: [f32; 4], what: &str| assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1.0), "{what}: {a:?}, not {b:?}");
+    let right_bottom = |e: [f32; 6]| [e[4] - e[2], e[5] - e[3], e[2] - e[0], e[3] - e[1]];
+    let sizes = [(1920.0, 1080.0), (1024.0, 768.0), (1280.0, 720.0)];
+
+    show();
+    let opened = right_bottom(edges());
+    for (w, h) in sizes {
+        vm.set_screen(w, h).unwrap();
+        near(right_bottom(edges()), opened, "never moved, open");
+        show();
+        near(right_bottom(edges()), opened, "never moved, the next one");
+    }
+
+    // The score panel put away, off the screen: the popup stays on it.
+    let toggle_score = || vm.lua().load("import('/lua/ui/game/score.lua').ToggleScoreControl()").exec().unwrap();
+    toggle_score();
+    settle();
+    let e = edges();
+    assert!(e[0] >= 0.0 && e[2] <= e[4], "open while the score panel is put away: {e:?}");
+    show();
+    let e = edges();
+    assert!(e[0] >= 0.0 && e[2] <= e[4], "opened with the score panel away: {e:?}");
+    toggle_score();
+    settle();
+    near(right_bottom(edges()), opened, "the score panel back");
+
+    // Dragged by its title bar.
+    let drag = |dx: f32, dy: f32| {
+        let e = edges();
+        let (x, y) = (e[0] + 100.0, e[1] + 20.0);
+        let left = Modifiers { left: true, ..Default::default() };
+        for (event, x, y, m) in [
+            (MouseEvent::Move, x, y, Modifiers::default()),
+            (MouseEvent::Press(1), x, y, left),
+            (MouseEvent::Move, x + dx / 2.0, y + dy / 2.0, left),
+            (MouseEvent::Move, x + dx, y + dy, left),
+            (MouseEvent::Release(1), x + dx, y + dy, Modifiers::default()),
+        ] {
+            vm.mouse(event, x, y, m).unwrap();
+            vm.frame(1.0 / 60.0).unwrap();
+        }
+        let to = edges();
+        near([to[0], to[1], to[2], to[3]], [e[0] + dx, e[1] + dy, e[2] + dx, e[3] + dy], "dragged");
+        to
+    };
+    let moved = right_bottom(drag(-30.0, 40.0));
+    for (w, h) in sizes {
+        vm.set_screen(w, h).unwrap();
+        near(right_bottom(edges()), moved, "moved by the right edge, open");
+        show();
+        near(right_bottom(edges()), moved, "moved by the right edge, the next one");
+    }
+    let left_top = |e: [f32; 6]| [e[0], e[1], e[2] - e[0], e[3] - e[1]];
+    let e = edges();
+    let moved = left_top(drag(50.0 - e[0], 90.0 - e[1]));
+    for (w, h) in sizes {
+        vm.set_screen(w, h).unwrap();
+        near(left_top(edges()), moved, "moved to the left edge, open");
+        show();
+        near(left_top(edges()), moved, "moved to the left edge, the next one");
+    }
+}
+
 /// The create-unit (cheat) dialog sorts units by layer from the registered
 /// `Physics.BuildOnLayerCaps` text: naval structures go under sea,
 /// not land. Only the two Land+Air structures (`'17'`) aren't identified:
@@ -4685,4 +4769,38 @@ fn mods_manager_search_from_the_lobby() {
         run(0.1);
     }
     assert_eq!(listed(), 1, "typing 'brew' leaves BrewLAN");
+}
+
+/// An icon mod the player selected gives its units other strategic icons in
+/// the interface's blueprints, by FAF's own `mod_icons.lua` rules (a list,
+/// and a function given the units); one not selected changes nothing.
+#[test]
+fn an_icon_mod_changes_strategic_icons() {
+    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else { return };
+    let vault = std::env::temp_dir().join(format!("icon_mods_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&vault);
+    for (folder, uid, icons) in [
+        ("Big Icons", "big-1", "UnitIconAssignments = { { BlueprintId = 'UEL0001', IconSet = 'icon_big' } }\nfunction ScriptedIconAssignments(units, projectiles, icons)\n local out = {}\n for id, bp in units do if id == 'ueb0101' and table.getn(icons) == 1 then table.insert(out, { BlueprintId = id, IconSet = bp.StrategicIconName }) end end\n return out\nend"),
+        ("other", "other-1", "UnitIconAssignments = { { BlueprintId = 'UAL0001', IconSet = 'icon_other' } }"),
+    ] {
+        let dir = vault.join("mods").join(folder);
+        std::fs::create_dir_all(dir.join("custom-strategic-icons")).unwrap();
+        std::fs::write(dir.join("custom-strategic-icons/icon_big_rest.dds"), "").unwrap();
+        std::fs::write(dir.join("mod_info.lua"), format!("name = '{folder}'\nuid = '{uid}'\nversion = 1\nauthor = 'me'\nui_only = true\n")).unwrap();
+        std::fs::write(dir.join("mod_icons.lua"), icons).unwrap();
+    }
+    let engine = data.engine_with_vault(Some(&vault));
+    let all = Arc::new(engine::mods::discover(&engine.vfs.read().unwrap()));
+    let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
+    vm.lua().load("SetPreference('active_mods', { ['big-1'] = true })").exec().unwrap();
+    vm.activate_session_mods(&engine::mods::SessionMods { all, ..Default::default() }).expect("mods");
+    vm.init().expect("init");
+    let icons = vm.mod_icons().expect("icons");
+    assert_eq!(icons.keys().collect::<Vec<_>>(), ["ueb0101", "uel0001"]);
+    assert_eq!(icons["uel0001"], "big icons/icon_big");
+    assert!(icons["ueb0101"].starts_with("big icons/icon_factory"), "{icons:?}");
+    assert!(engine.vfs.read().unwrap().contains("/textures/ui/common/game/strategicicons/big icons/icon_big_rest.dds"));
+    let left: bool = vm.lua().load("return DiskFindFiles('/preferences', 'Game.prefs')[1] == nil").eval().unwrap();
+    assert!(left, "the pre-game data is only there while blueprints load");
+    let _ = std::fs::remove_dir_all(&vault);
 }

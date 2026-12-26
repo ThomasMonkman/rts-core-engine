@@ -19,7 +19,7 @@
 //      fragments behind a later icon's opaque texel, which never reach the
 //      picture (an opaque texel replaces what is under it).
 // The picture is the same, pixel for pixel.
-import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, IconEntry, NONE, ARMY_SHIFT, KIND_PROJECTILE, FUEL_SHIFT, FUEL_FULL, FUEL_NONE, icon_shown, bar_shown, instance_position, view_pixel, row_kind};
+import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, IconEntry, NONE, ARMY_SHIFT, KIND_PROJECTILE, FUEL_SHIFT, FUEL_FULL, FUEL_NONE, BADGE_PAUSED, BADGE_STUNNED, icon_shown, badges_shown, bar_shown, instance_position, view_pixel, row_kind};
 
 // The interface's group 0 (`ui.wesl`): the target's size.
 struct Screen { size: vec2<f32>, linear_target: f32, pad: f32 };
@@ -89,6 +89,45 @@ fn order_depth(index: u32, nearer: u32) -> f32 {
     return icon_vertex(k, count - 1u - min(instance, count - 1u), 0u);
 }
 
+// A unit's badges, the second (pause) and third (stun) quads of its icon's
+// instance, drawn after it: the texture as it is, at its own size, opaque
+// however faded the icon, centred on the unit's place (MohoEngine.dll
+// 0x10422394 and 0x10422495).
+fn badge_vertex(quad: u32, k: u32, slot: u32, depth: f32) -> VOut {
+    var o: VOut;
+    o.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    o.uv = vec2<f32>(0.0);
+    o.color = vec4<f32>(1.0);
+    o.mode = 1u;
+    let row = rows[slot];
+    let bit = select(BADGE_STUNNED, BADGE_PAUSED, quad == 1u);
+    let entry = select(frame.tables.z, frame.tables.y, quad == 1u);
+    if (entry == NONE || (badges_shown(frame, view, row.flags, row.mesh_tick) & bit) == 0u) {
+        return o;
+    }
+    let at = view_pixel(view, instance_position(instances[slot]));
+    let state = entries[entry].states[0];
+    if (at.z == 0.0 || (state.y & 0xffffu) == 0u) {
+        return o;
+    }
+    let half = half_size(state);
+    let lt = vec2<f32>(rnd(at.x - half.x), rnd(at.y - half.y));
+    let rb = lt + vec2<f32>(rnd(2.0 * half.x), rnd(2.0 * half.y));
+    let a = max(lt, view.clip.xy);
+    let b = min(rb, view.clip.zw);
+    if (b.x <= a.x || b.y <= a.y) {
+        return o;
+    }
+    let right = k == 1u || k == 4u || k == 5u;
+    let bottom = k == 2u || k == 3u || k == 5u;
+    let p = vec2<f32>(select(a.x, b.x, right), select(a.y, b.y, bottom));
+    let uv = (p - lt) / max(rb - lt, vec2<f32>(1e-6));
+    let texel = vec2<f32>(f32(state.x & 0xffffu), f32(state.x >> 16u)) + uv * vec2<f32>(f32(state.y & 0xffffu), f32(state.y >> 16u));
+    o.pos = vec4<f32>(p.x / screen.size.x * 2.0 - 1.0, 1.0 - p.y / screen.size.y * 2.0, depth, 1.0);
+    o.uv = texel / frame.blend.w;
+    return o;
+}
+
 fn icon_vertex(k: u32, index: u32, nearer: u32) -> VOut {
     var o: VOut;
     // (A collapsed quad: nothing drawn.)
@@ -98,6 +137,13 @@ fn icon_vertex(k: u32, index: u32, nearer: u32) -> VOut {
     o.mode = 0u;
     let depth = order_depth(index, nearer);
     let slot = visible[view.kind.y * frame.lists.y + index];
+    if (k >= 6u) {
+        // (No occluders: a badge is over its own icon, and few.)
+        if (nearer == 0u) {
+            return o;
+        }
+        return badge_vertex(k / 6u, k % 6u, slot, depth);
+    }
     let row = rows[slot];
     let bp = blueprints[row.blueprint + select(0u, frame.lists.w, row_kind(row.flags) == KIND_PROJECTILE)];
     var cutoff = 3.0e38;

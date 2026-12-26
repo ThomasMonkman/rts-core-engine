@@ -22,7 +22,7 @@
 // scheduling. Here B to D are the strategic icons'; the meshes' are the same
 // passes over the mesh order (`mesh_compute.wesl`), and the bones of what
 // they list are posed after them (`pose.wesl`).
-import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, OpRecord, VIEWS, ICON_LISTS, PROJECTILE_LIST, BAR_LIST, BAR_REACH, ALIVE, NEW, LAUNCHED, BUILDING, KIND_PROJECTILE, ARMY_SHIFT, NONE, OPTION_REST_POSE, icon_shown, bar_shown, in_frustum, instance_position, view_pixel, row_kind};
+import package::table::{Row, Instance, Frame, CullView, Blueprint, Family, OpRecord, VIEWS, ICON_LISTS, PROJECTILE_LIST, BAR_LIST, BAR_REACH, ALIVE, NEW, LAUNCHED, BUILDING, KIND_PROJECTILE, ARMY_SHIFT, NONE, OPTION_REST_POSE, MESH_TICK, icon_shown, badges_shown, bar_shown, in_frustum, instance_position, view_pixel, row_kind};
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> views: array<CullView, VIEWS>;
@@ -135,7 +135,7 @@ fn slerp(a: vec4<f32>, b_in: vec4<f32>, t: f32) -> vec4<f32> {
     let health = f32(row.health_build & 0xffffu) / 65535.0;
     // The mesh's age in ticks (moho's `time - material.x`), from the tick
     // the entity took it, drawn or not.
-    let age = max(frame.time.x - f32(row.mesh_tick), 0.0);
+    let age = max(frame.time.x - f32(row.mesh_tick & MESH_TICK), 0.0);
     o.misc = vec4<f32>(fract(scroll), health, age);
     // Its run of the bone palette: its family's, by its place among the
     // family's posed entities.
@@ -190,7 +190,8 @@ fn is_selected(slot: u32) -> bool {
                 out[v * ICON_LISTS + BAR_LIST] |= 1u << j;
             }
             let show = icon_shown(frame, view, row.flags, row.position, row.mesh, bp, cutoff, selected, slot == frame.counts.z);
-            if (!show.shown) {
+            // (Its badges show without its icon too: `icons.wesl`.)
+            if (!show.shown && badges_shown(frame, view, row.flags, row.mesh_tick) == 0u) {
                 continue;
             }
             // Off the view by more than an icon: not listed.
@@ -267,7 +268,8 @@ fn count_blocks() -> u32 {
     let cap = frame.lists.y;
     icons = min(icons, cap);
     run = clamp(run, icons, cap);
-    draw_args[view * 4u] = 6u;
+    // (With badges about, two more quads an icon: `icons.wesl`.)
+    draw_args[view * 4u] = select(6u, 18u, frame.tables.w != 0u);
     draw_args[view * 4u + 1u] = icons;
     draw_args[view * 4u + 2u] = 0u;
     draw_args[view * 4u + 3u] = 0u;

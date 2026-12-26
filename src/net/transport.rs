@@ -28,6 +28,7 @@ use iroh::endpoint::{Connection, presets};
 use iroh::{Endpoint, EndpointId};
 
 use super::conditioner::{Dir, Fate, HoldQueue, fate};
+use super::udp_recv::TimedUdp;
 use super::wire::PathKind;
 
 /// The game's QUIC protocol id: peers on anything else are refused.
@@ -82,7 +83,7 @@ pub fn format_code(id: EndpointId) -> String {
 }
 
 pub struct Transport {
-    udp: UdpSocket,
+    udp: TimedUdp,
     iroh: Option<Arc<Iroh>>,
     /// Sends held by the [conditioner](super::conditioner), for the
     /// `net-hold` thread to make when due.
@@ -130,10 +131,9 @@ fn spawn_holder(udp: UdpSocket, iroh: Option<Arc<Iroh>>) -> Sender<(std::time::I
 }
 
 impl Transport {
-    /// `udp` with its read timeout set (the network thread's poll). With
-    /// `iroh`, an endpoint is bound too (a failure only logs: LAN play
+    /// Over `udp` (whose wait is the network thread's poll). With `iroh`, an endpoint is bound too (a failure only logs: LAN play
     /// still works).
-    pub fn new(udp: UdpSocket, iroh: bool) -> Transport {
+    pub fn new(udp: TimedUdp, iroh: bool) -> Transport {
         let iroh = if iroh {
             Iroh::start().map_err(|e| tracing::warn!(error = %e, "network: iroh unavailable (internet join codes off)")).ok()
         } else {
@@ -172,7 +172,7 @@ impl Transport {
     }
 
     /// The next packet: a held one now due, one iroh already delivered,
-    /// else from the UDP socket (waiting up to its read timeout). The
+    /// else from the UDP socket (waiting up to its `wait`). The
     /// conditioner may drop or hold what arrives.
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let deliver = |buf: &mut [u8], data: &[u8], from: SocketAddr| {

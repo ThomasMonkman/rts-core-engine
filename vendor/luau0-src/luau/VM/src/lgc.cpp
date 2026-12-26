@@ -868,6 +868,8 @@ static size_t clearupvals(lua_State* L)
     return work;
 }
 
+static size_t clearweak(lua_State* L, bool onego); // RTS-CORE-ENGINE PARMARK
+
 static size_t atomic(lua_State* L, bool onego = false)
 {
     global_State* g = L->global;
@@ -929,7 +931,7 @@ static size_t atomic(lua_State* L, bool onego = false)
     work += convergeephemerons(g);
 
     // remove collected objects from weak tables
-    work += cleartable(L, g->weak);
+    work += clearweak(L, onego);
     g->weak = NULL;
     work += cleartable(L, g->ephemeron);
     g->ephemeron = NULL;
@@ -1267,6 +1269,21 @@ const uint8_t kBlack = uint8_t(bitmask(BLACKBIT));
 std::atomic<lua_ParallelRun> parrun{nullptr};
 std::atomic<int> parthreads{1};
 std::atomic<size_t> parminbytes{0};
+
+// The weak tables a parallel mark found, for `clearweak` (not on `g->weak`:
+// linking and following a list of 100,000 tables is a cache miss each).
+// Filled and emptied within one collection, on its thread.
+thread_local std::vector<GCObject*> parweak;
+
+struct ParClear
+{
+    global_State* g = nullptr;
+    std::atomic<size_t> next{0};
+    std::mutex m;
+    std::vector<LuaTable*> shrinkable; // tables that may be resized (it allocates)
+    const std::vector<GCObject*>* tables = nullptr;
+};
+const size_t kClearBatch = 32;
 } // namespace
 
 void lua_rts_gcparallel(lua_ParallelRun run, int threads, size_t minbytes)
@@ -1611,11 +1628,7 @@ static void parmark(lua_State* L, lua_ParallelRun run, int threads)
 
     for (ParWorker& w : p.workers)
     {
-        for (GCObject* o : w.weak)
-        {
-            gco2h(o)->gclist = g->weak;
-            g->weak = o;
-        }
+        parweak.insert(parweak.end(), w.weak.begin(), w.weak.end());
         for (GCObject* o : w.ephemeron)
         {
             gco2h(o)->gclist = g->ephemeron;
@@ -1629,6 +1642,87 @@ static void parmark(lua_State* L, lua_ParallelRun run, int threads)
         for (lua_State* th : w.shrink)
             shrinkstack(th);
     }
+}
+
+// `cleartable` for one table, on a worker. It writes to its own table only,
+// and to the mark bytes of strings, which every writer sets alike; whether
+// anything else is dead was settled by the mark. So the outcome doesn't
+// depend on the threads.
+static void pclear(ParClear& c, LuaTable* h)
+{
+    if (const char* modev = ptablemode(c.g, h))
+    {
+        if (strchr(modev, 's'))
+        {
+            std::lock_guard<std::mutex> lk(c.m);
+            c.shrinkable.push_back(h);
+            return;
+        }
+    }
+    int i = h->sizearray;
+    while (i--)
+    {
+        TValue* o = &h->array[i];
+        if (!iscollectable(o) || !pwhite(gcvalue(o)))
+            continue;
+        if (ttisstring(o))
+            psetbits(gcvalue(o), 0, kWhite);
+        else
+            setnilvalue(o);
+    }
+    i = sizenode(h);
+    while (i--)
+    {
+        LuaNode* n = gnode(h, i);
+        if (ttisnil(gval(n)))
+            continue;
+        if (pdeadside(ttype(gkey(n)), gkey(n)->value.gc) || pdeadside(ttype(gval(n)), gval(n)->value.gc))
+        {
+            setnilvalue(gval(n));
+            removeentry(n);
+            continue;
+        }
+        if (ttisstring(gkey(n)) && pwhite(gkey(n)->value.gc))
+            psetbits(gkey(n)->value.gc, 0, kWhite);
+        if (ttisstring(gval(n)) && pwhite(gval(n)->value.gc))
+            psetbits(gval(n)->value.gc, 0, kWhite);
+    }
+}
+
+static void parclearworker(void* ctx, int)
+{
+    ParClear& c = *static_cast<ParClear*>(ctx);
+    size_t count = c.tables->size();
+    for (;;)
+    {
+        size_t from = c.next.fetch_add(kClearBatch, std::memory_order_relaxed);
+        if (from >= count)
+            return;
+        for (size_t i = from; i < count && i < from + kClearBatch; i++)
+            pclear(c, gco2h((*c.tables)[i]));
+    }
+}
+
+// Clears the dead entries of the weak tables: those a parallel mark found on
+// the embedder's threads, the rest (`g->weak`) here.
+static size_t clearweak(lua_State* L, bool onego)
+{
+    global_State* g = L->global;
+    lua_ParallelRun run = parrun.load();
+    if (onego && run && !parweak.empty())
+    {
+        ParClear c;
+        c.g = g;
+        c.tables = &parweak;
+        run(parthreads.load(), parclearworker, &c);
+        for (LuaTable* h : c.shrinkable)
+        {
+            h->gclist = g->weak;
+            g->weak = obj2gco(h);
+        }
+        parweak.clear();
+    }
+    return cleartable(L, g->weak);
 }
 
 void luaC_fullgc(lua_State* L)

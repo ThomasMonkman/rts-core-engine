@@ -108,6 +108,23 @@ pub mod order_flags {
     /// it an attack on the ground, not an attack-move (MohoEngine.dll
     /// 0x103e7960 reads UserUnit +0x1b8).
     pub const GROUND_FIRE: u8 = 4;
+    /// Paused, or with an ability switched off: what moho draws its pause
+    /// badge for (`switched_off`).
+    pub const PAUSED: u8 = 8;
+    /// Stunned now.
+    pub const STUNNED: u8 = 16;
+}
+
+/// Is `u` paused, or one of its toggles off? Moho's pause badge
+/// (MohoEngine.dll 0x104206e6..0x104207a3): the shield's script bit clear,
+/// or the jamming, intel, production, stealth, generic or cloak one set
+/// (those bits switch theirs off), each only with its toggle cap. The weapon
+/// and special toggles don't count.
+fn switched_off(u: &crate::engine::sim::entity::UnitData) -> bool {
+    const SHIELD: u32 = 1;
+    const OFF_WHEN_SET: u32 = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 8;
+    let bits = u.script_bits as u32;
+    u.paused || u.toggle_caps & SHIELD & !bits != 0 || u.toggle_caps & bits & OFF_WHEN_SET != 0
 }
 
 /// [`Snapshot::blueprint_order_categories`] bits: the categories moho's
@@ -964,8 +981,8 @@ pub struct Snapshot {
     /// The renderer stops drawing an order ahead of the sim from here.
     pub local_acked: u64,
     /// Wall time the sim spent on this tick, ms, up to sending this
-    /// snapshot (display only: measured outside sim state, never fed back
-    /// into it).
+    /// snapshot, and on the last one after sending its own (display only:
+    /// measured outside sim state, never fed back into it).
     pub tick_ms: f32,
     pub entities: Vec<EntityView>,
     /// Present when the terrain changed since the last snapshot (and in the
@@ -994,6 +1011,9 @@ pub struct Snapshot {
     pub blueprint_unselectable: Option<Arc<Vec<bool>>>,
     /// Each blueprint's `StrategicIconName` (empty: none), same index.
     pub blueprint_icons: Option<Arc<Vec<String>>>,
+    /// The stock icon name each blueprint's radar contact takes its shape
+    /// from ([`contact_icon`]; empty: no icon), same index.
+    pub blueprint_contacts: Option<Arc<Vec<String>>>,
     /// Each blueprint's `Display.IconFadeInZoom`: the camera zoom from
     /// which its strategic icon shows (over the mesh, while that still
     /// draws), same index.
@@ -1251,6 +1271,8 @@ pub struct SnapshotSink {
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
     tx: SyncSender<Snapshot>,
     tick: u64,
+    /// The last tick's time after its snapshot went ([`spent_after`]).
+    after: std::time::Duration,
     terrain_version: Option<u32>,
     sent_blueprints: bool,
     /// `Armies::alliance_version` last sent.
@@ -1355,7 +1377,7 @@ pub fn channel() -> (SnapshotSink, Receiver<Snapshot>, SharedDebugRequest) {
 
 impl SnapshotSink {
     fn new(tx: SyncSender<Snapshot>, in_flight: Arc<std::sync::atomic::AtomicUsize>, request: SharedDebugRequest) -> Self {
-        SnapshotSink { in_flight, tx, tick: 0, terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, answered: Default::default(), grid_key: None, grid: None, fog: Default::default(), seat_fog: Default::default(), sent_game_over: false, resyncing: false, consumer: None }
+        SnapshotSink { in_flight, tx, tick: 0, after: Default::default(), terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, answered: Default::default(), grid_key: None, grid: None, fog: Default::default(), seat_fog: Default::default(), sent_game_over: false, resyncing: false, consumer: None }
     }
 
     /// The same channel to the renderer for another session, with nothing
@@ -1456,7 +1478,8 @@ pub fn fx_f32(v: crate::engine::sim::math::Fx) -> f32 {
     v.to_bits() as f32 * (1.0 / 4_294_967_296.0)
 }
 
-fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::engine::sim::category::CategorySet>) -> EntityView {
+/// `tick`: the sim's now (a stun lasts until one).
+fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::engine::sim::category::CategorySet>, tick: u64) -> EntityView {
     let kind = match e.kind {
         EntityKind::Unit if e.cold.killed => ViewKind::Dying,
         EntityKind::Unit if e.category_index.zip(structure).is_some_and(|(i, s)| s.contains(i)) => ViewKind::Structure,
@@ -1510,7 +1533,9 @@ fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::eng
             let upgrading = *UPGRADING.get_or_init(|| crate::engine::sim::unit_state::UnitStates::mask(&["Upgrading"]));
             (if u.capturable { order_flags::CAPTURABLE } else { 0 })
                 | (if u.states.any(upgrading) { order_flags::UPGRADING } else { 0 })
-                | if u.fire_state == 2 { order_flags::GROUND_FIRE } else { 0 }
+                | (if u.fire_state == 2 { order_flags::GROUND_FIRE } else { 0 })
+                | (if switched_off(u) { order_flags::PAUSED } else { 0 })
+                | if u.stunned_until > tick { order_flags::STUNNED } else { 0 }
         }),
     }
 }
@@ -1519,6 +1544,7 @@ fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::eng
 pub fn build(
     world: &EntityWorld,
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     out: &mut Vec<EntityView>,
 ) {
     out.clear();
@@ -1527,7 +1553,7 @@ pub fn build(
     // in parallel measured 3x slower in game: rayon's wake + unindexed
     // collect for ~150 us of work.)
     out.reserve(world.len());
-    out.extend(world.iter().filter(|e| !e.destroyed && drawn(e) && !stored(e)).map(|e| view_of(e, structure)));
+    out.extend(world.iter().filter(|e| !e.destroyed && drawn(e) && !stored(e)).map(|e| view_of(e, structure, tick)));
 }
 
 /// Shield entities are drawn only while their bubble mesh is on (FAF sets
@@ -1546,6 +1572,7 @@ fn stored(e: &crate::engine::sim::entity::Entity) -> bool {
 pub fn build_where(
     world: &EntityWorld,
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     out: &mut Vec<EntityView>,
     pick: impl Fn(&crate::engine::sim::entity::Entity) -> bool + Sync,
 ) {
@@ -1554,7 +1581,7 @@ pub fn build_where(
     let keep = |e: &&crate::engine::sim::entity::Entity| !e.destroyed && drawn(e) && !stored(e) && pick(e);
     let all = world.as_slice();
     if !parallel(all.len(), VIEWS_PARALLEL_MIN) {
-        out.extend(all.iter().filter(keep).map(|e| view_of(e, structure)));
+        out.extend(all.iter().filter(keep).map(|e| view_of(e, structure, tick)));
         return;
     }
     // Chunks in parallel, appended in id order.
@@ -1562,7 +1589,7 @@ pub fn build_where(
         .par_chunks(VIEWS_CHUNK)
         .map(|chunk| {
             let _s = crate::prof_span!("snapshot entities (worker)");
-            chunk.iter().filter(keep).map(|e| view_of(e, structure)).collect()
+            chunk.iter().filter(keep).map(|e| view_of(e, structure, tick)).collect()
         })
         .collect();
     out.reserve(chunks.iter().map(Vec::len).sum());
@@ -2434,6 +2461,38 @@ fn blueprint_icons(lua: &mlua::Lua, ids: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The icon name a radar contact's shape is read from: a stock name
+/// (`icon_<class>...`) says its class itself; a mod's own icon
+/// (`<mod>/<icon>`) doesn't, so the unit's `Physics.MotionType` does.
+fn contact_icon(icon: &str, motion: Option<&str>) -> String {
+    if icon.is_empty() || icon.starts_with("icon_") {
+        return icon.to_owned();
+    }
+    match motion {
+        Some("RULEUMT_None") => "icon_structure",
+        Some("RULEUMT_Water" | "RULEUMT_SurfacingSub") => "icon_ship",
+        Some("RULEUMT_Air") => "icon_fighter",
+        _ => "icon_land",
+    }
+    .to_owned()
+}
+
+fn blueprint_contacts(lua: &mlua::Lua, ids: &[String], icons: &[String]) -> Vec<String> {
+    use mlua::prelude::*;
+    let bps: Option<LuaTable> = lua.globals().raw_get("__blueprints").ok().flatten();
+    ids.iter()
+        .zip(icons)
+        .map(|(id, icon)| {
+            let motion = bps
+                .as_ref()
+                .and_then(|b| b.raw_get::<Option<LuaTable>>(id.as_str()).ok().flatten())
+                .and_then(|bp| bp.raw_get::<Option<LuaTable>>("Physics").ok().flatten())
+                .and_then(|p| p.raw_get::<Option<String>>("MotionType").ok().flatten());
+            contact_icon(icon, motion.as_deref())
+        })
+        .collect()
+}
+
 /// `Display.IconFadeInZoom` of each blueprint: the camera zoom its
 /// strategic icon shows from. 130 (nearly every unit's) when unset.
 fn blueprint_icon_zoom(lua: &mlua::Lua, ids: &[String]) -> Vec<f32> {
@@ -3130,6 +3189,7 @@ fn world_views(
     weapons: Option<&crate::engine::sim::weapon::Weapons>,
     clips: (&mut std::collections::HashMap<String, u32>, &mut Vec<String>),
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     out: &mut WorldViews,
 ) {
     let WorldViews { ops, hidden, entities, poses } = out;
@@ -3157,7 +3217,7 @@ fn world_views(
         },
         || {
             let _s = crate::prof_span!("snapshot entities");
-            build_where(world, structure, entities, |_| true);
+            build_where(world, structure, tick, entities, |_| true);
         },
     );
     crate::prof_plot!("snapshot hidden bones", hidden.len());
@@ -3197,6 +3257,7 @@ fn world_views_serial(
     weapons: Option<&crate::engine::sim::weapon::Weapons>,
     clips: (&mut std::collections::HashMap<String, u32>, &mut Vec<String>),
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     out: &mut WorldViews,
 ) {
     let WorldViews { ops, hidden, entities, poses } = out;
@@ -3215,7 +3276,7 @@ fn world_views_serial(
         ops.sort_by_key(|(owner, _)| *owner);
     }
     let posed = |id: u32| ops.binary_search_by_key(&id, |(o, _)| *o).is_ok() || hidden.binary_search_by_key(&id, |(o, _)| *o).is_ok();
-    build_where(world, structure, entities, |e| e.kind != EntityKind::Prop || posed(e.id));
+    build_where(world, structure, tick, entities, |e| e.kind != EntityKind::Prop || posed(e.id));
     attach_poses(entities, ops, hidden, poses);
 }
 
@@ -3235,6 +3296,7 @@ fn check_against_serial(
     weapons: Option<&crate::engine::sim::weapon::Weapons>,
     clips: (&mut std::collections::HashMap<String, u32>, &mut Vec<String>),
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     presentation: Option<&crate::engine::sim::presentation::Presentation>,
     beams: Option<&crate::engine::api::beam::Beams>,
     built: &WorldViews,
@@ -3245,7 +3307,7 @@ fn check_against_serial(
     static CHECKED: AtomicU64 = AtomicU64::new(0);
     FORCE_SERIAL.store(true, Ordering::Relaxed);
     let mut serial = WorldViews { ops: Vec::new(), hidden: Vec::new(), entities: Vec::new(), poses: Vec::new() };
-    world_views_serial(world, owners, manips, weapons, clips, structure, &mut serial);
+    world_views_serial(world, owners, manips, weapons, clips, structure, tick, &mut serial);
     let (mut serial_effects, mut serial_curves) = (Vec::new(), Vec::new());
     if let Some(p) = presentation {
         effect_views_with(world, p, beams, &mut serial_effects, &mut serial_curves);
@@ -3267,12 +3329,20 @@ fn check_against_serial(
 /// End of tick: offer a snapshot if a renderer is attached. `started` is
 /// when the tick began: the snapshot's `tick_ms` (the renderer's status bar)
 /// is taken as the last thing before it is sent, so it covers the whole
-/// tick, this build included.
+/// tick, this build included, but for what comes after ([`spent_after`]).
 pub fn publish(lua: &mlua::Lua, started: std::time::Instant) {
     // Renderer-only work: it must not move the gcid counter (a run with a
     // window and one without are the same game; `docs/architecture/replays.md`).
     let _frozen = has_sink(lua).then(|| crate::engine::lua::heap_snapshot::FrozenGcids::new(lua));
     offer(lua, Some(started), true);
+}
+
+/// The tick just published went on for `time` (the Lua garbage collection):
+/// counted in the next snapshot's `tick_ms`. Display only.
+pub fn spent_after(lua: &mlua::Lua, time: std::time::Duration) {
+    if let Some(mut sink) = lua.app_data_mut::<SnapshotSink>() {
+        sink.after = time;
+    }
 }
 
 /// Offers the current tick's snapshot again (no tick advance): while the sim
@@ -3368,6 +3438,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
         let presentation = lua.app_data_ref::<crate::engine::sim::presentation::Presentation>();
         let beams = lua.app_data_ref::<crate::engine::api::beam::Beams>();
+        let tick_now = snap.sim_tick;
         let mut out = WorldViews { ops: std::mem::take(&mut sink.pose_ops), hidden: std::mem::take(&mut sink.hidden), entities: Vec::new(), poses: Vec::new() };
         let (mut effects, mut curves) = (Vec::new(), Vec::new());
         {
@@ -3378,7 +3449,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             // built side by side (each splits further when large), so the
             // sim thread doesn't wait for one after the other.
             rayon::join(
-                || world_views(world, owners.as_deref_mut(), manips, weapons, (&mut *clip_ids, &mut *clips), structure, &mut out),
+                || world_views(world, owners.as_deref_mut(), manips, weapons, (&mut *clip_ids, &mut *clips), structure, tick_now, &mut out),
                 || {
                     if let Some(p) = presentation {
                         let _s = crate::prof_span!("snapshot effects");
@@ -3387,7 +3458,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
                 },
             );
             if check_enabled() {
-                check_against_serial(world, owners, manips, weapons, (clip_ids, clips), structure, presentation, beams, &out, &effects, &curves);
+                check_against_serial(world, owners, manips, weapons, (clip_ids, clips), structure, tick_now, presentation, beams, &out, &effects, &curves);
             }
         }
         crate::prof_plot!("snapshot effects", effects.len());
@@ -3422,12 +3493,12 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             );
             if !sink.sent_props {
                 let mut props = Vec::new();
-                build_where(world, structure, &mut props, |e| e.kind == EntityKind::Prop);
+                build_where(world, structure, snap.sim_tick, &mut props, |e| e.kind == EntityKind::Prop);
                 snap.props = Some(Arc::new(props));
             } else {
                 snap.prop_changes = prop_ids
                     .iter()
-                    .map(|&id| (id, world.get(id).filter(|e| !e.destroyed && e.kind == EntityKind::Prop).map(|e| view_of(e, structure))))
+                    .map(|&id| (id, world.get(id).filter(|e| !e.destroyed && e.kind == EntityKind::Prop).map(|e| view_of(e, structure, tick_now))))
                     .collect();
             }
         }
@@ -3452,7 +3523,9 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             snap.blueprint_transport = Some(Arc::new(blueprint_transport(lua, &ids)));
             snap.blueprint_selection_priority = Some(Arc::new(blueprint_selection_priority(lua, &ids)));
             snap.blueprint_unselectable = Some(Arc::new(blueprint_unselectable(lua, &ids)));
-            snap.blueprint_icons = Some(Arc::new(blueprint_icons(lua, &ids)));
+            let icons = blueprint_icons(lua, &ids);
+            snap.blueprint_contacts = Some(Arc::new(blueprint_contacts(lua, &ids, &icons)));
+            snap.blueprint_icons = Some(Arc::new(icons));
             snap.blueprint_icon_zoom = Some(Arc::new(blueprint_icon_zoom(lua, &ids)));
             snap.blueprint_icon_layer = Some(Arc::new(blueprint_icon_layer(lua, &ids)));
             snap.blueprint_meshes = Some(Arc::new(blueprint_meshes(lua, &ids)));
@@ -3600,7 +3673,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     snap.resync = sink.resyncing;
     // The whole tick, up to here (a held tick's repeats: none).
     if let Some(started) = started {
-        snap.tick_ms = started.elapsed().as_secs_f32() * 1000.0;
+        snap.tick_ms = (started.elapsed() + std::mem::take(&mut sink.after)).as_secs_f32() * 1000.0;
     }
     // In lockstep with the consumer every snapshot goes (it waits for room).
     let sent = match &sink.consumer {
@@ -3864,11 +3937,11 @@ mod viz_tests {
         (v.focus, v.allies, v.enemies, v.neutrals) = (VisionMode::Never, VisionMode::Never, VisionMode::Never, VisionMode::Never);
         world.get_mut(partly).unwrap().cold.viz.enemies = VisionMode::Never;
         let mut out = Vec::new();
-        super::build(&world, None, &mut out);
+        super::build(&world, None, 0, &mut out);
         let ids: Vec<u32> = out.iter().map(|v| v.id).collect();
         assert_eq!(ids, vec![shown, partly]);
         out.clear();
-        super::build_where(&world, None, &mut out, |_| true);
+        super::build_where(&world, None, 0, &mut out, |_| true);
         assert_eq!(out.iter().map(|v| v.id).collect::<Vec<_>>(), vec![shown, partly]);
     }
 
@@ -3882,7 +3955,7 @@ mod viz_tests {
         let killed = world.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3::default(), FxQuat::IDENTITY);
         world.get_mut(killed).unwrap().cold.killed = true;
         let mut out = Vec::new();
-        super::build(&world, None, &mut out);
+        super::build(&world, None, 0, &mut out);
         let kinds: Vec<(u32, ViewKind)> = out.iter().map(|v| (v.id, v.kind)).collect();
         assert_eq!(kinds, vec![(alive, ViewKind::Unit), (killed, ViewKind::Dying)]);
         // Only the live one reaches the interface.
@@ -3991,6 +4064,23 @@ mod parallel_build_tests {
     use crate::engine::sim::manipulator::{ManipulatorKind, Manipulators, Rotator};
     use crate::engine::sim::math::{Fx, FxQuat, FxVec3};
 
+    /// Moho's pause badge: paused, its shield toggled off (bit clear), or
+    /// another toggle's bit set; only with the toggle's cap, and never the
+    /// weapon or special toggle's.
+    #[test]
+    fn switched_off_reads_the_toggles_as_moho() {
+        let unit = |paused, toggle_caps, script_bits| super::switched_off(&crate::engine::sim::entity::UnitData { paused, toggle_caps, script_bits, ..Default::default() });
+        assert!(!unit(false, 0, 0) && unit(true, 0, 0), "paused");
+        assert!(unit(false, 1, 0) && !unit(false, 1, 1), "the shield: on while its bit is set");
+        for bit in [2, 3, 4, 5, 6, 8] {
+            assert!(unit(false, 1 << bit, 1 << bit) && !unit(false, 1 << bit, 0), "toggle {bit}: off while its bit is set");
+            assert!(!unit(false, 0, 1 << bit), "toggle {bit} without its cap");
+        }
+        for bit in [1, 7] {
+            assert!(!unit(false, 1 << bit, 1 << bit), "the weapon and special toggles");
+        }
+    }
+
     /// The entity side built in parallel (hidden bones, pose ops and views
     /// side by side, props dropped after) is the serial build, field for
     /// field: units, props posed and not, wrecks in a copied pose, bones
@@ -4029,10 +4119,10 @@ mod parallel_build_tests {
             let (mut clip_ids, mut clips) = (Default::default(), Vec::new());
             let mut out = WorldViews { ops: Vec::new(), hidden: Vec::new(), entities: Vec::new(), poses: Vec::new() };
             if parallel {
-                world_views(&world, Some(&mut owners), Some(&manips), None, (&mut clip_ids, &mut clips), None, &mut out);
+                world_views(&world, Some(&mut owners), Some(&manips), None, (&mut clip_ids, &mut clips), None, 0, &mut out);
             } else {
                 FORCE_SERIAL.store(true, std::sync::atomic::Ordering::Relaxed);
-                world_views_serial(&world, Some(&mut owners), Some(&manips), None, (&mut clip_ids, &mut clips), None, &mut out);
+                world_views_serial(&world, Some(&mut owners), Some(&manips), None, (&mut clip_ids, &mut clips), None, 0, &mut out);
                 FORCE_SERIAL.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             format!("{:?}\n{:?}\n{:?}\n{:?}", out.ops, out.hidden, out.entities, out.poses)
@@ -4200,5 +4290,22 @@ mod pose_tests {
         // Some aims hidden and some shown, or the test proves nothing.
         assert!(want.len() > owners.len() * 2 && want.len() < owners.len() * 5, "{}", want.len());
         assert_eq!(got, want);
+    }
+}
+
+#[cfg(test)]
+mod contact_icon_tests {
+    /// A mod's own icon says nothing of the unit's class: its contact takes
+    /// the class from how the unit moves. A stock name keeps its own.
+    #[test]
+    fn a_mods_own_icon_takes_its_contact_from_the_unit() {
+        use super::contact_icon as of;
+        assert_eq!(of("mod/kernel", Some("RULEUMT_None")), "icon_structure");
+        assert_eq!(of("mod/boat", Some("RULEUMT_Water")), "icon_ship");
+        assert_eq!(of("mod/sub", Some("RULEUMT_SurfacingSub")), "icon_ship");
+        assert_eq!(of("mod/drone", Some("RULEUMT_Air")), "icon_fighter");
+        assert_eq!(of("mod/mote", Some("RULEUMT_Hover")), "icon_land");
+        assert_eq!(of("icon_ship1_directfire", Some("RULEUMT_Hover")), "icon_ship1_directfire");
+        assert_eq!(of("", Some("RULEUMT_None")), "");
     }
 }
