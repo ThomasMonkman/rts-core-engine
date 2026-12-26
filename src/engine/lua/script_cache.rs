@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use mlua::{Compiler, Error as LuaError};
 
@@ -21,8 +21,13 @@ pub type Compiled = Result<Arc<[u8]>, Arc<str>>;
 pub struct ScriptCache {
     vfs: Arc<RwLock<Vfs>>,
     compiler: Compiler,
-    cache: RwLock<HashMap<String, Compiled>>,
+    cache: Arc<RwLock<HashMap<String, Compiled>>>,
 }
+
+type Scripts = RwLock<HashMap<String, Compiled>>;
+
+/// Every live cache's scripts, for [`ScriptCache::forget_folder`].
+static LIVE: Mutex<Vec<Weak<Scripts>>> = Mutex::new(Vec::new());
 
 impl std::fmt::Debug for ScriptCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -65,10 +70,21 @@ pub fn compiler() -> Compiler {
 
 impl ScriptCache {
     pub fn new(vfs: Arc<RwLock<Vfs>>) -> Self {
-        Self {
-            vfs,
-            compiler: compiler(),
-            cache: RwLock::new(HashMap::new()),
+        let cache = Arc::new(RwLock::new(HashMap::new()));
+        let mut live = LIVE.lock().unwrap();
+        live.retain(|c| c.strong_count() > 0);
+        live.push(Arc::downgrade(&cache));
+        Self { vfs, compiler: compiler(), cache }
+    }
+
+    /// The folder `dir` was replaced (a mod the lobby downloaded over an
+    /// older copy, `net::mod_download`): every cache in the process drops
+    /// the bytecode of the scripts under it, so the next load compiles the
+    /// new files. The prewarm compiled every mod's scripts at startup.
+    pub fn forget_folder(dir: &str) {
+        let prefix = format!("{}/", Self::key(dir).trim_end_matches('/'));
+        for cache in LIVE.lock().unwrap().iter().filter_map(Weak::upgrade) {
+            cache.write().unwrap().retain(|p, _| !p.starts_with(prefix.as_str()));
         }
     }
 
@@ -213,6 +229,24 @@ mod tests {
         assert_eq!(v, 3);
         assert!(cache.get("/bad.lua").unwrap().is_err());
         assert!(cache.get("/missing.lua").is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A replaced folder's bytecode is dropped from every cache; the rest
+    /// stays.
+    #[test]
+    fn forget_folder_drops_its_scripts_everywhere() {
+        let (vfs, dir) = vfs_with(&[("mods/m/a.lua", "return 1"), ("mods/mm/b.lua", "return 2"), ("lua/c.lua", "return 3")]);
+        let caches = [ScriptCache::new(vfs.clone()), ScriptCache::new(vfs)];
+        for c in &caches {
+            c.prewarm();
+        }
+        ScriptCache::forget_folder("/MODS/m");
+        for c in &caches {
+            let held = c.cache.read().unwrap();
+            assert!(!held.contains_key("/mods/m/a.lua"));
+            assert!(held.contains_key("/mods/mm/b.lua") && held.contains_key("/lua/c.lua"));
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -1,11 +1,16 @@
 //! RTS camera: looks down at a point on the map from a zoom-dependent
-//! height and tilt. Screen-up is map north (-z), screen-right is +x.
+//! height and tilt. Screen-up is map north (-z), screen-right is +x. The
+//! look-at point rests where the view line meets the surface (terrain or
+//! water), as moho's, so `SnapTo(position)` keeps `position` in the middle
+//! of the view whatever its height.
 
 use glam::{Mat4, Vec3};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
-    /// Point on the map the camera looks at (y follows the terrain).
+    /// Point on the map the camera looks at: moho's look-at point (+0x360),
+    /// resting on the surface (terrain or water) along the view line each
+    /// update ([`Camera::rest_on`]).
     pub target: Vec3,
     /// Moho's zoom: the width of ground across the view's longer side at
     /// the target (the eye backs off to fit it: [`Camera::eye_distance`]).
@@ -48,6 +53,27 @@ pub struct Camera {
     reverting: bool,
     /// A wheel zoom under way: `zoom` is easing to its goal.
     wheel: Option<WheelZoom>,
+    /// The camera times its moves and spin on the game clock
+    /// (`UseGameClock`, camera +0x3bc = 1: the cinematics' moves slow with
+    /// the game and stop when it pauses), else the system clock
+    /// (`UseSystemClock`, 0, the default).
+    pub game_clock: bool,
+    /// The game clock when the camera last read it (moho's +0x3c8): its
+    /// moves advance by the game time since.
+    pub game_clock_at: f64,
+    /// Timed moves ease in and out (`EnableEaseInOut`, camera +0x3cc, on by
+    /// default); off (`DisableEaseInOut`), a move goes at an even pace.
+    pub ease: bool,
+    /// `Spin(headingRate, zoomRate)` (camera mode 4, rates +0x374 / +0x378):
+    /// turns per second about the vertical and zoom per second, until the
+    /// camera is moved, reset or its rotation reverted.
+    pub spin: Option<(f32, f32)>,
+    /// The tangents of the last move made without easing (x, y, z, zoom,
+    /// heading, pitch: that move's whole change; moho's +0x3f8..+0x424,
+    /// zero from the constructor). Eased moves use them as they are, so
+    /// after a `DisableEaseInOut` move later eased moves keep its pace
+    /// (`probe_cam_clock`: `EnableEaseInOut` doesn't bring the easing back).
+    pub move_tangents: [f32; 6],
 }
 
 /// A wheel zoom the camera is easing through (moho's target zoom, camera
@@ -82,7 +108,8 @@ impl LodPlane {
     }
 
     /// `GeomCamera3::LODMetric` (0x1002df90): `p`'s depth along the view
-    /// times the LOD scale.
+    /// times `scale` ([`Camera::lod_factor`]: the LOD scale times the view's
+    /// width per unit of depth).
     pub fn metric(&self, p: Vec3) -> f32 {
         self.forward.dot(p - self.eye) * self.scale
     }
@@ -163,6 +190,11 @@ impl Camera {
             rotation_held: false,
             reverting: false,
             wheel: None,
+            game_clock: false,
+            game_clock_at: 0.0,
+            ease: true,
+            spin: None,
+            move_tangents: [0.0; 6],
         };
         c.fit_map(map_w, map_h);
         c.zoom = c.max_zoom;
@@ -237,6 +269,56 @@ impl Camera {
         self.target - self.forward() * self.eye_distance()
     }
 
+    /// Moves the look-at point along the view line through it to where that
+    /// line meets the surface (`surface`: the terrain, or the water where
+    /// that is higher), coming from the sky: moho ends every camera update
+    /// with this (SupremeCommander.exe 0x7b0a00, from 0x7b02d0 and the
+    /// update's exits 0x7b0ea4 / 0x7b0ed1 / 0x7b111a): a line through the
+    /// look-at point (+0x360) along the view direction, t from -inf to +inf
+    /// (.bss 0x111ed60 / 0x111ed5c), cast against the map (0x57e690: the
+    /// terrain, then the water plane at its elevation where that is higher);
+    /// a hit becomes the look-at point. So `SnapTo(position)` keeps
+    /// `position` itself (whatever its height) in the middle of the view and
+    /// the eye on its line: real FAF `probe_gfx_campos`, every asked point
+    /// projects to the view's centre and the focus is on the surface along
+    /// the line (asked (420, 18.5, 870) at pitch 0.3 over water at 17.5:
+    /// focus (420, 17.5, 866.77); asked at y 0, under the ground: the line
+    /// back up to (420, 18.65, 930.29)). `top` is at least the highest
+    /// ground; a line that never comes down onto it leaves the point alone.
+    pub fn rest_on(&mut self, surface: impl Fn(f32, f32) -> f32, top: f32) {
+        let (o, d) = (self.target, self.forward());
+        let reach = self.eye_distance() * 6.0 + 1000.0;
+        let above = |t: f32| {
+            let p = o + d * t;
+            p.y > surface(p.x, p.z)
+        };
+        // Start where the line is over all the ground (or as far back as it
+        // reaches, for a level one).
+        let start = if d.y < -1e-4 { ((top - o.y) / d.y).clamp(-reach, reach) } else { -reach };
+        if !above(start) {
+            return;
+        }
+        const STEP: f32 = 0.5;
+        let mut t = start;
+        while above(t) {
+            t += STEP;
+            if t > reach {
+                return;
+            }
+        }
+        let (mut lo, mut hi) = (t - STEP, t);
+        for _ in 0..20 {
+            let mid = 0.5 * (lo + hi);
+            if above(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let p = o + d * hi;
+        self.target = Vec3::new(p.x, surface(p.x, p.z), p.z);
+    }
+
     /// Spins the camera by a mouse move of `dx`, `dy` pixels over a view
     /// `width` pixels wide (moho's `CameraImpl` vtable +0x6c,
     /// SupremeCommander.exe 0x7ae270): the heading turns `cam_SpinSpeed`
@@ -271,6 +353,8 @@ impl Camera {
     /// `RevertRotation` (vtable +0x74, 0x7ae3d0): a held rotation eases
     /// back to the zoom's pitch and the default heading.
     pub fn revert_rotation(&mut self) {
+        self.spin = None;
+        self.heading = nearest_heading(0.0, self.heading);
         if self.rotation_held {
             self.reverting = true;
         }
@@ -290,7 +374,26 @@ impl Camera {
 
     /// Drops any rotation at once (a reset view).
     pub fn clear_rotation(&mut self) {
+        self.spin = None;
         (self.heading, self.rotation_held, self.reverting) = (DEFAULT_HEADING, false, false);
+    }
+
+    /// `Spin` (SupremeCommander.exe 0x7b4ea0 sets it; the camera update
+    /// 0x7b070e turns it): the heading turns `heading_rate` turns a second
+    /// and the zoom moves `zoom_rate` a second, held as `HoldRotation`
+    /// holds it, `dt` seconds on the camera's clock.
+    pub fn start_spin(&mut self, heading_rate: f32, zoom_rate: f32) {
+        self.hold_rotation();
+        self.spin = Some((heading_rate, zoom_rate));
+    }
+
+    /// Advances a spin by `dt` seconds (of the camera's clock).
+    pub fn step_spin(&mut self, dt: f32) {
+        let Some((heading_rate, zoom_rate)) = self.spin else { return };
+        // Moho's heading runs on unwrapped (`probe_cam_clock`: 3.14 to 6.29
+        // over a turn); a revert wraps it first.
+        self.heading += heading_rate * dt * std::f32::consts::TAU;
+        self.zoom = (self.zoom + zoom_rate * dt).clamp(self.min_zoom, self.max_zoom);
     }
 
     /// Eases a reverting camera back by `dt` seconds (moho's camera update,
@@ -312,7 +415,22 @@ impl Camera {
     }
 
     pub fn lod_plane(&self) -> LodPlane {
-        LodPlane::new(self.eye(), self.target, self.lod_scale)
+        LodPlane::new(self.eye(), self.target, self.lod_factor())
+    }
+
+    /// What view depth is multiplied by to give moho's LOD metric: the LOD
+    /// scale times the view's width at unit depth, `2 tan(fov_x / 2)`. So
+    /// the metric is the width of ground the view spans at that depth (at
+    /// the look-at point, the zoom), not the depth itself.
+    /// `GeomCamera3::Init` (MohoEngine.dll 0x1006d550, the basis at
+    /// 0x1006df38..0x1006e014) unprojects NDC (-1, 0) and (1, 0) at the
+    /// near and far planes through the inverse projection, takes the two
+    /// widths, and builds the LOD basis as `slope * view z + (near width -
+    /// near z * slope)` with `slope = (far width - near width) / (far z -
+    /// near z)`: for a centred frustum, `2 tan(fov_x / 2) * z`. `SetLODScale`
+    /// (0x1006e030) multiplies the basis by the scale.
+    pub fn lod_factor(&self) -> f32 {
+        self.lod_scale * 2.0 * self.half_tangents().0
     }
 
     pub fn view_proj(&self) -> Mat4 {
@@ -397,26 +515,44 @@ impl Camera {
         w.cursor.filter(|_| self.zoom < old)
     }
 
-    /// Keeps the target over the map, nearer its middle the further out the
+    /// Keeps the target over the area `[x0, z0, x1, z1]` (the map, or a
+    /// campaign's playable area), nearer its middle the further out the
     /// zoom (moho 0x7b08b0): it stays the zoom's share of the farthest zoom
-    /// times half the map's size from each edge, so fully zoomed out the
-    /// view is centred on the map and fully in it reaches the edges. `free`
-    /// (`cam_Free`, which skips moho's clamp) only keeps it on the map.
-    pub fn clamp_to(&mut self, map_w: f32, map_h: f32, free: bool) {
+    /// times half the area's size from each edge, so fully zoomed out the
+    /// view is centred on the area and fully in it reaches the edges. `free`
+    /// (`cam_Free`, which skips moho's clamp) only keeps it on the area.
+    pub fn clamp_to(&mut self, [x0, z0, x1, z1]: [f32; 4], free: bool) {
         let share = if free { 0.0 } else { (self.zoom / self.max_zoom.max(1e-3)).clamp(0.0, 1.0) * 0.5 };
-        let (mx, mz) = (map_w * share, map_h * share);
-        self.target.x = self.target.x.clamp(mx, map_w - mx);
-        self.target.z = self.target.z.clamp(mz, map_h - mz);
+        let (mx, mz) = ((x1 - x0) * share, (z1 - z0) * share);
+        self.target.x = self.target.x.clamp(x0 + mx, x1 - mx);
+        self.target.z = self.target.z.clamp(z0 + mz, z1 - mz);
     }
 
     /// World position -> screen pixels (`None` if behind the camera).
     pub fn project(&self, p: Vec3, screen: [f32; 2]) -> Option<[f32; 2]> {
-        let clip = self.view_proj() * p.extend(1.0);
+        Projector { view_proj: self.view_proj(), size: screen, origin: [0.0; 2] }.project(p)
+    }
+}
+
+/// A camera's projection made once, for projecting many points (the
+/// strategic icons): `Camera::project` builds its matrices per call.
+#[derive(Clone, Copy, Debug)]
+pub struct Projector {
+    view_proj: Mat4,
+    size: [f32; 2],
+    origin: [f32; 2],
+}
+
+impl Projector {
+    /// World position -> pixels (`None` if behind the camera).
+    #[inline]
+    pub fn project(&self, p: Vec3) -> Option<[f32; 2]> {
+        let clip = self.view_proj * p.extend(1.0);
         if clip.w <= 0.0 {
             return None;
         }
         let ndc = clip.truncate() / clip.w;
-        Some([(ndc.x * 0.5 + 0.5) * screen[0], (0.5 - ndc.y * 0.5) * screen[1]])
+        Some([(ndc.x * 0.5 + 0.5) * self.size[0] + self.origin[0], (0.5 - ndc.y * 0.5) * self.size[1] + self.origin[1]])
     }
 }
 
@@ -504,6 +640,11 @@ impl View {
         cam.project(p, self.size()).map(|[x, y]| [x + self.rect[0], y + self.rect[1]])
     }
 
+    /// `project` through `cam` for many points, its matrices made once.
+    pub fn projector(&self, cam: &Camera) -> Projector {
+        Projector { view_proj: cam.view_proj(), size: self.size(), origin: [self.rect[0], self.rect[1]] }
+    }
+
     /// Draws `pass` into this view only.
     pub fn bind(&self, pass: &mut wgpu::RenderPass<'_>) {
         let [l, t, r, b] = self.rect;
@@ -537,18 +678,29 @@ fn nearest_heading(from: f32, heading: f32) -> f32 {
 /// closes in rather than rushing the last part.
 #[derive(Clone, Copy, Debug)]
 pub struct CameraMove {
-    from: (f32, f32, f32),
-    to: (f32, f32, f32),
+    /// Look-at point and zoom: (x, y, z, zoom).
+    from: (f32, f32, f32, f32),
+    to: (f32, f32, f32, f32),
     /// `MoveTo`'s orientation: (heading, pitch) from and to.
     rotation: Option<((f32, f32), (f32, f32))>,
     seconds: f32,
     elapsed: f32,
+    /// Eased in and out, as the camera was set when the move began
+    /// ([`Camera::ease`]; moho sets the move's curve up then, 0x7afed0).
+    ease: bool,
+    /// The curve's tangents (x, y, z, zoom, heading, pitch): not eased, the
+    /// whole change (a straight pace); eased, the camera's
+    /// [`Camera::move_tangents`] as they were (zero: smoothstep).
+    tangents: [f32; 6],
 }
 
 impl CameraMove {
-    /// From `cam`'s current view to look at `(x, z)` at `zoom`.
-    pub fn new(cam: &Camera, x: f32, z: f32, zoom: f32, seconds: f32) -> Self {
-        Self { from: (cam.target.x, cam.target.z, cam.zoom), to: (x, z, zoom), rotation: None, seconds, elapsed: 0.0 }
+    /// From `cam`'s current view to look at `at` at `zoom` (the whole
+    /// point, as moho's goal +0x380..+0x388: the camera update then rests
+    /// it on the surface, [`Camera::rest_on`]).
+    pub fn new(cam: &Camera, at: Vec3, zoom: f32, seconds: f32) -> Self {
+        let tangents = if cam.ease { cam.move_tangents } else { [at.x - cam.target.x, at.y - cam.target.y, at.z - cam.target.z, zoom - cam.zoom, 0.0, 0.0] };
+        Self { from: (cam.target.x, cam.target.y, cam.target.z, cam.zoom), to: (at.x, at.y, at.z, zoom), rotation: None, seconds, elapsed: 0.0, ease: cam.ease, tangents }
     }
 
     /// The move also turns the camera to `heading` and `pitch` (`MoveTo`'s
@@ -558,33 +710,54 @@ impl CameraMove {
     /// whose tangents are the whole turn, so straight along the eased
     /// time). The rotation is held all the way and after.
     pub fn with_rotation(mut self, cam: &Camera, heading: f32, pitch: f32) -> Self {
-        self.rotation = Some(((cam.heading, cam.pitch()), (nearest_heading(cam.heading, heading), pitch)));
+        let ((h0, p0), (h1, p1)) = ((cam.heading, cam.pitch()), (nearest_heading(cam.heading, heading), pitch));
+        self.rotation = Some(((h0, p0), (h1, p1)));
+        if !self.ease {
+            (self.tangents[4], self.tangents[5]) = (h1 - h0, p1 - p0);
+        }
         self
     }
 
-    /// The move heads for `(x, z)` instead (a followed unit moved).
-    pub fn retarget(&mut self, x: f32, z: f32) {
-        (self.to.0, self.to.1) = (x, z);
+    /// A move made without easing leaves its tangents on the camera for
+    /// the eased moves after it (moho writes them only then, 0x7afed0).
+    pub fn keep_tangents(&self, cam: &mut Camera) {
+        if !self.ease {
+            cam.move_tangents = self.tangents;
+        }
+    }
+
+    /// The move heads for `at` instead (a followed unit moved).
+    pub fn retarget(&mut self, at: Vec3) {
+        (self.to.0, self.to.1, self.to.2) = (at.x, at.y, at.z);
     }
 
     /// Advances the move by `dt` and places `cam`. True once it has arrived.
     pub fn step(&mut self, cam: &mut Camera, dt: f32) -> bool {
         self.elapsed += dt;
         let t = (self.elapsed / self.seconds.max(1e-6)).clamp(0.0, 1.0);
-        let e = t * t * (3.0 - 2.0 * t);
-        let (x0, z0, zoom0) = self.from;
-        let (x1, z1, zoom1) = self.to;
+        // Moho's move is a Hermite curve (0x7afed0 sets it up, the camera
+        // update 0x7b1607 runs it) whose tangents are both `tangents`: zero
+        // (eased, the default) is a smoothstep, the whole change (not eased)
+        // a straight pace (`probe_cam_clock`).
+        let (h01, h1x) = (t * t * (3.0 - 2.0 * t), t * (1.0 - t) * (1.0 - t) - t * t * (1.0 - t));
+        let curve = |a: f32, b: f32, m: f32| a + (b - a) * h01 + m * h1x;
+        let (x0, y0, z0, zoom0) = self.from;
+        let (x1, y1, z1, zoom1) = self.to;
+        let m = self.tangents;
         if let Some(((h0, p0), (h1, p1))) = self.rotation {
-            (cam.heading, cam.held_pitch) = if t >= 1.0 { (h1, p1) } else { (h0 + (h1 - h0) * e, p0 + (p1 - p0) * e) };
+            (cam.heading, cam.held_pitch) = if t >= 1.0 { (h1, p1) } else { (curve(h0, h1, m[4]), curve(p0, p1, m[5])) };
             (cam.rotation_held, cam.reverting) = (true, false);
         }
         if t >= 1.0 {
-            (cam.target.x, cam.target.z, cam.zoom) = (x1, z1, zoom1);
+            (cam.target, cam.zoom) = (Vec3::new(x1, y1, z1), zoom1);
             return true;
         }
-        cam.target.x = x0 + (x1 - x0) * e;
-        cam.target.z = z0 + (z1 - z0) * e;
-        cam.zoom = zoom0 * (zoom1 / zoom0.max(1e-3)).powf(e);
+        cam.target.x = curve(x0, x1, m[0]);
+        cam.target.y = curve(y0, y1, m[1]);
+        cam.target.z = curve(z0, z1, m[2]);
+        // With no zoom tangent the zoom eases evenly in log zoom, so a
+        // fly-in from the whole map slows as it closes in.
+        cam.zoom = if m[3] == 0.0 { zoom0 * (zoom1 / zoom0.max(1e-3)).powf(h01) } else { curve(zoom0, zoom1, m[3]).max(1e-3) };
         false
     }
 }
@@ -593,21 +766,24 @@ impl CameraMove {
 mod tests {
     use super::*;
 
-    /// Moho's LOD metric: view depth times the camera's LOD scale; the
-    /// camera's target is the eye distance deep whatever the pitch.
+    /// Moho's LOD metric: view depth times the view's width per unit of
+    /// depth times the LOD scale, so at the target (the eye distance deep,
+    /// whatever the pitch) it is the zoom: the ground the view spans there.
     #[test]
-    fn lod_metric_is_depth_times_scale() {
+    fn lod_metric_is_the_view_width_at_the_depth() {
         let mut c = Camera::new(1024.0, 1024.0);
         c.zoom = 230.0;
-        let d = c.eye_distance();
-        assert!((c.lod_plane().metric(c.target) - d).abs() < 1e-2);
+        assert!((c.lod_plane().metric(c.target) - 230.0).abs() < 1e-2);
         // Beside the target, off the view's axis: the same depth, unlike
         // the distance to the eye.
         let side = c.target + Vec3::X * 150.0;
-        assert!((c.lod_plane().metric(side) - d).abs() < 1e-2);
-        assert!(c.eye().distance(side) > d + 40.0);
+        assert!((c.lod_plane().metric(side) - 230.0).abs() < 1e-2);
+        assert!(c.eye().distance(side) > c.eye_distance() + 40.0);
+        // Deeper by `k`: the width there.
+        let deeper = c.target + c.forward() * 50.0;
+        assert!((c.lod_plane().metric(deeper) - 230.0 * (1.0 + 50.0 / c.eye_distance())).abs() < 1e-2);
         c.lod_scale = SCALE_LOD[2];
-        assert!((c.lod_plane().metric(c.target) - d * 0.9).abs() < 1e-2);
+        assert!((c.lod_plane().metric(c.target) - 230.0 * 0.9).abs() < 1e-2);
     }
 
     /// Ground across the view at the target, in world units: (width, height)
@@ -768,7 +944,7 @@ mod tests {
         let pitch0 = cam.pitch();
         // From north (pi) to -0.75 pi: a quarter turn on through +-pi, not
         // three quarters back.
-        let mut m = CameraMove::new(&cam, 200.0, 200.0, 100.0, 1.0).with_rotation(&cam, -0.75 * PI, 0.3);
+        let mut m = CameraMove::new(&cam, Vec3::new(200.0, 0.0, 200.0), 100.0, 1.0).with_rotation(&cam, -0.75 * PI, 0.3);
         assert!(!m.step(&mut cam, 0.0));
         assert!(cam.rotation_held && (cam.heading - PI).abs() < 1e-6 && (cam.pitch() - pitch0).abs() < 1e-6);
         assert!(!m.step(&mut cam, 0.5));
@@ -822,7 +998,7 @@ mod tests {
     fn timed_move_eases_from_the_whole_map_to_the_target() {
         let mut cam = Camera::new(512.0, 512.0);
         let (x0, d0) = (cam.target.x, cam.zoom);
-        let mut m = CameraMove::new(&cam, 100.0, 400.0, 40.0, 1.0);
+        let mut m = CameraMove::new(&cam, Vec3::new(100.0, 0.0, 400.0), 40.0, 1.0);
         assert!(!m.step(&mut cam, 0.0));
         assert_eq!((cam.target.x, cam.zoom), (x0, d0), "starts from the current view");
         assert!(!m.step(&mut cam, 0.5));
@@ -830,6 +1006,56 @@ mod tests {
         assert!((cam.target.x - (x0 + 100.0) / 2.0).abs() < 0.01);
         assert!(m.step(&mut cam, 0.5), "arrived");
         assert_eq!((cam.target.x, cam.target.z, cam.zoom), (100.0, 400.0, 40.0));
+    }
+
+    /// `DisableEaseInOut`: a move goes at an even pace (a quarter of the way
+    /// at a quarter of the time); eased, it has gone less (smoothstep).
+    #[test]
+    fn a_move_without_ease_goes_at_an_even_pace() {
+        let mut cam = Camera::new(512.0, 512.0);
+        let x0 = cam.target.x;
+        cam.ease = false;
+        let mut m = CameraMove::new(&cam, Vec3::new(x0 + 100.0, cam.target.y, cam.target.z), cam.zoom, 1.0);
+        cam.ease = true;
+        m.step(&mut cam, 0.25);
+        assert!((cam.target.x - (x0 + 25.0)).abs() < 1e-3, "{}", cam.target.x);
+        let mut eased = Camera::new(512.0, 512.0);
+        let mut m = CameraMove::new(&eased, Vec3::new(x0 + 100.0, eased.target.y, eased.target.z), eased.zoom, 1.0);
+        m.step(&mut eased, 0.25);
+        assert!((eased.target.x - (x0 + 15.625)).abs() < 1e-3, "{}", eased.target.x);
+    }
+
+    /// After a move without easing, `EnableEaseInOut` moves keep that
+    /// move's pace: their tangents are the ones it left (`probe_cam_clock`,
+    /// the real game's moves after `DisableEaseInOut` / `EnableEaseInOut`).
+    #[test]
+    fn eased_moves_keep_the_last_straight_moves_tangents() {
+        let mut cam = Camera::new(512.0, 512.0);
+        let x0 = cam.target.x;
+        cam.ease = false;
+        let m = CameraMove::new(&cam, Vec3::new(x0 + 100.0, cam.target.y, cam.target.z), cam.zoom, 1.0);
+        m.keep_tangents(&mut cam);
+        cam.ease = true;
+        let mut m = CameraMove::new(&cam, Vec3::new(x0 + 100.0, cam.target.y, cam.target.z), cam.zoom, 1.0);
+        m.step(&mut cam, 0.25);
+        assert!((cam.target.x - (x0 + 25.0)).abs() < 1e-3, "{}", cam.target.x);
+    }
+
+    /// `Spin(0.25, -10)`: a quarter turn and 10 closer a second, held; a
+    /// revert ends it.
+    #[test]
+    fn spin_turns_by_turns_a_second() {
+        let mut cam = Camera::new(512.0, 512.0);
+        let (h0, z0) = (cam.heading, cam.zoom);
+        cam.start_spin(0.25, -10.0);
+        cam.step_spin(1.0);
+        cam.step_spin(1.0);
+        // Unwrapped, as moho's (`probe_cam_clock`: 3.14 to 6.29 in a turn).
+        assert!((cam.heading - h0 - std::f32::consts::PI).abs() < 1e-4, "{}", cam.heading);
+        assert!((cam.zoom - (z0 - 20.0)).abs() < 1e-3);
+        assert!(cam.rotation_held);
+        cam.revert_rotation();
+        assert!(cam.spin.is_none());
     }
 
     /// The wheel moves the zoom's goal and the zoom eases to it (moho
@@ -887,14 +1113,14 @@ mod tests {
         let mut c = Camera::new(1000.0, 500.0);
         c.zoom = c.max_zoom;
         c.target = Vec3::new(900.0, 0.0, 10.0);
-        c.clamp_to(1000.0, 500.0, false);
+        c.clamp_to([0.0, 0.0, 1000.0, 500.0], false);
         assert!((c.target.x - 500.0).abs() < 1e-3 && (c.target.z - 250.0).abs() < 1e-3, "{}", c.target);
         c.zoom = c.max_zoom * 0.25;
         c.target = Vec3::new(990.0, 0.0, 10.0);
-        c.clamp_to(1000.0, 500.0, false);
+        c.clamp_to([0.0, 0.0, 1000.0, 500.0], false);
         assert!((c.target.x - 875.0).abs() < 1e-3 && (c.target.z - 62.5).abs() < 1e-3, "{}", c.target);
         c.target = Vec3::new(1200.0, 0.0, 10.0);
-        c.clamp_to(1000.0, 500.0, true);
+        c.clamp_to([0.0, 0.0, 1000.0, 500.0], true);
         assert_eq!((c.target.x, c.target.z), (1000.0, 10.0));
     }
 
@@ -918,5 +1144,34 @@ mod tests {
             assert!(c.pitch() >= last);
             last = c.pitch();
         }
+    }
+
+    /// The look-at point rests where the view line through it meets the
+    /// surface, so the asked point stays in the middle of the view (real
+    /// FAF `probe_gfx_campos`: asked (420, 18.5, 870), pitch 0.3, over water
+    /// at 17.5 -> focus (420, 17.5, 866.767)).
+    #[test]
+    fn look_at_rests_on_the_surface_along_the_view_line() {
+        let mut c = Camera::new(1024.0, 1024.0);
+        c.set_rotation(std::f32::consts::PI, 0.3);
+        c.zoom = 40.0;
+        let water = |_: f32, _: f32| 17.5;
+        c.target = Vec3::new(420.0, 18.5, 870.0);
+        let line = c.forward();
+        c.rest_on(water, 30.0);
+        assert!((c.target - Vec3::new(420.0, 17.5, 866.767)).length() < 0.01, "{:?}", c.target);
+        // Still on the asked point's line: it projects to the view's middle.
+        let to = (Vec3::new(420.0, 18.5, 870.0) - c.target).normalize();
+        assert!(to.dot(line).abs() > 0.99999);
+        // Resting again leaves it there.
+        let at = c.target;
+        c.rest_on(water, 30.0);
+        assert!((c.target - at).length() < 1e-3);
+        // Asked under the ground: back up the line to where it comes out.
+        let slope = |_: f32, z: f32| 10.0 + (z - 800.0) * 0.05;
+        c.target = Vec3::new(420.0, 0.0, 870.0);
+        c.rest_on(slope, 100.0);
+        assert!(c.target.z > 870.0 && (c.target.y - slope(0.0, c.target.z)).abs() < 1e-3, "{:?}", c.target);
+        assert!((c.target - Vec3::new(420.0, 0.0, 870.0)).normalize().dot(line).abs() > 0.99999);
     }
 }

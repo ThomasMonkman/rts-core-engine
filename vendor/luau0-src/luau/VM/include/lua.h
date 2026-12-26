@@ -331,6 +331,18 @@ LUA_API void lua_setcdebugname(lua_State* L, int idx, const char* debugname);
 typedef void (*lua_ParallelRun)(int n, void (*fn)(void* ctx, int index), void* ctx);
 LUA_API void lua_rts_gcparallel(lua_ParallelRun run, int threads, size_t minbytes);
 
+// RTS-CORE-ENGINE THREADDONE: frees the stack of `co`, a coroutine that has
+// returned or been closed, now instead of when it is collected; scripts can't
+// tell. One that hasn't finished, or that raised, is left alone.
+LUA_API void lua_rts_threaddone(lua_State* co);
+
+// RTS-CORE-ENGINE FASTBUILTIN: lets calls of the standard functions whose
+// global (`type`, `math.floor`...) is the library's own run without a call,
+// though the environment isn't "safe" (scripts here do replace globals).
+// The first call, on a new VM, records the library's functions; each later
+// one looks at the globals again.
+LUA_API void lua_rts_fastbuiltins(lua_State* L);
+
 LUA_API double lua_clock();
 
 LUA_API void lua_setuserdatatag(lua_State* L, int idx, int tag);

@@ -73,10 +73,26 @@ pub struct Cli {
     #[arg(long, value_name = "CONDITION", value_parser = ["sandbox", "demoralization", "domination", "eradication", "decapitation"])]
     pub victory: Option<String>,
 
+    /// The game's difficulty (the `Difficulty` option): 1 easy, 2 normal
+    /// (the default), 3 hard. Campaign operations read it.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=3))]
+    pub difficulty: Option<u32>,
+
     /// Armies start with a prebuilt base (FAF's PrebuiltUnits lobby option:
     /// a factory, generators and extractors).
     #[arg(long)]
     pub prebuilt: bool,
+
+    /// The model viewer: a session with no AI and no commanders, and a
+    /// panel in the game's interface that puts one unit at a time on show
+    /// (pick it, make it move, fire or die, switch look and Fidelity).
+    #[arg(long, conflicts_with_all = ["replay", "net_host", "net_join", "headless"])]
+    pub model_viewer: bool,
+
+    /// The unit the model viewer starts with (a blueprint id, e.g.
+    /// `uel0201`).
+    #[arg(long, value_name = "BLUEPRINT", requires = "model_viewer")]
+    pub viewer_unit: Option<String>,
 
     /// Armies are unplayed slots: no AI and no starting commanders (only a
     /// --script moves their units; stress tests).
@@ -91,6 +107,21 @@ pub struct Cli {
     /// offers. Default: FAF's adaptive (other game code: its lobby's first).
     #[arg(long = "ai", value_name = "[N=]KEY", conflicts_with = "no_ai")]
     pub ai: Vec<String>,
+
+    /// The faction the armies play, by its key in the game's
+    /// `/lua/factions.lua` (repeatable): `KEY` for every army, `N=KEY` for
+    /// army N. E.g. `--faction uef --faction 2=cybran`. A faction a mod
+    /// adds (Nomads: `nomads`) counts too. `--faction list` stops with the
+    /// keys there are. Default: one of each of the first four in turn.
+    #[arg(long = "faction", value_name = "[N=]KEY")]
+    pub faction: Vec<String>,
+
+    /// The AI armies' cheat multiplier: LOUD's per-slot AI Cheat Multiplier
+    /// (1.0, the default, doesn't cheat; higher cheats more: resources,
+    /// build rate, vision; below 1.0 is weaker). Only LOUD has it (FAF's
+    /// cheating AIs are --ai keys, e.g. adaptivecheat).
+    #[arg(long, value_name = "MULT", value_parser = parse_ai_cheat)]
+    pub ai_cheat: Option<String>,
 
     /// Runs a mod (its uid, from its `mod_info.lua`; repeatable), as if
     /// the lobby had it on: a sim mod in the sim, a UI-only one in the
@@ -149,6 +180,22 @@ pub struct Cli {
     #[arg(long, alias = "no-fxaa")]
     pub no_aa: bool,
 
+    /// Vsync on or off, whatever the profile (or a `--bench-window` run
+    /// without --prefs, which turns it off) says: `--vsync on` holds the
+    /// frames to the display's refresh rate, leaving the CPU and GPU to the
+    /// sim (on a Mac, frames drawn flat out slow it). The Video options and
+    /// `SC_VerticalSync` can still change it later.
+    #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+    pub vsync: Option<bool>,
+
+    /// The graphics API to draw through: `auto` (the default: Vulkan, or
+    /// Metal on a Mac; on Windows DX12 when the machine has no Vulkan
+    /// adapter) or one this build has (Windows: `vulkan`, `dx12`; Linux:
+    /// `vulkan`; macOS: `metal`). Over the `WGPU_BACKEND` environment
+    /// variable. For a GPU whose driver draws wrongly through one of them.
+    #[arg(long, value_name = "auto|vulkan|dx12|metal", value_parser = parse_gpu_backend)]
+    pub gpu_backend: Option<GpuBackendChoice>,
+
     /// Time every render pass and the debug groups inside them on the GPU
     /// and log the mean ms of each every 120 frames (target `gpu_passes`;
     /// exact on NVIDIA and AMD, only the frame total is sound on Apple GPUs).
@@ -160,6 +207,13 @@ pub struct Cli {
     /// another machine's resolution. Default 1024x768 points.
     #[arg(long, value_name = "WxH")]
     pub window_size: Option<String>,
+
+    /// The interface's scale (physical pixels per interface pixel), whatever
+    /// the display's: `--ui-scale 1` with `--window-size 2560x1440` on a
+    /// high-density screen draws the interface as a 2560x1440 screen at
+    /// scale 1 does, for comparing screenshots with the real game's.
+    #[arg(long, value_name = "N")]
+    pub ui_scale: Option<f32>,
 
     /// Shift counts as held throughout (screenshots of what Shift shows:
     /// every unit's queued orders, reclaim labels).
@@ -210,10 +264,24 @@ pub struct Cli {
     pub log: Option<PathBuf>,
 
     /// FAF's Lua: the FAF client's data folder (C:\ProgramData\FAForever),
-    /// a checkout of github.com/FAForever/fa, or an init file. Found by
-    /// itself when left out (see docs/guides/packaging.md).
-    #[arg(long, value_name = "DIR")]
+    /// a checkout of github.com/FAForever/fa, or an init file (the real
+    /// game's `/init`: `--init <FILE>` reads better for one, as a featured
+    /// mod's or LOUD's). Found by itself when left out (see
+    /// docs/guides/packaging.md).
+    #[arg(long, visible_alias = "init", value_name = "DIR|FILE")]
     pub fa: Option<PathBuf>,
+
+    /// Whose Lua to run, without naming its init file: `faf` (the default),
+    /// `faf-coop-campaigns` (FAF's co-op: the FAF client's bin/init_coop.lua, for the
+    /// co-op missions from the skirmish lobby), `base` (Forged Alliance's
+    /// own, with the campaign: the game folder's bin/SupComDataPath.lua) or
+    /// `loud` (the game folder's LOUD release or
+    /// Git-LOUD checkout; also mounts the game folder as the vault for its
+    /// maps unless --vault is given). Not with --fa / --init.
+    #[arg(long, value_name = "TYPE", conflicts_with = "fa",
+          value_parser = clap::builder::TypedValueParser::map(clap::builder::PossibleValuesParser::new(rts_core_engine::install::GameType::NAMES),
+              |s: String| s.parse::<rts_core_engine::install::GameType>().expect("a listed name")))]
+    pub game_type: Option<rts_core_engine::install::GameType>,
 
     /// The Supreme Commander: Forged Alliance install folder (the one with
     /// gamedata/). Found by itself when left out (Steam, GOG, the FAF client's
@@ -261,6 +329,12 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     pub replay: Option<PathBuf>,
 
+    /// Load a save game (the in-game Save dialog's, or a quick save) and
+    /// play on from it: its session, at the tick it was saved. `--ticks`
+    /// runs that many more. Not recorded.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["replay", "record", "net_host", "net_join"])]
+    pub load: Option<PathBuf>,
+
     /// With `--replay`: write a keyframe every `--keyframe-every` ticks into
     /// this folder as the replay plays, carrying on from the latest one
     /// already there (the viewer's run-ahead process; `docs/architecture/replays.md`).
@@ -304,10 +378,44 @@ pub struct Cli {
     #[arg(long, value_name = "NAME", default_value = "Player")]
     pub net_name: String,
 
+    /// Launched by the FAF client: talk to it (GPGNet) at `host:port`, and
+    /// play the lobby it asks for (moho's `/gpgnet`). See
+    /// docs/architecture/networking.md. Headless, the lobby is a test
+    /// harness that launches once `/players` (default 2) are connected.
+    #[arg(long, value_name = "ADDR")]
+    pub gpgnet: Option<String>,
+
+    /// Stream the game's replay live to the FAF client
+    /// (`gpgnet://host:port/<game id>/<name>.SCFAreplay`, moho's `/savereplay`).
+    #[arg(long, value_name = "URL")]
+    pub save_replay: Option<String>,
+
     /// In a network game, let a bot play the local army (random move
     /// orders every 3 s): test traffic.
     #[arg(long)]
     pub net_bot: bool,
+
+    /// A player bot plays this client's army through the interface (its
+    /// orders are player commands, so they cross the lockstep like a
+    /// person's): the built-in one, or the interface Lua script FILE.
+    /// Needs an interface: windowed, or `--headless-with-ui` (implied with
+    /// `--headless`). See docs/guides/running.md.
+    #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = BUILT_IN_BOT)]
+    pub player_bot: Option<PathBuf>,
+
+    /// The player bot's own random seed (its choices only, never the
+    /// sim's): the same seed makes the same choices from the same game.
+    /// Default: a new one each run (logged as `player bot starting seed=`).
+    #[arg(long, value_name = "N")]
+    pub player_bot_seed: Option<u64>,
+
+    /// Dev only: `all` gives every army a player bot of its own, in one
+    /// headless interface (a local game with no AI: every army is a player
+    /// seat). Each bot sees and commands only its own army. For timing a
+    /// game of player traffic alone (record it, then time the replay). See
+    /// docs/guides/running.md.
+    #[arg(long, value_name = "all", value_parser = ["all"], requires_all = ["player_bot", "headless"], conflicts_with_all = ["player", "net_host", "net_join", "gpgnet", "replay", "load", "no_ai", "ai"])]
+    pub player_bot_seats: Option<String>,
 
     /// Write every path the virtual file system mounts (sorted, one per
     /// line) to FILE, default `vfs_dump.txt`. Off unless given.
@@ -333,9 +441,16 @@ pub struct Cli {
     #[arg(long, value_name = "DIR")]
     pub dump_api: Option<PathBuf>,
 
+    /// Windows: compile every pipeline's DX12 shaders with DXC's `dxc.exe`
+    /// into a precompiled set (`dx12-shaders.bin`, shipped beside the exe:
+    /// dev/package/package-windows.ps1), then exit.
+    #[arg(long, num_args = 2, value_names = ["DXC_EXE", "OUT"])]
+    pub precompile_dx12_shaders: Option<Vec<PathBuf>>,
+
     /// With --dump-api: also write `faf-compare.md`, comparing the API with
-    /// FAF's `/engine` annotations in this FAF checkout (default: `FAF_REPO`,
-    /// else `../fa`). Fails if the checkout isn't there.
+    /// FAF's `/engine` annotations in this FAF checkout (default: the one the
+    /// tests use, docs/guides/testing.md, without downloading it). Fails if
+    /// the checkout isn't there.
     #[arg(long, value_name = "FAF_DIR", num_args = 0..=1, requires = "dump_api")]
     pub faf_compare: Option<Option<PathBuf>>,
 
@@ -359,6 +474,37 @@ pub struct Cli {
     #[arg(long, value_name = "N[@B]", value_parser = parse_audit_key)]
     pub audit_test: Option<String>,
 
+    /// Run a stress test as a benchmark and print a summary (ms per tick:
+    /// mean, percentiles, worst; each stage's share; startup; the checksum
+    /// that says two runs played the same game). Headless, with a fixed
+    /// map, script, seed and length; --ticks sets the measured ticks (after
+    /// the warmup). `all` runs each case in turn, then prints a table.
+    /// Uses a download's stress-tests/ or the repo's dev/scenes/stress.
+    /// `ai` takes --map, --ai, --ai-cheat and --armies (the stress cases
+    /// refuse them).
+    #[arg(long, value_enum, value_name = "CASE", conflicts_with_all = ["script", "teams", "no_ai", "faction", "mods", "replay", "net_host", "net_join", "audit_table", "audit_test", "dump_api"])]
+    pub bench: Option<crate::bench::BenchCase>,
+
+    /// With --bench: run the case in a window rather than headless, and
+    /// record each head's frames (FPS, frame time, what limits it) with its
+    /// resolution, mode and the graphics settings. The speed defaults to max
+    /// and the camera to a path over the case's battle, by sim tick (--speed
+    /// sets the speed, --camera pins one view); the saved preferences are only read from
+    /// --prefs, and without it vsync is off. Combines with --second-head and
+    /// --window-size.
+    #[arg(long, requires = "bench", conflicts_with = "headless")]
+    pub bench_window: bool,
+
+    /// With --bench: also write the summary as JSON to this file (`all`: an
+    /// array of every case's).
+    #[arg(long, value_name = "FILE", requires = "bench")]
+    pub bench_out: Option<PathBuf>,
+
+    /// With --bench: also draw each tick's ms and the entity count as a
+    /// self-contained HTML page (`all`: every case on one page).
+    #[arg(long, value_name = "FILE", requires = "bench")]
+    pub bench_graph: Option<PathBuf>,
+
     /// Reload game files edited on disk while the game runs (the game's
     /// `/EnableDiskWatch`): scripts (the next `import` runs them again),
     /// blueprints (FAF's `ReloadBlueprint`), models and textures. The
@@ -371,6 +517,10 @@ pub struct Cli {
     /// were dropped (see [`moho_args`]), logged at startup.
     #[arg(skip)]
     pub ignored_moho_args: Vec<String>,
+
+    /// `--bench-window`'s scripted camera (`bench::apply` sets it).
+    #[arg(skip)]
+    pub camera_path: Vec<crate::render::camera_path::Key>,
 }
 
 /// Translates the real game's command line (`SupremeCommander.exe /log
@@ -388,6 +538,8 @@ pub struct Cli {
 ///   "LOUD\bin\LOUD.log"` (from the working directory; older versions pass
 ///   `..\LOUD\bin\LOUD.log`, from `bin/`).
 /// - `/EnableDiskWatch` becomes `--enable-disk-watch`.
+/// - `/gpgnet <host:port>` becomes `--gpgnet`, `/savereplay <url>`
+///   `--save-replay` (the FAF client's launch).
 /// - Any other `/switch` (one word after the slash, so
 ///   `/maps/x/x_scenario.lua` stays a value) is dropped with the values
 ///   after it, as moho ignores switches it doesn't read.
@@ -398,7 +550,8 @@ pub fn moho_args(args: Vec<OsString>, exe_dir: Option<&Path>) -> (Vec<OsString>,
         let a = a.to_string_lossy();
         a.strip_prefix('/').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
     };
-    let is_value = |a: &OsString| !is_switch(a) && !a.to_string_lossy().starts_with('-');
+    // A path (`/x/init.lua`) or a negative number is a value; `-x` isn't.
+    let is_value = |a: &OsString| !is_switch(a) && !(a.to_string_lossy().starts_with('-') && is_option_name(&a.to_string_lossy()));
     // `exists` says whether a candidate is the one meant; with neither, the
     // folder moho reads it from (so an error names the path it would have).
     let resolve = |p: &OsString, exists: fn(&Path) -> bool, from_exe: bool| -> OsString {
@@ -430,15 +583,19 @@ pub fn moho_args(args: Vec<OsString>, exe_dir: Option<&Path>) -> (Vec<OsString>,
             out.push("--enable-disk-watch".into());
             continue;
         }
+        let kept: fn(&Path) -> bool = |_| true;
         let ours = match name.as_str() {
             "/init" => Some(("--fa", is_file, true)),
             "/log" => Some(("--log", in_a_folder, false)),
+            "/gpgnet" => Some(("--gpgnet", kept, false)),
+            "/savereplay" => Some(("--save-replay", kept, false)),
             _ => None,
         };
         match (ours, it.next_if(is_value)) {
             (Some((flag, exists, from_exe)), Some(value)) => {
                 out.push(flag.into());
-                out.push(resolve(&value, exists, from_exe));
+                // Only paths are resolved.
+                out.push(if matches!(flag, "--fa" | "--log") { resolve(&value, exists, from_exe) } else { value });
             }
             (_, value) => {
                 ignored.push(arg.to_string_lossy().into_owned());
@@ -452,6 +609,19 @@ pub fn moho_args(args: Vec<OsString>, exe_dir: Option<&Path>) -> (Vec<OsString>,
     (out, ignored)
 }
 
+/// Whether a command-line word is an option's name (`/name`, `-n`,
+/// `--name`) rather than a value. A negative number (`/mean -120.5`, as the
+/// FAF client can pass a rating) is a value.
+pub fn is_option_name(a: &str) -> bool {
+    if a.starts_with('/') {
+        return true;
+    }
+    match a.strip_prefix('-') {
+        Some(rest) => !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.'),
+        None => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Overlay {
     Paths,
@@ -459,6 +629,15 @@ pub enum Overlay {
     Nav(u8),
     Threat(u32),
     Fog(u32),
+}
+
+/// `--ai-cheat`: a positive number, kept as written (LOUD's lobby keeps
+/// `Mult` as text, e.g. `'1.0'`).
+fn parse_ai_cheat(s: &str) -> Result<String, String> {
+    match s.parse::<f64>() {
+        Ok(m) if m > 0.0 && m.is_finite() => Ok(s.to_string()),
+        _ => Err(format!("expected a positive multiplier (1.0 = no cheating), got `{s}`")),
+    }
 }
 
 fn parse_auto_teams(s: &str) -> Result<AutoTeams, String> {
@@ -503,11 +682,14 @@ fn parse_overlay(s: &str) -> Result<Overlay, String> {
     }
 }
 
+/// `--player-bot` with no file: the built-in bot.
+const BUILT_IN_BOT: &str = "built-in";
+
 /// Options that only mean something in a game session: giving any of them
 /// skips the main menu, as `--session` does.
 const SESSION_OPTIONS: &[&str] = &[
-    "ticks", "map", "armies", "teams", "auto_teams", "fog", "victory", "prebuilt", "no_ai", "ai", "seed", "script", "camera", "overlay", "select", "player", "record", "replay",
-    "profile_stages", "net_host", "net_join", "net_bot", "mods",
+    "ticks", "map", "armies", "teams", "auto_teams", "fog", "victory", "difficulty", "prebuilt", "no_ai", "ai", "faction", "seed", "script", "camera", "overlay", "select", "player", "record", "replay", "load",
+    "profile_stages", "net_host", "net_join", "net_bot", "mods", "model_viewer",
 ];
 
 impl Cli {
@@ -540,9 +722,39 @@ impl Cli {
         if let Err(e) = AiChoice::parse(&cli.ai) {
             return Err(Self::command().error(clap::error::ErrorKind::ValueValidation, e));
         }
+        if let Err(e) = AiChoice::parse_flag("--faction", "faction", &cli.faction) {
+            return Err(Self::command().error(clap::error::ErrorKind::ValueValidation, e));
+        }
+        // The player bot plays through the interface: a headless one needs it.
+        cli.headless_with_ui |= cli.headless && cli.player_bot.is_some();
         cli.headless |= cli.headless_with_ui;
         cli.session |= cli.headless || SESSION_OPTIONS.iter().any(|id| matches.value_source(id) == Some(ValueSource::CommandLine));
+        // A local game's bot plays army 1 unless given another (a networked
+        // game gives each client its own).
+        if cli.session && cli.player_bot.is_some() && cli.player_bot_seats.is_none() && cli.player.is_none() && cli.net_host.is_none() && cli.net_join.is_none() && cli.gpgnet.is_none() && cli.replay.is_none() {
+            cli.player = Some(1);
+        }
         Ok(cli)
+    }
+
+    /// `--player-bot`'s bot (its script read), if asked for.
+    pub fn player_bot(&self) -> Result<Option<rts_core_engine::ui::player_bot::PlayerBot>, String> {
+        let Some(file) = &self.player_bot else { return Ok(None) };
+        let file = Some(file.as_path()).filter(|f| f.as_os_str() != BUILT_IN_BOT);
+        let seed = self.player_bot_seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64));
+        let seats = if self.player_bot_seats.is_some() { rts_core_engine::ui::player_bot::Seats::All } else { rts_core_engine::ui::player_bot::Seats::Focus };
+        rts_core_engine::ui::player_bot::PlayerBot::load(file, seed).map(|b| Some(rts_core_engine::ui::player_bot::PlayerBot { seats, ..b })).map_err(|e| format!("--player-bot {}: {e}", file.map_or("".into(), |f| f.display().to_string())))
+    }
+
+    /// The Lua that opens the model viewer's windows
+    /// (`/lua/ui/game/modelviewer.lua`), run as soon as the game's
+    /// interface exists.
+    pub fn viewer_lua(&self) -> Option<String> {
+        if !self.model_viewer {
+            return None;
+        }
+        let unit = self.viewer_unit.as_ref().map_or("nil".to_owned(), |id| format!("'{}'", id.replace(['\\', '\''], "")));
+        Some(format!("import('/lua/ui/game/modelviewer.lua').Create({unit})"))
     }
 
     pub fn session(&self) -> SessionConfig {
@@ -554,16 +766,21 @@ impl Cli {
             // Headless without --ticks: setup only.
             ticks: self.ticks.or(self.headless.then_some(0)),
             script: self.script.clone(),
-            ai: !self.no_ai,
-            create_initial_units: !self.no_ai,
+            // (Every army a player bot's seat: no AI, but commanders.)
+            ai: !self.no_ai && !self.model_viewer && self.player_bot_seats.is_none(),
+            create_initial_units: !self.no_ai && !self.model_viewer,
+            model_viewer: self.model_viewer,
             human_army: self.player.filter(|&a| a > 0),
             prebuilt: self.prebuilt,
             auto_teams: self.auto_teams,
             net_bot: self.net_bot,
-            fog_of_war: self.fog.clone(),
+            fog_of_war: self.fog.clone().or(self.model_viewer.then(|| "none".to_owned())),
             victory: self.victory.clone(),
+            difficulty: self.difficulty,
             mods: self.mods.clone(),
             ai_choice: AiChoice::parse(&self.ai).expect("checked when parsed"),
+            factions: AiChoice::parse_flag("--faction", "faction", &self.faction).expect("checked when parsed"),
+            ai_cheat: self.ai_cheat.clone(),
             ..SessionConfig::default()
         }
     }
@@ -607,6 +824,23 @@ fn parse_audit_key(s: &str) -> Result<String, String> {
     }
 }
 
+/// `--gpu-backend`'s value: `None` is `auto`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuBackendChoice(pub Option<rts_core_engine::hardware::GpuBackend>);
+
+fn parse_gpu_backend(v: &str) -> Result<GpuBackendChoice, String> {
+    rts_core_engine::hardware::GpuBackend::parse(v).map(GpuBackendChoice)
+}
+
+/// `on` / `off` (also `true` / `false`, `1` / `0`).
+fn parse_on_off(v: &str) -> Result<bool, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        _ => Err(format!("{v}: on or off")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,6 +861,17 @@ mod tests {
         let r = c.debug_request();
         assert!(r.paths && !r.weapon_ranges);
         assert_eq!((r.nav_layer, r.threat_army, r.selected), (Some(2), Some(2), Some(5)));
+    }
+
+    #[test]
+    fn faction_takes_a_default_and_per_army_keys() {
+        let c = Cli::try_parse_args(["rts", "--faction", "nomads", "--faction", "2=uef"]).unwrap();
+        assert!(c.session, "--faction is a session option");
+        let f = c.session().factions;
+        assert_eq!((f.default.as_deref(), f.armies), (Some("nomads"), vec![(2, "uef".to_string())]));
+        assert!(Cli::try_parse_args(["rts"]).unwrap().session().factions.is_empty(), "one of each in turn");
+        let err = Cli::try_parse_args(["rts", "--faction", "a", "--faction", "b"]).unwrap_err().to_string();
+        assert!(err.contains("--faction b"), "{err}");
     }
 
     #[test]
@@ -675,6 +920,31 @@ mod tests {
     }
 
     #[test]
+    fn the_player_bot_runs_in_the_interface_and_plays_army_one_locally() {
+        let bot = Cli::try_parse_args(["rts", "--headless", "--player-bot", "--player-bot-seed", "7"]).unwrap();
+        assert!(bot.headless_with_ui, "a headless bot needs the interface");
+        assert_eq!(bot.player, Some(1), "a local game's bot plays army 1");
+        let built_in = bot.player_bot().unwrap().expect("a bot");
+        assert_eq!((built_in.mode.as_str(), built_in.seed), (rts_core_engine::ui::player_bot::SKIRMISH, 7));
+        let net = Cli::try_parse_args(["rts", "--headless", "--net-join", "127.0.0.1:16010", "--player-bot"]).unwrap();
+        assert_eq!(net.player, None, "a networked game gives the army");
+        let own = Cli::try_parse_args(["rts", "--player-bot", "no/such/bot.lua", "--session", "--player", "2"]).unwrap();
+        assert_eq!(own.player, Some(2));
+        assert!(own.player_bot().is_err(), "a missing script is an error");
+        assert!(Cli::try_parse_args(["rts"]).unwrap().player_bot().unwrap().is_none());
+        // Every army a seat: no army of its own, no AI, but commanders.
+        let all = Cli::try_parse_args(["rts", "--headless", "--player-bot", "--player-bot-seats", "all"]).unwrap();
+        assert_eq!(all.player, None, "the interface is an observer");
+        assert_eq!(all.player_bot().unwrap().expect("a bot").seats, rts_core_engine::ui::player_bot::Seats::All);
+        let session = all.session();
+        assert!(!session.ai && session.create_initial_units && session.human_army.is_none());
+        assert!(Cli::try_parse_args(["rts", "--headless", "--player-bot-seats", "all"]).is_err(), "needs --player-bot");
+        assert!(Cli::try_parse_args(["rts", "--player-bot", "--player-bot-seats", "all"]).is_err(), "headless only");
+        assert!(Cli::try_parse_args(["rts", "--headless", "--player-bot", "--player-bot-seats", "all", "--net-join", "127.0.0.1:16010"]).is_err(), "local games only");
+        assert!(Cli::try_parse_args(["rts", "--headless", "--player-bot", "--player-bot-seats", "some"]).is_err());
+    }
+
+    #[test]
     fn auto_teams_take_faf_layouts() {
         let layout = |s: &str| Cli::try_parse_from(["rts", "--auto-teams", s]).map(|c| c.session().auto_teams);
         assert_eq!(layout("north-south").unwrap(), Some(AutoTeams::TopBottom));
@@ -699,6 +969,29 @@ mod tests {
         assert!(!menu(&["--auto-teams", "north-south"]));
     }
 
+    /// The FAF client's launch (`LaunchCommandBuilder.java`): `/gpgnet` and
+    /// `/savereplay` are ours, a negative rating is a value, the rest (read by
+    /// FAF's Lua through `GetCommandLineArg`) drops with its values.
+    #[test]
+    fn takes_the_faf_clients_command_line() {
+        let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        let launch = args(&[
+            "exe", "/init", "init.lua", "/nobugreport", "/uef", "/log", "game.log", "/gpgnet", "127.0.0.1:7237", "/mean", "-120.5", "/deviation", "250.0",
+            "/division", "bronze", "/subdivision", "II", "/savereplay", "gpgnet://127.0.0.1:15000/12345/Ann.SCFAreplay", "/country", "GB", "/clan", "ABC",
+            "/replayid", "12345", "/numgames", "7", "/team", "2", "/players", "2", "/startspot", "1", "/map", "scmp_009", "/gameoptions", "Share:FullShare", "UnitCap:1000",
+        ]);
+        let (out, ignored) = moho_args(launch, Some(Path::new("bin")));
+        let c = Cli::try_parse_from(out).unwrap();
+        assert_eq!(c.gpgnet.as_deref(), Some("127.0.0.1:7237"));
+        assert_eq!(c.save_replay.as_deref(), Some("gpgnet://127.0.0.1:15000/12345/Ann.SCFAreplay"));
+        assert!(!c.session, "the FAF client's lobby, not a skirmish");
+        assert_eq!(c.map, "/maps/scmp_009/scmp_009_scenario.lua", "moho's /map isn't ours");
+        assert!(ignored.starts_with(&["/nobugreport".into(), "/uef".into(), "/mean".into(), "-120.5".into()]), "{ignored:?}");
+        assert!(ignored.ends_with(&["/gameoptions".into(), "Share:FullShare".into(), "UnitCap:1000".into()]), "{ignored:?}");
+        assert!(is_option_name("/x") && is_option_name("--x") && is_option_name("-x"));
+        assert!(!is_option_name("-120.5") && !is_option_name("-.5") && !is_option_name("12"));
+    }
+
     /// LOUD's launcher command line: `/init` and `/log` map to ours, `/init`
     /// read from the program's folder and `/log` from the working directory
     /// (each from the other when only that one exists); other switches drop with their values;
@@ -707,16 +1000,18 @@ mod tests {
     fn translates_the_real_games_command_line() {
         let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
         let bin = Path::new("C:/FA/bin");
-        let (out, ignored) = moho_args(args(&["exe", "/log", "..\\LOUD\\bin\\LOUD.log", "/init", "..\\LOUD\\bin\\LoudDataPath.lua", "/nobugreport", "/gpgnet", "127.0.0.1:1", "--map", "/maps/x/x_scenario.lua"]), Some(bin));
+        let (out, ignored) = moho_args(args(&["exe", "/log", "..\\LOUD\\bin\\LOUD.log", "/init", "..\\LOUD\\bin\\LoudDataPath.lua", "/nobugreport", "/country", "GB", "--map", "/maps/x/x_scenario.lua"]), Some(bin));
         assert_eq!(
             out,
             args(&["exe", "--log", "..\\LOUD\\bin\\LOUD.log"]).into_iter().chain(["--fa".into(), bin.join("..\\LOUD\\bin\\LoudDataPath.lua").into_os_string(), "--map".into(), "/maps/x/x_scenario.lua".into()]).collect::<Vec<_>>()
         );
-        assert_eq!(ignored, ["/nobugreport", "/gpgnet", "127.0.0.1:1"]);
+        assert_eq!(ignored, ["/nobugreport", "/country", "GB"]);
         let abs = if cfg!(windows) { "C:\\x\\init.lua" } else { "/x/init.lua" };
         assert_eq!(moho_args(args(&["exe", "/INIT", abs]), Some(bin)).0, args(&["exe", "--fa", abs]));
         let c = Cli::try_parse_from(moho_args(args(&["exe", "/init", "a.lua", "/log", "b.log"]), Some(bin)).0).unwrap();
         assert_eq!((c.fa, c.log), (Some(bin.join("a.lua")), Some(PathBuf::from("b.log"))));
+        // Ours under the real game's name.
+        assert_eq!(Cli::try_parse_from(["exe", "--init", "a.lua"]).unwrap().fa, Some(PathBuf::from("a.lua")));
         // Each from the other folder when only that one has it: the
         // repository root (the tests' working directory) has these.
         let c = Cli::try_parse_from(moho_args(args(&["exe", "/log", "src/x.log", "/init", "Cargo.toml"]), Some(bin)).0).unwrap();
@@ -731,5 +1026,26 @@ mod tests {
     fn license_is_built_in() {
         assert!(LICENSE.contains("GNU GENERAL PUBLIC LICENSE") && LICENSE.contains("Version 3"));
         assert!(Cli::try_parse_args(["rts", "--license"]).unwrap().license);
+    }
+
+    #[test]
+    fn gpu_backend_takes_only_what_the_build_has() {
+        use rts_core_engine::hardware::GpuBackend;
+        assert_eq!(Cli::try_parse_from(["rts", "--gpu-backend", "auto"]).unwrap().gpu_backend, Some(GpuBackendChoice(None)));
+        let first = GpuBackend::AVAILABLE[0];
+        assert_eq!(Cli::try_parse_from(["rts", "--gpu-backend", first.name()]).unwrap().gpu_backend, Some(GpuBackendChoice(Some(first))));
+        let missing = if cfg!(target_os = "macos") { "dx12" } else { "metal" };
+        let err = Cli::try_parse_from(["rts", "--gpu-backend", missing]).unwrap_err().to_string();
+        assert!(err.contains("not in this build") && err.contains(first.name()), "{err}");
+        assert!(Cli::try_parse_from(["rts", "--gpu-backend", "gl"]).is_err());
+    }
+
+    #[test]
+    fn vsync_takes_on_or_off() {
+        assert_eq!(parse_on_off("on"), Ok(true));
+        assert_eq!(parse_on_off("OFF"), Ok(false));
+        assert!(parse_on_off("maybe").is_err());
+        let cli = Cli::try_parse_from(["rts-core-engine", "--vsync", "on"]).unwrap();
+        assert_eq!(cli.vsync, Some(true));
     }
 }

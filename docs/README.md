@@ -14,6 +14,7 @@ New here? Read [CONTRIBUTING.md](../CONTRIBUTING.md) first, then [the architectu
 | [audits.md](guides/audits.md) | The scripts that find missing APIs, callbacks, blueprint fields and weapon failures, and how to re-run them |
 | [debugging-lua.md](guides/debugging-lua.md) | Debugging the game's Lua in VS Code: breakpoints, stepping, the stack and variables (`--lua-debug`) |
 | [probing.md](guides/probing.md) | Running the same script in the real game and ours to compare behaviour (needs Windows and FAF) |
+| [mod-shaders.md](guides/mod-shaders.md) | Mods' own mesh shaders: a WESL file per technique, what it can import, the limits, the example mod |
 
 ## Architecture: how it works
 
@@ -39,7 +40,7 @@ New here? Read [CONTRIBUTING.md](../CONTRIBUTING.md) first, then [the architectu
 |---|---|
 | [moho-api.md](reference/moho-api.md) | The moho binding surface: orders, economy, weapons |
 | [crates.md](reference/crates.md) | Every dependency and why it's there |
-| `api/` | Generated output, not checked in (git-ignored): the Luau and EmmyLua types for the whole Lua API (`cargo run -- --dump-api docs/api`) and the audit scripts' reports ([audits.md](guides/audits.md)) |
+| `api/` | Generated output, not checked in (git-ignored): the Luau and EmmyLua types for the whole Lua API and the API browser (`cargo run -- --dump-api docs/api`, then open `docs/api/index.html`) and the audit scripts' reports ([audits.md](guides/audits.md)) |
 
 ## What's missing or unconfirmed
 

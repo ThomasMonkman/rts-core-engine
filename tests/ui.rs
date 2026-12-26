@@ -1,25 +1,29 @@
 //! The user layer (moho's UI Lua state) with FAF's real scripts: it boots
 //! `/lua/userInit.lua`, and FAF's `maui` classes build controls whose
-//! layout comes out of the draw list. Needs the FAF checkout and game data.
+//! layout comes out of the draw list. Needs FAF's Lua and game data.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use mlua::prelude::*;
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
+use rts_core_engine::test_data::GameData;
 use rts_core_engine::ui::controls::DrawItem;
 use rts_core_engine::ui::UserVm;
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
-
 fn vm() -> Option<UserVm> {
-    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_max_level(tracing::Level::WARN).try_init();
     // Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
-    if !rts_core_engine::test_data::require_game("UI tests") {
-        return None;
-    }
-    let engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    Some(vm_on(&rts_core_engine::test_data::require_game("UI tests")?))
+}
+
+/// The retail game's own Lua (its `bin/SupComDataPath.lua`, as the
+/// campaign runs), or `None` without the retail install.
+fn retail_vm() -> Option<UserVm> {
+    Some(vm_on(&rts_core_engine::test_data::require_retail("retail UI tests")?))
+}
+
+fn vm_on(data: &rts_core_engine::test_data::GameData) -> UserVm {
+    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_max_level(tracing::Level::WARN).try_init();
+    let engine = data.engine();
     let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
     vm.init().expect("userInit.lua");
     // A session always has a map and an army: FAF's game start
@@ -37,7 +41,7 @@ fn vm() -> Option<UserVm> {
     ]))
     .expect("scenario");
     vm.set_armies(&[rts_core_engine::engine::snapshot::ArmyInfo { index: 1, name: "ARMY_1".into(), nickname: "Player".into(), faction: 1, human: true, civilian: false }]).expect("armies");
-    Some(vm)
+    vm
 }
 
 #[test]
@@ -96,10 +100,10 @@ fn engine_stat(vm: &UserVm, path: &[&str]) -> (Option<String>, LuaValue) {
 /// samples `Unit` once a second, as read here with its own loop.
 #[test]
 fn engine_stats_count_the_sims_entities() {
-    if !rts_core_engine::test_data::require_game("UI tests") {
+    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else {
         return;
-    }
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");
     let (sink, rx, _request) = engine::snapshot::channel();
@@ -170,7 +174,7 @@ fn engine_stats_cursor_is_over_the_sea_floor() {
     let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::new(10.0, 3.0, 20.0), Vec3::NEG_Z);
     let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 1.0, 1000.0);
     let terrain = TerrainView { width: 64, height: 64, heights: vec![3.0; 65 * 65], water: Some(10.0), map: None };
-    vm.set_pick_views(vec![PickView { camera: "WorldCamera".into(), origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 2.0, target_y: 3.0, distance: 50.0, terrain: Some(Arc::new(terrain)) }]);
+    vm.set_pick_views(vec![PickView { camera: "WorldCamera".into(), head: 0, origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 2.0, target_y: 3.0, distance: 50.0, terrain: Some(Arc::new(terrain)) }]);
     vm.lua().load("rawset(_G, '__engine_mouse_x', 50) rawset(_G, '__engine_mouse_y', 50)").exec().unwrap();
     vm.frame(1.0 / 60.0).unwrap();
     let got: f64 = vm.lua().load(elevation).eval().unwrap();
@@ -243,18 +247,18 @@ fn engine_stats_heap_is_the_process_memory() {
 /// AI-Uveso's interface hook (`hook/lua/ui/game/gamemain.lua`) reads
 /// `Instance Counts`, `Heap` and `Frame` and formats them once a game
 /// minute; its own code, cut from the mod, runs once here and gets
-/// numbers for every `%d` (missing classes stay its 0). Skipped without
-/// the mod (`../faf-vault/mods/AI-Uveso`).
+/// numbers for every `%d` (missing classes stay its 0).
 #[test]
 fn engine_stats_feed_ai_uvesos_report() {
-    let Ok(hook) = std::fs::read_to_string("../faf-vault/mods/AI-Uveso/hook/lua/ui/game/gamemain.lua") else {
-        eprintln!("skipped: no AI-Uveso in ../faf-vault");
+    use rts_core_engine::test_data::{AI_UVESO, require_game, require_vault};
+    let Some(data) = require_game("UI tests") else {
         return;
     };
-    if !rts_core_engine::test_data::require_game("UI tests") {
+    let Some(vault) = require_vault("AI-Uveso's report", &[AI_UVESO]) else {
         return;
-    }
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let hook = std::fs::read_to_string(vault.join(AI_UVESO).join("hook/lua/ui/game/gamemain.lua")).expect("AI-Uveso's interface hook");
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");
     let (sink, rx, _request) = engine::snapshot::channel();
@@ -413,8 +417,8 @@ fn resource_sharing_is_the_focus_armys() {
     let ask = |focus: i64| -> bool {
         vm.lua().load(format!("SetFocusArmy({focus}) return GetResourceSharing()")).eval().unwrap()
     };
-    assert!(ask(0), "army 1 shares");
-    assert!(!ask(1), "army 2 turned it off");
+    assert!(ask(1), "army 1 shares");
+    assert!(!ask(2), "army 2 turned it off");
     assert!(!ask(-1), "observer");
 }
 
@@ -487,6 +491,27 @@ fn faf_game_ui_builds() {
     assert!(items.len() > 50);
 }
 
+/// A game whose sim set `Sync.CampaignMode` before the interface started
+/// (co-op missions, survival maps such as Survival Horde EE): FAF's
+/// `CreateGameInterface` leaves the panels showing (a campaign never runs
+/// the opening animation that un-hides them) and `CreateUI` makes the
+/// objectives panel. A skirmish starts hidden and animates in.
+#[test]
+fn campaign_mode_is_known_when_the_game_ui_is_built() {
+    let hidden_at_start = |campaign: bool| -> Option<(bool, bool)> {
+        let vm = vm()?;
+        vm.set_screen(1280.0, 720.0).unwrap();
+        vm.start_hud_with(campaign).expect("the game interface");
+        let hidden: bool = vm.lua().load("return import('/lua/ui/game/gamemain.lua').gameUIHidden").eval().unwrap();
+        let objectives: bool = vm.lua().load("return import('/lua/ui/game/objectives2.lua').controls.bg ~= nil and import('/lua/ui/game/objectives2.lua').controls.bg ~= false").eval().unwrap();
+        Some((hidden, objectives))
+    };
+    let Some(skirmish) = hidden_at_start(false) else { return };
+    let campaign = hidden_at_start(true).unwrap();
+    assert_eq!(skirmish, (true, false), "a skirmish's panels start hidden for the opening animation, with no objectives panel");
+    assert_eq!(campaign, (false, true), "a campaign's panels show from the start, with the objectives panel");
+}
+
 /// Mouse input: a FAF `Button` gets its click (press posts a dragger,
 /// release over it fires `OnClick`), clicks over the world view are the
 /// world's, clicks on panels are the interface's.
@@ -541,7 +566,7 @@ fn selecting_an_engineer_shows_faf_unit_panels() {
         vm.frame(1.0 / 60.0).unwrap();
     }
     let before = vm.draw_list().unwrap().len();
-    vm.update_units(&[UnitInfo { id: 7, blueprint: "uel0105".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 7, blueprint: "uel0105".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]).unwrap();
     vm.set_selection(&[7]).expect("OnSelectionChanged");
     for _ in 0..60 {
         vm.frame(1.0 / 60.0).unwrap();
@@ -597,9 +622,9 @@ fn issued_orders_end_command_mode() {
     let start = "import('/lua/ui/game/commandmode.lua').StartCommandMode('order', { name = 'RULEUCC_Attack' })";
     vm.lua().load(start).exec().unwrap();
     let at = CommandTarget::Ground(FxVec3::from_f64(100.0, 10.0, 100.0));
-    vm.command_issued(CommandKind::Attack, at, true, None, &[], &[]).unwrap();
+    vm.command_issued(CommandKind::Attack, at, true, None, 1, &[], None, 1).unwrap();
     assert!(vm.command_mode().unwrap().is_some(), "a queued order keeps the mode");
-    vm.command_issued(CommandKind::Attack, at, false, None, &[], &[]).unwrap();
+    vm.command_issued(CommandKind::Attack, at, false, None, 1, &[], None, 1).unwrap();
     assert_eq!(vm.command_mode().unwrap(), None, "an order ends it");
 }
 
@@ -643,7 +668,7 @@ fn keys_run_faf_key_actions() {
     vm.start_hud().expect("game interface");
     // The first frame unlocks input (FAF's OnFirstUpdate ends the start-up input lock).
     vm.frame(1.0 / 60.0).unwrap();
-    vm.update_units(&[UnitInfo { id: 3, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 3, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]).unwrap();
     vm.set_selection(&[3]).unwrap();
     vm.take_orders().unwrap();
     assert!(vm.key("S", false, false, false).unwrap(), "S is bound");
@@ -673,7 +698,7 @@ fn game_prefs_key_bindings_apply() {
     vm.start_hud().expect("game interface");
     // The first frame unlocks input (FAF's OnFirstUpdate ends the start-up input lock).
     vm.frame(1.0 / 60.0).unwrap();
-    vm.update_units(&[UnitInfo { id: 3, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 3, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]).unwrap();
     vm.set_selection(&[3]).unwrap();
     vm.take_orders().unwrap();
     assert!(vm.key("K", false, false, false).unwrap(), "K is bound by the prefs");
@@ -683,8 +708,8 @@ fn game_prefs_key_bindings_apply() {
     assert!(!vm.key("S", false, false, false).unwrap());
     // Engine console commands are handed to the renderer.
     vm.take_console().unwrap(); // (FAF's start-up settings)
-    vm.console("UI_SelectByCategory +idle ENGINEER").unwrap();
-    assert_eq!(vm.take_console().unwrap(), vec!["UI_SelectByCategory +idle ENGINEER".to_string()]);
+    vm.console("UI_TrackUnit").unwrap();
+    assert_eq!(vm.take_console().unwrap(), vec!["UI_TrackUnit".to_string()]);
 }
 
 /// FAF's camera API reads the renderer's camera and asks it to move: zoom
@@ -698,11 +723,14 @@ fn camera_api_drives_the_camera() {
     vm.start_hud().expect("game interface");
     // The first frame unlocks input (FAF's OnFirstUpdate ends the start-up input lock).
     vm.frame(1.0 / 60.0).unwrap();
-    vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 60f32.to_radians(), heading: std::f32::consts::PI }]).unwrap();
+    vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 60f32.to_radians(), heading: std::f32::consts::PI, moving: false }]).unwrap();
     // FAF's world view asks for its zoom-out room (gamemain.defaultZoom);
-    // the minimap's own 1.0 doesn't reach the main camera.
+    // the minimap's requests are its own camera's (it registers with 1.4
+    // too, then sets 1.0 a frame in), never the main camera's.
     let start = vm.take_camera_requests().unwrap();
-    assert_eq!(start.iter().filter_map(|r| r.max_zoom_mult).collect::<Vec<_>>(), [1.4]);
+    let mults = |camera: &str| start.iter().filter(|r| r.camera.as_deref().unwrap_or("WorldCamera") == camera).filter_map(|r| r.max_zoom_mult).collect::<Vec<_>>();
+    assert_eq!(mults("WorldCamera"), [1.4]);
+    assert!(mults("MiniMap").iter().all(|&m| m == 1.4 || m == 1.0), "{:?}", mults("MiniMap"));
     let zoom: f64 = vm.lua().load("return GetCamera('WorldCamera'):GetZoom()").eval().unwrap();
     assert_eq!(zoom, 200.0);
     // A live camera (FAF's reclaim labels only update while it is).
@@ -715,10 +743,19 @@ fn camera_api_drives_the_camera() {
     assert!(vm.key("W", false, false, false).unwrap(), "W is FAF's zoom out");
     let r = vm.take_camera_requests().unwrap();
     assert!(r.iter().any(|r| r.zoom.is_some_and(|z| z > 200.0)), "zoomed out: {r:?}");
-    vm.update_units(&[UnitInfo { id: 3, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [300.0, 20.0, 700.0], work: 0.0, shield: 0.0, detail: None }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 3, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [300.0, 20.0, 700.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]).unwrap();
     vm.lua().load("UIZoomTo({ GetUnitById('3') }, 0)").exec().unwrap();
     let r = vm.take_camera_requests().unwrap();
     assert_eq!(r.last().and_then(|r| r.focus).map(|f| (f[0], f[2])), Some((300.0, 700.0)));
+    // The units' box widened 20 each way (the real game's, probe_select_zoom).
+    assert_eq!(r.last().and_then(|r| r.zoom), Some(40.0));
+    // UISelectAndZoomTo (the avatars): selects the unit and frames it as UIZoomTo does.
+    let zoom_to = r.last().and_then(|r| r.zoom);
+    vm.lua().load("SelectUnits(nil); UISelectAndZoomTo(GetUnitById('3'), 1)").exec().unwrap();
+    let r = vm.take_camera_requests().unwrap();
+    assert_eq!(r.last().map(|r| (r.focus.map(|f| (f[0], f[2])), r.zoom, r.seconds)), Some((Some((300.0, 700.0)), zoom_to, 1.0)));
+    let selected: String = vm.lua().load("local s = GetSelectedUnits(); return s and s[1]:GetEntityId() or 'none'").eval().unwrap();
+    assert_eq!(selected, "3");
     // TrackEntities takes user units or the sim's entity ids
     // (`usercamera.lua`'s CAMERA_TRACK_ENTITIES), for any named camera.
     // (A world view makes its camera, as moho's do.)
@@ -734,6 +771,42 @@ fn camera_api_drives_the_camera() {
     assert_eq!(vm.take_console().unwrap(), vec!["cam_ZoomAmount 0.5".to_string()]);
 }
 
+/// `WaitFor(camera)` waits for the camera's timed move (UserCamera.lua's
+/// `WaitForCamera`, whose end tells the sim's cinematic to go on): while the
+/// move waits for the renderer and while the renderer has it under way, not
+/// at once.
+#[test]
+fn wait_for_a_camera_waits_for_its_move() {
+    let Some(vm) = vm() else { return };
+    vm.set_focus_army(1).unwrap();
+    vm.start_hud().expect("game interface");
+    vm.frame(1.0 / 60.0).unwrap();
+    let state = |moving| rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 1.2, heading: std::f32::consts::PI, moving };
+    vm.set_camera_states(&[state(false)]).unwrap();
+    vm.take_camera_requests().unwrap();
+    vm.lua()
+        .load("__wait_test = 'waiting'; ForkThread(function() local c = GetCamera('WorldCamera'); c:MoveTo({ 300, 0, 300 }, { 0, 1, 0 }, 50, 2); WaitFor(c); __wait_test = 'done' end)")
+        .exec()
+        .unwrap();
+    let progress = || vm.lua().load("return __wait_test").eval::<String>().unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    assert_eq!(progress(), "waiting", "the move hasn't reached the renderer");
+    assert!(vm.take_camera_requests().unwrap().iter().any(|r| r.seconds == 2.0), "the move reaches the renderer");
+    vm.set_camera_states(&[state(true)]).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    assert_eq!(progress(), "waiting", "the move is under way");
+    vm.set_camera_states(&[state(false)]).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    assert_eq!(progress(), "done", "the move ended");
+    // A snap has nothing to wait for.
+    vm.lua().load("__wait_test = 'waiting'; ForkThread(function() local c = GetCamera('WorldCamera'); c:SnapTo({ 1, 0, 1 }, { 0, 1, 0 }, 50); WaitFor(c); __wait_test = 'done' end)").exec().unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    vm.frame(1.0 / 60.0).unwrap();
+    assert_eq!(progress(), "done");
+}
+
 /// `SnapTo` / `MoveTo` hand the camera their orientation (heading, pitch,
 /// radians; the roll is unused), as FAF's camera markers, zoom pop and
 /// `RestoreCameraPosition` give it, and `SaveSettings` reads the pitch back
@@ -745,7 +818,7 @@ fn camera_orientation_reaches_the_camera() {
     vm.set_focus_army(1).unwrap();
     vm.start_hud().expect("game interface");
     vm.frame(1.0 / 60.0).unwrap();
-    vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 1.2, heading: std::f32::consts::PI }]).unwrap();
+    vm.set_camera_states(&[rts_core_engine::ui::CameraState { name: "WorldCamera".into(), focus: [500.0, 20.0, 500.0], zoom: 200.0, min: 8.0, max: 1100.0, pitch: 1.2, heading: std::f32::consts::PI, moving: false }]).unwrap();
     vm.take_camera_requests().unwrap();
     // A table (a marker's orientation) or a Vector (FAF's zoom pop).
     vm.lua().load("GetCamera('WorldCamera'):SnapTo({ 386, 21, 700 }, { 1.5, 0.2, 0 }, 18)").exec().unwrap();
@@ -872,6 +945,85 @@ fn second_head_shows_camera_head2() {
     assert_eq!(worlds(vm.draw_list().unwrap()).len(), 1, "and leaves head 0");
 }
 
+/// Each head's world view projects through its own camera whichever head the
+/// mouse is on (FAF places a nuke launch's marker with `Project` in every
+/// view, each frame); what's under the mouse is its head's.
+#[test]
+fn each_head_projects_through_its_own_camera() {
+    use rts_core_engine::ui::world_pick::PickView;
+    let Some(vm) = vm() else { return };
+    vm.set_heads(2);
+    vm.set_screen(1600.0, 900.0).unwrap();
+    vm.set_head_screen(1, 1280.0, 720.0).unwrap();
+    vm.start_hud().expect("game interface");
+    // Straight down on (400, 600) on head 0, on (100, 200) on head 1.
+    let pick = |camera: &str, head: usize, screen: [f32; 2], [x, z]: [f32; 2]| {
+        let at = glam::Vec3::new(x, 0.0, z);
+        let view = glam::camera::rh::view::look_at_mat4(at + glam::Vec3::Y * 80.0, at, glam::Vec3::NEG_Z);
+        let proj = glam::camera::rh::proj::directx::perspective(1.0, screen[0] / screen[1], 1.0, 2000.0);
+        PickView { camera: camera.into(), head, origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen, ui_scale: 1.0, target_y: 0.0, distance: 80.0, terrain: None }
+    };
+    vm.set_pick_views(vec![pick("WorldCamera", 0, [1600.0, 900.0], [400.0, 600.0]), pick("CameraHead2", 1, [1280.0, 720.0], [100.0, 200.0])]);
+    let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5;
+    for head in [0, 1] {
+        vm.set_mouse_head(head);
+        let project = |view: &str, x: f32, z: f32| -> (f32, f32) { vm.lua().load(format!("local p = import('{view}'):Project(Vector({x}, 0, {z})) return p[1], p[2]").replace("import('left')", "import('/lua/ui/game/worldview.lua').viewLeft").replace("import('second')", "import('/lua/ui/game/multihead.lua').view")).eval().unwrap() };
+        let (left, second) = (project("left", 400.0, 600.0), project("second", 100.0, 200.0));
+        assert!(near(left, (800.0, 450.0)), "mouse on head {head}: the main view's centre, got {left:?}");
+        assert!(near(second, (640.0, 360.0)), "mouse on head {head}: the second view's centre, got {second:?}");
+        // The middle of the mouse's own window.
+        let (mx, my, want) = if head == 0 { (800, 450, (400.0, 600.0)) } else { (640, 360, (100.0, 200.0)) };
+        let ground: (f32, f32) = vm.lua().load(format!("rawset(_G, '__engine_mouse_x', {mx}) rawset(_G, '__engine_mouse_y', {my}) local p = GetMouseWorldPos() return p[1], p[3]")).eval().unwrap();
+        assert!(near(ground, want), "under the mouse on head {head}: {ground:?}");
+    }
+}
+
+/// An order's rings on the ground follow the mouse from head to head: each
+/// head's world view makes its own, and the one the mouse left must not
+/// leave its rings behind (both heads show the same ground).
+#[test]
+fn cursor_rings_leave_with_the_mouse() {
+    use rts_core_engine::ui::controls::MouseEvent;
+    let Some(vm) = vm() else { return };
+    vm.set_heads(2);
+    vm.set_screen(1600.0, 900.0).unwrap();
+    vm.set_head_screen(1, 1280.0, 720.0).unwrap();
+    vm.start_hud().expect("game interface");
+    let frames = |n: usize| (0..n).for_each(|_| vm.frame(1.0 / 60.0).unwrap());
+    // (Past the opening, which locks the views' input.)
+    frames(420);
+    // The nuke order's rings, without a launcher to read their sizes from.
+    vm.lua()
+        .load(
+            r#"
+            local left = import('/lua/ui/game/worldview.lua').viewLeft
+            local second = import('/lua/ui/game/multihead.lua').view
+            local ring = function() return { { texture = '/textures/ui/common/game/AreaTargetDecal/nuke_icon_outer.dds', scale = 80 } } end
+            for _, v in { left, second } do
+                v.OnCursorNuke = function(self, id, enabled, changed) self:OnCursorDecals(id, enabled, changed, ring) end
+            end
+            import('/lua/ui/game/commandmode.lua').StartCommandMode('order', { name = 'RULEUCC_Nuke' })
+            "#,
+        )
+        .exec()
+        .unwrap();
+    let mut shown = 0;
+    let mut on = |head: usize| {
+        vm.set_mouse_head(head);
+        vm.mouse(MouseEvent::Move, 700.0, 400.0, Default::default()).unwrap();
+        frames(3);
+        if let Some(d) = vm.user_decals().unwrap() {
+            shown = d.len();
+        }
+        shown
+    };
+    assert_eq!(on(0), 1, "the main view's ring");
+    assert_eq!(on(1), 1, "the second head's ring alone");
+    assert_eq!(on(0), 1, "and back");
+    vm.lua().load("import('/lua/ui/game/commandmode.lua').EndCommandMode(true)").exec().unwrap();
+    assert_eq!(on(0), 0, "the order ended");
+}
+
 /// A selected ACU's overcharge pause reaches `UserUnit:IsOverchargePaused`
 /// (FAF's orders panel greys the overcharge button with it).
 #[test]
@@ -880,7 +1032,7 @@ fn overcharge_pause_reaches_the_interface() {
     use rts_core_engine::ui::UnitInfo;
     let Some(vm) = vm() else { return };
     vm.start_hud().expect("game interface");
-    let acu = |overcharge_paused| UnitInfo { id: 7, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, detail: Some(UnitDetail { id: 7, overcharge_paused, ..Default::default() }) };
+    let acu = |overcharge_paused| UnitInfo { id: 7, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(UnitDetail { id: 7, overcharge_paused, ..Default::default() }) };
     let read = || vm.lua().load("return __engine_unit(7):IsOverchargePaused()").eval::<bool>().unwrap();
     vm.update_units(&[acu(true)]).unwrap();
     assert!(read());
@@ -901,8 +1053,8 @@ fn a_factorys_command_queue_is_its_rally_orders() {
     vm.start_hud().expect("game interface");
     let build = (CommandKind::BuildFactory as u8, Some("uel0201".to_string()), 2, [0.0; 3]);
     let rally = vec![(CommandKind::Move as u8, [410.0, 20.0, 600.0]), (CommandKind::Patrol as u8, [430.0, 20.0, 600.0]), (CommandKind::Patrol as u8, [430.0, 20.0, 620.0])];
-    let factory = UnitInfo { id: 7, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: Some(UnitDetail { id: 7, commands: vec![build.clone()], factory_commands: rally, ..Default::default() }) };
-    let tank = UnitInfo { id: 8, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 610.0], work: 0.0, shield: 0.0, detail: Some(UnitDetail { id: 8, commands: vec![(CommandKind::Move as u8, None, 0, [500.0, 20.0, 500.0])], ..Default::default() }) };
+    let factory = UnitInfo { id: 7, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(UnitDetail { id: 7, commands: vec![build.clone()], factory_commands: rally, ..Default::default() }) };
+    let tank = UnitInfo { id: 8, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 610.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(UnitDetail { id: 8, commands: vec![(CommandKind::Move as u8, None, 0, [500.0, 20.0, 500.0])], ..Default::default() }) };
     vm.update_units(&[factory, tank]).unwrap();
     let queue = |id: u32| -> Vec<String> {
         vm.lua()
@@ -924,15 +1076,16 @@ fn dying_units_are_dead_to_the_interface() {
     use rts_core_engine::engine::snapshot::{EntityView, Sighting, ViewKind};
     use rts_core_engine::ui::UnitInfo;
     let Some(vm) = vm() else { return };
-    let view = |id, kind| EntityView { id, kind, army: 1, position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
-    let info = |e: &EntityView| UnitInfo { id: e.id, blueprint: "uea0102".into(), army: e.army, health: e.health, max_health: e.max_health, build_rate: e.build_rate, build: e.build, position: e.position, work: 0.0, shield: 0.0, detail: None };
+    let view = |id, kind| EntityView { id, kind, army: 1, position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [1.0; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+    let info = |e: &EntityView| UnitInfo { id: e.id, blueprint: "uea0102".into(), army: e.army, health: e.health, max_health: e.max_health, build_rate: e.build_rate, build: e.build, position: e.position, work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
     let dead = |id: u32| vm.lua().load(format!("return __engine_unit({id}):IsDead()")).eval::<bool>().unwrap();
     let frame = [view(7, ViewKind::Unit), view(8, ViewKind::Unit)];
     vm.update_units(&frame.iter().map(info).collect::<Vec<_>>()).unwrap();
     assert!(!dead(7) && !dead(8));
     // Unit 8 is shot down: the next snapshot draws it falling.
     let frame = [view(7, ViewKind::Unit), view(8, ViewKind::Dying)];
-    vm.refresh_held_units(&[], |ids| frame.iter().filter(|e| ids.contains(&e.id) && e.is_interface_unit()).map(info).collect()).unwrap();
+    vm.set_world(rts_core_engine::ui::UiWorld::from_views(frame.to_vec(), vec!["uea0102".into()]));
+    vm.refresh_held_units(&[]).unwrap();
     assert!(!dead(7));
     assert!(dead(8));
 }
@@ -944,7 +1097,7 @@ fn dying_units_are_dead_to_the_interface() {
 fn user_units_answer_category_tests() {
     use rts_core_engine::ui::UnitInfo;
     let Some(vm) = vm() else { return };
-    let info = |id, bp: &str| UnitInfo { id, blueprint: bp.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, detail: None };
+    let info = |id, bp: &str| UnitInfo { id, blueprint: bp.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
     vm.update_units(&[info(3, "uel0201"), info(4, "uea0102")]).unwrap();
     let eval = |code: &str| vm.lua().load(code).eval::<String>().unwrap();
     let units = "local u = { __engine_unit(3), __engine_unit(4) }";
@@ -971,7 +1124,7 @@ fn unit_details_feed_the_panels() {
         fire_state: 1,
         ..Default::default()
     };
-    vm.update_units(&[UnitInfo { id: 9, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.25, shield: 0.0, detail: Some(detail) }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 9, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.25, shield: 0.0, econ: [0.0; 6], detail: Some(detail) }]).unwrap();
     let (queue, idle, work, fire): (String, bool, f64, i64) = vm
         .lua()
         .load(
@@ -995,7 +1148,7 @@ fn unit_details_feed_the_panels() {
         .exec()
         .unwrap();
     let detail = UnitDetail { id: 9, commands: vec![(bf, Some("uel0201".into()), 2, [0.0; 3]), (bf, Some("uel0105".into()), 1, [0.0; 3])], ..Default::default() };
-    vm.update_units(&[UnitInfo { id: 9, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, detail: Some(detail) }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 9, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(detail) }]).unwrap();
     let heard: String = vm.lua().load("local s = {} for _, e in (NewQueue or {}) do table.insert(s, e.id .. 'x' .. e.count) end return table.concat(s, ',')").eval().unwrap();
     assert_eq!(heard, "uel0201x2,uel0105x1", "OnQueueChanged with the new queue");
     // The panel's queue edits go to the sim for the shown factory, by entry.
@@ -1019,7 +1172,7 @@ fn unit_stats_read_back_through_get_stat() {
         stats: vec![("VetExperience".into(), 112.0), ("VetLevel".into(), 1.0)],
         ..Default::default()
     };
-    vm.update_units(&[UnitInfo { id: 3, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, detail: Some(detail) }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 3, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(detail) }]).unwrap();
     let (level, exp, missing): (f64, f64, f64) = vm
         .lua()
         .load("local u = __engine_unit(3) return u:GetStat('VetLevel', 0).Value, u:GetStat('VetExperience', 0).Value, u:GetStat('Nope', 42).Value")
@@ -1067,7 +1220,7 @@ fn ui_frame_cost() {
     for _ in 0..420 {
         vm.frame(1.0 / 60.0).unwrap();
     }
-    vm.update_units(&[UnitInfo { id: 7, blueprint: "uel0105".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 7, blueprint: "uel0105".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]).unwrap();
     vm.set_selection(&[7]).unwrap();
     // The mouse over the world: FAF's cursor update runs every frame.
     vm.mouse(rts_core_engine::ui::controls::MouseEvent::Move, 960.0, 700.0, Default::default()).unwrap();
@@ -1090,7 +1243,7 @@ fn early_selection_shows_unit_panels() {
     vm.set_screen(1280.0, 720.0).unwrap();
     vm.set_focus_army(1).unwrap();
     vm.start_hud().expect("game interface");
-    vm.update_units(&[UnitInfo { id: 7, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 7, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]).unwrap();
     vm.frame(1.0 / 60.0).unwrap();
     vm.set_selection(&[7]).unwrap();
     for _ in 0..480 {
@@ -1128,7 +1281,7 @@ fn unit_view_names_an_enemy_units_owner() {
     for _ in 0..420 {
         vm.frame(1.0 / 60.0).unwrap();
     }
-    vm.update_units(&[UnitInfo { id: 8, blueprint: "url0107".into(), army: 2, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, detail: None }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 8, blueprint: "url0107".into(), army: 2, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]).unwrap();
     vm.set_selection(&[8]).unwrap();
     for _ in 0..10 {
         vm.frame(1.0 / 60.0).unwrap();
@@ -1216,7 +1369,7 @@ fn factory_selection_shows_build_icons() {
     for _ in 0..362 {
         vm.frame(1.0 / 60.0).unwrap();
     }
-    vm.update_units(&[UnitInfo { id: 9, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 9, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]).unwrap();
     // FAF's startup cleared the selection; the live loop takes that request.
     vm.take_selection_request().unwrap();
     vm.set_selection(&[9]).unwrap();
@@ -1224,7 +1377,7 @@ fn factory_selection_shows_build_icons() {
     // a second) with the unit's data refreshed. The panel stays up across
     // them (re-setting an unchanged screen size used to dirty the layout,
     // and FAF's grid clears itself when its edge goes dirty).
-    let factory = || UnitInfo { id: 9, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: Some(Default::default()) };
+    let factory = || UnitInfo { id: 9, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(Default::default()) };
     for f in 0..60 {
         if f % 6 == 0 {
             vm.update_units(&[factory()]).unwrap();
@@ -1333,7 +1486,7 @@ fn engineer_buildables_split_into_tech_tabs() {
         vm.frame(1.0 / 60.0).unwrap();
     }
     vm.take_selection_request().unwrap();
-    vm.update_units(&[UnitInfo { id: 7, blueprint: "uel0105".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 7, blueprint: "uel0105".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]).unwrap();
     vm.set_selection(&[7]).unwrap();
     let (contains, shown, other): (bool, i64, String) = vm
         .lua()
@@ -1374,7 +1527,7 @@ fn clicking_a_build_icon_arms_build_mode() {
         vm.frame(1.0 / 60.0).unwrap();
     }
     vm.take_selection_request().unwrap();
-    vm.update_units(&[UnitInfo { id: 7, blueprint: "uel0105".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 7, blueprint: "uel0105".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]).unwrap();
     vm.set_selection(&[7]).unwrap();
     for _ in 0..10 {
         vm.frame(1.0 / 60.0).unwrap();
@@ -1416,7 +1569,7 @@ fn build_restrictions_lock_tech_tabs() {
         .eval()
         .unwrap();
     assert!(!restricted.is_empty());
-    let acu = |restricted: Vec<String>| UnitInfo { id: 5, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: Some(UnitDetail { id: 5, restricted, ..Default::default() }) };
+    let acu = |restricted: Vec<String>| UnitInfo { id: 5, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(UnitDetail { id: 5, restricted, ..Default::default() }) };
     vm.update_units(&[acu(restricted.clone())]).unwrap();
     vm.take_selection_request().unwrap();
     vm.set_selection(&[5]).unwrap();
@@ -1441,6 +1594,41 @@ fn build_restrictions_lock_tech_tabs() {
     assert_eq!(tabs(&vm), (false, false, true, true));
 }
 
+/// An upgrading extractor selected before the sim's details of it came
+/// (they come a snapshot after the selection): the construction panel
+/// first guesses from its blueprint and opens the construction tab; once
+/// the details show the upgrade it is announced as a new selection, so
+/// FAF opens the selection tab with construction disabled, as the real
+/// game does at once (`probe_rf_visual2` `mex-sel-m2-live`).
+#[test]
+fn selection_announced_again_when_its_details_come() {
+    use rts_core_engine::engine::sim::command::CommandKind;
+    use rts_core_engine::engine::snapshot::UnitDetail;
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    vm.set_screen(800.0, 600.0).unwrap();
+    vm.set_focus_army(1).unwrap();
+    vm.set_armies(&[rts_core_engine::engine::snapshot::ArmyInfo { index: 1, name: "ARMY_1".into(), nickname: "Player".into(), faction: 1, human: true, civilian: false }]).unwrap();
+    vm.start_hud().expect("game interface");
+    for _ in 0..362 {
+        vm.frame(1.0 / 60.0).unwrap();
+    }
+    let mex = |detail: Option<UnitDetail>| UnitInfo { id: 5, blueprint: "ueb1202".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.5, shield: 0.0, econ: [0.0; 6], detail };
+    vm.update_units(&[mex(None)]).unwrap();
+    vm.take_selection_request().unwrap();
+    vm.set_selection(&[5]).unwrap();
+    let tabs = |vm: &UserVm| -> (bool, bool) {
+        vm.lua().load("local c = import('/lua/ui/game/construction.lua').controls return c.constructionTab:IsChecked(), c.selectionTab:IsChecked()").eval().unwrap()
+    };
+    assert_eq!(tabs(&vm), (true, false), "(construction, selection) before the details");
+    let upgrading = UnitDetail { id: 5, commands: vec![(CommandKind::Upgrade as u8, Some("ueb1302".into()), 1, [400.0, 20.0, 600.0])], ..Default::default() };
+    assert!(vm.update_units(&[mex(Some(upgrading.clone()))]).unwrap());
+    vm.refresh_selection().unwrap();
+    assert_eq!(tabs(&vm), (false, true), "(construction, selection) once they came");
+    // Later changes are refreshes of the same selection.
+    assert!(!vm.update_units(&[mex(Some(upgrading))]).unwrap());
+}
+
 /// `GetUnitCommandData` over a mixed selection: the union of the
 /// blueprints' command and toggle caps (sorted, each once), and what every
 /// one of them can build (the real game: engineer + tank or engineer +
@@ -1450,7 +1638,7 @@ fn build_restrictions_lock_tech_tabs() {
 fn unit_command_data_unions_the_selection() {
     use rts_core_engine::ui::UnitInfo;
     let Some(vm) = vm() else { return };
-    let info = |id, bp: &str| UnitInfo { id, blueprint: bp.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, detail: None };
+    let info = |id, bp: &str| UnitInfo { id, blueprint: bp.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
     vm.update_units(&[info(1, "uel0201"), info(2, "uel0201"), info(3, "uea0102"), info(4, "uel0105"), info(5, "uel0105"), info(6, "ueb0101"), info(7, "uel0105")]).unwrap();
     vm.remove_units(&[5]).unwrap();
     let (ok, why): (bool, String) = vm
@@ -1499,6 +1687,160 @@ fn unit_command_data_unions_the_selection() {
     assert!(ok, "{why}");
 }
 
+/// `GetUnitCommandData` over another army's units, as a player: an enemy
+/// factory clicked to inspect it offers no orders and nothing to build, so
+/// the interface opens no build menu for it (#253); with the player's own
+/// factory, only that one's. An observer sees the enemy's.
+#[test]
+fn unit_command_data_leaves_out_other_armies() {
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    let info = |id, army| UnitInfo { id, blueprint: "ueb0101".into(), army, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
+    vm.update_units(&[info(1, 1), info(2, 2)]).unwrap();
+    let check = || -> (bool, String) {
+        vm.lua()
+            .load(
+                r#"
+                local o, t, enemy = GetUnitCommandData({ __engine_unit(2) })
+                local _, _, both = GetUnitCommandData({ __engine_unit(1), __engine_unit(2) })
+                return table.getn(o) == 0 and table.getn(t) == 0 and not EntityCategoryContains(enemy, 'uel0105'),
+                    EntityCategoryContains(both, 'uel0105')
+                "#,
+            )
+            .eval::<(bool, bool)>()
+            .map(|(none, own)| (none && own, format!("enemy empty {none}, own builds {own}")))
+            .unwrap()
+    };
+    vm.lua().set_named_registry_value("user.focus_army", 1).unwrap();
+    let (ok, why) = check();
+    assert!(ok, "as army 1: {why}");
+    vm.lua().set_named_registry_value("user.focus_army", -1).unwrap();
+    let enemy: bool = vm.lua().load("local _, _, b = GetUnitCommandData({ __engine_unit(2) }) return EntityCategoryContains(b, 'uel0105')").eval().unwrap();
+    assert!(enemy, "an observer sees the enemy factory's builds");
+}
+
+/// `GetUnitCommandData` for a structure with upgrades queued offers what
+/// the last upgrade's structure builds, less that structure itself, not
+/// its own buildables: a T2 extractor upgrading to T3 offers nothing (the
+/// real game's selection tab, construction disabled: `probe_rf_visual3`), a
+/// T1 radar with T2 and T3 queued nothing, a T1 factory upgrading T2 units.
+/// Idle, the extractor offers its T3 upgrade; a factory building units
+/// offers its own.
+#[test]
+fn unit_command_data_of_an_upgrading_structure() {
+    use rts_core_engine::engine::sim::command::CommandKind;
+    use rts_core_engine::engine::snapshot::UnitDetail;
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    let info = |id: u32, bp: &str, commands: Vec<(CommandKind, &str)>| UnitInfo {
+        id,
+        blueprint: bp.into(),
+        army: 1,
+        health: 1.0,
+        max_health: 100.0,
+        build_rate: 0.0,
+        build: 1.0,
+        position: [0.0; 3],
+        work: 0.0,
+        shield: 0.0,
+        econ: [0.0; 6],
+        detail: Some(UnitDetail { id, commands: commands.into_iter().map(|(k, b)| (k as u8, Some(b.to_string()), 1, [0.0; 3])).collect(), ..Default::default() }),
+    };
+    vm.update_units(&[
+        info(1, "ueb1202", vec![]),
+        info(2, "ueb1202", vec![(CommandKind::Upgrade, "ueb1302")]),
+        info(3, "ueb3101", vec![(CommandKind::Upgrade, "ueb3201"), (CommandKind::Upgrade, "ueb3104")]),
+        info(4, "ueb0101", vec![(CommandKind::Upgrade, "ueb0201")]),
+        info(5, "ueb0101", vec![(CommandKind::BuildFactory, "uel0201")]),
+    ])
+    .unwrap();
+    let got: String = vm
+        .lua()
+        .load(
+            r#"
+            local function list(id)
+                local _, _, c = GetUnitCommandData({ __engine_unit(id) })
+                local l = EntityCategoryGetUnitList(c) or {}
+                table.sort(l)
+                return table.concat(l, ',')
+            end
+            local function has(id, bp)
+                local _, _, c = GetUnitCommandData({ __engine_unit(id) })
+                return tostring(EntityCategoryContains(c, bp))
+            end
+            return table.concat({ list(1), list(2), list(3), has(4, 'uel0202'), has(4, 'uel0201'), has(4, 'ueb0201'), has(5, 'uel0201') }, ' | ')
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(got, "ueb1302 |  |  | true | true | false | true");
+}
+
+/// `GetUnitCommandData` gives a unit's caps as a script has changed them
+/// (`AddCommandCap`, `RemoveToggleCap`), not its blueprint's: the Nomads
+/// commander's orbital strike upgrade adds the launch and silo build orders
+/// (the real game shows both buttons). The script order and `RULEUCC_Invalid`
+/// are never listed (`probe_script_click`: every other cap is). The
+/// change refreshes the panel; other units of the selection keep their
+/// blueprints' caps (`probe_nomads_ui`).
+#[test]
+fn unit_command_data_uses_caps_a_script_changed() {
+    use rts_core_engine::engine::sim::unit_state::{cap_bit, COMMAND_CAPS, TOGGLE_CAPS};
+    use rts_core_engine::engine::snapshot::UnitDetail;
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    let info = |id, bp: &str, caps| UnitInfo { id, blueprint: bp.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(UnitDetail { id, caps, ..Default::default() }) };
+    let order = |name: &str| cap_bit(&COMMAND_CAPS, name).unwrap();
+    let changed = Some((order("RULEUCC_Move") | order("RULEUCC_Tactical") | order("RULEUCC_SiloBuildTactical") | order("RULEUCC_Script") | order("RULEUCC_Invalid"), cap_bit(&TOGGLE_CAPS, "RULEUTC_ShieldToggle").unwrap()));
+    vm.update_units(&[info(1, "uel0201", None), info(2, "uea0102", None)]).unwrap();
+    assert!(!vm.update_units(&[info(1, "uel0201", None), info(2, "uea0102", None)]).unwrap(), "blueprint caps don't refresh");
+    let data = |vm: &UserVm, units: &str| -> (String, String) {
+        vm.lua().load(format!("local o, t = GetUnitCommandData({units}) return table.concat(o, ','), table.concat(t, ',')")).eval().unwrap()
+    };
+    let (tank, _) = data(&vm, "{ __engine_unit(1) }");
+    assert!(tank.contains("RULEUCC_Attack") && !tank.contains("RULEUCC_Tactical"), "{tank}");
+    assert!(vm.update_units(&[info(1, "uel0201", changed), info(2, "uea0102", None)]).unwrap(), "changed caps refresh the panel");
+    assert_eq!(data(&vm, "{ __engine_unit(1) }"), ("RULEUCC_Move,RULEUCC_SiloBuildTactical,RULEUCC_Tactical".into(), "RULEUTC_ShieldToggle".into()));
+    // With a unit that has its blueprint's: the union.
+    let (both, toggles) = data(&vm, "{ __engine_unit(1), __engine_unit(2) }");
+    assert!(both.contains("RULEUCC_Tactical") && both.contains("RULEUCC_Attack"), "{both}");
+    assert_eq!(toggles, "RULEUTC_ShieldToggle");
+    assert!(!vm.update_units(&[info(1, "uel0201", changed), info(2, "uea0102", None)]).unwrap(), "unchanged caps don't refresh");
+    // Restored: the blueprint's again.
+    assert!(vm.update_units(&[info(1, "uel0201", None), info(2, "uea0102", None)]).unwrap());
+    assert_eq!(data(&vm, "{ __engine_unit(1) }").0, tank);
+}
+
+/// Text in a family that is neither the game's nor a system font is Arial,
+/// and a character no font has keeps the font's missing-glyph box (its
+/// room). A family the system has (Calibri on Windows, as FAF's score panel
+/// asks for) and a character a system symbol font has are used instead:
+/// not checked here, the fonts differ by machine (`probe_nomads_ui`).
+#[test]
+fn unknown_font_family_and_missing_character_fall_back() {
+    let Some(vm) = vm() else { return };
+    let (same, missing, arial_missing): (bool, f64, f64) = vm
+        .lua()
+        .load(
+            r#"
+            local UIUtil = import('/lua/ui/uiutil.lua')
+            local function width(text, family)
+                local t = UIUtil.CreateText(GetFrame(0), text, 13, family)
+                local w = t.Width()
+                t:Destroy()
+                return w
+            end
+            -- U+10FFFD: a private-use character.
+            local none = '\244\143\191\189'
+            return width('Hello World', 'No Such Family Xyz') == width('Hello World', 'Arial'), width(none, 'No Such Family Xyz'), width(none, 'Arial')
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(same, "an unknown family measures as Arial");
+    assert!(missing > 0.0 && missing == arial_missing, "the missing-glyph box: {missing} / {arial_missing}");
+}
+
 /// A selected unit's detail tables are rebuilt only when their part
 /// changed: the same queue keeps its table from beat to beat, a changed
 /// economy is rewritten, and a unit whose data was dropped gets all of it
@@ -1519,7 +1861,8 @@ fn unchanged_unit_details_keep_their_tables() {
         position: [0.0; 3],
         work: 0.0,
         shield: 0.0,
-        detail: Some(UnitDetail { id: 9, commands: vec![(1, None, 1, [10.0, 0.0, 20.0])], econ: [econ, 0.0, 0.0, 0.0, 0.0, 0.0], stats: vec![("VetLevel".into(), 1.0)], ..Default::default() }),
+        econ: [econ, 0.0, 0.0, 0.0, 0.0, 0.0],
+        detail: Some(UnitDetail { id: 9, commands: vec![(1, None, 1, [10.0, 0.0, 20.0])], stats: vec![("VetLevel".into(), 1.0)], ..Default::default() }),
     };
     let eval = |code: &str| vm.lua().load(code).eval::<String>().unwrap();
     vm.update_units(&[unit(2.0)]).unwrap();
@@ -1533,6 +1876,103 @@ fn unchanged_unit_details_keep_their_tables() {
     assert_eq!(eval("local d = __engine_unit_data[9] return table.getn(d.queue) .. ' ' .. d.econ.massConsumed .. ' ' .. d.stats.VetLevel"), "1 5 1", "a returning unit gets every part again");
 }
 
+/// `GetEconData` reads an unselected unit's economy from the frame (FAF's
+/// assist-to-upgrade compares a T2 mass extractor's production with its
+/// blueprint's to see adjacency, #254); a unit with none reads zeros, and
+/// an unchanged economy keeps its table.
+#[test]
+fn get_econ_data_reads_unselected_units() {
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    let unit = |id: u32, econ: [f32; 6]| UnitInfo { id, blueprint: "ueb1202".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ, detail: None };
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![unit(42, [0.0, 0.0, 7.5, 0.0, 0.0, 0.0]), unit(43, [0.0; 6])]));
+    let read = || -> (f64, f64) { vm.lua().load("return GetUnitById('42'):GetEconData().massProduced, GetUnitById('43'):GetEconData().massProduced").eval().unwrap() };
+    assert_eq!(read(), (7.5, 0.0));
+    // FAF's check: a T2 extractor with storage beside it produces more than its blueprint's 6.
+    let adjacent: bool = vm.lua().load("local u = GetUnitById('42') return u:GetBlueprint().Economy.ProductionPerSecondMass < u:GetEconData().massProduced").eval().unwrap();
+    assert!(adjacent, "assist-to-upgrade sees the adjacency");
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![unit(42, [0.0, 0.0, 6.0, 0.0, 0.0, 0.0]), unit(43, [0.0; 6])]));
+    assert_eq!(read(), (6.0, 0.0), "a later frame's economy is read");
+}
+
+/// Issue #251: `SelectUnits` given a unit riding a transport selects the
+/// transport instead (the real game: `{factory, cargo}` gives `{factory,
+/// transport}`), once; cargo the construction panel picks
+/// (`AddToSessionExtraSelectList`) is what an unload then lets off, and
+/// the engine keeps the list across selections (FAF clears it).
+#[test]
+fn select_units_selects_cargo_s_transport() {
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    let unit = |id: u32, blueprint: &str| UnitInfo { id, blueprint: blueprint.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
+    let mut world = rts_core_engine::ui::UiWorld::from_units(vec![unit(10, "uea0107"), unit(11, "uel0201"), unit(12, "uel0201"), unit(20, "ueb0101")]);
+    std::sync::Arc::get_mut(world.latest.as_mut().unwrap()).unwrap().carriers = vec![(11, 10), (12, 10)];
+    vm.set_world(world);
+    let selected = |code: &str| -> String {
+        vm.lua().load(format!("{code} local s = GetSelectedUnits() or {{}} local t = {{}} for _, u in s do table.insert(t, u:GetEntityId()) end return table.concat(t, ',')")).eval().unwrap()
+    };
+    assert_eq!(selected("SelectUnits({ GetUnitById('11') })"), "10", "cargo selects its transport");
+    assert_eq!(selected("SelectUnits({ GetUnitById('20'), GetUnitById('11'), GetUnitById('12') })"), "10,20", "with a factory, each once");
+    vm.lua().load("AddToSessionExtraSelectList(GetUnitById('12')) AddToSessionExtraSelectList(GetUnitById('11')) RemoveFromSessionExtraSelectList(GetUnitById('11'))").exec().unwrap();
+    assert_eq!(vm.session_extra_selection(), vec![12]);
+    selected("SelectUnits({ GetUnitById('20') })");
+    assert_eq!(vm.session_extra_selection(), vec![12], "a selection change keeps it");
+    vm.lua().load("ClearSessionExtraSelectList()").exec().unwrap();
+    assert!(vm.session_extra_selection().is_empty());
+    // Script-issued unloads ignore the list (the real game's, #251 probe):
+    // only the Unload click adds the listed cargo. `IssueCommand` goes to
+    // the selection, `IssueUnitCommand` to the units it names.
+    vm.lua().load("SelectUnits({ GetUnitById('10') }) AddToSessionExtraSelectList(GetUnitById('11'))").exec().unwrap();
+    let _ = vm.take_orders().unwrap();
+    vm.lua()
+        .load("IssueCommand('UNITCOMMAND_TransportUnloadUnits', { 100, 20, 200 }, true) IssueUnitCommand({ GetUnitById('10') }, 'UNITCOMMAND_TransportUnloadSpecificUnits', { 100, 20, 200 }, true)")
+        .exec()
+        .unwrap();
+    let orders: Vec<(String, Option<Vec<u32>>, Option<[f32; 3]>)> = vm.take_orders().unwrap().into_iter().map(|o| (o.command, o.units, o.position)).collect();
+    // (At the point given: the real game targets 0,0,0 here; we don't.)
+    let at = Some([100.0, 20.0, 200.0]);
+    assert_eq!(
+        orders,
+        vec![("UNITCOMMAND_TransportUnloadUnits".to_string(), Some(vec![10]), at), ("UNITCOMMAND_TransportUnloadSpecificUnits".to_string(), Some(vec![10]), at)],
+        "the transport alone, at the point: the listed cargo gets nothing"
+    );
+    assert_eq!(vm.session_extra_selection(), vec![11], "and the list stays");
+}
+
+/// Script-issued ground orders (`IssueCommand` / `IssueUnitCommand` with a
+/// position, a `{x, y, z}` list or `x`/`y`/`z` keys) go to that point;
+/// orders that take no ground point, or none given, carry no position.
+#[test]
+fn script_orders_keep_their_position() {
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    let unit = UnitInfo { id: 10, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![unit]));
+    vm.lua().load("SelectUnits({ GetUnitById('10') })").exec().unwrap();
+    let _ = vm.take_orders().unwrap();
+    vm.lua()
+        .load(
+            "IssueCommand('UNITCOMMAND_Move', { 1, 2, 3 }) \
+             IssueCommand('UNITCOMMAND_Attack', { x = 4, y = 5, z = 6 }) \
+             IssueUnitCommand({ GetUnitById('10') }, 'UNITCOMMAND_Patrol', Vector(7, 8, 9), true) \
+             IssueCommand('UNITCOMMAND_Stop', { 1, 2, 3 }) \
+             IssueCommand('UNITCOMMAND_Move')",
+        )
+        .exec()
+        .unwrap();
+    let got: Vec<(String, Option<[f32; 3]>)> = vm.take_orders().unwrap().into_iter().map(|o| (o.command, o.position)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("UNITCOMMAND_Move".into(), Some([1.0, 2.0, 3.0])),
+            ("UNITCOMMAND_Attack".into(), Some([4.0, 5.0, 6.0])),
+            ("UNITCOMMAND_Patrol".into(), Some([7.0, 8.0, 9.0])),
+            ("UNITCOMMAND_Stop".into(), None),
+            ("UNITCOMMAND_Move".into(), None),
+        ]
+    );
+}
+
 /// `GetUnitById` answers for any unit of the frame, not just selected ones
 /// (FAF's notify overlay looks up the unit doing an enhancement), and a
 /// unit gone from the frame reads as dead.
@@ -1540,7 +1980,7 @@ fn unchanged_unit_details_keep_their_tables() {
 fn get_unit_by_id_finds_unselected_units() {
     use rts_core_engine::ui::UnitInfo;
     let Some(vm) = vm() else { return };
-    vm.set_world(vec![UnitInfo { id: 42, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, detail: None }]);
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![UnitInfo { id: 42, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]));
     let (found, x, missing): (bool, f64, bool) = vm
         .lua()
         .load("local u = GetUnitById('42') local p = u and u:GetPosition() return u ~= nil, p and p[1] or -1, GetUnitById(43) == nil")
@@ -1548,7 +1988,7 @@ fn get_unit_by_id_finds_unselected_units() {
         .unwrap();
     assert!(found && missing);
     assert!((x - 100.0).abs() < 1e-3);
-    assert_eq!(vm.known_units().unwrap(), vec![42]);
+    assert_eq!(vm.known_units(), vec![42]);
     vm.remove_units(&[42]).unwrap();
     let dead: bool = vm.lua().load("return __engine_unit(42):IsDead()").eval().unwrap();
     assert!(dead);
@@ -1591,11 +2031,10 @@ fn chat_to_the_local_client_loops_back_without_a_network() {
 fn unselected_acu_work_progress_follows_the_sim() {
     use rts_core_engine::engine::sim::entity::EntityWorld;
     use rts_core_engine::engine::snapshot::{self, EntityView};
-    use rts_core_engine::ui::UnitInfo;
-    if !rts_core_engine::test_data::require_game("UI tests") {
+    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else {
         return;
-    }
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");
     let acu: u32 = engine
@@ -1618,10 +2057,10 @@ fn unselected_acu_work_progress_follows_the_sim() {
     // snapshot for `GetUnitById`, the held ones refreshed; none selected.
     let mut views: Vec<EntityView> = Vec::new();
     let mut beat = |engine: &engine::Engine| {
-        snapshot::build(&engine.sim_lua().app_data_ref::<EntityWorld>().unwrap(), None, &mut views);
-        let info = |e: &EntityView| UnitInfo::from_view(e, "uel0001".into());
-        vm.set_world(views.iter().filter(|e| e.army != 0 && e.is_interface_unit()).map(info).collect());
-        vm.refresh_held_units(&[], |ids| views.iter().filter(|e| ids.binary_search(&e.id).is_ok() && e.is_interface_unit()).map(info).collect()).unwrap();
+        snapshot::build(&engine.sim_lua().app_data_ref::<EntityWorld>().unwrap(), None, 0, &mut views);
+        let one_blueprint = views.iter().map(|e| EntityView { blueprint: 0, ..*e }).collect();
+        vm.set_world(rts_core_engine::ui::UiWorld::from_views(one_blueprint, vec!["uel0001".into()]));
+        vm.refresh_held_units(&[]).unwrap();
     };
     let sim_work = |engine: &engine::Engine| engine.sim_lua().load(format!("return GetEntityById({acu}):GetWorkProgress()")).eval::<f64>().unwrap();
     let ui_work = |vm: &UserVm| vm.lua().load(format!("return GetUnitById('{acu}'):GetWorkProgress()")).eval::<f64>().unwrap();
@@ -1650,7 +2089,7 @@ fn issued_orders_leave_feedback_markers() {
     vm.start_hud().expect("game interface");
     vm.frame(1.0 / 60.0).unwrap();
     let at = CommandTarget::Ground(FxVec3::from_f64(100.0, 10.0, 120.0));
-    vm.command_issued(CommandKind::Move, at, false, None, &[], &[]).unwrap();
+    vm.command_issued(CommandKind::Move, at, false, None, 1, &[], None, 1).unwrap();
     let meshes = vm.interface_meshes();
     let marker = meshes.iter().find(|m| m.mesh.eq_ignore_ascii_case("/meshes/game/Move_lod0.scm")).unwrap_or_else(|| panic!("a move marker: {meshes:?}"));
     assert_eq!(marker.shader, "CommandFeedback");
@@ -2326,15 +2765,15 @@ fn faf_profile_created_from_the_main_menu() {
 /// the same, with LOUD's main menu and profile dialog. Skipped without it.
 #[test]
 fn loud_profile_created_from_the_main_menu() {
-    const LOUD_INIT: &str = "../Supreme Commander Forged Alliance/Git-LOUD/bin/SupComDataPath.lua";
-    if !std::path::Path::new(LOUD_INIT).is_file() {
-        eprintln!("skipping: no LOUD at {LOUD_INIT}");
+    let Some(game) = rts_core_engine::test_data::require_game_dir("LOUD UI test") else {
+        return;
+    };
+    let loud_init = game.join("Git-LOUD/bin/SupComDataPath.lua");
+    if !loud_init.is_file() {
+        eprintln!("skipping: no LOUD at {}", loud_init.display());
         return;
     }
-    if !rts_core_engine::test_data::require_game("LOUD UI test") {
-        return;
-    }
-    let engine = engine::Engine::new(LOUD_INIT, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let engine = GameData::new(&loud_init, &game).engine();
     let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
     vm.init().expect("userInit.lua");
     assert_eq!(create_profile_from_the_main_menu(&vm), ["Player", "Tester"]);
@@ -2397,11 +2836,11 @@ fn army_avatars_are_the_focus_armys_commanders() {
     use rts_core_engine::ui::UnitInfo;
     let Some(vm) = vm() else { return };
     vm.set_focus_army(1).unwrap();
-    let unit = |id, blueprint: &str, army| UnitInfo { id, blueprint: blueprint.into(), army, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, detail: None };
-    vm.set_world(vec![unit(5, "uel0105", 1), unit(7, "uel0001", 1), unit(9, "ual0001", 2)]);
+    let unit = |id, blueprint: &str, army| UnitInfo { id, blueprint: blueprint.into(), army, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![unit(5, "uel0105", 1), unit(7, "uel0001", 1), unit(9, "ual0001", 2)]));
     let ids: Vec<String> = vm.lua().load("local out = {} for _, u in GetArmyAvatars() or {} do table.insert(out, u:GetEntityId() .. ' ' .. tostring(u:IsInCategory('COMMAND'))) end return out").eval().unwrap();
     assert_eq!(ids, ["7 true"], "army 1's ACU, not its engineer or army 2's ACU");
-    vm.set_world(vec![unit(5, "uel0105", 1)]);
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![unit(5, "uel0105", 1)]));
     assert!(vm.lua().load("return GetArmyAvatars() == nil").eval::<bool>().unwrap(), "nil without one");
 }
 
@@ -2480,10 +2919,11 @@ fn enhancement_orders_reach_the_enhancement_queue() {
     let Some(vm) = vm() else { return };
     vm.set_screen(1280.0, 720.0).unwrap();
     vm.start_hud().expect("game interface");
-    vm.set_world(vec![UnitInfo { id: 42, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, detail: None }]);
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![UnitInfo { id: 42, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]));
     vm.frame(1.0 / 60.0).unwrap();
-    let script = [("TaskName".to_string(), "EnhanceTask".to_string()), ("Enhancement".to_string(), "AdvancedEngineering".to_string())];
-    vm.command_issued(CommandKind::Script, CommandTarget::None, false, None, &[42], &script).unwrap();
+    let text = rts_core_engine::engine::sim::lua_data::LuaData::string;
+    let script = rts_core_engine::engine::sim::lua_data::LuaData::Table(vec![(text("Enhancement"), text("AdvancedEngineering")), (text("TaskName"), text("EnhanceTask"))]);
+    vm.command_issued(CommandKind::Script, CommandTarget::None, false, None, 1, &[42], Some(&script), 1).unwrap();
     let queued: Option<String> = vm
         .lua()
         .load("local q = import('/lua/ui/notify/enhancementqueue.lua').getEnhancementQueue()['42'] return q and q[1] and q[1].Name")
@@ -2502,47 +2942,79 @@ fn assisting_a_tech2_extractor_caps_it_with_storages() {
     let Some(vm) = vm() else { return };
     vm.set_screen(1280.0, 720.0).unwrap();
     vm.start_hud().expect("game interface");
-    let unit = |id, bp: &str, x| UnitInfo { id, blueprint: bp.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [x, 20.0, 200.0], work: 0.0, shield: 0.0, detail: None };
-    vm.set_world(vec![unit(42, "uel0105", 100.0), unit(43, "ueb1202", 110.0)]);
+    let unit = |id, bp: &str, x| UnitInfo { id, blueprint: bp.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [x, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![unit(42, "uel0105", 100.0), unit(43, "ueb1202", 110.0)]));
     vm.frame(1.0 / 60.0).unwrap();
     vm.set_selection(&[42]).unwrap();
     // The order table as FAF's exe hands it over (FAF probe probe_guardcmd):
     // the guarded unit's blueprint, its id and position.
     vm.lua().load("local cm = import('/lua/ui/game/commandmode.lua') local f = cm.OnCommandIssued cm.OnCommandIssued = function(c) SeenCommand = c return f(c) end").exec().unwrap();
-    vm.command_issued(CommandKind::Guard, CommandTarget::Entity(43), false, None, &[42], &[]).unwrap();
+    vm.command_issued(CommandKind::Guard, CommandTarget::Entity(43), false, None, 1, &[42], None, 1).unwrap();
     let seen: String = vm.lua().load("local c = SeenCommand return c.Blueprint .. ' ' .. c.Target.Type .. ' ' .. c.Target.EntityId .. ' ' .. c.Target.Position[1]").eval().unwrap();
     assert_eq!(seen, "ueb1202 Entity 43 110");
     let callbacks: Vec<_> = vm.take_orders().unwrap().into_iter().filter_map(|o| o.callback.map(|c| (c.func, o.units))).collect();
     assert!(callbacks.iter().any(|(func, units)| func == "RingWithStorages" && units.as_deref() == Some(&[42][..])), "{callbacks:?}");
 }
 
-/// Enhancement orders are in the unit's command queue as soon as they're
-/// given (moho's UserUnit queue has them at once; the sim's details come a
-/// snapshot later): FAF's construction panel counts the queue's Script
-/// commands against its enhancement queue at OnCommandIssued and dropped
-/// both queued enhancements when they weren't there yet. The
-/// prediction gives way to the sim's queue when it changes, or after 2 s.
-#[test]
-fn enhancement_orders_stay_queued_until_the_sim_confirms() {
-    use rts_core_engine::engine::sim::command::{CommandKind, CommandTarget};
-    use rts_core_engine::engine::snapshot::UnitDetail;
-    use rts_core_engine::ui::UnitInfo;
-    let Some(vm) = vm() else { return };
-    vm.set_screen(1280.0, 720.0).unwrap();
-    vm.start_hud().expect("game interface");
-    let acu = |commands: Vec<(u8, Option<String>, u32, [f32; 3])>| UnitInfo { id: 42, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, detail: Some(UnitDetail { id: 42, commands, ..Default::default() }) };
-    vm.set_world(vec![acu(vec![])]);
-    vm.update_units(&[acu(vec![])]).unwrap();
-    vm.set_selection(&[42]).unwrap();
-    vm.frame(1.0 / 60.0).unwrap();
-    // What the enhancement tab writes into the blueprint's entries when it opens.
-    vm.lua().load("for name, t in __blueprints['uel0001'].Enhancements do if type(t) == 'table' and t.Slot then t.ID = name t.UnitID = 'uel0001' end end").exec().unwrap();
-    for enhancement in ["AdvancedEngineering", "Shield"] {
-        let script = [("TaskName".to_string(), "EnhanceTask".to_string()), ("Enhancement".to_string(), enhancement.to_string())];
-        vm.command_issued(CommandKind::Script, CommandTarget::None, true, None, &[42], &script).unwrap();
+/// A selected UEF commander in the game's interface, for its upgrade queue.
+struct UpgradingAcu {
+    vm: rts_core_engine::ui::UserVm,
+}
+
+impl UpgradingAcu {
+    fn new() -> Option<Self> {
+        let vm = vm()?;
+        vm.set_screen(1280.0, 720.0).unwrap();
+        vm.set_focus_army(1).unwrap();
+        vm.set_armies(&[rts_core_engine::engine::snapshot::ArmyInfo { index: 1, name: "ARMY_1".into(), nickname: "Player".into(), faction: 1, human: true, civilian: false }]).unwrap();
+        vm.start_hud().expect("game interface");
+        // Past the opening, when the panels are still hidden.
+        for _ in 0..420 {
+            vm.frame(1.0 / 60.0).unwrap();
+        }
+        let acu = Self { vm };
+        acu.vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![Self::info(0)]));
+        acu.vm.update_units(&[Self::info(0)]).unwrap();
+        acu.vm.set_selection(&[42]).unwrap();
+        acu.vm.frame(1.0 / 60.0).unwrap();
+        // The panel shows it, on the upgrade tab (which also writes the IDs
+        // into the blueprint's upgrades).
+        acu.vm.lua().load("import('/lua/ui/game/construction.lua').controls.enhancementTab:SetCheck(true)").exec().unwrap();
+        let shown: (usize, bool) = acu.vm.lua().load("return table.getn(GetSelectedUnits() or {}), import('/lua/ui/game/construction.lua').controls.enhancementTab:IsChecked()").eval().unwrap();
+        assert_eq!(shown, (1, true), "the commander is selected, its upgrade tab open");
+        Some(acu)
     }
-    let state = || -> String {
-        vm.lua()
+
+    /// The commander as a snapshot has it, with `scripts` upgrade orders.
+    fn info(scripts: usize) -> rts_core_engine::ui::UnitInfo {
+        use rts_core_engine::engine::{sim::command::CommandKind, snapshot::UnitDetail};
+        let commands = vec![(CommandKind::Script as u8, None, 1, [0.0; 3]); scripts];
+        rts_core_engine::ui::UnitInfo { id: 42, blueprint: "uel0001".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(UnitDetail { id: 42, commands, ..Default::default() }) }
+    }
+
+    /// The player orders `enhancement`, the local client's command `sent`.
+    fn order(&self, enhancement: &str, queue: bool, sent: u64) {
+        use rts_core_engine::engine::sim::command::{CommandKind, CommandTarget};
+        use rts_core_engine::engine::sim::lua_data::LuaData;
+        let text = LuaData::string;
+        let script = LuaData::Table(vec![(text("Enhancement"), text(enhancement)), (text("TaskName"), text("EnhanceTask"))]);
+        self.vm.command_issued(CommandKind::Script, CommandTarget::None, queue, None, 1, &[42], Some(&script), sent).unwrap();
+    }
+
+    /// A snapshot that has run the first `acked` commands, the commander
+    /// with `scripts` upgrade orders; then FAF's construction panel builds
+    /// its queue again (as a selection refresh or a reselect has it do),
+    /// dropping the upgrades it finds no order for.
+    fn snapshot(&self, acked: u64, scripts: usize) {
+        self.vm.set_orders_acked(acked);
+        self.vm.update_units(&[Self::info(scripts)]).unwrap();
+        self.vm.lua().load("import('/lua/ui/game/construction.lua').updateCommandQueue()").exec().unwrap();
+    }
+
+    /// FAF's upgrade list | the unit's command queue.
+    fn state(&self) -> String {
+        self.vm
+            .lua()
             .load(
                 "local q = import('/lua/ui/notify/enhancementqueue.lua').getEnhancementQueue()['42'] or {} \
                  local c = {} for _, e in __engine_unit(42):GetCommandQueue() do table.insert(c, e.type) end \
@@ -2551,23 +3023,155 @@ fn enhancement_orders_stay_queued_until_the_sim_confirms() {
             )
             .eval()
             .unwrap()
-    };
-    assert_eq!(state(), "AdvancedEngineering,Shield | Script,Script");
-    // The sim hasn't confirmed them yet: the same (empty) details keep the prediction.
-    vm.update_units(&[acu(vec![])]).unwrap();
-    assert_eq!(state(), "AdvancedEngineering,Shield | Script,Script");
-    // The sim's queue arrives: its commands replace the prediction.
-    let script = CommandKind::Script as u8;
-    vm.update_units(&[acu(vec![(script, None, 1, [0.0; 3]), (script, None, 1, [0.0; 3])])]).unwrap();
-    assert_eq!(state(), "AdvancedEngineering,Shield | Script,Script");
-    // An order the sim never confirms goes after 2 s.
-    vm.command_issued(CommandKind::Script, CommandTarget::None, false, None, &[42], &[]).unwrap();
-    assert_eq!(state().split(" | ").nth(1), Some("Script"), "an unqueued order replaces the queue");
-    for _ in 0..150 {
-        vm.frame(1.0 / 60.0).unwrap();
     }
-    vm.update_units(&[acu(vec![(script, None, 1, [0.0; 3]), (script, None, 1, [0.0; 3])])]).unwrap();
-    assert_eq!(state().split(" | ").nth(1), Some("Script,Script"));
+}
+
+/// Enhancement orders are in the unit's command queue as soon as they're
+/// given (moho's UserUnit queue has them at once; the sim's details come a
+/// snapshot later): FAF's construction panel counts the queue's Script
+/// commands against its enhancement queue at OnCommandIssued and dropped
+/// both queued enhancements when they weren't there yet. The prediction
+/// gives way to the sim's queue once the sim has run the orders, whatever
+/// it made of them.
+#[test]
+fn enhancement_orders_stay_queued_until_the_sim_confirms() {
+    let Some(acu) = UpgradingAcu::new() else { return };
+    acu.order("AdvancedEngineering", false, 1);
+    acu.order("Shield", true, 2);
+    assert_eq!(acu.state(), "AdvancedEngineering,Shield | Script,Script");
+    // The sim hasn't run them yet: the same (empty) details keep the prediction.
+    acu.snapshot(0, 0);
+    assert_eq!(acu.state(), "AdvancedEngineering,Shield | Script,Script");
+    // The sim's queue arrives: its commands replace the prediction.
+    acu.snapshot(2, 2);
+    assert_eq!(acu.state(), "AdvancedEngineering,Shield | Script,Script");
+    // An unqueued order replaces the queue at once; the sim refuses it.
+    acu.vm.command_issued(rts_core_engine::engine::sim::command::CommandKind::Script, rts_core_engine::engine::sim::command::CommandTarget::None, false, None, 1, &[42], None, 3).unwrap();
+    assert_eq!(acu.state().split(" | ").nth(1), Some("Script"), "an unqueued order replaces the queue");
+    acu.vm.set_orders_acked(3);
+    acu.vm.update_units(&[UpgradingAcu::info(2)]).unwrap();
+    assert_eq!(acu.state().split(" | ").nth(1), Some("Script,Script"), "the refused order goes, though the sim's queue is as it was");
+}
+
+/// The construction panel shows an engineer's queued structures (moho's
+/// build queue takes mobile builds too), those just ordered included,
+/// though a paused sim has run none of them; the same for a factory's builds
+/// and the panel's edits of its queue.
+#[test]
+fn build_queues_show_orders_the_sim_has_not_run() {
+    use rts_core_engine::engine::sim::command::{CommandKind as K, CommandTarget as T};
+    use rts_core_engine::engine::{sim::math::FxVec3, snapshot::UnitDetail};
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    vm.set_screen(1280.0, 720.0).unwrap();
+    vm.set_focus_army(1).unwrap();
+    vm.start_hud().expect("game interface");
+    let unit = |id: u32, bp: &str, commands: &[(K, &str, u32)]| {
+        let commands = commands.iter().map(|&(k, bp, n)| (k as u8, Some(bp.to_owned()), n, [100.0, 20.0, 200.0])).collect();
+        UnitInfo { id, blueprint: bp.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(UnitDetail { id, commands, ..Default::default() }) }
+    };
+    let units = [unit(42, "uel0105", &[(K::BuildMobile, "ueb1101", 1)]), unit(43, "ueb0101", &[(K::BuildFactory, "uel0201", 3)])];
+    let mut world = rts_core_engine::ui::UiWorld::from_units(units.to_vec());
+    std::sync::Arc::get_mut(world.latest.as_mut().unwrap()).unwrap().entities[1].kind = rts_core_engine::engine::snapshot::ViewKind::Structure;
+    vm.set_world(world);
+    vm.update_units(&units).unwrap();
+    vm.lua().load("ShownQueues = {} local gm = import('/lua/ui/game/gamemain.lua') local f = gm.OnQueueChanged gm.OnQueueChanged = function(q) table.insert(ShownQueues, q) return f(q) end").exec().unwrap();
+    let shown = |id: u32| -> String {
+        vm.lua().load("local out = {} for _, e in SetCurrentFactoryForQueueDisplay(__engine_unit(...)) or {} do table.insert(out, e.id .. ' ' .. e.count) end return table.concat(out, ', ')").call(id).unwrap()
+    };
+    let heard = || -> i64 { vm.lua().load("return table.getn(ShownQueues)").eval().unwrap() };
+    let at = T::Ground(FxVec3::from_f64(110.0, 20.0, 200.0));
+    let give = |kind, target, queue, bp: Option<&str>, count, unit, sent| {
+        let changed = vm.command_issued(kind, target, queue, bp, count, &[unit], None, sent).unwrap();
+        vm.check_queue().unwrap();
+        changed
+    };
+    assert_eq!(shown(42), "ueb1101 1", "what the sim has");
+    give(K::BuildMobile, at, true, Some("ueb1101"), 1, 42, 1);
+    give(K::BuildMobile, at, true, Some("ueb1103"), 1, 42, 2);
+    assert_eq!(heard(), 2, "FAF's panel hears of each");
+    assert_eq!(shown(42), "ueb1101 2, ueb1103 1");
+    // The game resumes: the sim runs the first, then the second.
+    vm.set_orders_acked(1);
+    vm.update_units(&[unit(42, "uel0105", &[(K::BuildMobile, "ueb1101", 1), (K::BuildMobile, "ueb1101", 1)])]).unwrap();
+    assert_eq!(shown(42), "ueb1101 2, ueb1103 1");
+    give(K::Move, at, false, None, 0, 42, 3);
+    assert_eq!(shown(42), "", "a move in place of the builds");
+
+    assert_eq!(shown(43), "uel0201 3");
+    assert!(!give(K::Move, at, false, None, 0, 43, 4));
+    assert!(give(K::Upgrade, T::None, true, Some("ueb0201"), 1, 43, 5), "what it may build changed: the panel's tabs follow");
+    give(K::BuildFactory, T::None, true, Some("uel0202"), 5, 43, 6);
+    assert_eq!(shown(43), "uel0201 3, ueb0201 1, uel0202 5", "a rally order leaves a factory's builds");
+    let before = heard();
+    vm.build_count_changed(&[43], 1, -1, 7).unwrap();
+    vm.build_count_changed(&[43], 3, 2, 8).unwrap();
+    vm.check_queue().unwrap();
+    assert_eq!(heard(), before + 1, "the edits of a frame are told together");
+    assert_eq!(shown(43), "uel0201 2, ueb0201 1, uel0202 7");
+    // The sim has run them all, and refused the upgrade.
+    vm.set_orders_acked(8);
+    vm.update_units(&[unit(43, "ueb0101", &[(K::BuildFactory, "uel0201", 2)])]).unwrap();
+    assert_eq!(shown(43), "uel0201 2");
+    // A unit the snapshots have no details of (deselected, another seat's)
+    // is let go of its orders all the same.
+    let mut bare = unit(44, "uel0105", &[]);
+    bare.detail = None;
+    let snapshot = |acked: u64| {
+        let mut world = rts_core_engine::ui::UiWorld::from_units(vec![bare.clone()]);
+        std::sync::Arc::get_mut(world.latest.as_mut().unwrap()).unwrap().local_acked = acked;
+        vm.set_world(world);
+    };
+    snapshot(8);
+    vm.update_units(std::slice::from_ref(&bare)).unwrap();
+    give(K::BuildMobile, at, true, Some("ueb1101"), 1, 44, 9);
+    snapshot(8);
+    assert_eq!(shown(44), "ueb1101 1", "not run yet");
+    snapshot(9);
+    assert_eq!(shown(44), "", "run");
+}
+
+/// #325: upgrades clicked one after another. The sim confirms the first
+/// while the others are still on their way: those stay in the queue, so
+/// FAF's panel keeps showing every one. (All the predictions used to go
+/// when the queue first changed, and the panel dropped an upgrade for
+/// each order it then missed, the one being built first.)
+#[test]
+fn enhancement_orders_confirmed_one_by_one_all_stay_queued() {
+    let Some(acu) = UpgradingAcu::new() else { return };
+    let all = "AdvancedEngineering,Shield,HeavyAntiMatterCannon | Script,Script,Script";
+    acu.order("AdvancedEngineering", false, 1);
+    acu.order("Shield", true, 2);
+    acu.snapshot(1, 1);
+    assert_eq!(acu.state(), "AdvancedEngineering,Shield | Script,Script", "the second is still on its way");
+    acu.order("HeavyAntiMatterCannon", true, 3);
+    assert_eq!(acu.state(), all);
+    acu.snapshot(1, 1);
+    assert_eq!(acu.state(), all);
+    acu.snapshot(2, 2);
+    assert_eq!(acu.state(), all);
+    acu.snapshot(3, 3);
+    assert_eq!(acu.state(), all);
+    // The first is built: the panel moves on to the next two.
+    acu.snapshot(3, 2);
+    assert_eq!(acu.state(), "Shield,HeavyAntiMatterCannon | Script,Script");
+}
+
+/// #325: upgrades queued in a paused game. Nothing confirms them however
+/// long the pause (they used to leave the queue after 2 s, and the panel
+/// dropped them all), and they're all there when it runs on.
+#[test]
+fn enhancement_orders_given_while_paused_stay_queued() {
+    let Some(acu) = UpgradingAcu::new() else { return };
+    acu.order("AdvancedEngineering", false, 1);
+    acu.order("Shield", true, 2);
+    for _ in 0..600 {
+        acu.vm.frame(1.0 / 60.0).unwrap();
+    }
+    acu.snapshot(0, 0);
+    assert_eq!(acu.state(), "AdvancedEngineering,Shield | Script,Script", "ten seconds into the pause");
+    acu.snapshot(2, 2);
+    assert_eq!(acu.state(), "AdvancedEngineering,Shield | Script,Script");
 }
 
 /// Hovering a structure in the build menu shows FAF's extended tooltip:
@@ -2639,6 +3243,24 @@ fn game_over_reaches_the_interface() {
     assert!(!vm.exit_requested().unwrap(), "ExitGame returns to the menu, not out of the engine");
 }
 
+/// The retail game's score screen reads `scoreaccum.scoreData` (it has no
+/// FAF `hotstats.lua`): `SessionEndGame` fills that one, without importing
+/// a file the retail game doesn't have (the campaign's end screen called
+/// it and stopped there).
+#[test]
+fn session_end_fills_the_retail_score_data() {
+    let Some(vm) = retail_vm() else { return };
+    vm.set_screen(1280.0, 720.0).unwrap();
+    vm.set_focus_army(1).unwrap();
+    vm.lua().load("SessionEndGame()").exec().expect("SessionEndGame on the retail Lua");
+    let score: f64 = vm
+        .lua()
+        .load("return import('/lua/ui/game/scoreaccum.lua').scoreData.current[1].general.score")
+        .eval()
+        .expect("the retail score data");
+    assert_eq!(score, 0.0);
+}
+
 /// Ending a session with no game over (FAF's `/end-mission`, quitting):
 /// moho hands the interface its score data at a session's end, which FAF's
 /// score screen waits for (`hotstats.scoreData`); without it its wait
@@ -2694,15 +3316,26 @@ fn session_end_gives_the_score_screen_its_data() {
     assert!(texts.iter().any(|t| t.contains("Continue")), "the score screen's dialog built: {texts:?}");
 }
 
-/// `SetFocusArmy` takes a 0-based index (FAF's score board passes
-/// `armyID - 1`); `GetFocusArmy` is 1-based.
+/// The user function `SetFocusArmy` is 1-based like `GetFocusArmy` (-1 the
+/// observer view) and raises outside 1 .. armies; the console command of the
+/// same name is 0-based (FAF's score board sends `armyID - 1`). Real game
+/// (`probe_focus_rule`): `SetFocusArmy(1)` shows army 1, `SetFocusArmy(0)`,
+/// `(-2)` and `(99)` raise "Invalid army index of 0; must be between 1 and 10
+/// inclusive.", the console's `SetFocusArmy 1` shows army 2.
 #[test]
-fn set_focus_army_is_zero_based() {
+fn set_focus_army_is_one_based() {
     let Some(vm) = vm() else { return };
     vm.set_armies(&two_armies(false)).unwrap();
-    let r: (i64, i64) = vm.lua().load("SetFocusArmy(0) local a = GetFocusArmy() SetFocusArmy(-1) return a, GetFocusArmy()").eval().expect("focus");
-    assert_eq!(r, (1, -1));
+    let r: (i64, i64, i64) = vm.lua().load("SetFocusArmy(1) local a = GetFocusArmy() SetFocusArmy(2) local b = GetFocusArmy() SetFocusArmy(-1) return a, b, GetFocusArmy()").eval().expect("focus");
+    assert_eq!(r, (1, 2, -1));
     assert_eq!(vm.focus_army(), None);
+    for bad in [0, -2, 3] {
+        let err = vm.lua().load(format!("SetFocusArmy({bad})")).exec().expect_err("out of range raises");
+        assert!(err.to_string().contains(&format!("Invalid army index of {bad}; must be between 1 and 2 inclusive.")), "{err}");
+    }
+    assert_eq!(vm.lua().load("return GetFocusArmy()").eval::<i64>().unwrap(), -1, "unchanged");
+    vm.console("SetFocusArmy 1").unwrap();
+    assert_eq!(vm.lua().load("return GetFocusArmy()").eval::<i64>().unwrap(), 2, "the console's is 0-based");
 }
 
 /// Two armies, AIs (an observer's game) or army 1 a human player's.
@@ -2811,9 +3444,14 @@ fn an_observer_switches_army_from_the_score_board() {
     assert_eq!(vm.focus_army(), None);
 }
 
-/// A player in a live game can't take another army's view (moho's
-/// `ValidateFocusArmyRequest`): clicking a line, the console command and
-/// the user function all leave the focus on their own army.
+/// A player in a live game can't take another army's view nor drop to the
+/// observer view (moho's `ValidateFocusArmyRequest`): clicking a line, the
+/// console command and the user function all leave the focus on their own
+/// army. Real game (`probe_focus_rule`, cheats off): `SetFocusArmy(-1)` and
+/// `ConExecute('SetFocusArmy -1')` leave army 1's view. (Another army's view
+/// went through there only because a single-player `/map` launch gives its
+/// one client every army's command source; a lobby game gives each player
+/// their own army's.) With cheats on, both go through.
 #[test]
 fn a_player_keeps_their_armys_view() {
     let Some(vm) = score_board(1) else { return };
@@ -2821,14 +3459,21 @@ fn a_player_keeps_their_armys_view() {
     let focus = || -> i64 { vm.lua().load("return GetFocusArmy()").eval().unwrap() };
     assert_eq!(focus(), 1);
     vm.console("SetFocusArmy 1").unwrap();
+    vm.console("SetFocusArmy -1").unwrap();
     vm.lua().load("SetFocusArmy(-1)").exec().unwrap();
+    vm.lua().load("SetFocusArmy(2)").exec().unwrap();
     assert_eq!(focus(), 1);
     assert_eq!(vm.focus_army(), Some(1));
-    // Their own army is always theirs to show; cheats allow any.
-    vm.lua().load("SetFocusArmy(0)").exec().unwrap();
+    // Their own army is always theirs to show; cheats allow any, and the
+    // observer view, and back.
+    vm.lua().load("SetFocusArmy(1)").exec().unwrap();
     assert_eq!(focus(), 1);
-    vm.lua().load("rawget(_G, '__engine_session').Options.CheatsEnabled = 'true' SetFocusArmy(1)").exec().unwrap();
+    vm.lua().load("rawget(_G, '__engine_session').Options.CheatsEnabled = 'true' SetFocusArmy(2)").exec().unwrap();
     assert_eq!(focus(), 2, "cheats on");
+    vm.lua().load("SetFocusArmy(-1)").exec().unwrap();
+    assert_eq!(focus(), -1, "cheats on: the observer view");
+    vm.lua().load("SetFocusArmy(1)").exec().unwrap();
+    assert_eq!(focus(), 1, "and back to their own army");
 }
 
 /// A profile list as FAF writes it (`profiles` an array, `current` an
@@ -2837,10 +3482,10 @@ fn a_player_keeps_their_armys_view() {
 /// set of defaults over them) and `GetOptions` reads them.
 #[test]
 fn preferences_reach_profiles_by_index() {
-    if !rts_core_engine::test_data::require_game("UI tests") {
+    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else {
         return;
-    }
-    let engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let engine = data.engine();
     let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
     let p = std::env::temp_dir().join(format!("profiles-by-index-{}.prefs", std::process::id()));
     std::fs::write(&p, "profile = {\n current = 1,\n profiles = {\n { Name = 'tester', options = { secondary_adapter = '1920,1080,60', vsync = 0 } },\n },\n}\n").unwrap();
@@ -2882,6 +3527,90 @@ fn pip_requests_follow_the_focus_army() {
     assert_eq!(shown(&format!("{option_off} {}", send(&[request(1, "experimental_started", 9)]))), 0, "the player's option off");
     vm.set_focus_army(-1).unwrap();
     assert_eq!(shown(&format!("PiP.Reasons.acu_death = {{ zoom = 40 }} {}", send(&[request(2, "acu_death", 7), request(4, "mod_event", 8)]))), 2, "observers see every side, and a mod's reason");
+}
+
+/// A popup keeps its distance from the screen's edges when the screen
+/// changes size: where it opens by itself, and where a player dragged it
+/// (from the nearest edges); so does the next one to open there.
+#[test]
+fn pip_popups_stay_by_their_edge_when_the_screen_resizes() {
+    use rts_core_engine::ui::controls::{Modifiers, MouseEvent};
+    let Some(vm) = vm() else { return };
+    vm.set_screen(1280.0, 720.0).unwrap();
+    vm.set_focus_army(1).unwrap();
+    vm.start_hud().expect("game interface");
+    // (The score panel, which the popup lines up with, slides in and out.)
+    let settle = || (0..180).for_each(|_| vm.frame(1.0 / 60.0).unwrap());
+    settle();
+    vm.lua().load("import('/lua/ui/game/score.lua').ToggleScoreControl(true)").exec().unwrap();
+    settle();
+    let show = || vm.lua().load("import('/lua/ui/game/pip.lua').Show { id = 'test', position = { 100, 20, 100 }, title = 'Test' }").exec().unwrap();
+    // The popup's left, top, right, bottom, then the screen's right and bottom.
+    let edges = || -> [f32; 6] {
+        vm.frame(1.0 / 60.0).unwrap();
+        vm.lua().load("local p = import('/lua/ui/game/pip.lua').Popups()[1] local f = GetFrame(0) return { p.Left(), p.Top(), p.Right(), p.Bottom(), f.Right(), f.Bottom() }").eval().unwrap()
+    };
+    let near = |a: [f32; 4], b: [f32; 4], what: &str| assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1.0), "{what}: {a:?}, not {b:?}");
+    let right_bottom = |e: [f32; 6]| [e[4] - e[2], e[5] - e[3], e[2] - e[0], e[3] - e[1]];
+    let sizes = [(1920.0, 1080.0), (1024.0, 768.0), (1280.0, 720.0)];
+
+    show();
+    let opened = right_bottom(edges());
+    for (w, h) in sizes {
+        vm.set_screen(w, h).unwrap();
+        near(right_bottom(edges()), opened, "never moved, open");
+        show();
+        near(right_bottom(edges()), opened, "never moved, the next one");
+    }
+
+    // The score panel put away, off the screen: the popup stays on it.
+    let toggle_score = || vm.lua().load("import('/lua/ui/game/score.lua').ToggleScoreControl()").exec().unwrap();
+    toggle_score();
+    settle();
+    let e = edges();
+    assert!(e[0] >= 0.0 && e[2] <= e[4], "open while the score panel is put away: {e:?}");
+    show();
+    let e = edges();
+    assert!(e[0] >= 0.0 && e[2] <= e[4], "opened with the score panel away: {e:?}");
+    toggle_score();
+    settle();
+    near(right_bottom(edges()), opened, "the score panel back");
+
+    // Dragged by its title bar.
+    let drag = |dx: f32, dy: f32| {
+        let e = edges();
+        let (x, y) = (e[0] + 100.0, e[1] + 20.0);
+        let left = Modifiers { left: true, ..Default::default() };
+        for (event, x, y, m) in [
+            (MouseEvent::Move, x, y, Modifiers::default()),
+            (MouseEvent::Press(1), x, y, left),
+            (MouseEvent::Move, x + dx / 2.0, y + dy / 2.0, left),
+            (MouseEvent::Move, x + dx, y + dy, left),
+            (MouseEvent::Release(1), x + dx, y + dy, Modifiers::default()),
+        ] {
+            vm.mouse(event, x, y, m).unwrap();
+            vm.frame(1.0 / 60.0).unwrap();
+        }
+        let to = edges();
+        near([to[0], to[1], to[2], to[3]], [e[0] + dx, e[1] + dy, e[2] + dx, e[3] + dy], "dragged");
+        to
+    };
+    let moved = right_bottom(drag(-30.0, 40.0));
+    for (w, h) in sizes {
+        vm.set_screen(w, h).unwrap();
+        near(right_bottom(edges()), moved, "moved by the right edge, open");
+        show();
+        near(right_bottom(edges()), moved, "moved by the right edge, the next one");
+    }
+    let left_top = |e: [f32; 6]| [e[0], e[1], e[2] - e[0], e[3] - e[1]];
+    let e = edges();
+    let moved = left_top(drag(50.0 - e[0], 90.0 - e[1]));
+    for (w, h) in sizes {
+        vm.set_screen(w, h).unwrap();
+        near(left_top(edges()), moved, "moved to the left edge, open");
+        show();
+        near(left_top(edges()), moved, "moved to the left edge, the next one");
+    }
 }
 
 /// The create-unit (cheat) dialog sorts units by layer from the registered
@@ -2939,7 +3668,7 @@ fn dragging_a_queue_entry_reorders_the_factory_queue() {
         commands: vec![(bf, Some("uel0201".into()), 2, [0.0; 3]), (bf, Some("uel0105".into()), 1, [0.0; 3]), (bf, Some("uel0101".into()), 1, [0.0; 3])],
         ..Default::default()
     };
-    let factory = UnitInfo { id: 9, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: Some(detail) };
+    let factory = UnitInfo { id: 9, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(detail) };
     vm.update_units(std::slice::from_ref(&factory)).unwrap();
     vm.set_selection(&[9]).unwrap();
     for f in 0..30 {
@@ -2999,7 +3728,7 @@ fn dragging_a_queue_entry_reorders_the_factory_queue() {
 fn ui_unit_values_follow_the_sim() {
     use rts_core_engine::ui::UnitInfo;
     let Some(vm) = vm() else { return };
-    vm.update_units(&[UnitInfo { id: 5, blueprint: "uel0101".into(), army: 1, health: 0.25, max_health: 5000.0, build_rate: 45.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, detail: None }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 5, blueprint: "uel0101".into(), army: 1, health: 0.25, max_health: 5000.0, build_rate: 45.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]).unwrap();
     let got: (f64, f64, f64) = vm.lua().load("local u = __engine_unit(5) return u:GetHealth(), u:GetMaxHealth(), u:GetBuildRate()").eval().unwrap();
     assert_eq!(got, (1250.0, 5000.0, 45.0));
 }
@@ -3011,10 +3740,10 @@ fn ui_unit_values_follow_the_sim() {
 #[test]
 fn sim_build_rate_and_names_reach_the_interface() {
     use rts_core_engine::ui::UnitInfo;
-    if !rts_core_engine::test_data::require_game("UI tests") {
+    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else {
         return;
-    }
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ..Default::default() };
     engine.start(&session).expect("session");
     let (sink, rx, _request) = engine::snapshot::channel();
@@ -3060,10 +3789,10 @@ fn selecting_from_lua_is_synchronous() {
     vm.set_focus_army(1).unwrap();
     vm.start_hud().expect("game interface");
     vm.frame(1.0 / 60.0).unwrap();
-    let unit = |id, blueprint: &str| UnitInfo { id, blueprint: blueprint.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None };
+    let unit = |id, blueprint: &str| UnitInfo { id, blueprint: blueprint.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
     let units = [unit(3, "uel0201"), unit(5, "ueb0101")];
     vm.update_units(&units).unwrap();
-    vm.set_world(units.to_vec());
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(units.to_vec()));
     vm.set_selection(&[3]).unwrap();
     vm.take_orders().unwrap();
     let (same_frame, same_object): (u32, bool) = vm
@@ -3096,6 +3825,38 @@ fn selecting_from_lua_is_synchronous() {
     assert!(cleared, "SelectUnits(nil): nil at once");
 }
 
+/// The key map's `UI_SelectByCategory` selects at once too (#276): FAF's
+/// smart select (Ctrl-A's "select all air fighters") runs it through
+/// `ConExecute` and reads `GetSelectedUnits()` on the next line, so a
+/// selection queued for the renderer was read back as the old one. Its
+/// flags: `+excludeengineers` leaves the engineer out, `+add` keeps the
+/// selection.
+#[test]
+fn select_by_category_console_command_is_synchronous() {
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    vm.set_focus_army(1).unwrap();
+    vm.start_hud().expect("game interface");
+    vm.frame(1.0 / 60.0).unwrap();
+    let unit = |id, blueprint: &str| UnitInfo { id, blueprint: blueprint.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
+    let units = [unit(3, "uel0201"), unit(5, "ueb0101"), unit(7, "uel0105")];
+    vm.update_units(&units).unwrap();
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(units.to_vec()));
+    let booting = vm.take_console().unwrap();
+    let selected = |code: &str| -> String {
+        vm.lua()
+            .load(format!("SelectUnits({{ GetUnitById(5) }}) {code} local out = {{}} for _, u in GetSelectedUnits() or {{}} do table.insert(out, u:GetEntityId()) end return table.concat(out, ',')"))
+            .eval()
+            .unwrap()
+    };
+    assert_eq!(selected("ConExecute('UI_SelectByCategory MOBILE LAND')"), "3,7", "seen on the next line");
+    assert_eq!(selected("ConExecute('UI_SelectByCategory +excludeengineers MOBILE')"), "3");
+    assert_eq!(selected("ConExecute('UI_SelectByCategory +add +excludeengineers MOBILE')"), "3,5");
+    assert_eq!(selected("ConExecute('UI_SelectByCategory NAVAL')"), "5", "none found: the selection stays");
+    assert_eq!(vm.take_selection_request().unwrap(), Some(vec![5]), "the renderer adopts it");
+    assert!(vm.take_console().unwrap().is_empty(), "nothing left for the renderer (booting queued {booting:?})");
+}
+
 /// `UISelectionByCategory('ALLUNITS')` takes a structure still being built
 /// and leaves out cargo in a transport, as the real game does
 /// (`probe_ui_units` A, B).
@@ -3106,16 +3867,49 @@ fn select_by_category_takes_construction_sites_not_cargo() {
     vm.set_focus_army(1).unwrap();
     vm.start_hud().expect("game interface");
     vm.frame(1.0 / 60.0).unwrap();
-    let unit = |id, blueprint: &str, army, build| UnitInfo { id, blueprint: blueprint.into(), army, health: 1.0, max_health: 100.0, build_rate: 0.0, build, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None };
+    let unit = |id, blueprint: &str, army, build| UnitInfo { id, blueprint: blueprint.into(), army, health: 1.0, max_health: 100.0, build_rate: 0.0, build, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
     // A tank, a factory half built, cargo (id 9) and an enemy tank.
-    vm.set_world(vec![unit(3, "uel0201", 1, 1.0), unit(5, "ueb0101", 1, 0.5), unit(9, "uel0106", 1, 1.0), unit(11, "uel0201", 2, 1.0)]);
-    vm.set_unselectable(vec![9]);
+    let mut world = rts_core_engine::ui::UiWorld::from_units(vec![unit(3, "uel0201", 1, 1.0), unit(5, "ueb0101", 1, 0.5), unit(9, "uel0106", 1, 1.0), unit(11, "uel0201", 2, 1.0)]);
+    let snap = std::sync::Arc::get_mut(world.latest.as_mut().unwrap()).unwrap();
+    snap.entities.iter_mut().find(|e| e.id == 9).unwrap().attached = true;
+    vm.set_world(world);
     let ids: String = vm
         .lua()
         .load("UISelectionByCategory('ALLUNITS', false, false, false, false) local out = {} for _, u in GetSelectedUnits() do table.insert(out, u:GetEntityId()) end return table.concat(out, ',')")
         .eval()
         .unwrap();
     assert_eq!(ids, "3,5");
+}
+
+/// Selecting from the interface takes only the focus army's units, as the
+/// real game does (`probe_selcat_focus`): `UISelectionByCategory('LAND')`
+/// leaves out the enemy's tank and land factory, `SelectUnits` handed them
+/// drops them, and an observer (focus -1) gets nothing by category but can
+/// still be handed any army's units.
+#[test]
+fn selecting_takes_only_the_focus_army() {
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    vm.set_focus_army(1).unwrap();
+    vm.start_hud().expect("game interface");
+    vm.frame(1.0 / 60.0).unwrap();
+    let unit = |id, blueprint: &str, army| UnitInfo { id, blueprint: blueprint.into(), army, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
+    let units = [unit(3, "uel0201", 1), unit(5, "ueb0101", 1), unit(7, "uel0201", 2), unit(9, "ueb0101", 2)];
+    vm.update_units(&units).unwrap();
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(units.to_vec()));
+    let selected = |code: &str| -> String {
+        vm.lua()
+            .load(format!("SelectUnits(nil) {code} local out = {{}} for _, u in GetSelectedUnits() or {{}} do table.insert(out, u:GetEntityId()) end return table.concat(out, ',')"))
+            .eval()
+            .unwrap()
+    };
+    let all = "SelectUnits({ GetUnitById(3), GetUnitById(5), GetUnitById(7), GetUnitById(9) })";
+    assert_eq!(selected("UISelectionByCategory('LAND', false, false, false, false)"), "3,5", "the land factory is LAND; the enemy's units aren't selected");
+    assert_eq!(selected(all), "3,5", "SelectUnits drops the enemy's units");
+    assert_eq!(selected(&format!("{all} AddSelectUnits({{ GetUnitById(9) }})")), "3,5");
+    vm.set_focus_army(-1).unwrap();
+    assert_eq!(selected("UISelectionByCategory('LAND', false, false, false, false)"), "", "an observer selects nothing by category");
+    assert_eq!(selected(all), "3,5,7,9", "an observer can be handed any army's units");
 }
 
 /// `UserUnit:GetFocus()` is the unit a builder works on although the
@@ -3129,11 +3923,11 @@ fn builders_focus_the_unit_they_build() {
     use rts_core_engine::ui::UnitInfo;
     let Some(vm) = vm() else { return };
     vm.start_hud().expect("game interface");
-    let unit = |id, blueprint: &str, build, detail| UnitInfo { id, blueprint: blueprint.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail };
+    let unit = |id, blueprint: &str, build, detail| UnitInfo { id, blueprint: blueprint.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail };
     let engineer = unit(7, "uel0105", 1.0, Some(UnitDetail { id: 7, commands: vec![(CommandKind::BuildMobile as u8, Some("ueb0101".into()), 1, [410.0, 20.0, 600.0])], focus: Some(9), ..Default::default() }));
     let radar = unit(8, "ueb3101", 1.0, Some(UnitDetail { id: 8, commands: vec![(CommandKind::Upgrade as u8, Some("ueb3201".into()), 1, [400.0, 20.0, 600.0])], focus: Some(10), ..Default::default() }));
     // The sites: only in the frame's units.
-    vm.set_world(vec![unit(9, "ueb0101", 0.2, None), unit(10, "ueb3201", 0.1, None)]);
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![unit(9, "ueb0101", 0.2, None), unit(10, "ueb3201", 0.1, None)]));
     vm.update_units(&[engineer, radar]).unwrap();
     let got: (String, String, String) = vm
         .lua()
@@ -3358,7 +4152,7 @@ fn fire_state_of_units_without_the_toggle_is_minus_one() {
     use rts_core_engine::engine::snapshot::UnitDetail;
     use rts_core_engine::ui::UnitInfo;
     let Some(vm) = vm() else { return };
-    let info = |id, bp: &str, fire_state| UnitInfo { id, blueprint: bp.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, detail: Some(UnitDetail { id, fire_state, ..Default::default() }) };
+    let info = |id, bp: &str, fire_state| UnitInfo { id, blueprint: bp.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(UnitDetail { id, fire_state, ..Default::default() }) };
     vm.update_units(&[info(1, "uel0201", 1), info(2, "uel0105", 0), info(3, "ueb0101", 2), info(4, "ueb3101", 2), info(5, "uea0107", 0), info(6, "uel0201", 1)]).unwrap();
     let got: Vec<i32> = vm
         .lua()
@@ -3396,7 +4190,7 @@ fn an_empty_factory_queue_is_nil() {
     use rts_core_engine::engine::snapshot::UnitDetail;
     use rts_core_engine::ui::UnitInfo;
     let Some(vm) = vm() else { return };
-    let info = |id, bp: &str| UnitInfo { id, blueprint: bp.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, detail: Some(UnitDetail { id, ..Default::default() }) };
+    let info = |id, bp: &str| UnitInfo { id, blueprint: bp.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [0.0; 3], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(UnitDetail { id, ..Default::default() }) };
     vm.update_units(&[info(1, "ueb0101"), info(2, "uel0201")]).unwrap();
     let got: (bool, bool) = vm.lua().load("return SetCurrentFactoryForQueueDisplay(__engine_unit(1)) == nil, SetCurrentFactoryForQueueDisplay(__engine_unit(2)) == nil").eval().unwrap();
     assert_eq!(got, (true, true));
@@ -3530,14 +4324,14 @@ fn set_max_chars_cuts_the_text() {
 #[test]
 fn every_strings_db_key_resolves_through_loc() {
     let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_max_level(tracing::Level::WARN).try_init();
-    if !rts_core_engine::test_data::require_game("UI tests") {
+    let Some(data) = rts_core_engine::test_data::require_game("UI tests") else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("loc_hook_mod_{}", std::process::id()));
     let hook = dir.join("mods/lochook/hook/loc/us/strings_db.lua");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     std::fs::write(&hook, "\u{feff}\r\nlochook_0001=\"Hooked\"\r\n").unwrap();
-    let engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let engine = data.engine();
     let mut vfs = engine.vfs.read().unwrap().clone();
     vfs.mount_folder(engine::vfs::MountPoint { source: dir.clone(), mountpoint: "/".into() }).expect("mount");
     let vfs = Arc::new(std::sync::RwLock::new(vfs));
@@ -3548,8 +4342,9 @@ fn every_strings_db_key_resolves_through_loc() {
     let lua = vm.lua();
     let loc: mlua::Function = lua.globals().get("LOC").expect("LOC");
     let loc = |s: &str| -> String { loc.call(s).expect("LOC") };
-    // The keys and texts as FAF's file assigns them, read on its own.
-    let src = std::fs::read_to_string("../fa/loc/US/strings_db.lua").expect("strings_db.lua");
+    // The keys and texts as FAF's file assigns them, read on its own (from the unhooked engine VFS).
+    let raw = engine.vfs.read().unwrap().read("/loc/us/strings_db.lua").expect("strings_db.lua");
+    let src = String::from_utf8_lossy(&raw);
     let env = lua.create_table().unwrap();
     lua.load(src.trim_start_matches('\u{feff}')).set_name("=strings_db").set_environment(env.clone()).exec().expect("strings_db.lua");
     let (mut total, mut failed) = (0, Vec::new());
@@ -3587,7 +4382,7 @@ mod key_bindings {
         for _ in 0..420 {
             vm.frame(1.0 / 60.0).unwrap();
         }
-        vm.update_units(&[UnitInfo { id: 3, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None }]).unwrap();
+        vm.update_units(&[UnitInfo { id: 3, blueprint: "uel0201".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [400.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]).unwrap();
         vm.set_selection(&[3]).unwrap();
         vm.take_orders().unwrap();
         Some(vm)
@@ -3709,4 +4504,269 @@ fn key_bindings_dialog_resets_to_defaults() {
     click(&vm, "Close", false);
     assert!(stops(&vm, "S"), "S stops again");
     assert!(!stops(&vm, "H"));
+}
+
+/// A click in the script command mode (a unit ability aimed at a spot):
+/// FAF's `VerifyScriptCommand` says whether it's an order, for which units,
+/// and what the order holds. Its `AuthorizedUnits` stay in the interface.
+#[test]
+fn script_mode_click_is_verified_by_faf() {
+    use rts_core_engine::engine::sim::lua_data::LuaData;
+    use rts_core_engine::engine::sim::math::FxVec3;
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    vm.set_screen(1280.0, 720.0).unwrap();
+    vm.start_hud().expect("game interface");
+    vm.set_world(rts_core_engine::ui::UiWorld::from_units(vec![UnitInfo { id: 42, blueprint: "xab3301".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [100.0, 20.0, 200.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None }]));
+    vm.frame(1.0 / 60.0).unwrap();
+    let at = FxVec3::from_f64(300.0, 20.0, 500.0);
+    vm.lua().load("import('/lua/ui/game/commandmode.lua').StartCommandMode('order', { name = 'RULEUCC_Script', AbilityName = 'TargetLocation', TaskName = 'TargetLocation' })").exec().unwrap();
+    let (units, script) = vm.verify_script_command(at, false, &[42]).unwrap().expect("an order");
+    assert_eq!(units, [42]);
+    let (text, number) = (LuaData::string, LuaData::number);
+    assert_eq!(
+        script,
+        LuaData::Table(vec![
+            (text("Location"), LuaData::Table(vec![(number(1.0), number(300.0)), (number(2.0), number(20.0)), (number(3.0), number(500.0))])),
+            (text("TaskName"), text("TargetLocation")),
+            (text("UserValidated"), LuaData::Bool(true)),
+        ])
+    );
+    // In another order's mode FAF leaves the click unvalidated: no order.
+    vm.lua().load("import('/lua/ui/game/commandmode.lua').StartCommandMode('order', { name = 'RULEUCC_Attack' })").exec().unwrap();
+    assert_eq!(vm.verify_script_command(at, false, &[42]).unwrap(), None);
+}
+
+/// A control is drawn by its own hidden flag, whatever its parents' (real
+/// game, `probe_ui_hidden`): one shown or moved under a hidden parent is
+/// drawn, as is a FAF grid's item (the grid itself stays hidden when its
+/// parent is shown again). One made under a hidden parent starts hidden.
+#[test]
+fn a_control_is_drawn_by_its_own_hidden_flag() {
+    let Some(vm) = vm() else { return };
+    vm.set_screen(1280.0, 720.0).unwrap();
+    let flags: String = vm
+        .lua()
+        .load(
+            r#"
+            local Group = import('/lua/maui/group.lua').Group
+            local Text = import('/lua/maui/text.lua').Text
+            local LayoutHelpers = import('/lua/maui/layouthelpers.lua')
+            local function label(parent, text)
+                local t = Text(parent)
+                t:SetFont('Arial', 14)
+                t:SetText(text)
+                LayoutHelpers.AtLeftTopIn(t, GetFrame(0), 10, 10)
+                return t
+            end
+            local a = Group(GetFrame(0))
+            local shown = label(a, 'shown')
+            a:Hide()
+            shown:Show()
+            local b = Group(GetFrame(0))
+            b:Hide()
+            local made = label(b, 'made')
+            local c = Group(GetFrame(0))
+            c:Hide()
+            local moved = label(GetFrame(0), 'moved')
+            moved:SetParent(c)
+            local d = Group(GetFrame(0))
+            local grid = Group(d)
+            local item = label(grid, 'item')
+            grid.OnHide = function(self, hidden)
+                item:SetHidden(false)
+                return not hidden
+            end
+            d:Hide()
+            d:Show()
+            return table.concat({ tostring(shown:IsHidden()), tostring(made:IsHidden()), tostring(moved:IsHidden()), tostring(grid:IsHidden()), tostring(item:IsHidden()) }, ' ')
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(flags, "false true false true false");
+    let mut drawn: Vec<String> = vm
+        .draw_list()
+        .unwrap()
+        .into_iter()
+        .filter_map(|i| match i {
+            DrawItem::Text { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    drawn.sort();
+    assert_eq!(drawn, ["item", "moved", "shown"]);
+}
+
+/// FAF's lobby Mods Manager with many mods, one of them with a description
+/// in Cyrillic that FAF cuts to 235 bytes (`string.sub`), in the middle of
+/// a character: its text controls take the bytes that aren't UTF-8 (moho's
+/// strings are bytes) instead of failing, so the list is built to the end
+/// and the grid hides the rows past its height, and typing in the search
+/// box filters the list (issue #187).
+#[test]
+fn mods_manager_lists_many_mods_and_searches() {
+    let Some(vm) = vm() else { return };
+    vm.set_screen(1920.0, 1040.0).unwrap();
+    // The front end sets up the skin (UIUtil's colours) the dialog uses.
+    vm.start_front_end().expect("main menu");
+    vm.lua()
+        .load(
+            r#"
+            local Mods = import('/lua/mods.lua')
+            local all = {}
+            local function add(uid, name, description, ui)
+                all[uid] = { uid = uid, name = name, version = 1, description = description, author = 'tester',
+                    ui_only = ui, selectable = true, enabled = true, exclusive = false, location = '/mods/' .. uid }
+            end
+            for i = 1, 30 do add(string.format('test-ui-%02d', i), string.format('Test UI Mod %02d', i), 'A UI mod.', true) end
+            add('test-cyrillic', 'Test UI Mod 05b', string.rep('Описание мода ', 30), true)
+            add('test-brew', 'BrewLAN Test', 'Brewed.', true)
+            Mods.AllSelectableMods = function() return all end
+            Mods.GetSelectedMods = function() return {} end
+            Mods.GetDependencies = function() return {} end
+            TestModsDialog = import('/lua/ui/lobby/modsmanager.lua').CreateDialog(GetFrame(0), false, nil, nil)
+            "#,
+        )
+        .exec()
+        .unwrap();
+    for _ in 0..10 {
+        vm.frame(1.0 / 60.0).unwrap();
+    }
+    // (rows, shown rows, the grid's visible count)
+    let rows = || -> (i64, i64, i64) {
+        vm.lua()
+            .load(
+                r#"
+                local grid = TestModsDialog.Grid
+                local _, n = grid:GetDimensions()
+                local shown = 0
+                for row = 1, n do
+                    local item = grid:GetItem(1, row)
+                    if item and not item:IsHidden() then shown = shown + 1 end
+                end
+                local _, visible = grid:GetVisible()
+                return n, shown, visible
+                "#,
+            )
+            .eval()
+            .unwrap()
+    };
+    let (n, shown, visible) = rows();
+    assert_eq!(n, 32, "every mod is listed");
+    assert!(visible > 0 && visible < n, "the grid shows {visible} rows of {n}");
+    assert_eq!(shown, visible, "rows past the grid's height are hidden");
+    let subtitle = vm.draw_list().unwrap().into_iter().any(|i| matches!(i, DrawItem::Text { text, .. } if text.contains("mods activated")));
+    assert!(subtitle, "the dialog was built to the end (its subtitle counts the active mods)");
+
+    assert!(vm.typing(), "the search box has the focus");
+    for ch in ["B", "r", "e", "w"] {
+        vm.key(ch, false, false, false).unwrap();
+        vm.text(&ch.to_lowercase()).unwrap();
+    }
+    vm.frame(1.0 / 60.0).unwrap();
+    let (n, shown, _) = rows();
+    assert_eq!((n, shown), (1, 1), "typing 'brew' leaves BrewLAN");
+}
+
+/// The host's way to the Mods Manager: the lobby's Game Options, then the
+/// map dialog's Mods button. The search box has the focus and typing in
+/// it filters the list (issue #187).
+#[test]
+fn mods_manager_search_from_the_lobby() {
+    use rts_core_engine::ui::controls::{Modifiers, MouseEvent};
+    let Some(vm) = vm() else { return };
+    vm.set_screen(1920.0, 1040.0).unwrap();
+    vm.start_front_end().expect("main menu");
+    let run = |seconds: f32| {
+        for _ in 0..(seconds * 60.0) as u32 {
+            vm.frame(1.0 / 60.0).unwrap();
+        }
+    };
+    run(7.0);
+    vm.lua()
+        .load(
+            r#"
+            local Mods = import('/lua/mods.lua')
+            local all = {}
+            for i = 1, 30 do
+                local uid = string.format('test-%02d', i)
+                all[uid] = { uid = uid, name = string.format('Test Mod %02d', i), version = 1, description = 'A mod.', author = 'tester',
+                    ui_only = i > 20, selectable = true, enabled = true, exclusive = false, location = '/mods/' .. uid }
+            end
+            all['test-brew'] = { uid = 'test-brew', name = 'BrewLAN Test', version = 1, description = 'Brewed.', author = 'tester',
+                ui_only = false, selectable = true, enabled = true, exclusive = false, location = '/mods/test-brew' }
+            -- A description FAF cuts mid-character, as in the first test.
+            all['test-cyr'] = { uid = 'test-cyr', name = 'Test Mod 15b', version = 1, description = string.rep('Описание мода ', 30), author = 'tester',
+                ui_only = false, selectable = true, enabled = true, exclusive = false, location = '/mods/test-cyr' }
+            Mods.AllSelectableMods = function() return all end
+            Mods.GetDependencies = function() return {} end
+            local UIUtil = import('/lua/ui/uiutil.lua')
+            local make = UIUtil.CreateButtonWithDropshadow
+            UIUtil.CreateButtonWithDropshadow = function(parent, path, label, ...)
+                local b = make(parent, path, label, ...)
+                if label == '<LOC _Options>' then rawset(_G, 'TestOptionsButton', b) end
+                return b
+            end
+            local mapselect = import('/lua/ui/dialogs/mapselect.lua')
+            local create = mapselect.CreateDialog
+            mapselect.CreateDialog = function(...)
+                local p = create(...)
+                rawset(_G, 'TestMapDialog', p)
+                return p
+            end
+            local modsmanager = import('/lua/ui/lobby/modsmanager.lua')
+            local createMods = modsmanager.CreateDialog
+            modsmanager.CreateDialog = function(...)
+                local d = createMods(...)
+                rawset(_G, 'TestModsDialog', d)
+                return d
+            end
+            import('/lua/user/prefs.lua').SetToCurrentProfile('MenuTutorialPrompt', true)
+            import('/lua/ui/menus/main.lua').ButtonSkirmish()
+            "#,
+        )
+        .exec()
+        .unwrap();
+    run(3.0);
+    vm.lua()
+        .load("local c = import('/lua/ui/lobby/changelog/changelogdialog.lua').ChangelogInstance if c then c:Close() end")
+        .exec()
+        .unwrap();
+    run(0.5);
+    let click = |control: &str| {
+        let (x, y): (f32, f32) = vm
+            .lua()
+            .load(format!("local b = {control} return (b.Left() + b.Right()) / 2, (b.Top() + b.Bottom()) / 2"))
+            .eval()
+            .unwrap();
+        let left = Modifiers { left: true, ..Default::default() };
+        vm.mouse(MouseEvent::Move, x, y, Modifiers::default()).unwrap();
+        vm.mouse(MouseEvent::Press(1), x, y, left).unwrap();
+        vm.mouse(MouseEvent::Release(1), x, y, Modifiers::default()).unwrap();
+        run(0.5);
+    };
+    click("rawget(_G, 'TestOptionsButton')");
+    click("rawget(_G, 'TestMapDialog').content.modButton");
+    let listed = || -> i64 {
+        vm.lua()
+            .load(
+                r#"
+                local d = rawget(_G, 'TestModsDialog')
+                if not d then return -1 end
+                local _, rows = d.Grid:GetDimensions()
+                return rows
+                "#,
+            )
+            .eval()
+            .unwrap()
+    };
+    assert_eq!(listed(), 32, "the Mods Manager lists every mod");
+    assert!(vm.typing(), "its search box has the focus");
+    for ch in ["B", "r", "e", "w"] {
+        vm.key(ch, false, false, false).unwrap();
+        vm.text(&ch.to_lowercase()).unwrap();
+        run(0.1);
+    }
+    assert_eq!(listed(), 1, "typing 'brew' leaves BrewLAN");
 }

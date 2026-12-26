@@ -111,12 +111,25 @@ pub struct RenderAsset {
     pub normals: String,
     /// FAF's `mesh.fx` shading family, by `ShaderName`.
     pub shading: Shading,
+    /// The LOD's `ShaderName` (lowercased) when it is no technique of the
+    /// games' `mesh.fx`: a mod's own, drawn by the mod's shader where the
+    /// mounted files bring one (`render/mod_shaders.rs`), else as `shading`
+    /// (moho's fallback, `Unit`).
+    pub technique: Option<String>,
     /// The LOD scrolls its tread bands (`Scrolling`: "requires texture
-    /// scrolling in the shader").
+    /// scrolling in the shader"). Per entry, like the rest of the LOD: an
+    /// entry that doesn't set it doesn't scroll (the Fatboy's LOD1 names
+    /// none; its far texture has no tread bands where the scroll shifts U,
+    /// and taking LOD0's smeared its middle).
     pub scrolling: bool,
     /// How its vertices move in the vertex shader (trees swaying in the
     /// wind, pulsing pods), by `ShaderName`.
     pub vertex_motion: VertexMotion,
+    /// The mesh blueprint's `SortOrder` (0 when unset): moho draws the
+    /// after-water meshes in this order, so a shield's depth-only
+    /// `ShieldFill` (999) goes before every shield's colour pass (1000).
+    /// Every level of the blueprint shares it.
+    pub sort_order: i32,
     /// Level of detail by camera distance (LOD0 assets only): `(cutoff,
     /// asset)` per mesh blueprint `LODs` entry, nearest first. The first
     /// level whose `LODCutoff` is beyond the distance is drawn; beyond the
@@ -241,6 +254,29 @@ pub enum Shading {
     /// feedback at the mesh's own size (`VertexNormalVS`), not fading
     /// (`CommandFeedbackPS0(false)`), not alpha-tested.
     CommandFeedback3 = 47,
+    // ---- LOUD's own techniques (its `mesh.fx` only; the names draw the
+    // same under any look).
+    /// `CybranCloak`, `Transparent`, `TransparentGlow`, `Invisable` (and the
+    /// other factions' cloaks below High): one pixel shader under seven
+    /// names (`CybranBuildPS`'s body), 40% visible over black.
+    LoudCloak = 48,
+    /// `TDF` (time dilation field): `ShieldPS` at its own scroll rates.
+    ShieldTdf = 49,
+    /// `Phasing`: `PhasePS`, a fainter `ShieldPS`.
+    ShieldPhasing = 50,
+    /// `UEFCloak` at High: the cloak shader under `UEFBuildOverlayHiFiPS`.
+    LoudCloakUef = 51,
+    /// `AeonCloak` at High: under `AeonBuildOverlayPS`.
+    LoudCloakAeon = 52,
+    /// `SeraphimCloak` at High: under `SeraphimBuildOverlayPS`.
+    LoudCloakSeraphim = 53,
+    /// `PhasingSeraphim`: the cloak shader drawn as a shield is (blended
+    /// after the water, glow written), at the health fraction.
+    ShieldPhasingSeraphim = 54,
+    /// FAF's `SonanceFade` (the motes swirling into the Aeon T3
+    /// artillery's shell): `SonanceFadePS`, additive, sized and faded by
+    /// the draw scale.
+    SonanceFade = 55,
 }
 
 /// How a technique's vertex shader moves the mesh's vertices over moho's
@@ -322,8 +358,42 @@ pub fn technique_name(name: &str) -> &str {
 }
 
 impl Shading {
+    /// The technique `name` draws with: its own, else the nearest one we
+    /// have ([`Self::nearest`]), else `Unit`'s, as moho falls back for a
+    /// name its `mesh.fx` doesn't have.
     pub fn from_shader(name: &str) -> Self {
-        match name {
+        Self::known(name).or_else(|| Self::nearest(name)).unwrap_or(Self::Uef)
+    }
+
+    /// For a technique of the games' `mesh.fx` that isn't ported: the
+    /// ported one that draws in the same pass with the same kind of blend,
+    /// so a shield stays a see-through bubble and a marker stays unlit
+    /// rather than both turning into solid, lit UEF hulls. A mod's own
+    /// shader of that name still wins (`RenderAsset::technique`).
+    pub fn nearest(name: &str) -> Option<Self> {
+        Some(match name {
+            // Nomads (FAF's `mesh.fx` carries its techniques; the mod's
+            // blueprints name some by their `abstractTechnique`).
+            "NomadsUnit" => Self::Uef,
+            "NomadsUnitStunned" => Self::StunnedUef,
+            "NomadsPhaseShield" | "NomadsPowerArmor" => Self::PhaseShieldUef,
+            "ShieldNomads" | "ShieldNomadsStealth" | "StealthShieldNomads" => Self::ShieldUef,
+            // Its build holograms: see-through, as the UEF build cube.
+            "NomadsBuild" | "NOMADSBuild" | "NomadsBuildUnit" | "NOMADSBuildUnit" | "NomadsFactoryBuildRect" | "NomadsBuild2" | "OrangeHolo" => Self::AlphaFade,
+            // The old shield technique (`TMeshShield`).
+            "Shield" => Self::ShieldUef,
+            // `UnitBuild` (`TMeshAlphaGlowFade`), `TABuild`: a fading unit.
+            "UnitBuild" | "TABuild" | "TemporalBubble" => Self::AlphaFade,
+            // Unlit albedo in the world (`FakeRingsPS`, `EditorMarkerPS`,
+            // `CommandFeedbackPS0` on the transport beacons): drawn opaque.
+            "FakeRings" | "FakeRingsNoDepth" | "CommandFeedback4" | "EditorMarker" => Self::Flat,
+            _ => return None,
+        })
+    }
+
+    /// The technique of the games' `mesh.fx` called `name`.
+    pub fn known(name: &str) -> Option<Self> {
+        Some(match name {
             "Unit" | "UEFNavy" => Self::Uef,
             "Insect" | "CybranNavy" => Self::Cybran,
             "Aeon" | "AeonNavy" => Self::Aeon,
@@ -348,10 +418,19 @@ impl Shading {
             "PhalanxEffect" => Self::PhalanxEffect,
             "UEFQuantumGate" => Self::UefQuantumGate,
             "ShieldImpact" => Self::ShieldImpact,
+            "SonanceFade" => Self::SonanceFade,
             "CybranShieldImpact" => Self::CybranShieldImpact,
             "GlassAlpha" => Self::GlassAlpha,
             "AlphaFade" => Self::AlphaFade,
             "TACloak" => Self::Cloak,
+            // (`TransparentGlow`'s second pass names no shaders: not drawn.)
+            "CybranCloak" | "Transparent" | "TransparentGlow" | "Invisable" => Self::LoudCloak,
+            "UEFCloak" => Self::LoudCloakUef,
+            "AeonCloak" => Self::LoudCloakAeon,
+            "SeraphimCloak" => Self::LoudCloakSeraphim,
+            "TDF" => Self::ShieldTdf,
+            "Phasing" => Self::ShieldPhasing,
+            "PhasingSeraphim" => Self::ShieldPhasingSeraphim,
             "CommandFeedback" => Self::CommandFeedback,
             "CommandFeedback2" => Self::CommandFeedback2,
             "CommandFeedback3" => Self::CommandFeedback3,
@@ -373,13 +452,12 @@ impl Shading {
             "Clutter" | "UnderwaterClutter" | "UndulatingClutter" | "UnderwaterUndulatingClutter" => Self::Clutter,
             // The build-in techniques (drawn by `BuildShader`).
             "UEFBuild" | "CybranBuild" | "AeonBuild" | "AeonBuildNoAnimation" | "SeraphimBuild" | "UEFBuildCube" => Self::Basic,
-            // Moho falls back to `Unit` for a technique it doesn't have.
-            _ => Self::Uef,
-        }
+            _ => return None,
+        })
     }
 
     pub fn is_shield(self) -> bool {
-        matches!(self, Self::ShieldUef | Self::ShieldCybran | Self::ShieldAeon | Self::ShieldSeraphim)
+        matches!(self, Self::ShieldUef | Self::ShieldCybran | Self::ShieldAeon | Self::ShieldSeraphim | Self::ShieldTdf | Self::ShieldPhasing | Self::ShieldPhasingSeraphim)
     }
 
     /// The technique's after-water pass, if it has one (the two-pass ones
@@ -388,9 +466,9 @@ impl Shading {
         use EffectPass as P;
         Some(match self {
             Self::Effect | Self::OuterCloud | Self::NukeEmp | Self::NukeQuantum | Self::GlassAlpha | Self::StunnedUef | Self::StunnedCybran | Self::StunnedAeon | Self::StunnedSeraphim => P::Alpha,
-            Self::Explosion | Self::Cloud | Self::NukeUef | Self::AlphaFade | Self::Cloak => P::AlphaWrite,
+            Self::Explosion | Self::Cloud | Self::NukeUef | Self::AlphaFade | Self::Cloak | Self::LoudCloak | Self::LoudCloakUef | Self::LoudCloakAeon | Self::LoudCloakSeraphim => P::AlphaWrite,
             Self::UefQuantumGate | Self::CybranShieldImpact => P::AlphaTwoSided,
-            Self::ShieldImpact => P::Add,
+            Self::ShieldImpact | Self::SonanceFade => P::Add,
             Self::PhalanxEffect => P::Premultiplied,
             Self::PhaseShieldUef | Self::PhaseShieldAeon | Self::PhaseShieldCybran | Self::PhaseShieldSeraphim => P::Overlay,
             Self::CommandFeedback | Self::CommandFeedback2 | Self::CommandFeedback3 | Self::RallyPoint => P::Feedback,
@@ -409,6 +487,15 @@ impl Shading {
             self,
             Self::PhaseShieldUef | Self::PhaseShieldAeon | Self::PhaseShieldCybran | Self::PhaseShieldSeraphim | Self::StunnedUef | Self::StunnedCybran | Self::StunnedAeon | Self::StunnedSeraphim
         )
+    }
+
+    /// An after-water technique that still casts a shadow: its block's
+    /// `renderStage` has `STAGE_DEPTH` (FAF's `TACloak`, LOUD's cloak and
+    /// transparent techniques; real LOUD's cloaked units shadow the ground,
+    /// `dev/probes/maps/probe_gfx_loudcloak`). The other effect
+    /// techniques' stages leave it out.
+    pub fn effect_casts_shadow(self) -> bool {
+        matches!(self, Self::Cloak | Self::LoudCloak | Self::LoudCloakUef | Self::LoudCloakAeon | Self::LoudCloakSeraphim)
     }
 
     /// Its shader reads the mesh's age (`time - material.x`).
@@ -440,6 +527,21 @@ impl BuildShader {
             "UEFBuildCube" => Self::UefBuildCube,
             _ => return None,
         })
+    }
+}
+
+/// Whether a technique casts a sun shadow: `shading`, or the build-in
+/// technique `build` in its place. An Aeon unit being built casts none
+/// (#322): moho's depth pass draws a mesh only where its technique's
+/// `renderStage` has `STAGE_DEPTH` and it names a `depthTechnique`
+/// (`MeshRenderer::RenderDepth`, MohoEngine.dll 0x103a87de, 0x103a886e),
+/// and `AeonBuild` / `AeonBuildNoAnimation` name none (FAF's High has the
+/// stage alone). Checked against the games' files by
+/// `render::techniques`' `shadows_match_the_mounted_mesh_fx`.
+pub fn casts_shadow(shading: Shading, build: Option<BuildShader>) -> bool {
+    match build {
+        Some(b) => !matches!(b, BuildShader::Aeon | BuildShader::AeonNoAnimation),
+        None => !(matches!(shading, Shading::MapImager | Shading::ShieldFill) || (shading.effect_only() && !shading.effect_casts_shadow()) || shading.is_shield()),
     }
 }
 
@@ -537,11 +639,13 @@ fn lod_material(lod: Option<&LuaTable>, mesh_id: &str, mesh: String, texture: &d
         },
         secondary: secondary.map(|n| n.to_lowercase()),
         shading: shader.as_deref().map_or(Shading::Basic, Shading::from_shader),
+        technique: shader.as_deref().filter(|s| Shading::known(s).is_none()).map(str::to_lowercase),
         scrolling: match lod {
             Some(l) => l.get::<Option<bool>>("Scrolling")?.unwrap_or(false),
             None => false,
         },
         vertex_motion: shader.as_deref().map_or(VertexMotion::Still, VertexMotion::from_shader),
+        sort_order: 0,
         lods: Vec::new(),
         mesh,
     })
@@ -566,9 +670,14 @@ pub fn render_index(lua: &Lua, mesh_id: &str) -> LuaResult<u32> {
     // provide (the Megalith's textures ship with its source folder).
     let mesh_stem = mesh.strip_suffix("_lod0.scm").or_else(|| mesh.strip_suffix(".scm")).unwrap_or(&mesh).to_owned();
     let src_stem = source_stem(&mesh_bp)?;
-    let asset = lod_material(lod.as_ref(), &mesh_id, mesh, &|key, suffix| {
+    let mut asset = lod_material(lod.as_ref(), &mesh_id, mesh, &|key, suffix| {
         texture_path(lod.as_ref(), key, &mesh_id, &mesh_stem, src_stem.as_deref(), suffix, &exists)
     })?;
+    let sort_order = match &mesh_bp {
+        Some(m) => m.get::<Option<f64>>("SortOrder")?.map_or(0, |s| s as i32),
+        None => 0,
+    };
+    asset.sort_order = sort_order;
     let lod_table = lua
         .app_data_ref::<BlueprintRegistry>()
         .and_then(|r| r.get(BlueprintKind::Mesh, &mesh_id).map(|b| b.table.clone()))
@@ -619,9 +728,7 @@ pub fn render_index(lua: &Lua, mesh_id: &str) -> LuaResult<u32> {
                 if level.lookup.is_none() && entry.get::<Option<String>>("LookupName")?.is_none() {
                     level.lookup = src_stem.as_deref().map(|s| format!("{s}_lookup.dds")).filter(|p| exists(p)).or_else(|| asset.lookup.clone());
                 }
-                if entry.get::<Option<bool>>("Scrolling")?.is_none() {
-                    level.scrolling = asset.scrolling;
-                }
+                level.sort_order = sort_order;
                 Ok::<_, LuaError>(level)
             });
             levels.push((cutoff, level.transpose()?));
@@ -707,6 +814,23 @@ mod tests {
     // FA's clutter techniques (ground clutter, kelp) draw with `ClutterPS`,
     // cut out; before they fell to `Basic` as solid cards.
     #[test]
+    fn unported_techniques_draw_with_the_nearest_one() {
+        use super::Shading as S;
+        // Not a solid UEF hull: a bubble, an overlay, a fading effect.
+        assert_eq!(S::from_shader("ShieldNomads"), S::ShieldUef);
+        assert_eq!(S::from_shader("StealthShieldNomads"), S::ShieldUef);
+        assert_eq!(S::from_shader("NomadsPowerArmor"), S::PhaseShieldUef);
+        assert_eq!(S::from_shader("NomadsBuild"), S::AlphaFade);
+        assert_eq!(S::from_shader(super::technique_name("TMeshShield")), S::ShieldUef);
+        assert_eq!(S::from_shader("SonanceFade"), S::SonanceFade);
+        assert_eq!(S::from_shader("CommandFeedback4"), S::Flat);
+        // A mod may still bring its own shader for them, and for any name.
+        assert_eq!(S::known("NomadsUnit"), None);
+        // Moho's fallback for a name no `mesh.fx` has.
+        assert_eq!(S::from_shader("NoSuchTechnique"), S::Uef);
+    }
+
+    #[test]
     fn clutter_techniques_shade_as_clutter_and_cut_out() {
         for name in ["Clutter", "UnderwaterClutter", "UndulatingClutter", "UnderwaterUndulatingClutter"] {
             assert_eq!(super::Shading::from_shader(name), super::Shading::Clutter, "{name}");
@@ -717,14 +841,9 @@ mod tests {
     #[test]
     #[ignore = "requires the FA install"]
     fn parses_acu_skeleton() {
-        let f = std::fs::File::open("../Supreme Commander Forged Alliance/gamedata/units.scd").unwrap();
-        let mut z = zip::ZipArchive::new(f).unwrap();
-        let name = (0..z.len())
-            .map(|i| z.by_index(i).unwrap().name().to_owned())
-            .find(|n| n.eq_ignore_ascii_case("units/uel0001/uel0001_lod0.scm"))
-            .unwrap();
-        let mut b = Vec::new();
-        std::io::Read::read_to_end(&mut z.by_name(&name).unwrap(), &mut b).unwrap();
+        let Some(b) = crate::test_data::require_scd("ACU skeleton", "units.scd", "units/uel0001/uel0001_lod0.scm") else {
+            return;
+        };
         let s = crate::engine::assets::scm::read_skeleton(&b).unwrap();
         assert_eq!(s.bones.len(), 29);
         assert_eq!(s.bones[1].name, "Torso");
@@ -857,7 +976,7 @@ mod tests {
              { BlueprintId = '/units/xsl0105/xsl0105_mesh' \
              , Source = '/units/XSL0105/XSL0105_unit.bp' \
              , LODs = \
-               { { LODCutoff = 80, ShaderName = 'Seraphim', LookupName = '/textures/environment/Falloff_seraphim_lookup.dds' } \
+               { { LODCutoff = 80, Scrolling = true, ShaderName = 'Seraphim', LookupName = '/textures/environment/Falloff_seraphim_lookup.dds' } \
                , { LODCutoff = 215, ShaderName = 'Unit', AlbedoName = 'xsl0105_lod1_albedo.dds', SpecularName = 'xsl0105_lod1_specteam.dds' } \
                } }",
         )
@@ -875,6 +994,7 @@ mod tests {
         assert_eq!(l.shading, super::Shading::from_shader("Unit"), "its own technique");
         assert_ne!(l.shading, a.shading);
         assert_eq!(l.lookup, a.lookup, "no `_lookup.dds` ships: LOD0's");
+        assert!(a.scrolling && !l.scrolling, "an entry without `Scrolling` doesn't scroll, whatever LOD0 does");
     }
 
     // A tree group's far LOD (`VertexNormal`, alpha-tested `0x23` in

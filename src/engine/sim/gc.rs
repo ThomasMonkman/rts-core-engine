@@ -13,7 +13,8 @@
 //! the same on every machine.
 //!
 //! A collection stops the sim for its whole length, which grows with the
-//! heap, so its mark phase runs on rayon's pool ([`parallel`]).
+//! heap, so its mark phase and the clearing of weak tables run on rayon's
+//! pool ([`parallel`]).
 
 use std::ffi::{c_int, c_void};
 
@@ -21,7 +22,8 @@ use mlua::prelude::*;
 
 /// Ticks between collections (10 s of game time). A full collection of a
 /// 4v4's 150-200 MB heap takes 40-60 ms; Luau's byte trigger had been
-/// collecting about every 25 s.
+/// collecting about every 25 s. `--bench-graph`'s page (`GC_EVERY` in
+/// `engine/bench_graph.html`) buckets ticks by this.
 pub const EVERY: u64 = 100;
 
 /// Heap size from which a collection marks on rayon's threads

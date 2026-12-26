@@ -7,14 +7,17 @@ dev/vault/maps/stress_<n>/. Start spots are spread over flat land: candidate
 points on a grid that are above water with flat surroundings, then
 farthest-point sampling picks N of them.
 
-Usage: python3 dev/scenes/stress/gen_stress_map.py 16
+Usage: python3 dev/scenes/stress/gen_stress_map.py 16 [game dir]
+       (default `RTS_GAME_DIR`, else ../Supreme Commander Forged Alliance)
        cargo run --release -- --vault dev/vault --map /maps/stress_16/stress_16_scenario.lua --no-ai --script dev/scenes/stress/stress.lua
 """
 import os
 import struct
 import sys
 
-FA = "../original supreme commander unpacked/maps"
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "audit"))
+from data_paths import GAME, require_game  # noqa: E402
+
 MAP = "SCMP_030"  # 4096 x 4096, the stock map with the most flat land (150 start spots)
 WATER = 17.5
 
@@ -54,10 +57,11 @@ def starts(n, w, h, at):
 
 def main():
     n = int(sys.argv[1])
+    game = require_game(sys.argv[2] if len(sys.argv) > 2 else GAME)
     name = f"stress_{n}"
     out = os.path.join("dev", "vault", "maps", name)
     os.makedirs(out, exist_ok=True)
-    w, h, at = heights(os.path.join(FA, MAP, f"{MAP}.scmap"))
+    w, h, at = heights(os.path.join(game, "maps", MAP, f"{MAP}.scmap"))
     spots = starts(n, w, h, at)
     armies = [f"ARMY_{i + 1}" for i in range(n)]
     with open(os.path.join(out, f"{name}_scenario.lua"), "w") as f:

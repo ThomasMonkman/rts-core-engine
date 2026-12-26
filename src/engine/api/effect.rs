@@ -8,6 +8,7 @@
 use crate::lua_api::shapes;
 use mlua::prelude::*;
 
+use crate::engine::api::blueprints::{BlueprintKind, BlueprintRegistry};
 use crate::engine::api::entity::{entity_id, world};
 use crate::engine::api::manipulator::resolve_bone;
 use crate::engine::api::{moho, script_object};
@@ -50,6 +51,7 @@ fn spawn_effect(
     };
     let position = crate::engine::api::beam::bone_position(lua, &world(lua), id, bone).unwrap_or_default().to_f64();
     let lifetime = blueprint_lifetime(lua, kind, &blueprint);
+    let source = registered_source(lua, kind, &blueprint);
     let effect = Effect {
         kind,
         blueprint,
@@ -69,8 +71,103 @@ fn spawn_effect(
         created: crate::engine::api::sim_time::snapshot_tick(lua),
         lifetime,
     };
-    let handle = lua.app_data_mut::<Presentation>().expect("Presentation").add_effect(effect);
+    let mut presentation = lua.app_data_mut::<Presentation>().expect("Presentation");
+    if let Some(source) = source {
+        presentation.set_asset_source(&effect.blueprint, source);
+    }
+    let handle = presentation.add_effect(effect);
+    drop(presentation);
     effect_object(lua, handle)
+}
+
+/// The registered blueprint an effect names, when no file is behind it.
+fn registered<'a>(reg: &'a BlueprintRegistry, kind: EffectKind, key: &str) -> Option<(&'static str, &'a LuaTable)> {
+    let (kind, name) = match kind {
+        EffectKind::Emitter => (BlueprintKind::Emitter, "EmitterBlueprint"),
+        EffectKind::Trail => (BlueprintKind::TrailEmitter, "TrailEmitterBlueprint"),
+        EffectKind::Beam => (BlueprintKind::Beam, "BeamBlueprint"),
+        EffectKind::Light { .. } => return None,
+    };
+    reg.get(kind, key).map(|b| (name, &b.table))
+}
+
+fn has_file(lua: &Lua, key: &str) -> bool {
+    lua.app_data_ref::<std::sync::Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>().is_some_and(|v| v.read().is_ok_and(|v| v.contains(key)))
+}
+
+/// The text of a blueprint a mod stored from script under an id with no
+/// file (Nomads copies its beams and trails once per army colour, each
+/// under a new id), written as a blueprint file would be. `None` when the
+/// file exists, or the path's text was sent already.
+fn registered_source(lua: &Lua, kind: EffectKind, blueprint: &str) -> Option<String> {
+    if matches!(kind, EffectKind::Light { .. }) || lua.app_data_ref::<Presentation>().is_some_and(|p| p.knows_asset(blueprint)) {
+        return None;
+    }
+    let key = blueprint.to_lowercase();
+    let reg = lua.app_data_ref::<BlueprintRegistry>()?;
+    let (name, table) = registered(&reg, kind, &key)?;
+    if has_file(lua, &key) {
+        return None;
+    }
+    let mut out = String::from(name);
+    out.push(' ');
+    write_literal(&mut out, &LuaValue::Table(table.clone()), 0);
+    Some(out)
+}
+
+/// `v` as a Lua literal `effect_bp::parse_literal` reads: named fields in
+/// key order, then the list part. Functions and the like are left out.
+fn write_literal(out: &mut String, v: &LuaValue, depth: u32) -> bool {
+    use std::fmt::Write;
+    match v {
+        LuaValue::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        LuaValue::Integer(i) => {
+            let _ = write!(out, "{i}");
+        }
+        LuaValue::Number(n) if n.is_finite() => {
+            let _ = write!(out, "{n}");
+        }
+        LuaValue::String(s) => {
+            let s = s.to_string_lossy();
+            if s.contains("]]") {
+                return false;
+            }
+            let _ = write!(out, "[[{s}]]");
+        }
+        LuaValue::Table(t) if depth < 8 => {
+            let mut named: Vec<(String, LuaValue)> = t
+                .pairs::<LuaValue, LuaValue>()
+                .flatten()
+                .filter_map(|(k, v)| match k {
+                    LuaValue::String(k) => Some((k.to_string_lossy(), v)),
+                    _ => None,
+                })
+                .filter(|(k, _)| !k.is_empty() && !k.as_bytes()[0].is_ascii_digit() && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+                .collect();
+            named.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push('{');
+            for (k, v) in named {
+                let at = out.len();
+                let _ = write!(out, "{k}=");
+                if write_literal(out, &v, depth + 1) {
+                    out.push(',');
+                } else {
+                    out.truncate(at);
+                }
+            }
+            for v in t.sequence_values::<LuaValue>().flatten() {
+                let at = out.len();
+                if write_literal(out, &v, depth + 1) {
+                    out.push(',');
+                } else {
+                    out.truncate(at);
+                }
+            }
+            out.push('}');
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// The engine's strong references to live effects' Lua objects, by id.
@@ -99,7 +196,7 @@ crate::engine::api::blueprints::derived_cache!(Lifetimes);
 /// build beams (`Lifetime = 2`) in a bag for the whole build, and projectile
 /// and ambient building beams are never destroyed by script.
 pub(crate) fn blueprint_lifetime(lua: &Lua, kind: EffectKind, blueprint: &str) -> Option<f64> {
-    if matches!(kind, EffectKind::Light { .. } | EffectKind::Beam) || !blueprint.len().checked_sub(3).is_some_and(|i| blueprint.get(i..).is_some_and(|e| e.eq_ignore_ascii_case(".bp"))) {
+    if matches!(kind, EffectKind::Light { .. } | EffectKind::Beam) {
         return None;
     }
     // Cached under the path as given (no allocation on the hot path).
@@ -110,7 +207,11 @@ pub(crate) fn blueprint_lifetime(lua: &Lua, kind: EffectKind, blueprint: &str) -
     let src = lua
         .app_data_ref::<std::sync::Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>()
         .and_then(|v| v.read().ok().and_then(|v| v.read(&key).ok()));
-    let lifetime = src.and_then(|b| crate::engine::assets::effect_bp::lifetime_ticks(&String::from_utf8_lossy(&b)));
+    let lifetime = match src {
+        Some(b) => crate::engine::assets::effect_bp::lifetime_ticks(&String::from_utf8_lossy(&b)),
+        // No file: a blueprint stored from script (`registered_source`).
+        None => lua.app_data_ref::<BlueprintRegistry>().and_then(|reg| registered(&reg, kind, &key).and_then(|(_, t)| t.raw_get::<Option<f64>>("Lifetime").ok().flatten())),
+    };
     if lua.app_data_ref::<Lifetimes>().is_none() {
         lua.set_app_data(Lifetimes::default());
     }
@@ -317,4 +418,38 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         Ok(())
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::assets::effect_bp::{CurveId, EffectBp};
+
+    /// A blueprint table reads back as its file would: Nomads stores a copy
+    /// of a beam per army colour (the hue in `UShift`) under an id with no
+    /// file, and the renderer gets this text in the file's place.
+    #[test]
+    fn a_blueprint_stored_from_script_is_written_as_its_file_would_be() {
+        let lua = Lua::new();
+        let beam: LuaTable = lua
+            .load("return { BlueprintId = '/effects/emitters/beam_emit58571', Lifetime = -1, TextureName = '/textures/particles/Beam.dds', Thickness = 0.3, StartColor = { x = 1.2, y = 0.8, z = 0.9, w = 0 }, UShift = 585.71850585938, VShift = -0.2, Blendmode = 3, RecolourByArmyColour = false, OnLoad = function() end }")
+            .eval()
+            .unwrap();
+        let mut text = String::from("BeamBlueprint ");
+        assert!(write_literal(&mut text, &LuaValue::Table(beam), 0));
+        let EffectBp::Beam(b) = EffectBp::parse(&text).unwrap() else { panic!("not a beam: {text}") };
+        assert_eq!((b.u_shift, b.v_shift, b.thickness, b.lifetime), (585.7185, -0.2, 0.3, -1.0));
+        assert_eq!(b.texture, "/textures/particles/beam.dds");
+        assert_eq!(b.start_color, [1.2, 0.8, 0.9, 0.0]);
+
+        // An emitter's curves are lists of keys.
+        let emitter: LuaTable = lua.load("return { Lifetime = 5, SizeCurve = { XRange = 5, Keys = { { x = 0, y = 1, z = 0 }, { x = 5, y = 3, z = 0.5 } } } }").eval().unwrap();
+        let mut text = String::from("EmitterBlueprint ");
+        assert!(write_literal(&mut text, &LuaValue::Table(emitter), 0));
+        let from_file = EffectBp::parse("EmitterBlueprint { Lifetime = 5, SizeCurve = { XRange = 5, Keys = { { x = 0, y = 1, z = 0 }, { x = 5, y = 3, z = 0.5 } } } }").unwrap();
+        let EffectBp::Emitter(e) = EffectBp::parse(&text).unwrap() else { panic!("not an emitter: {text}") };
+        let EffectBp::Emitter(f) = from_file else { unreachable!() };
+        assert_eq!(e.curve(CurveId::Size), f.curve(CurveId::Size));
+        assert_eq!(e.lifetime, 5.0);
+    }
 }

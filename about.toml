@@ -1,6 +1,7 @@
 # cargo-about (dev/package/third-party-licenses.sh): the third-party licence
 # notices shipped with the packaged program. Preference order: where a crate
-# offers a choice, the first listed here is the one we take.
+# offers a choice, the first listed here is the one we take. Keep `accepted`
+# in step with deny.toml's `[licenses] allow`, and `targets` with its `[graph]`.
 accepted = [
     "MIT",
     "Apache-2.0",
@@ -25,7 +26,9 @@ targets = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
     "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
     "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
 ]
 private = { ignore = true }
 ignore-build-dependencies = true

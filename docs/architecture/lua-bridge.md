@@ -17,7 +17,7 @@ VFS file ──▶ hooks appended ──▶ translated ──▶ compiled ──
 ```
 
 1. **Read and hook** (`Vfs::read_processed`): the file at the top mount, with moho's script hooks appended (each hook folder's file of the same path runs after it, in the same chunk), plus a session's mod hooks (`engine::mods::ModHooks`).
-2. **Translate**: a VFS transform registered for `.lua` (`build_game_files` in `src/engine/mod.rs`) runs [`lua_translation::translate`](#translation-supcom-lua-to-luau) once per file. The VFS caches the result, so it's shared by every session in the process.
+2. **Translate**: a VFS transform registered for `.lua` (`build_game_files` in `src/engine/mod.rs`) runs [`lua_translation::translate`](#translation-supcom-lua-to-luau) once per file (a [precompiled chunk](#precompiled-chunks) is decompiled first). The VFS caches the result, so it's shared by every session in the process.
 3. **Compile** (`ScriptCache`, `src/engine/lua/script_cache.rs`): Luau bytecode per path. At startup a background thread translates and compiles every `.lua` / `.bp` in parallel on rayon, in the order Lua will ask for them. On a miss, the VM compiles inline. Compiling is deterministic, so if both race they produce the same bytes.
 4. **Load**: `lua.load(bytecode)`, bound to `env` if one is given. The chunk then runs from a tiny Luau wrapper, not from Rust, so script errors stay plain Lua values, and nested `doscript`s don't stack Rust frames or hold the VFS lock.
 
@@ -29,6 +29,8 @@ A file that's missing raises `Unable to find file <path>`, as the real `doscript
 
 ### `import`
 `import(path)` is FAF's own Lua (`/lua/system/import.lua`), built on our `doscript(path, env)`. It makes a module table whose metatable falls back to `_G`, runs the file in it, and caches it. Each module gets its own environment, so its globals don't leak into `_G`. Every caller gets the **same** table, which class inheritance depends on.
+
+A unit, projectile or prop whose script module is missing, fails to load or doesn't define its class gets the base `Unit`, `Projectile` or `Prop` instead, with a warning, as in moho (`entity::blueprint_script_class`). A mod's broken hook then makes a plain unit that can still be killed, not an entity without a script object.
 
 ### Reloading changed files
 `--enable-disk-watch` (the game's `/EnableDiskWatch`) watches the VFS's folder mounts (`src/engine/disk_watch.rs`). When a file already in the VFS changes, its cached source and bytecode are dropped and it joins a change log. Each consumer reads the log from its own cursor:
@@ -50,15 +52,29 @@ The interface is told every frame, the sim before each tick (but not in a networ
 | `1then`: a numeral with a name or keyword straight after it (5.0's lexer stops at the end of the numeral) | one malformed number | a space is inserted, `1 then` (`numeral.rs`; hex literals, names like `a1then`, strings and comments untouched) |
 | `a != b` | only `~=` | `!=` → `~=` (`neq.rs`; a plain text replace, so it would also change a `!=` inside a string. FAF has none) |
 | `{&N &M}` (table pre-size hints) | not valid | stripped to `{}` (`prealloc.rs`) |
-| `&`, `\|`, `~`, `<<`, `>>` | no bitwise operators | `bit32.band`, `bor`, `bxor`, `lshift`, `rshift` (`bitwise.rs`, parsed with `full_moon` as Lua 5.3 + Luau) |
-| `a ^ b` is XOR (moho's patch; power is `math.pow`). FAF's `x ^ 0` truncates | power | `bit32.bxor(a, b)` (`bitwise.rs`), keeping `^`'s precedence (above unary minus) |
+| `&`, `\|`, `~`, `<<`, `>>`; on a non-number they call the metamethod `__band`, `__bor`, `__pow`, `__bshl`, `__bshr` (LuaPlus_1081.dll's event table; UMT pipes queries with `__bor`) | no bitwise operators | `__bit_and`, `__bit_or`, `__bit_xor`, `__bit_shl`, `__bit_shr`, `__bit_not` (`bitwise.rs`, parsed with `full_moon` as Lua 5.3 + Luau), shims in `lua50_aliases.lua` that give numbers to `bit32` and dispatch metamethods otherwise |
+| `a ^ b` is XOR (moho's patch; power is `math.pow`). FAF's `x ^ 0` truncates | power | `__bit_xor(a, b)` (`bitwise.rs`), keeping `^`'s precedence (above unary minus) |
 | implicit `arg` table in `function(...)` | no such local | `local arg = table.pack(...)`, only where `arg` is used (`vararg.rs`) |
 | `for k, v in t do` over a table (5.0) | calls the table if it has `__call` (FAF classes do) | `for k, v in __forin(t)`, which iterates tables with `next` (`forin.rs`) |
+| `ipairs` as a value (`for _, v in ipairs, t do`, `local f = ipairs`): 5.0's `ipairs` is its own generator, and `ipairs(t, i)` steps | ignores the index, so the loop never ends | value uses of the global → `__ipairs50`, the 5.0 function (`ipairs50.rs`, shim in `lua50_aliases.lua`). Calls, fields and aliases (`local ipairs = ipairs`) keep the builtin and its fast loops; a file that declares its own `ipairs` is left alone. None in FAF |
 | `continue` | native | unchanged |
 
 `lexscan.rs` holds the byte-level scanners the passes share, so none of them rewrites text inside strings or comments.
 
 To add one: write a new pass module, add it to `translate()`, and test it against real FAF files (`actual_fa_files_tests.rs`). The other Lua 5.0 differences are runtime ones, not syntax: see [Moho VM semantics we replicate](#moho-vm-semantics-we-replicate).
+
+### Precompiled chunks
+
+Some vault mods ship `.lua` files as moho's precompiled Lua 5.0 bytecode (ReUI's releases do). Moho's loader runs them; Luau can't. So `translate_bytes`, the VFS transform, decompiles a chunk that starts with `\x1bLua` back to Lua source (`src/engine/lua_translation/lua50/`) and translates that like any other file. The script then goes through the same loading path as source: hooks, imports, the script cache and the debugger work as before.
+
+- **Format** (`undump.rs`): stock 5.0's `lundump` layout with moho's sizes: 4-byte `int`, `size_t` and instructions, and 4-byte `float` numbers. The header has one byte more than stock 5.0 (`05 01 01` where stock has the version `0x50` and the endianness); every chunk seen has the same header, which is matched exactly. Anything else is rejected.
+- **Opcodes** (`opcode.rs`): moho's VM has 39, not 35: `BAND`, `BOR`, `BSHL` and `BSHR` sit between `DIV` and `POW`, which renumbers everything after them (the binary's opcode-name table). `POW` is printed as `^`, which the bitwise pass turns into XOR, as moho runs it.
+- **Decompiling** (`structure.rs`): it reads the code as 5.0's compiler wrote it. Locals, their scopes and names come from the debug info; temporaries become nested expressions; conditional jumps reduce to `and` / `or` trees; `if` / `while` / `repeat` / `for` / `break` / `continue` are matched by their jump patterns (including 5.0's threading of a jump that lands on a `JMP` through to that jump's target). A local scope that ends early gets a `do ... end`, which also keeps 5.0's `repeat` scoping (the body's locals aren't seen by `until`). Each statement is printed on the line its first instruction came from, where that's still ahead, so error lines point near the right place.
+- **Fallback** (`dispatch.rs`): a function that doesn't match (or has no debug info) is lowered to a `while` loop over a pc instead, with a warning in the log: registers as locals, a captured register as a box that `CLOSE` replaces, so closures keep Lua's semantics.
+- A chunk that can't be read becomes a script that raises `precompiled Lua chunk can't be decompiled: ...`, so only the code that loads it fails.
+- As in moho, bytes after the chunk are ignored: a script hook appended to a precompiled file doesn't run.
+
+The output is checked by compiling it back with Lua 5.0.3's `luac`, patched for moho's layout (the header, `float` numbers, the four extra opcodes): for every function the structured path handles it gives the original bytecode, line info aside. `lua50/testdata/` has chunks built that way with their sources; the tests run each decompiled (and each forced through the fallback) against its source. `LUA50_SAMPLES=<folder>` adds a test over every chunk in a folder of mods.
 
 ## Coroutine scheduler
 FAF uses `ForkThread` / `WaitSeconds` extensively. Key design:

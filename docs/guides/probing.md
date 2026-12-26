@@ -91,8 +91,26 @@ through `--ui-lua` with `PROBE_NO_PAUSE` set, and `--screenshot` at the same tic
 `maps/probe_buildbeams`, whose `ui_probe.lua` pauses, points the camera with `SnapTo` and logs a shot
 per view.
 
-At the same `SnapTo` zoom, moho's camera shows about 0.81x the ground ours does (unexplained).
-Comparisons scale ours with `PROBE_ZOOM_SCALE`.
+### Mouse clicks
+
+A `PROBE click X Y` log line makes `run_faf.ps1` move the mouse to that screen pixel and click the
+left button (the runner reads the log four times a second: wait a second or two before reading the
+result). In ours the same script calls `ConExecute('dev_click X Y')` instead; `__engine_controls`
+exists only in ours, which tells the two apart. Example: `maps/probe_script_click`.
+
+Ours has the rest of the mouse too, at window pixels: `dev_move`, `dev_lclick` / `dev_rclick`,
+`dev_ldown` / `dev_lup`, `dev_rdown` / `dev_rup`, `dev_mdown` / `dev_mup` (a middle drag is the
+`dev_move`s between them) and `dev_wheel X Y N` (N notches, positive away from the user). In the real
+game each needs the runner to call `SetCursorPos` / `mouse_event` for it (`run_faf.ps1` does clicks
+only). Injected wheel turns lost the first notch over the real game's minimap in every run, though
+not over the main view.
+
+At the same `SnapTo` zoom and pitch, moho's camera frames the same ground as ours: in
+`probe_rf_visual` (2026-12-01, zooms 150-430, pitch 1.0) every unit's strategic icon lands on the same
+pixel column in both and 5-8 px apart vertically, with the same spacing near and far (so the same eye
+distance and field of view). Compare at the same zoom. (An earlier note put moho at 0.81x the ground;
+that scale made ours sit 0.81x as deep, which alone made ours look 1.23x late to switch levels of
+detail. The runner captures the top-left 2048 of 2560 pixels: crop ours the same way, don't rescale.)
 
 ## After a probe
 

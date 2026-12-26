@@ -1,6 +1,6 @@
 //! AI platoons: named groups of an army's units with squads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::engine::sim::entity::EntityId;
 
@@ -26,6 +26,10 @@ pub struct Platoon {
     pub formation: Option<String>,
     /// The tick it was made on (`MakePlatoon`).
     pub created: u64,
+    /// The squads (lowercase) that have held a unit: emptied, they answer
+    /// an empty table rather than nil (dev/probes probe_squadempty).
+    #[serde(default)]
+    pub used_squads: BTreeSet<String>,
 }
 
 /// All platoons, id-ordered.
@@ -42,6 +46,10 @@ pub struct Platoons {
     /// exists for scripts until then (`PlatoonExists` true in its first beat).
     #[serde(default)]
     fresh: Vec<PlatoonId>,
+    /// Platoons told to `DisbandOnIdle`, in id order: each ends at the
+    /// first beat's check that finds none of its units with an order.
+    #[serde(default)]
+    disband_on_idle: BTreeSet<PlatoonId>,
     /// Each member unit's platoon (a unit is in at most one): a death or
     /// reassignment touches only that platoon, not every army's pool.
     home: BTreeMap<EntityId, PlatoonId>,
@@ -51,7 +59,7 @@ impl Platoons {
     pub fn create(&mut self, army: u32, label: String, plan: String) -> PlatoonId {
         let id = self.next_id;
         self.next_id += 1;
-        self.map.insert(id, Platoon { id, army, label, plan, unique_name: None, units: Vec::new(), target_priorities: Vec::new(), formation: None, created: 0 });
+        self.map.insert(id, Platoon { id, army, label, plan, unique_name: None, units: Vec::new(), target_priorities: Vec::new(), formation: None, created: 0, used_squads: BTreeSet::new() });
         self.fresh.push(id);
         id
     }
@@ -75,6 +83,7 @@ impl Platoons {
 
     pub fn remove(&mut self, id: PlatoonId) -> Option<Platoon> {
         let p = self.map.remove(&id)?;
+        self.disband_on_idle.remove(&id);
         for (u, _) in &p.units {
             if self.home.get(u) == Some(&id) {
                 self.home.remove(u);
@@ -126,6 +135,18 @@ impl Platoons {
         doomed.into_iter().filter(|id| self.map.get(id).is_some_and(|p| p.units.is_empty() && p.unique_name.is_none())).collect()
     }
 
+    /// `DisbandOnIdle`: the platoon ends once none of its units has an order.
+    pub fn set_disband_on_idle(&mut self, id: PlatoonId) {
+        if self.map.contains_key(&id) {
+            self.disband_on_idle.insert(id);
+        }
+    }
+
+    /// The platoons told to `DisbandOnIdle`, in id order.
+    pub fn disbanding_on_idle(&self) -> impl Iterator<Item = &Platoon> {
+        self.disband_on_idle.iter().filter_map(|id| self.map.get(id))
+    }
+
     pub fn by_unique_name(&self, army: u32, name: &str) -> Option<PlatoonId> {
         self.map
             .values()
@@ -144,6 +165,7 @@ impl Platoons {
         }
         if let Some(p) = self.map.get_mut(&id) {
             p.units.push((unit, squad.to_owned()));
+            p.used_squads.insert(squad.to_ascii_lowercase());
             self.home.insert(unit, id);
             // Given units again before it ended: it lives on.
             self.doomed.retain(|&d| d != id);

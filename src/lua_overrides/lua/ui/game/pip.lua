@@ -18,6 +18,7 @@ local LayoutHelpers = import("/lua/maui/layouthelpers.lua")
 local Control = import("/lua/maui/control.lua").Control
 local Bitmap = import("/lua/maui/bitmap.lua").Bitmap
 local Window = import("/lua/maui/window.lua").Window
+local Prefs = import("/lua/user/prefs.lua")
 
 --- A world view showing camera `cameraName`, nothing else: the popup's
 --- picture (FAF's `WorldView` brings cursors and orders, which a popup
@@ -31,14 +32,16 @@ Reasons = {
     acu_death = { title = "<LOC pip_0000>ACU destroyed", zoom = 15, duration = 8, priority = 20 },
     experimental_started = { title = "<LOC pip_0001>Experimental started", zoom = 70, duration = 10, priority = 10 },
 }
+--- The settings of a reason with no entry in `Reasons`.
 Default = { zoom = 50, duration = 8, priority = 0 }
 
 --- Where the popups open until a player moves them (each slot then keeps
---- its own place, `pip_window_<slot>` in the prefs): from the screen's
+--- its own place, `pip_place_<slot>` in the prefs): from the screen's
 --- right edge and bottom, stacking upwards; the picture's size; in the
 --- interface's pixels. `scoreboard`: on the main screen, as wide as the
 --- score panel and under its right edge (the picture keeps `width` x
---- `height`'s shape); without one, `right` and `width`.
+--- `height`'s shape); without one, `right` and `width` (with it put away,
+--- `right`).
 Anchor = { right = 12, bottom = 170, width = 240, height = 150, gap = 6, scoreboard = true }
 
 --- The minimap's frame (FAF's `minimap.lua`).
@@ -117,6 +120,33 @@ local function freeSlot()
     end
 end
 
+--- Where `popup` is on its screen, from the nearest edges, in unscaled
+--- pixels.
+local function placeOf(popup, parent)
+    local right = popup.Left() + popup.Right() > parent.Left() + parent.Right()
+    local bottom = popup.Top() + popup.Bottom() > parent.Top() + parent.Bottom()
+    local x = right and parent.Right() - popup.Right() or popup.Left() - parent.Left()
+    local y = bottom and parent.Bottom() - popup.Bottom() or popup.Top() - parent.Top()
+    return { right = right, bottom = bottom, x = LayoutHelpers.InvScaleNumber(x), y = LayoutHelpers.InvScaleNumber(y) }
+end
+
+--- Puts `popup` at `place` (`placeOf`'s), `w` x `h` unscaled: it keeps its
+--- distance from those edges when the screen changes size, all of it on
+--- the screen.
+local function putAt(popup, parent, place, w, h)
+    local S = LayoutHelpers.ScaleNumber
+    popup.Left:Set(function()
+        local x = place.right and parent.Right() - S(place.x) - S(w) or parent.Left() + S(place.x)
+        return math.max(parent.Left(), math.min(x, parent.Right() - S(w)))
+    end)
+    popup.Top:Set(function()
+        local y = place.bottom and parent.Bottom() - S(place.y) - S(h) or parent.Top() + S(place.y)
+        return math.max(parent.Top(), math.min(y, parent.Bottom() - S(h)))
+    end)
+    popup.Right:Set(function() return popup.Left() + S(w) end)
+    popup.Bottom:Set(function() return popup.Top() + S(h) end)
+end
+
 --- Closes `popup` (a popup `Show` returned, or its `id`).
 function Close(popup)
     for i, p in open do
@@ -163,24 +193,32 @@ function Show(params)
     local w = board and LayoutHelpers.InvScaleNumber(board.Width()) or Anchor.width + 2 * SIDE
     local h = math.floor((w - 2 * SIDE) * Anchor.height / Anchor.width + 0.5) + TITLE + SIDE
     local bottom = function() return parent.Bottom() - S(Anchor.bottom + (slot - 1) * (h + Anchor.gap)) end
-    local right = board and function() return board.Right() end or function() return parent.Right() - S(Anchor.right) end
+    local right = function()
+        -- (Put away, the score panel waits off the screen.)
+        local edge = board and board.Right()
+        return edge and edge <= parent.Right() and edge or parent.Right() - S(Anchor.right)
+    end
     local defaultPosition = {
         Left = function() return right() - S(w) end,
         Top = function() return bottom() - S(h) end,
         Right = right,
         Bottom = bottom,
     }
-    local popup = Window(parent, params.title or '', nil, false, false, true, false, 'pip_window_' .. slot, defaultPosition, Textures)
+    -- `Window` keeps its place in fixed pixels, and saves it whenever the
+    -- screen changes size (moved or not, even once closed): the popup keeps
+    -- its own instead, by the screen's edges.
+    local onHeight, onWidth = parent.Height.OnDirty, parent.Width.OnDirty
+    local popup = Window(parent, params.title or '', nil, false, false, true, false, 'pip', defaultPosition, Textures)
+    parent.Height.OnDirty, parent.Width.OnDirty = onHeight, onWidth
+    popup.SaveWindowLocation = function() end
     popup.Depth:Set(function() return parent.Depth() + 50 end)
-    -- A moved popup's saved place keeps its corner, not its size (one saved
-    -- before `Anchor` changed would open at the old size).
-    if math.abs(popup.Width() - S(w)) > 1 or math.abs(popup.Height() - S(h)) > 1 then
-        local left = math.max(parent.Left(), math.min(popup.Left(), parent.Right() - S(w)))
-        local top = math.max(parent.Top(), math.min(popup.Top(), parent.Bottom() - S(h)))
-        popup.Left:Set(left)
-        popup.Top:Set(top)
-        popup.Right:Set(left + S(w))
-        popup.Bottom:Set(top + S(h))
+    local pref = 'pip_place_' .. slot
+    local saved = Prefs.GetFromCurrentProfile(pref)
+    if saved then putAt(popup, parent, saved, w, h) end
+    popup.OnMoveSet = function(self)
+        local place = placeOf(self, parent)
+        Prefs.SetToCurrentProfile(pref, place)
+        putAt(self, parent, place, w, h)
     end
     popup.Slot = slot
     popup.Id = params.id

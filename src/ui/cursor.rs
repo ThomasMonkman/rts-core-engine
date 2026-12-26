@@ -7,6 +7,7 @@
 //! `OnUpdateCursor` (moho calls it every frame), where FAF works out the
 //! cursor for the command mode and the keys held. Render-thread only.
 
+use crate::ui::callbacks::UIWorldViewCallbacks;
 use mlua::prelude::*;
 
 use crate::engine::api::moho;
@@ -81,9 +82,24 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
 /// tree each frame costs more than the rest of the interface frame).
 pub fn update(lua: &Lua) -> LuaResult<()> {
     let Some(view) = crate::ui::controls::hovered_world_view(lua)? else { return Ok(()) };
-    if let Some(f) = view.get::<Option<LuaFunction>>("OnUpdateCursor")?
-        && let Err(e) = f.call::<()>(view) {
+    if let Some(f) = view.get::<Option<LuaFunction>>(UIWorldViewCallbacks::ON_UPDATE_CURSOR)?
+        && let Err(e) = UIWorldViewCallbacks::call_on_update_cursor(&f, &view) {
         tracing::warn!(target: "lua", "OnUpdateCursor failed: {e}");
+    }
+    Ok(())
+}
+
+/// The mouse left control `id`: a world view ends its order's cursor, and
+/// its rings on the ground with it. Each view (a second head's, a split
+/// view's, the minimap) has rings of its own and moves them only while the
+/// mouse is on it, so they would stay where the mouse left, showing in every
+/// view beside the next one's. Back on the view, `OnUpdateCursor` makes them
+/// again.
+pub fn leave(lua: &Lua, id: crate::ui::controls::ControlId) -> LuaResult<()> {
+    let Some(view) = crate::ui::controls::world_view(lua, id)? else { return Ok(()) };
+    if let Some(f) = view.get::<Option<LuaFunction>>(UIWorldViewCallbacks::ON_CURSOR)?
+        && let Err(e) = UIWorldViewCallbacks::call_on_cursor(&f, &view, None) {
+        tracing::warn!(target: "lua", "OnCursor failed: {e}");
     }
     Ok(())
 }

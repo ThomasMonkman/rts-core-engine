@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds the Linux download: dist/rts-core-engine-<version>-<commit>-linux-x64.tar.gz,
-# holding rts-core-engine, README.txt, LICENSE.txt and THIRD-PARTY-LICENSES.txt.
+# Builds the Linux download: dist/rts-core-engine-<version>-<commit>-linux-<arch>.tar.gz
+# (<arch> is x64 or arm64, the toolchain's host: build on the machine it's for),
+# holding rts-core-engine, README.txt, LICENSE.txt, THIRD-PARTY-LICENSES.txt and stress-tests/.
 # Run on Linux (WSL on the Windows PC works). See docs/guides/packaging.md.
 #
 #   dev/package/package-linux.sh [dist|release]
@@ -9,10 +10,22 @@ profile=${1:-dist}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$repo"
 
+# The licence notices, regenerated on every build so they match Cargo.lock
+# (first: it fails fast without cargo-about).
+dev/package/third-party-licenses.sh
+
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 commit=$(git rev-parse --short HEAD)
-name="rts-core-engine-$version-$commit-linux-x64"
+case $(rustc -vV | sed -n 's/^host: //p') in
+  x86_64-*) arch=x64 ;;
+  aarch64-*) arch=arm64 ;;
+  *) echo "unsupported host: $(rustc -vV | sed -n 's/^host: //p')" >&2; exit 1 ;;
+esac
+name="rts-core-engine-$version-$commit-linux-$arch"
 export CARGO_TARGET_DIR="$repo/target/package"
+# No build-machine paths in the C/C++ code's debug info. (The symbols stay in
+# the binary on Linux, where a crash's backtrace reads them.)
+. dev/package/build-paths.sh
 
 cargo build --profile "$profile" --bin rts-core-engine
 
@@ -22,6 +35,10 @@ mkdir -p "$out"
 cp "$CARGO_TARGET_DIR/$profile/rts-core-engine" "$out/rts-core-engine"
 cp dev/package/README.txt "$out/README.txt"
 cp LICENSE "$out/LICENSE.txt"
+# Play FAF / FAF Co-op / LOUD / Base Game.sh: --game-type in one double-click.
+cp dev/package/launchers/linux/*.sh "$out/"
 cp dev/package/THIRD-PARTY-LICENSES.txt "$out/THIRD-PARTY-LICENSES.txt"
+dev/package/stress-tests.sh "$out/stress-tests"
+dev/package/check-build-paths.sh "$out"
 tar -czf "$out.tar.gz" -C "$repo/dist" "$name"
 echo "$out.tar.gz"

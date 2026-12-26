@@ -8,9 +8,9 @@ updates:
       interval: weekly
     open-pull-requests-limit: 3
 
-  # Crate updates, grouped into one PR a week. Regenerate
-  # dev/package/THIRD-PARTY-LICENSES.txt when a PR changes dependencies
-  # (docs/guides/packaging.md).
+  # Crate updates, grouped into one PR a week. The Dependencies workflow
+  # (cargo-deny, deny.toml) checks their licences; the licence notices are
+  # regenerated when packaging (docs/guides/packaging.md).
   - package-ecosystem: cargo
     directory: /
     target-branch: develop

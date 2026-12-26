@@ -3,5 +3,8 @@
 * text=auto eol=lf
 
 # Binary assets (the audit map in tests/vault)
+# cmd.exe reads batch files with CRLF line ends (dev/package/launchers).
+*.bat text eol=crlf
+
 *.scmap binary
 *.dds binary

@@ -2,27 +2,20 @@
 //! on, a view army's snapshots carry only what its side knows (enemies seen
 //! now, radar blips, remembered structures) and a fog texture whose
 //! incremental row updates add up to the sim's current grids; with `'none'`
-//! (or no view army) everything is there. Runs the default skirmish (two AI
-//! armies) plus `dev/scenes/fight.lua`. Needs the FAF checkout (`../fa`) and game
-//! data; fails without them (`RTS_SKIP_DATA_TESTS=1` skips).
+//! (or no view army) everything is there; a view nobody set is the client's
+//! own army's. Runs the default skirmish (two AI
+//! armies) plus `dev/scenes/fight.lua`. Needs FAF's Lua and game data; fails
+//! without them (`RTS_SKIP_DATA_TESTS=1` skips).
 
-use std::sync::{Arc, Mutex};
-
-use rts_core_engine::debug_ui::DebugUiState;
-use rts_core_engine::engine::snapshot::{FogUpdate, Sighting, Snapshot};
+use rts_core_engine::engine::snapshot::{FogUpdate, Sighting, Snapshot, View};
 use rts_core_engine::engine::{self, sim};
+use rts_core_engine::test_data::GameData;
 
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
-
-/// Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
-fn have_data() -> bool {
-    rts_core_engine::test_data::require_game("fog_of_war")
-}
-
-fn game(fog: &str) -> engine::Engine {
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
-    let session = engine::session::SessionConfig { script: Some("dev/scenes/fight.lua".into()), ticks: Some(0), fog_of_war: Some(fog.into()), ..Default::default() };
+/// The fight with fog option `fog`, this client playing `human_army`
+/// (`None`: an observer).
+fn game(data: &GameData, fog: &str, human_army: Option<u32>) -> engine::Engine {
+    let mut engine = data.engine();
+    let session = engine::session::SessionConfig { script: Some("dev/scenes/fight.lua".into()), ticks: Some(0), fog_of_war: Some(fog.into()), human_army, ..Default::default() };
     engine.start(&session).expect("session");
     engine
 }
@@ -57,13 +50,18 @@ impl Texture {
     }
 }
 
-/// Runs `ticks` ticks viewing as `army`, checking every snapshot with
-/// `check` (against the sim as it is when the snapshot was made), and
-/// returns the fog texture the updates built.
-fn view(fog: &str, army: Option<u32>, ticks: u32, mut check: impl FnMut(&engine::Engine, &Snapshot)) -> (engine::Engine, Texture) {
-    let mut engine = game(fog);
+/// Runs `ticks` ticks viewing as `army` (`None`: an observer), checking
+/// every snapshot with `check` (against the sim as it is when the snapshot
+/// was made), and returns the fog texture the updates built.
+fn view(data: &GameData, fog: &str, army: Option<u32>, ticks: u32, check: impl FnMut(&engine::Engine, &Snapshot)) -> (engine::Engine, Texture) {
+    seen_as(data, fog, None, View::of_focus_army(army), ticks, check)
+}
+
+/// [`view`] with the view as `view` says, this client playing `human_army`.
+fn seen_as(data: &GameData, fog: &str, human_army: Option<u32>, view: View, ticks: u32, mut check: impl FnMut(&engine::Engine, &Snapshot)) -> (engine::Engine, Texture) {
+    let mut engine = game(data, fog, human_army);
     let (sink, rx, request) = engine::snapshot::channel();
-    request.lock().unwrap().view_army = army;
+    request.lock().unwrap().view = view;
     engine.set_snapshot_sink(sink);
     let mut texture = Texture::default();
     for _ in 0..ticks {
@@ -91,11 +89,11 @@ fn enemy_units(engine: &engine::Engine, army: u32) -> usize {
 /// blips only for radar / sonar contacts, and fewer enemies than exist.
 #[test]
 fn explored_hides_undetected_enemies() {
-    if !have_data() {
+    let Some(data) = rts_core_engine::test_data::require_game("fog_of_war") else {
         return;
-    }
+    };
     let mut hidden_some = false;
-    let (_, texture) = view("explored", Some(1), 300, |engine, snap| {
+    let (_, texture) = view(&data, "explored", Some(1), 300, |engine, snap| {
         let lua = engine.sim_lua();
         let world = lua.app_data_ref::<sim::entity::EntityWorld>().unwrap();
         let grids = lua.app_data_ref::<sim::vision::IntelGrids>().unwrap();
@@ -128,11 +126,11 @@ fn explored_hides_undetected_enemies() {
 /// 'none', and observers: every unit is there and there's no fog.
 #[test]
 fn none_and_observers_see_everything() {
-    if !have_data() {
+    let Some(data) = rts_core_engine::test_data::require_game("fog_of_war") else {
         return;
-    }
+    };
     for (fog, army) in [("none", Some(1)), ("explored", None)] {
-        let (engine, texture) = view(fog, army, 150, |engine, snap| {
+        let (engine, texture) = view(&data, fog, army, 150, |engine, snap| {
             let n = snap.entities.iter().filter(|v| v.sighting != Sighting::Seen).count();
             assert_eq!(n, 0, "{fog}: no blips or memories");
             let world = engine.sim_lua().app_data_ref::<sim::entity::EntityWorld>().unwrap();
@@ -145,14 +143,39 @@ fn none_and_observers_see_everything() {
     }
 }
 
+/// A view no interface handed over fails safe: the client's own army's
+/// (here army 1's: the same snapshots as viewing as army 1, enemies it
+/// can't see left out), not everything; a client with no army (an
+/// observer) still sees everything.
+#[test]
+fn an_unset_view_is_the_clients_own_army() {
+    let Some(data) = rts_core_engine::test_data::require_game("fog_of_war") else {
+        return;
+    };
+    let shown = |human_army: Option<u32>, view: View| {
+        let mut shown = Vec::new();
+        let (_, texture) = seen_as(&data, "explored", human_army, view, 150, |_, snap| shown.push(snap.entities.iter().map(|v| (v.id, v.sighting)).collect::<Vec<_>>()));
+        (shown, texture.on)
+    };
+    let (unset, fogged) = shown(Some(1), View::Unset);
+    let (army, _) = shown(Some(1), View::Army(1));
+    assert!(fogged, "fog of war on");
+    assert!(unset == army, "the same snapshots as army 1's view");
+    let (observer_client, fogged) = shown(None, View::Unset);
+    let (observer, _) = shown(None, View::Observer);
+    assert!(!fogged, "an observer client: no fog");
+    assert!(observer_client == observer, "an observer client sees everything");
+    assert!(observer.last().map(Vec::len) > unset.last().map(Vec::len), "army 1 sees less than an observer");
+}
+
 /// 'unexplored': the texture starts black away from army 1's side, and its
 /// row-by-row updates always equal a fresh build from the sim's grids.
 #[test]
 fn unexplored_starts_black_and_updates_add_up() {
-    if !have_data() {
+    let Some(data) = rts_core_engine::test_data::require_game("fog_of_war") else {
         return;
-    }
-    let (engine, texture) = view("unexplored", Some(1), 300, |_, _| {});
+    };
+    let (engine, texture) = view(&data, "unexplored", Some(1), 300, |_, _| {});
     let grids = engine.sim_lua().app_data_ref::<sim::vision::IntelGrids>().unwrap();
     let (cols, rows, _) = grids.dimensions();
     assert_eq!((texture.cols, texture.rows), (cols, rows));

@@ -102,8 +102,9 @@ pub struct MotionParams {
     pub turn_rate: Fx,
     /// Air: height above the surface.
     pub elevation: Fx,
-    /// `Physics.AttackElevation` (moho's default 0): scales a hovering
-    /// aircraft's height wobble while circling.
+    /// `Physics.AttackElevation` (`Elevation` when left 0, moho's
+    /// `ComputeDerivedQuantities`): the height a hovering aircraft circles
+    /// at, and what its height wobble while circling scales.
     pub attack_elevation: Fx,
     /// Air (`Air.*`): winged aircraft can't hover: they keep `min_speed`,
     /// circle when idle and make attack runs (break off inside
@@ -353,7 +354,10 @@ impl HorzState {
 }
 
 /// Moho `VerticalMovementState` (aircraft): climbing, at flight height,
-/// descending, on the ground.
+/// descending, on the ground, or a transport set down at its
+/// `TransportHoverHeight` to load (`Hover`: the real game's transports read
+/// `Down -> Hover` as they land over their cargo and `Hover -> Up` as they
+/// lift off with it; dev/probes probe_mov_air TR1..TR3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum VerticalMotion {
     #[default]
@@ -361,6 +365,7 @@ pub enum VerticalMotion {
     Up,
     Top,
     Down,
+    Hover,
 }
 
 impl VerticalMotion {
@@ -370,6 +375,7 @@ impl VerticalMotion {
             VerticalMotion::Up => "Up",
             VerticalMotion::Top => "Top",
             VerticalMotion::Down => "Down",
+            VerticalMotion::Hover => "Hover",
         }
     }
 }
@@ -568,6 +574,11 @@ impl PathQueue {
         self.waiting.len()
     }
 }
+/// How far a moving goal (an entity's) may drift from where its unit's path
+/// was searched to before the path is searched again, at least: the drift
+/// allowed is a quarter of the distance still to go, or this.
+const FOLLOW_DRIFT: i32 = 4;
+
 /// Within this distance a waypoint counts as passed.
 fn waypoint_radius() -> Fx {
     Fx::from_num(1.5)
@@ -630,6 +641,9 @@ pub struct Moved {
     /// Stood on the ground this tick (`snap_to_ground`): sets the unit's
     /// `on_ground`.
     pub on_ground: bool,
+    /// No longer over the raised platform it was let go on: clears the
+    /// unit's `platform`.
+    pub off_platform: bool,
 }
 
 /// What an aircraft's landing did this tick.
@@ -651,6 +665,48 @@ pub enum LandEvent {
 /// probe_re2_orders ATK); 90% stays for short ranges (not measured).
 fn attack_reach(range: Fx) -> Fx {
     if range > Fx::ZERO { (range * Fx::from_num(0.9)).max(range - Fx::from_num(1.8)) } else { Fx::from_num(2) }
+}
+
+/// How far from its target [`backoff_point`] puts a unit.
+pub fn backoff_distance(guard_scan_radius: Fx, min_radius: Fx, max_radius: Fx) -> Fx {
+    let reach = attack_reach(max_radius);
+    if guard_scan_radius > min_radius && guard_scan_radius <= reach {
+        guard_scan_radius
+    } else if reach > min_radius {
+        reach
+    } else {
+        (min_radius + max_radius) / 2
+    }
+}
+
+/// Where a unit at `pos` on an attack order backs off to from a target at
+/// `target` it's too close to fire on (inside `min_radius`; `max_radius`
+/// its weapon's reach): straight away from the target (standing on it,
+/// ahead along `heading`), out to its `AI.GuardScanRadius` from it when
+/// that lies between the radii, else out to where an attack order stops
+/// closing ([`attack_reach`]), or halfway between the radii when that
+/// isn't beyond `min_radius`.
+///
+/// Moho's attack task (`CUnitAttackTargetTask` state 2, MohoEngine.dll
+/// 0x101df927..0x101dfad5) moves the unit straight away from the target to
+/// its `GuardScanRadius` from it (unit blueprint +0x454, the offset scaled
+/// to it by 0x101a0f20), again every 10 ticks while still too close, then
+/// closes on the target until in range (state 3). The move ends as soon as
+/// the range test passes: in the real game (`probe_attackstand`) a Lobo
+/// (`MinRadius` 5, FAF's `GuardScanRadius` 33) ordered onto a target 3 away
+/// brakes once out of `MinRadius` and stops at 7.3, and ours (which drops
+/// the point once out of it) at 6.5. The distance here only sets the
+/// direction's goal.
+pub fn backoff_point(pos: FxVec3, target: FxVec3, heading: Fx, guard_scan_radius: Fx, min_radius: Fx, max_radius: Fx) -> FxVec3 {
+    let standoff = backoff_distance(guard_scan_radius, min_radius, max_radius);
+    let (dx, dz) = (pos.x - target.x, pos.z - target.z);
+    let len = crate::engine::sim::math::sqrt(dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)));
+    let (sx, sz) = if len > Fx::from_num(0.01) {
+        (dx / len, dz / len)
+    } else {
+        crate::engine::sim::math::sin_cos(heading)
+    };
+    FxVec3 { x: target.x + sx * standoff, y: pos.y, z: target.z + sz * standoff }
 }
 
 /// Plain orders to a point given to at least this many units follow a
@@ -716,7 +772,8 @@ fn pace(cmd: Option<&crate::engine::sim::command::Command>, unit: EntityId, tick
 }
 
 /// Where `unit` is steering now (`navigator:GetCurrentTargetPos`): its
-/// path's next waypoint, else its order's goal, else its script goal.
+/// path's next waypoint, else its order's goal, else its script goal. `None`
+/// when it isn't going anywhere (the binding then gives its cell).
 pub fn current_target(commands: &Commands, world: &EntityWorld, unit: EntityId) -> Option<FxVec3> {
     let data = world.get(unit)?.unit.as_deref()?;
     if let Some(p) = data.path.as_deref() {
@@ -826,8 +883,7 @@ fn goal(cmd: Option<&crate::engine::sim::command::Command>, world: &EntityWorld,
         // then holds the way out, marked `NO_REACH`).
         K::Guard | K::Repair if build_site.is_some_and(|(_, s)| s == NO_REACH) => build_site.map(|(p, _)| (p, Fx::from_num(0.5), false)),
         K::Guard => {
-            let builder = world.get(unit).and_then(|e| e.unit.as_deref()).is_some_and(|u| u.build_rate > Fx::ZERO);
-            let building = me.filter(|_| builder).and_then(|me| match cmd.target {
+            let building = me.filter(|_| helps(world, unit)).and_then(|me| match cmd.target {
                 CommandTarget::Entity(id) => world
                     .get(id)
                     .and_then(|e| e.unit.as_deref()?.focus)
@@ -838,6 +894,15 @@ fn goal(cmd: Option<&crate::engine::sim::command::Command>, world: &EntityWorld,
             });
             if let Some(p) = building {
                 return Some((p, build_range, false));
+            }
+            // The guarded unit itself needs the work (a commander upgrading,
+            // damaged, unfinished, a silo building a missile): worked from
+            // build range as a repair is, not from beside it (#324). Moho's
+            // guard task starts a repair task on it (the scan at
+            // MohoEngine.dll 0x101fda10 returns the guarded unit when it's
+            // damaged or in state 0x26, `Enhancing`).
+            if helps(world, unit) && matches!(cmd.target, CommandTarget::Entity(id) if needs_help(world, id)) {
+                return touch(cmd.target).map(|p| (p, build_range, false));
             }
             // Otherwise it settles by the unit it guards, centre to centre
             // the two avoidance radii apart and at least 2: the real game's
@@ -893,6 +958,21 @@ fn goal(cmd: Option<&crate::engine::sim::command::Command>, world: &EntityWorld,
         K::Ferry => None,
         _ => None,
     }
+}
+
+/// Whether `unit`, guarding, works on what it guards
+/// (`UnitData::helps_build`).
+fn helps(world: &EntityWorld, unit: EntityId) -> bool {
+    world.get(unit).and_then(|e| e.unit.as_deref()).is_some_and(|u| u.helps_build())
+}
+
+/// Whether a builder guarding `id` has work on the unit itself
+/// (`api::construction`'s assist pass does it).
+fn needs_help(world: &EntityWorld, id: EntityId) -> bool {
+    use crate::engine::sim::unit_state::UnitStates;
+    let Some(e) = world.get(id).filter(|e| !e.destroyed) else { return false };
+    let busy = |state: &str| UnitStates::index(state).is_some_and(|i| e.unit.as_deref().is_some_and(|u| u.states.contains(i)));
+    e.fraction_complete < Fx::ONE || e.health < e.max_health || busy("Enhancing") || busy("SiloBuildingAmmo")
 }
 
 /// Whether `unit` is cargo gathering for a pick-up: its load order has a
@@ -1323,6 +1403,52 @@ fn surface_height(kind: MotionKind, terrain: Option<&Terrain>, x: Fx, z: Fx, ele
     })
 }
 
+/// How high a structure's raised platform (`Physics.RaisedPlatforms`: a
+/// factory's build pad and the ramps down from it) holds a unit at `at`
+/// above the ground: the mean over the unit's four footprint corners
+/// (`half` out) of the quad height under each, bilinear between the quad's
+/// corners, 0 for a corner over none. `None` once no corner is over a quad.
+///
+/// Moho's surface motion does this each tick for a unit let go on one,
+/// under any order (`CalcMoveLand` MohoEngine.dll 0x102a17f0 and
+/// `CalcMoveHover` 0x102a1230 -> `FindIntersectingRaisedPlatform`
+/// 0x102a1560, `SnapToGround` 0x1029fa90, the quad 0x10214cb0). The real
+/// game's T1 tank off a UEF land factory (pad 0.5 high out to x 1.1, ramp
+/// to 0 at x 2) reads 0.41 up at 0.88 from the centre, 0.24 at 1.68, 0.04
+/// at 2.41, the same rolled off by `IssueMoveOffFactory`, by a plain
+/// `IssueMove`, or sent 8 away (dev/probes probe_plainrolloff). Ours takes
+/// the quads unrotated (factories face one way) and adds the mean to the
+/// ground height at the unit's centre.
+fn platform_height(world: &EntityWorld, structure: EntityId, at: FxVec3, half: Fx) -> Option<Fx> {
+    let f = world.get(structure).filter(|f| !f.destroyed)?;
+    let quads = &f.unit.as_deref()?.raised_platforms;
+    let centre = f.position();
+    let lerp = |a: Fx, b: Fx, t: Fx| a + (b - a) * t;
+    let part = |v: Fx, lo: Fx, hi: Fx| if hi > lo { (v - lo) / (hi - lo) } else { Fx::ZERO };
+    let under = |x: Fx, z: Fx| -> Option<Fx> {
+        quads.iter().find_map(|q| {
+            let (x0, x1, z0, z1) = (q[0][0].min(q[1][0]), q[0][0].max(q[1][0]), q[0][1].min(q[2][1]), q[0][1].max(q[2][1]));
+            if x < x0 || x > x1 || z < z0 || z > z1 {
+                return None;
+            }
+            let (u, v) = (part(x, q[0][0].min(q[1][0]), x1), part(z, z0, z1));
+            let (left, right) = if q[0][0] <= q[1][0] { (0, 1) } else { (1, 0) };
+            let (top, bottom) = if q[0][1] <= q[2][1] { (0, 2) } else { (2, 0) };
+            Some(lerp(lerp(q[top + left][2], q[top + right][2], u), lerp(q[bottom + left][2], q[bottom + right][2], u), v))
+        })
+    };
+    let (x, z) = (at.x - centre.x, at.z - centre.z);
+    let mut sum = Fx::ZERO;
+    let mut any = false;
+    for (dx, dz) in [(-half, -half), (half, -half), (-half, half), (half, half)] {
+        if let Some(h) = under(x + dx, z + dz) {
+            sum += h;
+            any = true;
+        }
+    }
+    any.then(|| sum / 4)
+}
+
 /// One unit's tick (pure). `None` = nothing to do (stopped, no move order).
 fn advance(unit: EntityId, world: &EntityWorld, commands: &Commands, env: Env) -> Option<Moved> {
     advance_unit(unit, world, commands, env).or_else(|| stand_on_ground(world.get(unit)?, env.terrain?))
@@ -1336,7 +1462,9 @@ fn needs_ground(e: &crate::engine::sim::entity::Entity) -> bool {
         && !e.cold.killed
         && e.attachment.is_none()
         && e.fraction_complete >= Fx::ONE
-        && e.unit.as_deref().is_some_and(|u| !u.on_ground && matches!(u.motion_params.kind, MotionKind::Land | MotionKind::Hover | MotionKind::Amphibious))
+        // (Not one let go on a factory's raised pad: it keeps the pad's
+        // height until it moves off.)
+        && e.unit.as_deref().is_some_and(|u| !u.on_ground && u.platform.is_none() && matches!(u.motion_params.kind, MotionKind::Land | MotionKind::Hover | MotionKind::Amphibious))
 }
 
 /// Stands a unit that didn't move this tick on the ground under it
@@ -1424,6 +1552,9 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     let pos = e.position();
     let order_range = env.order_ranges.and_then(|m| m.get(&unit)).copied().unwrap_or(data.attack_range);
     let mut goal = if immobile { None } else { goal(cmd, world, unit, data.build_range, order_range, engaged, env.build_sites.and_then(|m| m.get(&unit)).copied()) };
+    if let Some(&p) = env.order_backoff.and_then(|m| m.get(&unit)).filter(|_| goal.is_some()) {
+        goal = Some((p, Fx::ONE, false));
+    }
     let mut chasing = false;
     if let Some(t) = env.chases.and_then(|m| m.get(&unit)).filter(|_| !immobile).and_then(|t| world.get(*t)).filter(|t| !t.destroyed) {
         goal = Some((t.position(), attack_reach(order_range), false));
@@ -1546,7 +1677,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         // (It looks for a spot only once nearly stopped over its point:
         // every plane in the real-game probe started down from a hover.
         // Inferred.)
-        let (mut s, search) = landing_state(p, state, pos, holding && docking.is_none() && state.speed < Fx::ONE, holding, env.tick.unwrap_or(0));
+        let (mut s, search) = landing_state(p, state, pos, pos, holding && docking.is_none() && state.speed < Fx::ONE, holding, env.tick.unwrap_or(0));
         if docking.is_some() {
             s.landing = docking;
         }
@@ -1595,8 +1726,10 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     // then takes off.
     let landed = data.layer != crate::engine::sim::layer::Layer::Air && (!p.winged || state.landing.is_some());
     if p.kind == MotionKind::Air && landed {
-        // (Down on the pad it's docking on: it waits for the pad to take it.)
-        if (cmd.is_none() && data.navigator_goal.is_none()) || pad.is_some_and(|d| dist2(pos, d) <= Fx::ONE) {
+        // (Down on the pad it's docking on: it waits for the pad to take it.
+        // A transport set down over its cargo (`Hover`) holds there until
+        // the transport stage lifts it off: `api::transport`.)
+        if (cmd.is_none() && data.navigator_goal.is_none()) || pad.is_some_and(|d| dist2(pos, d) <= Fx::ONE) || state.vertical == VerticalMotion::Hover {
             return None;
         }
         let mut m = still(unit, e, MotionState { vertical: VerticalMotion::Up, idle_since: None, hold: None, landing: None, ..state });
@@ -1609,8 +1742,27 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     if p.kind == MotionKind::Air && !p.winged && data.layer == crate::engine::sim::layer::Layer::Air {
         // What its weapons are shooting at: a unit, else a ground point
         // (attack-ground orders), which it circles all the same.
-        let chases = !immobile && !order_first;
-        let target = if chases { env.air_targets.and_then(|m| m.get(&unit)).and_then(|t| world.get(*t)).filter(|t| !t.destroyed) } else { None };
+        // Only under an order: idle, it holds its place and its weapons fire
+        // from there. What makes an idle one go for a target is a weapon
+        // with `AutoInitiateAttackCommand`, through the attack order that
+        // starts (`api::weapon`). Any weapon's target used to do it, so a
+        // group of idle Wailers swayed about under passing fighters, each
+        // after whatever its anti-air missiles (no such flag) had picked.
+        let idle = cmd.is_none() && data.navigator_goal.is_none();
+        let chases = !immobile && !order_first && !idle;
+        // An attack order's target, not what the weapons picked on the way:
+        // it closes on that target and circles it at weapon range. The real
+        // game's Novax ordered onto a generator 66 away circled it at 17-28
+        // with its beam on it from T+100, ignoring an enemy radar beside its
+        // start (ours circled the radar 35-90 from the target; FAF probe
+        // probe_rf_combat lane A).
+        let ordered = cmd.filter(|c| chases && matches!(c.kind, CommandKind::Attack | CommandKind::FormAttack)).and_then(|c| match c.target {
+            CommandTarget::Entity(t) => world.get(t).filter(|t| !t.destroyed && !t.cold.killed),
+            _ => None,
+        });
+        // (Not a dead one: the real one stops circling the tick its target
+        // dies, its climb no longer held to the circling D's.)
+        let target = if chases { ordered.or_else(|| env.air_targets.and_then(|m| m.get(&unit)).and_then(|t| world.get(*t)).filter(|t| !t.destroyed && !t.cold.killed)) } else { None };
         let aim = target
             .map(|t| (t.position(), t.unit.as_deref().is_some_and(|u| u.layer == crate::engine::sim::layer::Layer::Air)))
             .or_else(|| if chases { env.ground_targets.and_then(|m| m.get(&unit)).map(|&p| (p, false)) } else { None });
@@ -1621,9 +1773,28 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
             goal = Some((g, Fx::ZERO, false));
         }
         let transport_dip = cmd.is_some_and(|c| c.kind.is_transport_load_unload());
-        let aim_range = env.aim_ranges.and_then(|m| m.get(&unit)).copied().unwrap_or(data.attack_range);
-        let idle = cmd.is_none() && data.navigator_goal.is_none();
-        let (hover_state, search) = landing_state(p, state, pos, idle && aim.is_none(), idle, env.tick.unwrap_or(0));
+        let aim_range = if ordered.is_some() { env.order_ranges } else { env.aim_ranges }.and_then(|m| m.get(&unit)).copied().unwrap_or(data.attack_range);
+        // It flies at an ordered target and starts circling once within
+        // weapon range (then keeps to its ring): moho circles only with a
+        // target in hand. The real game's Novax closed at 8.8 a second,
+        // climbing at 5, until 30 out (its weapon's 32), then slowed onto
+        // its ring (probe_rf_novax); circling all the way, ours crawled in
+        // under the circle's speed cap while it climbed.
+        let aim = aim.filter(|&(at, _)| ordered.is_none() || state.circle.is_some() || dist2(pos, at) <= aim_range);
+        // Idle, it steers for where it would be a second on at the speed it
+        // had when its orders ran out (or it stopped circling), and slows
+        // onto that point under its controller: the real game's Novax and
+        // UEF gunship, their orders cleared at speed, their attack target
+        // killed, or a move ended, slid on to pos + v x 1 s and settled
+        // there (fitted KMove x (P - x) - damping x v to every tick, within
+        // 0.5 of it; dev/probes probe_hover_stop). Ours stopped at once
+        // (no D: damping `KMoveDamping`, a Novax's 10).
+        let v = velocity(e);
+        let coast = FxVec3 { x: pos.x + v.x, y: pos.y, z: pos.z + v.z };
+        let state = if state.circle.is_some() && aim.is_none() { MotionState { hold: None, ..state } } else { state };
+        // (Its weapons busy, it stays up: inferred.)
+        let busy = || env.air_targets.and_then(|m| m.get(&unit)).and_then(|t| world.get(*t)).is_some_and(|t| !t.destroyed && !t.cold.killed);
+        let (hover_state, search) = landing_state(p, state, pos, coast, idle && !busy(), idle, env.tick.unwrap_or(0));
         // (Moho's state numbers are one past our bit index: its
         // `IsUnitState(8)` here is `TransportLoading`.)
         static LOADING: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| crate::engine::sim::unit_state::UnitStates::index("TransportLoading").expect("state"));
@@ -1679,6 +1850,8 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     let mut path_update = PathUpdate::Keep;
     let mut path_work = 0;
     let mut request = None;
+    // Waiting for a path with none to follow meanwhile: brake.
+    let mut hold_for_path = false;
     if goal.is_none() && data.path.is_some() {
         path_update = PathUpdate::Clear;
     }
@@ -1895,8 +2068,32 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
                 // comes and goes as the block moves.)
                 (Some(_), Some(_)) if direct => (g, false, false, Fx::ZERO),
                 (Some(nav), Some(layer)) => 'ground: {
+                    // A goal that moves (a unit attacked, chased, guarded,
+                    // ...) keeps its path while it has drifted only a little
+                    // from where the path was searched to: a quarter of the
+                    // way still to go, at least [`FOLLOW_DRIFT`]. Searched
+                    // only for the exact goal, a chaser searched again every
+                    // tick, and with the path budget spent (a big battle)
+                    // braked while it waited its turn, never above a crawl
+                    // (issue #310).
+                    let follows = chasing || cmd.is_some_and(|c| matches!(c.target, CommandTarget::Entity(_)));
+                    let drift = (dist / 4).max(Fx::from_num(FOLLOW_DRIFT));
+                    // Near the goal (within a sector) the drifted path is
+                    // kept only while the goal is in sight, and then it
+                    // steers straight for it; else (round a cliff, or a
+                    // goal over ground it can't reach, an aircraft's) it's
+                    // searched again, the nearest point it can reach moving
+                    // with the goal. A path that ended short of its goal
+                    // (unreachable) is never kept for a moved one.
+                    let in_sector = dist <= Fx::from_num(crate::engine::sim::hpa::SECTOR);
+                    let in_sight = std::cell::OnceCell::new();
+                    let sight = || *in_sight.get_or_init(|| nav.path_clear(layer, pos, &[g]));
+                    let close_enough = |path: &UnitPath| {
+                        path.goal == g
+                            || (follows && dist2(path.goal, g) <= drift && path.waypoints.last() == Some(&path.goal) && (!in_sector || sight()))
+                    };
                     let current = data.path.as_deref().filter(|path| {
-                        path.goal == g && (path.version == nav.version || nav.path_clear(layer, pos, &path.waypoints[path.next.min(path.waypoints.len())..]))
+                        close_enough(path) && (path.version == nav.version || nav.path_clear(layer, pos, &path.waypoints[path.next.min(path.waypoints.len())..]))
                     });
                     let mut path = match current {
                         Some(path) if path.version == nav.version => std::borrow::Cow::Borrowed(path),
@@ -1907,26 +2104,37 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
                             std::borrow::Cow::Owned(p2)
                         }
                         None => {
-                            let waypoints = match env.granted {
+                            let searched = match env.granted {
                                 // Queued: the path searched for it this tick,
-                                // else ask and hold.
-                                Some(granted) => match granted.binary_search_by_key(&unit, |r| r.0) {
-                                    Ok(i) => granted[i].1.clone(),
-                                    Err(_) => {
-                                        request = Some(PathRequest { class: layer, from: pos, to: g });
-                                        break 'ground (pos, true, false, Fx::ZERO);
-                                    }
-                                },
-                                None => SEARCH.with(|s| {
+                                // else ask.
+                                Some(granted) => granted.binary_search_by_key(&unit, |r| r.0).ok().map(|i| granted[i].1.clone()),
+                                None => Some(SEARCH.with(|s| {
                                     let mut s = s.borrow_mut();
                                     let waypoints = crate::engine::sim::nav::find_path(nav, &mut s, layer, pos, g, PATH_BUDGET);
                                     path_work = s.work.max(1);
                                     waypoints
-                                }),
+                                })),
                             };
-                            let p2 = UnitPath { goal: g, waypoints, next: 0, version: nav.version };
-                            path_update = PathUpdate::Replace(Box::new(p2.clone()));
-                            std::borrow::Cow::Owned(p2)
+                            match searched {
+                                Some(waypoints) => {
+                                    let p2 = UnitPath { goal: g, waypoints, next: 0, version: nav.version };
+                                    path_update = PathUpdate::Replace(Box::new(p2.clone()));
+                                    std::borrow::Cow::Owned(p2)
+                                }
+                                None => {
+                                    request = Some(PathRequest { class: layer, from: pos, to: g });
+                                    // While it waits, a follower keeps on along
+                                    // the path it has (to where its goal was, on
+                                    // an unchanged grid); anything else holds.
+                                    match data.path.as_deref().filter(|path| follows && path.version == nav.version) {
+                                        Some(old) => std::borrow::Cow::Borrowed(old),
+                                        None => {
+                                            hold_for_path = true;
+                                            break 'ground (pos, true, false, Fx::ZERO);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     };
                     let len = path.waypoints.len();
@@ -1963,7 +2171,18 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
                         Fx::ZERO
                     };
                     match path.waypoints.get(next) {
-                        Some(&w) => (w, next + 1 >= len, next + 1 >= len && w != g, rest),
+                        Some(&w) => {
+                            let last = next + 1 >= len;
+                            // (Short of the goal it was searched for.)
+                            let short = last && w != path.goal;
+                            // A path searched for where a moving goal was:
+                            // straight for where it is now when that's in
+                            // sight, on the last leg or near (within a
+                            // sector), as a path searched this tick would
+                            // run; else on along the path.
+                            let near_goal = (last && !short) || in_sector;
+                            if path.goal != g && near_goal && sight() { (g, true, false, Fx::ZERO) } else { (w, last, short, rest) }
+                        }
                         None => (g, true, false, Fx::ZERO),
                     }
                 }
@@ -1971,7 +2190,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
             };
             let (sx, sz) = (steer.x - pos.x, steer.z - pos.z);
             let leg = sqrt(sx.saturating_mul(sx).saturating_add(sz.saturating_mul(sz)));
-            if request.is_some() {
+            if hold_for_path {
                 // Waiting for a path: hold (brake) where it is.
                 target_speed = Fx::ZERO;
             } else if end_short && leg <= waypoint_radius() {
@@ -1990,7 +2209,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
                 // members, each bound for its own slot.)
                 let squad = cmd.filter(|c| c.issued > 1 && (moving(c.kind) || gathering)).map(|c| {
                     let closes_up = gathering || (completes && matches!(c.kind, CommandKind::Move | CommandKind::AggressiveMove) && c.slot(unit).is_none());
-                    crate::engine::sim::avoidance::Squad { cmd: c.id, goal: (final_leg && closes_up).then_some((g, c.issued)) }
+                    crate::engine::sim::avoidance::Squad { cmd: c.id, goal: (final_leg && closes_up).then_some((g, c.issued)), top: max_speed }
                 });
                 let (steer, squad_pace) = if p.kind == MotionKind::Air {
                     (steer, None)
@@ -2311,6 +2530,9 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     // A winged aircraft's true vertical speed when its lift controller flew
     // it this tick (else its rise this tick).
     let mut lift_speed = None;
+    // The raised platform under it ([`platform_height`]), whatever its
+    // order.
+    let platform = data.platform.filter(|_| p.kind != MotionKind::Air).and_then(|f| platform_height(world, f, next, data.radius));
     if let Some(y) = surface_height(p.kind, terrain, next.x, next.z, elevation) {
         surface = Some(y - elevation);
         // Aircraft climb / descend toward their elevation at `lift`; winged
@@ -2348,17 +2570,9 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
             } else {
                 pos.y + (y - pos.y).clamp(-fall, rise.max(-fall))
             }
-        } else if let (true, Some((g, _, _))) = (off_factory && pos.y > y, goal) {
-            // Down off the raised build pad: height falls in step with the
-            // distance left to the roll-off point (a straight ramp).
-            let left = |q: FxVec3| sqrt((g.x - q.x).saturating_mul(g.x - q.x).saturating_add((g.z - q.z).saturating_mul(g.z - q.z)));
-            let (before, after) = (left(pos), left(next));
-            let ground_now = surface_height(p.kind, terrain, pos.x, pos.z, elevation).unwrap_or(y);
-            if before > Fx::ZERO && after < before {
-                y + (pos.y - ground_now) * (after / before)
-            } else {
-                pos.y.max(y)
-            }
+        } else if let Some(h) = platform {
+            // On its factory's raised build pad or a ramp off it.
+            y + h
         } else {
             y
         };
@@ -2409,7 +2623,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         }
     }
     // Sitting on the ground: height and tilt from the footprint corners
-    // (not on the factory ramp). Hover units add their wobble and lean.
+    // (not on a factory's raised platform). Hover units add their wobble and lean.
     let (mut snapped_heading, mut wobble, mut bank) = (state.heading, state.wobble, state.bank);
     let mut on_ground = false;
     // A submarine that has dived keeps its facing here (its orientation is
@@ -2417,7 +2631,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     if p.kind == MotionKind::Water && state.heading.is_some() {
         snapped_heading = Some(heading);
     }
-    let grounded = matches!(p.kind, MotionKind::Land | MotionKind::Hover | MotionKind::Amphibious) && !off_factory;
+    let grounded = matches!(p.kind, MotionKind::Land | MotionKind::Hover | MotionKind::Amphibious) && platform.is_none();
     if let (true, Some(t)) = (grounded, terrain) {
         let mut extra = (Fx::ZERO, Fx::ZERO);
         if p.kind == MotionKind::Hover {
@@ -2484,6 +2698,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         view,
         land,
         on_ground,
+        off_platform: data.platform.is_some() && platform.is_none(),
     })
 }
 
@@ -2493,15 +2708,15 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
 /// order (`idle` false) it forgets its wait and any landing; idle, it keeps
 /// the tick its orders ran out and where it was. Whether it should look for
 /// a landing spot now: not landing yet, `AutoLandTime` set and
-/// floor(that x 10) ticks gone, and within `StartTurnDistance` of where it
-/// went idle. `may_land` false (circling a weapon target: inferred) holds
-/// it in the air.
-fn landing_state(p: &MotionParams, state: MotionState, pos: FxVec3, may_land: bool, idle: bool, tick: u64) -> (MotionState, bool) {
+/// floor(that x 10) ticks gone, and within `StartTurnDistance` of its hold
+/// point. `may_land` false (circling a weapon target: inferred) holds
+/// it in the air. `start` is the hold point taken when it goes idle.
+fn landing_state(p: &MotionParams, state: MotionState, pos: FxVec3, start: FxVec3, may_land: bool, idle: bool, tick: u64) -> (MotionState, bool) {
     if !idle {
         return (MotionState { idle_since: None, hold: None, landing: None, ..state }, false);
     }
     let since = state.idle_since.unwrap_or(tick);
-    let hold = state.hold.unwrap_or(pos);
+    let hold = state.hold.unwrap_or(start);
     let next = MotionState { idle_since: Some(since), hold: Some(hold), ..state };
     let wait = (p.air.auto_land_time * 10).floor().to_num::<u64>();
     let (dx, dz) = (pos.x - hold.x, pos.z - hold.z);
@@ -2529,6 +2744,7 @@ fn still(unit: EntityId, e: &crate::engine::sim::entity::Entity, state: MotionSt
         view: None,
         land: None,
         on_ground: false,
+        off_platform: false,
     }
 }
 
@@ -2799,6 +3015,10 @@ fn winged_lift(q: FxQuat, lift: Fx, elevation: Fx, height: Fx) -> Fx {
     }
 }
 
+/// How near its hold point, and how slow, an idle hovering aircraft is at
+/// rest there (`hover_step`).
+const SETTLED: Fx = Fx::lit("0.05");
+
 /// One tick of a hovering (not `Winged`) aircraft in the air.
 ///
 /// Moho flies these with a PD controller on a physics body
@@ -2809,20 +3029,35 @@ fn winged_lift(q: FxQuat, lift: Fx, elevation: Fx, height: Fx) -> Fx {
 /// - vertically, force KLift x (followed ground + elevation - height) -
 ///   KLiftDamping x vertical speed, the followed ground moving at most
 ///   `LiftFactor` x 0.1 a tick (half going down);
-/// - with its weapons on a target, or building / repairing / reclaiming /
+/// - with its weapons on a target under an order (an attack order's own
+///   target, whatever they shoot on the way; idle, it holds its place), or building / repairing / reclaiming /
 ///   capturing, it circles (`CalcCirclingOrientation` 0x1029c7a0): every
 ///   U[F, 2F) s (`CirclingFlightChangeFrequency`) it re-rolls the
 ///   direction (`CirclingDirChange`), a radius ratio in
 ///   [`CirclingRadiusChangeMinRatio`, `MaxRatio`] and a height offset of
-///   up to +-`CirclingElevationChangeRatio` x `AttackElevation` (moho reads
-///   Physics+0x68, default 0: most hold their height). The radius is
-///   weapon range x ratio (x `CirclingRadiusVsAirMult` against aircraft),
-///   or `StartTurnDistance` x ratio round work. The steering point is on
-///   that circle, ahead of the unit's position along the tangent by
-///   `MinAirspeed` (else `MaxAirspeed`), its yaw gain x `CirclingTurnMult`;
+///   up to +-`CirclingElevationChangeRatio` x `AttackElevation` (Physics
+///   +0x68, `Elevation` when left 0: a Novax wanders +-18.75 about 75, a
+///   UEF gunship 6-17). The radius is weapon range x ratio (x
+///   `CirclingRadiusVsAirMult` against aircraft), or `StartTurnDistance` x
+///   ratio round work. The steering point is on that circle, ahead of the
+///   unit's position along the tangent by `MinAirspeed` (`MaxAirspeed`
+///   when left 0, `RUnitBlueprintAir::ComputeDerivedQuantities`
+///   0x1010dacc), its yaw gain x `CirclingTurnMult`. The circling D is 3D,
+///   up to `AttackElevation` + the height offset, its whole length capped
+///   at `MaxAirspeed`, so a unit far under its circling height circles
+///   slowly while it climbs (the real game's Novax: 1-4 a second climbing
+///   at 0.9, 5-8 once near 75; probe_rf_novax / probe_rf_novax2). An
+///   ordered target is circled once within weapon range; before that it
+///   flies at it;
 /// - `HoverOverAttack` units (the CZAR) hold over the target instead;
-/// - it faces the way it's flying, else a body-slaved weapon's target, at
-///   up to `TurnSpeed`;
+/// - idle with nothing to circle (orders cleared, a move done, its attack
+///   target dead), it steers for its hold point, pos + v x 1 s taken when it
+///   went idle, as a move: it slides on and slows over ~20 ticks, a climbing
+///   Novax past the point and back (the damping takes D's whole length, its
+///   vertical part the flight-height error), then lands after
+///   `AutoLandTime` if it may (probe_hover_stop);
+/// - circling, it faces the ring's centre; otherwise the way it's flying,
+///   else a body-slaved weapon's target, at up to `TurnSpeed`;
 /// - it leans across the nose into its change of velocity, along it too
 ///   with `BankForward` (`CalcHoverOrientation` 0x1029cd30), flown by the
 ///   attitude controller ([`attitude_step`]);
@@ -2848,6 +3083,8 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
         _ => None,
     };
     let mut circle = None;
+    // While circling: the ring's centre and moho's 3D target velocity.
+    let mut circling: Option<(FxVec3, FxVec3)> = None;
     // Steering point, arrival radius, completes, stops there.
     let mut steer = h.goal.map(|(g, r, c)| (g, r, c, true));
     if let (Some((at, _)), true) = (h.aim, air.hover_over_attack) {
@@ -2855,6 +3092,13 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
     }
     if let Some(spot) = landing {
         steer = Some((spot, Fx::ZERO, false, true));
+    }
+    // Idle with nothing to circle: onto its hold point (where its speed
+    // would have taken it in a second when it went idle; see `advance`),
+    // until it is at rest there.
+    let hold = state.hold.filter(|&at| steer.is_none() && centre.is_none() && h.aim.is_none() && !(state.speed == Fx::ZERO && dist2(pos, at) <= SETTLED * SETTLED));
+    if let Some(at) = hold {
+        steer = Some((at, Fx::ZERO, false, true));
     }
     let to_spot = landing.map(|s| {
         let (dx, dz) = (s.x - pos.x, s.z - pos.z);
@@ -2890,6 +3134,19 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
         let a = sqrt(ax.saturating_mul(ax).saturating_add(az.saturating_mul(az)));
         let carrot = if a > Fx::ZERO { FxVec3 { x: c.x + ax * radius / a, y: c.y, z: c.z + az * radius / a } } else { c };
         steer = Some((carrot, Fx::ZERO, false, false));
+        // The circling D is 3D (0x1029cc63..0x1029ccfd): to the carrot and
+        // up to `AttackElevation` + the ring's height over the ground under
+        // the carrot, its whole length capped at `MaxAirspeed`. So an
+        // aircraft well below its circling height circles slowly while it
+        // climbs, at most top x `KLift` / `KLiftDamping` upward: the real
+        // game's Novax, climbing from its spawn, circled at 1-4 a second
+        // and rose at 0.9 (9 x 1 / 10) until near 75, then circled at 5-8
+        // (dev/probes probe_rf_novax / probe_rf_novax2).
+        let dy = surface_height(p.kind, h.env.terrain, carrot.x, carrot.z, Fx::ZERO).map_or(Fx::ZERO, |g| g + p.attack_elevation + ring.height - pos.y);
+        let (dx, dz) = (carrot.x - pos.x, carrot.z - pos.z);
+        let len = sqrt(dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)).saturating_add(dz.saturating_mul(dz)));
+        let d = if len > h.max_speed { FxVec3 { x: dx * h.max_speed / len, y: dy * h.max_speed / len, z: dz * h.max_speed / len } } else { FxVec3 { x: dx, y: dy, z: dz } };
+        circling = Some((c, d));
     }
 
     // Moho's controller (`ComputeAirControl` 0x1029cf60), horizontally:
@@ -2911,6 +3168,22 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
     // headings (10.8 for a UEF gunship, 13.5 in the real game:
     // dev/probes probe_turns).
     let mut target = Fx::ZERO;
+    // The height it flies at (see the vertical controller below).
+    let flight_elevation = |at: FxVec3| {
+        if let Some(d) = to_spot {
+            if h.hover_instead {
+                p.air.transport_hover_height
+            } else if d < Fx::from_num(0.5) {
+                Fx::ZERO
+            } else {
+                p.elevation / 2
+            }
+        } else if p.air.transport_hover_height > Fx::ZERO && h.transport_dip && h.goal.is_some_and(|(g, _, _)| dist2(at, g) <= h.max_speed) {
+            p.air.transport_hover_height
+        } else {
+            p.elevation
+        }
+    };
     if let Some((g, radius, completes, _)) = steer {
         let (dx, dz) = (g.x - pos.x, g.z - pos.z);
         let dist = sqrt(dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)));
@@ -2925,14 +3198,43 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
             (wx, wz) = (dx * want / dist, dz * want / dist);
             target = want;
         }
+        // The damping factor takes D's whole length, its vertical part the
+        // flight-height error: the real game's Novax, climbing 20 under its
+        // height, slowed onto its hold point damped at `KMove` all the way
+        // (1.00 fitted, no rise to `KMoveDamping` as D shrank) and slid
+        // past it and back (dev/probes probe_hover_stop).
+        let dy = surface_height(p.kind, h.env.terrain, pos.x, pos.z, Fx::ZERO).map_or(Fx::ZERO, |g| state.ground.unwrap_or(g) + flight_elevation(pos) - pos.y);
+        // (Never below the horizontal part: a square root rounding low there
+        // would drop a cruising unit off `KMove`, above.)
+        target = target.max(sqrt(target.saturating_mul(target).saturating_add(dy.saturating_mul(dy)))).min(h.max_speed);
+    }
+    if let Some((c, d)) = circling {
+        (wx, wz) = (d.x, d.z);
+        // Moho takes the damping factor from the move's own D (its
+        // `CalcMoveAir` argument, 0x1029d3d2), not the circling one: ours
+        // that of a move onto the ring's centre, D horizontally at most the
+        // top speed and vertically the flight-height error. A Novax at 24
+        // from its target damps at `KMove` and circles at the circling D's
+        // speed; a UEF gunship 12 out at 13.5 / 12 drifts at 2-3 a second,
+        // as the real one does (dev/probes probe_rf_combat run 2).
+        let (dx, dz) = (c.x - pos.x, c.z - pos.z);
+        let mh = sqrt(dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz))).min(h.max_speed);
+        let my = surface_height(p.kind, h.env.terrain, pos.x, pos.z, Fx::ZERO).map_or(Fx::ZERO, |g| state.ground.unwrap_or(g) + p.elevation - pos.y);
+        target = sqrt(mh.saturating_mul(mh).saturating_add(my.saturating_mul(my))).min(h.max_speed);
     }
     let damping = move_damping(air, target, h.max_speed);
     let (ax, az) = (air.k_move.saturating_mul(wx) - damping.saturating_mul(vx), air.k_move.saturating_mul(wz) - damping.saturating_mul(vz));
     let (ex, ez) = (ax * dt, az * dt);
-    let (nvx, nvz) = (vx + ex, vz + ez);
+    let (mut nvx, mut nvz) = (vx + ex, vz + ez);
     let mut speed = sqrt(nvx.saturating_mul(nvx).saturating_add(nvz.saturating_mul(nvz)));
     if speed < Fx::from_num(0.01) && wx == Fx::ZERO && wz == Fx::ZERO {
         speed = Fx::ZERO;
+    }
+    // (At rest on its hold point: within a twentieth of it, crawling
+    // slower than that a second. Not moho: its controller never quite
+    // stops; this lets an idle one sleep.)
+    if hold.is_some_and(|at| speed < SETTLED && dist2(pos, at) <= SETTLED * SETTLED) {
+        (speed, nvx, nvz) = (Fx::ZERO, Fx::ZERO, Fx::ZERO);
     }
     let course = if speed > Fx::ZERO { Some(atan2(nvx, nvz)) } else { state.course };
 
@@ -2946,7 +3248,13 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
     let old_heading = e.orientation.heading();
     // (A move's D only: idle corrections onto its hold point leave the
     // facing be, as the real one's does.)
-    let err = if target > h.max_speed / 4 {
+    // Circling, it faces the ring's centre (`CalcCirclingOrientation`
+    // hands `CalcHoverOrientation` the direction to it): the real game's
+    // Novax kept its target ahead, yawing after it as it drifted round.
+    let err = if let Some((c, _)) = circling {
+        let (dx, dz) = (c.x - pos.x, c.z - pos.z);
+        (dx != Fx::ZERO || dz != Fx::ZERO).then(|| wrap(atan2(dx, dz) - old_heading))
+    } else if target > h.max_speed / 4 {
         Some(wrap(atan2(wx, wz) - old_heading))
     } else if let Some((at, _)) = h.aim {
         let (dx, dz) = (at.x - pos.x, at.z - pos.z);
@@ -2974,19 +3282,7 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
         // the whole leg at the hover height.
         // Landing (`CalcMoveAir` 0x1029df76): down to half its `Elevation`
         // on the way, onto the ground within 0.5 of the spot.
-        let elevation = if let Some(d) = to_spot {
-            if h.hover_instead {
-                p.air.transport_hover_height
-            } else if d < Fx::from_num(0.5) {
-                Fx::ZERO
-            } else {
-                p.elevation / 2
-            }
-        } else if p.air.transport_hover_height > Fx::ZERO && h.transport_dip && h.goal.is_some_and(|(g, _, _)| dist2(next, g) <= h.max_speed) {
-            p.air.transport_hover_height
-        } else {
-            p.elevation
-        };
+        let elevation = flight_elevation(next);
         // Vertically: the ground it follows moves at most `LiftFactor` x 0.1
         // a tick (half that going down); the force is KLift x (that +
         // elevation - height) - KLiftDamping x vertical speed (moho's
@@ -2997,8 +3293,13 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
         let fall: Fx = rise / 2;
         let smooth = (ground - was).clamp(-fall, rise) + was;
         followed = Some(smooth);
-        let y = smooth + elevation + circle.map_or(Fx::ZERO, |c| c.height);
-        let ay = air.k_lift.saturating_mul(y - pos.y) - air.k_lift_damping.saturating_mul(climb);
+        // (Circling: the circling D's capped vertical, at `AttackElevation`.)
+        let y = match circle {
+            Some(c) => smooth + p.attack_elevation + c.height,
+            None => smooth + elevation,
+        };
+        let error = circling.map_or(y - pos.y, |(_, d)| d.y);
+        let ay = air.k_lift.saturating_mul(error) - air.k_lift_damping.saturating_mul(climb);
         lift_push = ay;
         let new_climb = climb + ay * dt;
         next.y = pos.y + ((climb + new_climb) / 2) * dt;
@@ -3105,6 +3406,7 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
         view: None,
         land,
         on_ground: false,
+        off_platform: false,
     })
 }
 
@@ -3310,6 +3612,10 @@ pub struct Env<'a> {
     /// Likewise for each unit's attack order's target, or the target it
     /// chases: how close it closes.
     pub order_ranges: Option<&'a UnitMap<Fx>>,
+    /// Units on an attack order too close to its target to fire
+    /// (`Weapons::attack_stand`: inside `MinRadius`): the point they back
+    /// off to, in place of closing on it ([`backoff_point`]).
+    pub order_backoff: Option<&'a UnitMap<FxVec3>>,
     /// Builders on a BuildMobile order: where what they build stands (the
     /// site snapped to the grid, `construction::snap_site`) and its larger
     /// skirt side, which moho's build range adds (see `goal`).
@@ -3586,38 +3892,41 @@ fn advance_all(world: &EntityWorld, commands: &Commands, env: Env, units: &[Enti
 pub fn candidates(world: &EntityWorld, commands: &Commands, out: &mut Vec<EntityId>) {
     out.clear();
     out.extend(commands.busy_units());
-    out.extend(
-        world
-            .units()
-            // Moving, or in the air short of flying height (just took off).
-            .filter(|e| {
-                !e.destroyed
-                    && e.unit.as_deref().is_some_and(|u| {
-                        u.motion_state.speed != Fx::ZERO
-                            || u.navigator_goal.is_some()
-                            // Was turning to face a target: the turn ends.
-                            || u.motion_state.facing
-                            // Diving or surfacing, or levelling off after.
-                            || u.dive.is_some()
-                            || dive_tilting(u.dive_tilt)
-                            || (u.layer == crate::engine::sim::layer::Layer::Air && u.motion_state.vertical != VerticalMotion::Top && e.attachment.is_none())
-                            // Idle aircraft count down to landing.
-                            || (u.layer == crate::engine::sim::layer::Layer::Air
-                                && u.motion_params.kind == MotionKind::Air
-                                && u.motion_params.air.auto_land_time > Fx::ZERO
-                                && e.attachment.is_none()
-                                && e.fraction_complete >= Fx::ONE)
-                            // Hover units wobble at rest, and level out of a lean.
-                            || (u.motion_params.kind == MotionKind::Hover
-                                && (u.motion_params.ground.wobble_factor > Fx::ZERO || leaning(u.motion_state.bank))
-                                && e.attachment.is_none()
-                                && e.fraction_complete >= Fx::ONE)
-                    })
-                    // Not yet standing on the ground (made, finished, set down).
-                    || needs_ground(e)
+    let wanted = |e: &crate::engine::sim::entity::Entity| {
+        !e.destroyed
+            && e.unit.as_deref().is_some_and(|u| {
+                u.motion_state.speed != Fx::ZERO
+                    || u.navigator_goal.is_some()
+                    // Was turning to face a target: the turn ends.
+                    || u.motion_state.facing
+                    // Diving or surfacing, or levelling off after.
+                    || u.dive.is_some()
+                    || dive_tilting(u.dive_tilt)
+                    || (u.layer == crate::engine::sim::layer::Layer::Air && u.motion_state.vertical != VerticalMotion::Top && e.attachment.is_none())
+                    // Idle aircraft count down to landing.
+                    || (u.layer == crate::engine::sim::layer::Layer::Air
+                        && u.motion_params.kind == MotionKind::Air
+                        && u.motion_params.air.auto_land_time > Fx::ZERO
+                        && e.attachment.is_none()
+                        && e.fraction_complete >= Fx::ONE)
+                    // Hover units wobble at rest, and level out of a lean.
+                    || (u.motion_params.kind == MotionKind::Hover
+                        && (u.motion_params.ground.wobble_factor > Fx::ZERO || leaning(u.motion_state.bank))
+                        && e.attachment.is_none()
+                        && e.fraction_complete >= Fx::ONE)
             })
-            .map(|e| e.id),
-    );
+            // Not yet standing on the ground (made, finished, set down).
+            || needs_ground(e)
+    };
+    // (One pass over every unit: in parallel on big games, gathered in id
+    // order.)
+    if world.unit_count() >= PARALLEL_MIN * 4 {
+        use rayon::prelude::*;
+        let ids: Vec<EntityId> = world.par_units().with_min_len(1024).filter(|e| wanted(e)).map(|e| e.id).collect();
+        out.extend(ids);
+    } else {
+        out.extend(world.units().filter(|e| wanted(e)).map(|e| e.id));
+    }
     out.sort_unstable();
     out.dedup();
 }
@@ -3628,8 +3937,8 @@ pub fn candidates(world: &EntityWorld, commands: &Commands, out: &mut Vec<Entity
 /// (dev/probes probe_re3_mov MS): a transport descending to its cargo or its
 /// drop point, an aircraft to an air staging pad, an idle one landing.
 /// (Its one-tick `MovingUp` on lifting off after a load or from a pad isn't
-/// modelled: ours' transports load hovering, and docked aircraft don't
-/// leave their pad on an order. Submarines' are set by their dive,
+/// modelled: a loaded transport lifts off in `api::transport`, and docked
+/// aircraft don't leave their pad on an order. Submarines' are set by their dive,
 /// `api::movement`.)
 fn air_vertical_states(u: &mut crate::engine::sim::entity::UnitData, task: bool, m: &Moved) {
     static DOWN: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| crate::engine::sim::unit_state::UnitStates::index("MovingDown").expect("state"));
@@ -3663,6 +3972,9 @@ pub fn apply(world: &mut EntityWorld, commands: &mut Commands, moved: &[Moved], 
             if m.on_ground {
                 u.on_ground = true;
             }
+            if m.off_platform {
+                u.platform = None;
+            }
             if m.view.is_some() {
                 u.formation_view = m.view;
             }
@@ -3688,7 +4000,7 @@ pub fn apply(world: &mut EntityWorld, commands: &mut Commands, moved: &[Moved], 
             let current = commands.current(m.unit).map(|c| c.kind);
             let shows = match current {
                 Some(K::Attack | K::FormAttack | K::Patrol | K::FormPatrol | K::AggressiveMove | K::FormAggressiveMove) => false,
-                Some(K::Guard) => u.build_rate > Fx::ZERO,
+                Some(K::Guard) => u.helps_build(),
                 _ => true,
             };
             u.states.set(moving, m.state.speed != Fx::ZERO && shows);
@@ -3892,7 +4204,7 @@ mod tests {
         w.get_mut(site).unwrap().fraction_complete = Fx::from_num(0.1);
         w.get_mut(helper).unwrap().unit.as_mut().unwrap().build_range = Fx::from_num(5);
         // (A builder: one that can't build guards the unit, not its work.)
-        w.get_mut(helper).unwrap().unit.as_mut().unwrap().build_rate = Fx::from_num(5);
+        w.get_mut(helper).unwrap().unit.as_mut().unwrap().repairs = true;
         w.get_mut(builder).unwrap().unit.as_mut().unwrap().focus = Some(site);
         c.issue(&[helper], CommandKind::Guard, CommandTarget::Entity(builder), None, 0);
         run(&mut w, &mut c, 100, usize::MAX);
@@ -3914,7 +4226,7 @@ mod tests {
         w.get_mut(site).unwrap().unit.as_mut().unwrap().build_skirt = (Fx::from_num(-18), Fx::from_num(-6), Fx::from_num(18), Fx::from_num(6));
         w.get_mut(helper).unwrap().unit.as_mut().unwrap().build_range = Fx::from_num(5);
         // (A builder: one that can't build guards the unit, not its work.)
-        w.get_mut(helper).unwrap().unit.as_mut().unwrap().build_rate = Fx::from_num(5);
+        w.get_mut(helper).unwrap().unit.as_mut().unwrap().repairs = true;
         w.get_mut(builder).unwrap().unit.as_mut().unwrap().focus = Some(site);
         c.issue(&[helper], CommandKind::Guard, CommandTarget::Entity(builder), None, 0);
         run(&mut w, &mut c, 100, usize::MAX);
@@ -4416,6 +4728,45 @@ mod tests {
             let pos = w.get(p).unwrap().position();
             assert!(c.is_done(cmd), "winged={winged}: the move completed with a target in range: at {pos:?}");
         }
+    }
+
+    /// A transport set down over its cargo (`Land` layer, `Hover`) holds
+    /// there whatever it is ordered to do next, and gives no take-off: the
+    /// transport stage lifts it off (`api::transport::lift_off`), so it and
+    /// its cargo go `Air` on one tick. Back in the `Air` layer it flies.
+    #[test]
+    fn set_down_transport_holds_until_lifted_off() {
+        let mut w = EntityWorld::default();
+        let mut c = Commands::default();
+        let p = plane(&mut w, 32.0, 10.0);
+        {
+            let u = w.get_mut(p).unwrap().unit.as_mut().unwrap();
+            u.motion_params.winged = false;
+            u.motion_params.min_speed = Fx::ZERO;
+            u.layer = crate::engine::sim::layer::Layer::Land;
+            u.motion_state.vertical = VerticalMotion::Hover;
+        }
+        c.issue(&[p], CommandKind::Move, CommandTarget::Ground(FxVec3::from_f64(32.0, 30.0, 300.0)), None, 0);
+        let start = w.get(p).unwrap().position();
+        let (mut cands, mut moved, mut events) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..5 {
+            candidates(&w, &c, &mut cands);
+            step(&w, &c, Env::default(), &cands, usize::MAX, &mut moved);
+            assert!(moved.iter().all(|m| m.unit != p), "set down: no move, no take-off");
+            apply(&mut w, &mut c, &moved, &mut events);
+        }
+        assert_eq!(w.get(p).unwrap().position(), start);
+        {
+            let u = w.get_mut(p).unwrap().unit.as_mut().unwrap();
+            u.layer = crate::engine::sim::layer::Layer::Air;
+            u.motion_state.vertical = VerticalMotion::Up;
+        }
+        for _ in 0..5 {
+            candidates(&w, &c, &mut cands);
+            step(&w, &c, Env::default(), &cands, usize::MAX, &mut moved);
+            apply(&mut w, &mut c, &moved, &mut events);
+        }
+        assert!(w.get(p).unwrap().position().z > start.z, "lifted off, it flies its order");
     }
 
     /// A landed UEF T1 bomber (`uea0103`: `Elevation` 14, `LiftFactor` 10,
@@ -4950,6 +5301,59 @@ mod tests {
         assert_eq!(waiting, vec![24, 8, 0, 0], "16 a tick");
         assert!(served.iter().all(|&s| s), "everyone has a path after 3 ticks");
         assert_eq!(run(0), (waiting, served, positions), "parallel and serial agree");
+    }
+
+    /// Issue #310: tanks chasing a moving attack target while the path
+    /// queue is over budget (a big battle). The target moves every tick, so
+    /// a path kept only for the exact goal is searched again every tick, and
+    /// a unit waiting its turn in the queue brakes to a stop.
+    #[test]
+    fn chasers_keep_moving_when_the_path_budget_is_spent() {
+        use crate::engine::assets::scmap::Heightmap;
+        use crate::engine::sim::nav::NavGrid;
+        let t = Terrain::from_heightmap(&Heightmap { width: 256, height: 256, scale: 1.0 / 128.0, samples: vec![0; 257 * 257] });
+        let mut nav = NavGrid::build(&t, &[false; 256]);
+        nav.refresh();
+        let run = |parallel_min: usize| {
+            let mut w = EntityWorld::default();
+            let mut c = Commands::default();
+            let target = tank(&mut w, 100.0, 80.0);
+            let ids: Vec<EntityId> = (0..48).map(|i| tank(&mut w, 40.0 + (i % 8) as f64 * 4.0, 40.0 + (i / 8) as f64 * 4.0)).collect();
+            for &u in &ids {
+                w.get_mut(u).unwrap().unit.as_mut().unwrap().attack_range = Fx::from_num(18);
+            }
+            c.issue(&ids, CommandKind::Attack, CommandTarget::Entity(target), None, 0);
+            // Any search spends the budget: one batch of 16 a tick.
+            let mut q = PathQueue { budget: 1, ..PathQueue::default() };
+            let (mut cands, mut moved, mut events) = (Vec::new(), Vec::new(), Vec::new());
+            // Ticks a chaser out of range spent below half speed.
+            let mut slow = 0u32;
+            for tick in 0..300u64 {
+                // The target drives away along x at 2 a second, then stops.
+                if tick < 150 {
+                    let p = w.get(target).unwrap().position();
+                    w.set_position(target, FxVec3 { x: p.x + Fx::from_num(0.2), ..p });
+                }
+                candidates(&w, &c, &mut cands);
+                cands.retain(|&u| u != target);
+                step_queued(&w, &c, Env { terrain: Some(&t), nav: Some(&nav), tick: Some(tick), ..Env::default() }, &cands, parallel_min, &mut q, &mut moved);
+                apply(&mut w, &mut c, &moved, &mut events);
+                let tp = w.get(target).unwrap().position();
+                for &u in &ids {
+                    let e = w.get(u).unwrap();
+                    if tick >= 10 && dist2(e.position(), tp) > Fx::from_num(20) && e.unit.as_ref().unwrap().motion_state.speed < Fx::from_num(1.7) {
+                        slow += 1;
+                    }
+                }
+            }
+            let tp = w.get(target).unwrap().position();
+            let worst = ids.iter().map(|&u| dist2(w.get(u).unwrap().position(), tp)).max().unwrap();
+            (slow, worst, ids.iter().map(|&u| w.get(u).unwrap().position()).collect::<Vec<_>>())
+        };
+        let (slow, worst, positions) = run(usize::MAX);
+        assert_eq!(slow, 0, "chasers out of range never slow down to wait for a path");
+        assert!(worst <= Fx::from_num(18), "every chaser closes to its range of the target: the furthest is {worst} away");
+        assert_eq!(run(0), (slow, worst, positions), "parallel and serial agree");
     }
 
     /// A dead aircraft over flat ground: it keeps its velocity, gains

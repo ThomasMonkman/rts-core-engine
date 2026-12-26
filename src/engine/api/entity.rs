@@ -115,6 +115,14 @@ fn intel_type(s: &str) -> LuaResult<crate::engine::sim::intel::IntelType> {
 /// position and orientation (`sim::pose`).
 pub fn posed_bone(lua: &Lua, e: &crate::engine::sim::entity::Entity, bone: Option<u32>) -> (FxVec3, FxQuat) {
     let manips = lua.app_data_ref::<crate::engine::sim::manipulator::Manipulators>();
+    // A bone none of the unit's manipulators can move: its rest pose,
+    // without fetching weapons and clips (`pose::bone_world` would skip
+    // them; tread marks pose every moving tank's root or tread bone each
+    // tick).
+    if let Some(b) = bone
+        && manips.as_deref().is_none_or(|m| crate::engine::sim::pose::unposed(e, b, m)) {
+        return crate::engine::sim::pose::bone_world(e, bone, None, None, None);
+    }
     let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
     let clips = lua.app_data_ref::<crate::engine::sim::pose::Clips>();
     crate::engine::sim::pose::bone_world(e, bone, manips.as_deref(), weapons.as_deref(), clips.as_deref())
@@ -146,6 +154,17 @@ fn take_off(lua: &Lua, unit: EntityId, parent: Option<EntityId>) -> LuaResult<()
         crate::engine::api::movement::set_layer(lua, unit, Layer::Air)?;
     }
     if let Some(factory) = parent {
+        // Let go on a structure's raised platform (a factory's build pad):
+        // it stands on it until it has moved off (moho's
+        // `CUnitMotion::NotifyDetached`, MohoEngine.dll 0x10297f40, flags
+        // the motion to look for one).
+        {
+            let mut w = world(lua);
+            let raised = w.get(factory).and_then(|f| f.unit.as_deref()).is_some_and(|f| !f.raised_platforms.is_empty());
+            if raised && let Some(u) = w.get_mut(unit).and_then(|e| e.unit.as_deref_mut()) {
+                u.platform = Some(factory);
+            }
+        }
         crate::engine::api::command::hover_off_factory(lua, unit, factory)?;
     }
     Ok(())
@@ -184,7 +203,7 @@ pub fn attach_posed(lua: &Lua, child: EntityId, attachment: crate::engine::sim::
         let manips = lua.app_data_ref::<crate::engine::sim::manipulator::Manipulators>();
         let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
         let clips = lua.app_data_ref::<crate::engine::sim::pose::Clips>();
-        world(lua).attach_posed(child, attachment, |p, b| manips.as_deref().is_some_and(|m| m.of(p.id).next().is_some()).then(|| crate::engine::sim::pose::bone_world(p, Some(b), manips.as_deref(), weapons.as_deref(), clips.as_deref()).0));
+        world(lua).attach_posed(child, attachment, |p, b| manips.as_deref().is_some_and(|m| m.of(p.id).next().is_some()).then(|| crate::engine::sim::pose::bone_world(p, Some(b), manips.as_deref(), weapons.as_deref(), clips.as_deref())));
     }
     set_attached(lua, child, true);
 }
@@ -240,6 +259,32 @@ pub(crate) fn bone_position(lua: &Lua, this: &LuaTable, bone: Option<LuaValue>) 
     Ok(world(lua).get(id).map(|e| posed_bone(lua, e, index).0).unwrap_or_default())
 }
 
+/// `bone` of entity `id` exactly as [`bone_position`] gives it, and the
+/// entity's orientation (`None`: no such entity), from one look-up of the
+/// entity: `CreateSplatOnBone` runs for every moving tank every tick.
+pub(crate) fn bone_position_and_orientation(lua: &Lua, id: EntityId, bone: &LuaValue) -> LuaResult<Option<(FxVec3, FxQuat)>> {
+    let beam_end = if matches!(bone, LuaValue::Integer(1)) || matches!(bone, LuaValue::Number(n) if *n == 1.0) {
+        crate::engine::api::beam::end_of(lua, id)
+    } else {
+        None
+    };
+    let w = world(lua);
+    let Some(e) = w.get(id) else { return Ok(None) };
+    if let Some(end) = beam_end {
+        return Ok(Some((end, e.orientation)));
+    }
+    // With no skeleton any bone is the origin (`pose::bone_world`).
+    let index = match &e.cold.skeleton {
+        Some(sk) => crate::engine::api::manipulator::skeleton_bone(sk, bone)?,
+        None => None,
+    };
+    let at = match index {
+        None => e.position(),
+        Some(_) => posed_bone(lua, e, index).0,
+    };
+    Ok(Some((at, e.orientation)))
+}
+
 /// Queues a world sound at entity `id` for the next snapshot (presentation
 /// only: nothing in the sim reads it back).
 pub(crate) fn queue_sound(lua: &Lua, id: EntityId, sound: &crate::engine::api::sound::SoundHandle) {
@@ -291,7 +336,7 @@ pub fn end_emptied_platoons(lua: &Lua) -> LuaResult<()> {
     for id in doomed {
         crate::engine::api::platoon::destroy(lua, id)?;
     }
-    Ok(())
+    crate::engine::api::platoon::end_idle_platoons(lua)
 }
 
 /// End of tick: drops destroyed entities from the world and releases what
@@ -458,15 +503,51 @@ pub fn objects_table<C>(lua: &Lua, ids: &[EntityId]) -> LuaResult<shapes::List<O
     Ok(shapes::List::new(t))
 }
 
-/// Instantiates `import(module)[class]` (FAF class factories create the
-/// instance table), binds it to entity `id` and registers it.
-pub(crate) fn create_object(lua: &Lua, id: EntityId, module: &str, class: &str) -> LuaResult<LuaTable> {
+/// `import(module)[class]`: a script class table.
+pub(crate) fn script_class(lua: &Lua, module: &str, class: &str) -> LuaResult<LuaTable> {
     let import: LuaFunction = lua.globals().get("import")?;
     let m: LuaTable = import.call(module)?;
-    let class_table: LuaTable = match m.get::<LuaValue>(class)? {
-        LuaValue::Table(t) => t,
-        _ => return Err(LuaError::runtime(format!("script class '{class}' not found in '{module}'"))),
+    match m.get::<LuaValue>(class)? {
+        LuaValue::Table(t) => Ok(t),
+        _ => Err(LuaError::runtime(format!("script class '{class}' not found in '{module}'"))),
+    }
+}
+
+/// The script class of a blueprint of `kind`: `import(module)[class]`, or
+/// when that can't be had (the module isn't there, fails to load, or doesn't
+/// define the class) the kind's base class, with true. Moho's lookup
+/// (MohoEngine.dll 0x1025bf00..0x1025c4b4) does the same: `Unit` of
+/// `/lua/sim/unit.lua`, `Projectile` of `/lua/sim/projectile.lua` or `Prop`
+/// of `/lua/sim/prop.lua`, warning unless the module just isn't there
+/// (0x1025c1f2). So a unit whose script a mod broke is a plain `Unit` that
+/// can be hit, killed and reclaimed. Moho goes on to the bare engine class
+/// when the base is missing too; ours raises.
+///
+/// Ask before the entity is made: an entity with no script object can't be
+/// killed or destroyed by anything.
+pub(crate) fn blueprint_script_class(lua: &Lua, kind: BlueprintKind, module: &str, class: &str) -> LuaResult<(LuaTable, bool)> {
+    let error = match script_class(lua, module, class) {
+        Ok(t) => return Ok((t, false)),
+        Err(e) => e,
     };
+    let (base_module, base_class) = match kind {
+        BlueprintKind::Unit => ("/lua/sim/unit.lua", "Unit"),
+        BlueprintKind::Projectile => ("/lua/sim/projectile.lua", "Projectile"),
+        BlueprintKind::Prop => ("/lua/sim/prop.lua", "Prop"),
+        _ => return Err(error),
+    };
+    let there = lua
+        .app_data_ref::<std::sync::Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>()
+        .is_none_or(|vfs| crate::engine::api::disk_get_file_info::lookup(&vfs.read().expect("VFS poisoned"), module).is_some());
+    if there {
+        tracing::warn!(target: "lua", "Problems loading '{class}' of module '{module}'. Falling back to '{base_class}' in '{base_module}': {error}");
+    }
+    Ok((script_class(lua, base_module, base_class)?, true))
+}
+
+/// An instance of script class `class_table` (FAF class factories create
+/// the instance table), bound to entity `id` and registered.
+pub(crate) fn instantiate(lua: &Lua, id: EntityId, class_table: &LuaTable) -> LuaResult<LuaTable> {
     let instance: LuaTable = class_table.call(())?;
     instance.raw_set(script_object::C_OBJECT, EntityHandle(id))?;
     objects(lua)?.raw_set(id, instance.clone())?;
@@ -541,6 +622,7 @@ pub fn spawn_prop(lua: &Lua, bp_path: &str, position: FxVec3, orientation: FxQua
     let class: String = bp.get::<Option<String>>("ScriptClass")?.unwrap_or_else(|| "Prop".into());
     let skeleton = crate::engine::api::mesh::skeleton_for(lua, &bp)?;
     let render_mesh = crate::engine::api::mesh::render_index_for(lua, &bp)?;
+    let (class_table, _) = blueprint_script_class(lua, BlueprintKind::Prop, &module, &class)?;
     let id = world(lua).spawn(EntityKind::Prop, BlueprintKind::Prop, bp_id, None, position, orientation);
     // Props have their blueprint's box from the start, as units do: FAF's
     // `Prop` never sets one but reads it back (`CacheAndRemoveCollisionExtents`),
@@ -560,9 +642,32 @@ pub fn spawn_prop(lua: &Lua, bp_path: &str, position: FxVec3, orientation: FxQua
             _ => None,
         };
     }
-    let obj = create_object(lua, id, &module, &class)?;
+    let obj = instantiate(lua, id, &class_table)?;
     EntityCallbacks::on_create(lua, &obj, bp_path)?;
     Ok(Obj::new(obj))
+}
+
+/// The XZ rectangle of a rect query (`GetUnitsInRect` and friends): a
+/// `Rectangle` (`x0 y0 x1 y1`, y being Z) or four numbers, as (min x, min z,
+/// max x, max z).
+fn rect_args(args: &LuaMultiValue, name: &str) -> LuaResult<(Fx, Fx, Fx, Fx)> {
+    let num = |v: Option<&LuaValue>| -> LuaResult<Fx> {
+        match v {
+            Some(LuaValue::Integer(i)) => Ok(Fx::saturating_from_num(*i)),
+            Some(LuaValue::Number(n)) => Ok(crate::engine::sim::math::from_lua(*n)),
+            _ => Err(LuaError::runtime(format!("{name}: expected a Rectangle or four numbers"))),
+        }
+    };
+    let (x0, z0, x1, z1) = match args.front() {
+        Some(LuaValue::Table(r)) => (
+            num(Some(&r.get::<LuaValue>("x0")?))?,
+            num(Some(&r.get::<LuaValue>("y0")?))?,
+            num(Some(&r.get::<LuaValue>("x1")?))?,
+            num(Some(&r.get::<LuaValue>("y1")?))?,
+        ),
+        _ => (num(args.front())?, num(args.get(1))?, num(args.get(2))?, num(args.get(3))?),
+    };
+    Ok((x0.min(x1), z0.min(z1), x0.max(x1), z0.max(z1)))
 }
 
 pub fn register(lua: &Lua) -> LuaResult<()> {
@@ -580,28 +685,29 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// coarse, as the real game's), in entity id order; nil when there
         /// are none.
         GetUnitsInRect = |lua, args: LuaMultiValue| {
-            let num = |v: Option<&LuaValue>| -> LuaResult<Fx> {
-                match v {
-                    Some(LuaValue::Integer(i)) => Ok(Fx::saturating_from_num(*i)),
-                    Some(LuaValue::Number(n)) => Ok(crate::engine::sim::math::from_lua(*n)),
-                    _ => Err(LuaError::runtime("GetUnitsInRect: expected a Rectangle or four numbers")),
-                }
-            };
-            let (x0, z0, x1, z1) = match args.front() {
-                Some(LuaValue::Table(r)) => (
-                    num(Some(&r.get::<LuaValue>("x0")?))?,
-                    num(Some(&r.get::<LuaValue>("y0")?))?,
-                    num(Some(&r.get::<LuaValue>("x1")?))?,
-                    num(Some(&r.get::<LuaValue>("y1")?))?,
-                ),
-                _ => (num(args.front())?, num(args.get(1))?, num(args.get(2))?, num(args.get(3))?),
-            };
-            let (minx, maxx, minz, maxz) = (x0.min(x1), x0.max(x1), z0.min(z1), z0.max(z1));
+            let (minx, minz, maxx, maxz) = rect_args(&args, "GetUnitsInRect")?;
             let ids = world(lua).units_in_cells(minx, minz, maxx, maxz);
             if ids.is_empty() {
                 return Ok(None);
             }
             Ok(Some(objects_table::<moho::Unit>(lua, &ids)?))
+        })?;
+    lua_fn!(lua, global,
+        /// `GetEntitiesInRect(rect)` or `(x0, z0, x1, z1)`: the units, then the
+        /// props, each newest first, in the 4x4 cells the XZ rectangle
+        /// overlaps, coarse as `GetUnitsInRect` (MohoEngine.dll 0x10327f50:
+        /// the same query with mask 0xf00 where `GetUnitsInRect` has 0x100);
+        /// nil when there are none. Never projectiles (dev/probes
+        /// probe_entsinrect). Shields and script entities aren't listed:
+        /// unconfirmed (the real game crashed on the probe's shield). LOUD's
+        /// tracking projectiles retarget with it.
+        GetEntitiesInRect = |lua, args: LuaMultiValue| {
+            let (minx, minz, maxx, maxz) = rect_args(&args, "GetEntitiesInRect")?;
+            let ids = world(lua).entities_in_cells(minx, minz, maxx, maxz);
+            if ids.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(objects_table::<moho::Entity>(lua, &ids)?))
         })?;
     // Type predicates on script objects: false for non-entities and for
     // entities whose engine record is gone.
@@ -642,23 +748,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// AI leans on it: a point rect at an extractor site finds the rocks
         /// in the way (`aiutilities.lua` `EngineerTryReclaimCaptureArea`).
         GetReclaimablesInRect = |lua, args: LuaMultiValue| {
-            let num = |v: Option<&LuaValue>| -> LuaResult<Fx> {
-                match v {
-                    Some(LuaValue::Integer(i)) => Ok(Fx::saturating_from_num(*i)),
-                    Some(LuaValue::Number(n)) => Ok(crate::engine::sim::math::from_lua(*n)),
-                    _ => Err(LuaError::runtime("GetReclaimablesInRect: expected a Rectangle or four numbers")),
-                }
-            };
-            let (x0, z0, x1, z1) = match args.front() {
-                Some(LuaValue::Table(r)) => (
-                    num(Some(&r.get::<LuaValue>("x0")?))?,
-                    num(Some(&r.get::<LuaValue>("y0")?))?,
-                    num(Some(&r.get::<LuaValue>("x1")?))?,
-                    num(Some(&r.get::<LuaValue>("y1")?))?,
-                ),
-                _ => (num(args.front())?, num(args.get(1))?, num(args.get(2))?, num(args.get(3))?),
-            };
-            let (minx, maxx, minz, maxz) = (x0.min(x1), x0.max(x1), z0.min(z1), z0.max(z1));
+            let (minx, minz, maxx, maxz) = rect_args(&args, "GetReclaimablesInRect")?;
             let mut ids = {
                 let w = world(lua);
                 let mut ids = w.props_in_cells(minx, minz, maxx, maxz);

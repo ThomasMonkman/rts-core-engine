@@ -50,8 +50,14 @@ const GROUP_QUERIES: u32 = 256;
 /// `--gpu-passes`: timed frames per logged report.
 pub const REPORT_FRAMES: u32 = 120;
 
-/// The pass and group timestamps' query set (one device per process).
-static GROUP_SET: std::sync::OnceLock<wgpu::QuerySet> = std::sync::OnceLock::new();
+/// The pass and group timestamps' query set: the device's (one device at
+/// a time; a device made again after a loss, `render::recovery`, brings
+/// its own, and the lost one's handle is never freed: a few bytes a loss).
+static GROUP_SET: std::sync::RwLock<Option<&'static wgpu::QuerySet>> = std::sync::RwLock::new(None);
+
+fn group_set() -> Option<&'static wgpu::QuerySet> {
+    *GROUP_SET.read().ok()?
+}
 
 /// A timed pass or group this frame: its begin query (end = begin + 1).
 #[derive(Clone, Debug)]
@@ -96,14 +102,14 @@ fn allocate(name: &str, depth: Option<u8>) -> Option<u32> {
 /// `--gpu-passes`: the timestamps for a render pass labelled `label` (`None`
 /// when off: put it in the pass's `timestamp_writes`).
 pub fn pass_writes(label: &str) -> Option<wgpu::RenderPassTimestampWrites<'static>> {
-    let set = GROUP_SET.get()?;
+    let set = group_set()?;
     let begin = allocate(label, None)?;
     Some(wgpu::RenderPassTimestampWrites { query_set: set, beginning_of_pass_write_index: Some(begin), end_of_pass_write_index: Some(begin + 1) })
 }
 
 /// `--gpu-passes`: as [`pass_writes`], for a compute pass.
 pub fn compute_pass_writes(label: &str) -> Option<wgpu::ComputePassTimestampWrites<'static>> {
-    let set = GROUP_SET.get()?;
+    let set = group_set()?;
     let begin = allocate(label, None)?;
     Some(wgpu::ComputePassTimestampWrites { query_set: set, beginning_of_pass_write_index: Some(begin), end_of_pass_write_index: Some(begin + 1) })
 }
@@ -120,7 +126,7 @@ macro_rules! timed_pass {
         impl Timed for $pass {
             fn timed_push(&mut self, name: &str) {
                 self.push_debug_group(name);
-                let Some(set) = GROUP_SET.get() else { return };
+                let Some(set) = group_set() else { return };
                 let inside = RECORDER.with_borrow(|r| r.as_ref().is_some_and(|r| r.inside));
                 let depth = RECORDER.with_borrow(|r| r.as_ref().map(|r| r.stack.len() as u8 + 1));
                 let begin = if inside { allocate(name, depth) } else { None };
@@ -137,7 +143,7 @@ macro_rules! timed_pass {
 
             fn timed_pop(&mut self) {
                 let begin = RECORDER.with_borrow_mut(|r| r.as_mut().and_then(|r| r.stack.pop().flatten().map(|e| r.entries[e].begin)));
-                if let (Some(b), Some(set)) = (begin, GROUP_SET.get()) {
+                if let (Some(b), Some(set)) = (begin, group_set()) {
                     self.write_timestamp(set, b + 1);
                 }
                 self.pop_debug_group();
@@ -212,7 +218,10 @@ impl GpuProfiler {
             return None;
         }
         let groups = passes.then(|| {
-            let _ = GROUP_SET.set(device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("GPU timing: passes"), ty: wgpu::QueryType::Timestamp, count: GROUP_QUERIES * FRAMES as u32 }));
+            let set: &'static wgpu::QuerySet = Box::leak(Box::new(device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("GPU timing: passes"), ty: wgpu::QueryType::Timestamp, count: GROUP_QUERIES * FRAMES as u32 })));
+            if let Ok(mut current) = GROUP_SET.write() {
+                *current = Some(set);
+            }
             let resolve = device.create_buffer(&wgpu::BufferDescriptor { label: Some("GPU timing: passes resolve"), size: GROUP_QUERIES as u64 * 8 * FRAMES as u64, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
             let inside = device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
             tracing::info!(inside_passes = inside, "GPU timing per pass (--gpu-passes): a report every {REPORT_FRAMES} timed frames");
@@ -304,7 +313,11 @@ impl GpuProfiler {
     fn empty_pass(&self, encoder: &mut wgpu::CommandEncoder, slot: usize, zone: u32) {
         let base = (slot as u32 * MAX_ZONES + zone) * 2;
         drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some(if zone == 0 { "GPU timing: frame start" } else { "GPU timing: frame end" }),
+            label: Some(match zone {
+                0 => "GPU timing: frame start",
+                1 => "GPU timing: frame end",
+                _ => "GPU timing: a zone whose pass didn't run",
+            }),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &self.bracket_target,
                 resolve_target: None,
@@ -345,11 +358,24 @@ impl GpuProfiler {
         Some(wgpu::RenderPassTimestampWrites { query_set: &self.queries, beginning_of_pass_write_index: Some(base), end_of_pass_write_index: Some(base + 1) })
     }
 
+    /// A zone whose pass didn't run this frame (the scene's with no world
+    /// view, the terrain normals' before the map is drawn): its two
+    /// queries are written by a pass of their own, like the brackets'.
+    /// Every query a frame resolves must have been written in it: Vulkan
+    /// copies query results with `VK_QUERY_RESULT_WAIT_BIT` (wgpu-hal), so
+    /// a resolve over a query nothing wrote waits for good, and with it
+    /// the queue: nothing submitted after it ever finishes (NVIDIA; in the
+    /// end the driver blocks its callers or resets the device).
+    pub fn fill(&self, encoder: &mut wgpu::CommandEncoder, zone: Option<u32>) {
+        let (Some(i), Some(z)) = (self.current, zone) else { return };
+        self.empty_pass(encoder, i, z);
+    }
+
     /// After the timed passes: resolve this frame's queries for readback.
     pub fn resolve(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let recorded = RECORDER.with_borrow_mut(|r| r.take());
         let Some(i) = self.current else { return };
-        if let (Some(r), Some((resolve, _)), Some(set)) = (recorded, &self.groups, GROUP_SET.get()) {
+        if let (Some(r), Some((resolve, _)), Some(set)) = (recorded, &self.groups, group_set()) {
             let slot = &mut self.slots[i];
             slot.used = r.used;
             slot.entries = r.entries;
@@ -401,7 +427,13 @@ impl GpuProfiler {
                 continue;
             }
             let (times, passes): (Vec<u64>, Vec<u64>) = {
-                let data = slot.readback.slice(..).get_mapped_range();
+                // (A lost device's readback is gone: its frame isn't timed.)
+                let Some(data) = super::mapped(&slot.readback) else {
+                    slot.in_flight = false;
+                    #[cfg(feature = "tracy")]
+                    slot.spans.clear();
+                    continue;
+                };
                 let all = bytemuck::cast_slice::<u8, u64>(&data);
                 let zones = slot.zones as usize * 2;
                 let first = MAX_ZONES as usize * 2;

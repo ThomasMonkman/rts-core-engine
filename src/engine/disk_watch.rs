@@ -235,6 +235,8 @@ fn deliver_changes(lua: &Lua, after_blueprints: impl FnOnce(&Lua) -> LuaResult<(
             hooks.forget(path);
         }
     }
+    // Script classes cached from modules a change may take out of `__modules`.
+    crate::engine::api::projectile::forget_launch_blueprints(lua);
     let globals = lua.globals();
     if let Some(watchers) = globals.raw_get::<Option<LuaTable>>("__diskwatch")? {
         let watchers: Vec<LuaFunction> = watchers.sequence_values().collect::<LuaResult<_>>()?;
@@ -249,10 +251,10 @@ fn deliver_changes(lua: &Lua, after_blueprints: impl FnOnce(&Lua) -> LuaResult<(
     }
     // A removed blueprint has nothing to run.
     let blueprints: Vec<&String> = events.iter().filter(|(p, a)| p.ends_with(".bp") && *a != Action::Removed && *a != Action::RenamedFrom).map(|(p, _)| p).collect();
-    let Some(reload) = globals.raw_get::<Option<LuaFunction>>("ReloadBlueprint")?.filter(|_| !blueprints.is_empty()) else { return Ok(changes) };
+    let Some(reload) = globals.raw_get::<Option<LuaFunction>>(crate::engine::api::callbacks::SimGlobals::RELOAD_BLUEPRINT)?.filter(|_| !blueprints.is_empty()) else { return Ok(changes) };
     for path in blueprints {
         info!(path, "disk watch: reloading the blueprint");
-        let result = crate::engine::api::blueprints::reloading(lua, || reload.call::<()>(path.as_str()));
+        let result = crate::engine::api::blueprints::reloading(lua, || crate::engine::api::callbacks::SimGlobals::call_reload_blueprint(&reload, path.as_str()));
         if let Err(e) = result {
             warn!(target: "lua", path, "ReloadBlueprint: {e}");
         }
@@ -278,7 +280,7 @@ mod tests {
 
     fn files(dir: &std::path::Path) -> (Arc<RwLock<Vfs>>, Arc<ScriptCache>) {
         let vfs = Vfs::new(vec![MountPoint { source: dir.to_path_buf(), mountpoint: "/".into() }], vec!["/schook".into()]).unwrap();
-        vfs.register_transform("lua", Arc::new(|b: &[u8]| crate::engine::lua_translation::translate(&String::from_utf8_lossy(b)).into_bytes()));
+        vfs.register_transform("lua", Arc::new(crate::engine::lua_translation::translate_bytes));
         let vfs = Arc::new(RwLock::new(vfs));
         let cache = Arc::new(ScriptCache::new(vfs.clone()));
         (vfs, cache)

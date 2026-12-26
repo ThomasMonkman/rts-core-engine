@@ -17,7 +17,8 @@ import package::globals::{Globals, g, overlay_tex, overlay_smp, shadow_map, shad
 @group(1) @binding(3) var ramp_smp: sampler;
 
 struct ParticleUniforms {
-    // x: the clock (sim ticks, fractional).
+    // x: the clock (sim ticks, fractional). y: 1 when the mounted
+    // `particle.fx` recolours by army (Nomads': `army_tint`).
     time: vec4<f32>,
 };
 
@@ -34,7 +35,8 @@ struct Particle {
     time: vec4<f32>,
     // Frame width (1 / frame count); strip v offset; strip height; ramp row.
     tex: vec4<f32>,
-    // Drag k, 1/k, 1/k^2; flags (bit cast).
+    // Drag k; weight (what a thinned emitter's survivors are scaled up by:
+    // 1 = as emitted); unused; flags (bit cast).
     drag_flags: vec4<f32>,
 };
 
@@ -42,8 +44,8 @@ struct Particle {
 @group(2) @binding(1) var background_smp: sampler;
 @group(2) @binding(2) var<uniform> pu: ParticleUniforms;
 @group(2) @binding(3) var<storage, read> particles: array<Particle>;
-// Instance -> record slot: a batch's records, wherever its segments sit in
-// the pool, drawn as one run of instances.
+// Instance -> record slot: a batch's records, wherever its runs sit in the
+// pool, drawn as one run of instances.
 @group(2) @binding(4) var<storage, read> indices: array<u32>;
 
 // `Particle::drag_flags.w` bits.
@@ -52,13 +54,57 @@ const ALIGN: u32 = 2u;
 const NO_MOVE: u32 = 4u;
 const DRAG: u32 = 8u;
 const ANIMATED: u32 = 16u;
+// What the weight scales, by the batch's blend: the colour, the alpha.
+const WEIGHT_RGB: u32 = 32u;
+const WEIGHT_ALPHA: u32 = 64u;
 
 struct Out {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) ramp_uv: vec2<f32>,
     @location(2) color: vec4<f32>,
+    // Nomads' army recolouring: hue sector (0..6), saturation, and what is
+    // recoloured (a `TINT_*`).
+    @location(3) tint: vec3<f32>,
 };
+
+const TINT_NONE: f32 = 0.0;
+// Particles: the ramp's colour.
+const TINT_RAMP: f32 = 1.0;
+// Beams: the texture times the beam's colour.
+const TINT_BEAM: f32 = 2.0;
+// Trails: the repeat texture, with alpha 0.8.
+const TINT_TRAIL: f32 = 3.0;
+
+// Nomads' `particle.fx` recolours effects to the army's colour. Its Lua
+// has no way to hand the shader a colour, so it hides one in a number the
+// shader already gets: 360 + the hue in degrees, with the saturation as
+// the fraction (an emitter's ramp row, a beam's `UShift`; a trail's `Size`
+// holds 100 times that plus the real size). `hue` here is the sector,
+// (value - 361) / 60. The colour keeps its brightest and darkest channels'
+// values, moved to the channels that hue has them in, then fades to grey
+// by `saturation`.
+fn army_tint(c: vec3<f32>, hue: f32, saturation: f32) -> vec3<f32> {
+    let hi = max(max(c.r, c.g), c.b);
+    let lo = min(min(c.r, c.g), c.b);
+    let mid = mix(lo, hi, hue % 1.0);
+    var o = c;
+    if hue < 1.0 {
+        o = vec3<f32>(hi, mid, lo);
+    } else if hue < 2.0 {
+        o = vec3<f32>(mid, hi, lo);
+    } else if hue < 3.0 {
+        o = vec3<f32>(lo, hi, mid);
+    } else if hue < 4.0 {
+        o = vec3<f32>(lo, mid, hi);
+    } else if hue < 5.0 {
+        o = vec3<f32>(mid, lo, hi);
+    } else if hue < 6.0 {
+        o = vec3<f32>(hi, lo, mid);
+    }
+    let grey = o.r * 0.3 + o.g * 0.59 + o.b * 0.11;
+    return mix(vec3<f32>(grey), o, saturation);
+}
 
 // Two triangles over the -1..1 quad (FA's corner stream).
 fn corner_of(i: u32) -> vec2<f32> {
@@ -103,6 +149,7 @@ fn cam_up() -> vec3<f32> {
     let alpha = age / p.time.y;
     // Dead (or lifetime 0): nothing (every vertex at the origin's clip
     // position, a degenerate triangle).
+    o.tint = vec3<f32>(0.0, 0.0, TINT_NONE);
     if alpha >= 1.0 || p.time.y <= 0.0 {
         o.clip = vec4<f32>(0.0, 0.0, -1.0, 0.0);
         return o;
@@ -114,10 +161,12 @@ fn cam_up() -> vec3<f32> {
     let v = p.vel_rate.xyz;
     let a = p.accel_size.xyz;
     let drag = (flags & DRAG) != 0u;
+    // (1 / k: only read with drag, where k is above 0.)
+    let ik = 1.0 / p.drag_flags.x;
     var pos = p.pos_rot.xyz;
     if (flags & NO_MOVE) == 0u {
         if drag {
-            pos += (p.drag_flags.z * a - p.drag_flags.y * v) * (exp(-p.drag_flags.x * t) - 1.0) + p.drag_flags.y * a * t;
+            pos += (ik * ik * a - ik * v) * (exp(-p.drag_flags.x * t) - 1.0) + ik * a * t;
         } else {
             pos += v * t + 0.5 * a * t * t;
         }
@@ -128,7 +177,7 @@ fn cam_up() -> vec3<f32> {
         // cross with the camera axis, as `WorldVSAlign`).
         var d: vec3<f32>;
         if drag {
-            d = (v - p.drag_flags.y * a) * exp(-p.drag_flags.x * t) + p.drag_flags.y * a;
+            d = (v - ik * a) * exp(-p.drag_flags.x * t) + ik * a;
         } else {
             d = v + a * t;
         }
@@ -157,7 +206,16 @@ fn cam_up() -> vec3<f32> {
     }
     o.uv = uv;
     o.ramp_uv = vec2<f32>(max(alpha, 0.0), p.tex.w);
-    o.color = vec4<f32>(1.0);
+    // A thinned emitter's survivors make up for the ones left out
+    // (`particles.rs` `Thin`): the weight scales what the batch's blend
+    // adds to the frame.
+    let w = p.drag_flags.y;
+    o.color = vec4<f32>(vec3<f32>(select(1.0, w, (flags & WEIGHT_RGB) != 0u)), select(1.0, w, (flags & WEIGHT_ALPHA) != 0u));
+    // A ramp row past 360 is an army colour (the ramp's lookup clamps to
+    // its last row).
+    if pu.time.y > 0.5 && p.tex.w > 360.0 {
+        o.tint = vec3<f32>((p.tex.w - 361.0) / 60.0, p.tex.w % 1.0, TINT_RAMP);
+    }
     return o;
 }
 
@@ -187,17 +245,30 @@ fn cam_up() -> vec3<f32> {
     let dir = mix(p.accel_size.xyz, p.time.xyz, at_end);
     let v = mix(p.accel_size.w, p.time.w, at_end);
     let across = safe_normalize(cross(cam_forward(), dir), cam_right());
-    o.clip = g.view_proj * vec4<f32>(pos + across * (side * p.tex.x), 1.0);
     let s01 = side * 0.5 + 0.5;
+    var width = p.tex.x;
     o.uv = vec2<f32>(s01, v + p.tex.z * pu.time.x);
+    o.tint = vec3<f32>(0.0, 0.0, TINT_NONE);
+    // A `Size` past 36000 is an army colour and the real size (its last
+    // digit and fraction). The texture is then read along its diagonal
+    // (`TrailPS` looks it up at the side for both u and v).
+    let size = p.tex.w;
+    if pu.time.y > 0.5 && size > 36000.0 {
+        width *= (size % 10.0) / size;
+        let code = (floor(size) + s01) / 100.0;
+        o.uv = vec2<f32>(s01, s01);
+        o.tint = vec3<f32>((code - 361.0) / 60.0, code % 1.0, TINT_TRAIL);
+    }
+    o.clip = g.view_proj * vec4<f32>(pos + across * (side * width), 1.0);
     o.ramp_uv = vec2<f32>((pu.time.x - laid) / p.tex.y, s01);
     o.color = vec4<f32>(1.0);
     return o;
 }
 
 // Beams: CPU-built ribbons.
-@vertex fn vs_ribbon(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) ramp_uv: vec2<f32>, @location(3) color: vec4<f32>) -> Out {
+@vertex fn vs_ribbon(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) ramp_uv: vec2<f32>, @location(3) color: vec4<f32>, @location(4) tint: vec3<f32>) -> Out {
     var o: Out;
+    o.tint = tint;
     o.clip = g.view_proj * vec4<f32>(pos, 1.0);
     o.uv = uv;
     o.ramp_uv = ramp_uv;
@@ -224,7 +295,17 @@ fn shade(i: Out) -> vec4<f32> {
     if i.ramp_uv.x < 0.0 || i.ramp_uv.x > 1.0 {
         discard;
     }
-    let c = textureSample(tex, smp, i.uv) * textureSample(ramp, ramp_smp, i.ramp_uv) * i.color;
+    let t = textureSample(tex, smp, i.uv);
+    let r = textureSample(ramp, ramp_smp, i.ramp_uv);
+    var c = t * r * i.color;
+    if i.tint.z > 2.5 {
+        c = vec4<f32>(army_tint(t.rgb, i.tint.x, i.tint.y), 0.8) * r * i.color;
+    } else if i.tint.z > 1.5 {
+        let b = t * i.color;
+        c = vec4<f32>(army_tint(b.rgb, i.tint.x, i.tint.y), b.a) * r;
+    } else if i.tint.z > 0.5 {
+        c = t * vec4<f32>(army_tint(r.rgb, i.tint.x, i.tint.y), r.a) * i.color;
+    }
     return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), c.a);
 }
 

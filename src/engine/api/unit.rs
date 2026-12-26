@@ -5,7 +5,7 @@ use mlua::prelude::*;
 
 use crate::engine::api::army::resolve_army;
 use crate::engine::api::blueprints::BlueprintKind;
-use crate::engine::api::entity::{blueprint_table, create_object, entity_id, world};
+use crate::engine::api::entity::{blueprint_script_class, blueprint_table, entity_id, instantiate, world};
 use crate::engine::api::callbacks::{AIBrainCallbacks, UnitCallbacks};
 use crate::engine::api::moho;
 use crate::lua_api::{lua_fn, lua_method, MohoClass, Obj, Status};
@@ -245,7 +245,9 @@ fn motion_of(bp: &LuaTable, motion_type: &str) -> LuaResult<(crate::engine::sim:
         brake,
         turn_rate: crate::engine::sim::math::from_lua(turn) * Fx::PI / Fx::from_num(180),
         elevation: fx(get("Elevation")?),
-        attack_elevation: fx(get("AttackElevation")?),
+        // `RUnitBlueprintPhysics::ComputeDerivedQuantities` (MohoEngine.dll
+        // 0x1010dceb): `Elevation` when left 0.
+        attack_elevation: Some(fx(get("AttackElevation")?)).filter(|a| *a != Fx::ZERO).unwrap_or(fx(get("Elevation")?)),
         winged,
         min_speed,
         lift,
@@ -379,6 +381,7 @@ pub fn spawn_unit_built_by(
         Some(list) => list.sequence_values::<String>().filter_map(Result::ok).map(|name| skeleton.as_ref().and_then(|s| s.find(&name))).collect(),
         None => Vec::new(),
     };
+    let (class_table, _) = blueprint_script_class(lua, BlueprintKind::Unit, &module, &class)?;
     let id = world(lua).spawn(EntityKind::Unit, BlueprintKind::Unit, bp_id.clone(), Some(army), position, orientation);
     let intel = crate::engine::api::entity::intel_from_blueprint(&bp)?;
     // Health from the blueprint (moho does this on creation).
@@ -545,6 +548,19 @@ pub fn spawn_unit_built_by(
     } else {
         None
     };
+    let raised_platforms: Vec<crate::engine::sim::entity::RaisedQuad> = match bp.get::<Option<LuaTable>>("Physics")?.map(|p| p.get::<Option<LuaTable>>("RaisedPlatforms")).transpose()?.flatten() {
+        Some(list) => {
+            let n: Vec<Fx> = list.sequence_values::<f64>().filter_map(Result::ok).map(crate::engine::sim::math::from_lua).collect();
+            n.chunks_exact(12).map(|q| [[q[0], q[1], q[2]], [q[3], q[4], q[5]], [q[6], q[7], q[8]], [q[9], q[10], q[11]]]).collect()
+        }
+        None => Vec::new(),
+    };
+    // (By the category sets, not the blueprint's `CategoriesHash`: only
+    // FAF's blueprint loader makes that table.)
+    let repairs = {
+        let domain = crate::engine::api::categories::domain(lua)?;
+        ["REPAIR", "REBUILDER"].iter().any(|name| domain.named.get(*name).zip(category_index).is_some_and(|(set, i)| set.contains(i)))
+    };
     let face_to_build = match bp.get::<Option<LuaTable>>("Economy")? {
         Some(e) => e.get::<Option<bool>>("NeedToFaceTargetToBuild")?.unwrap_or(false),
         None => false,
@@ -596,6 +612,8 @@ pub fn spawn_unit_built_by(
             u.staging = staging;
             u.guard_scan_radius = crate::engine::sim::math::from_lua(guard_scan);
             u.face_to_build = face_to_build;
+            u.raised_platforms = raised_platforms;
+            u.repairs = repairs;
             u.guard_return_radius = crate::engine::sim::math::from_lua(guard_return);
             u.target_bones = target_bones;
         }
@@ -677,7 +695,7 @@ pub fn spawn_unit_built_by(
     // A factory's starting rally, as moho's constructor gives it (before
     // the scripts run).
     crate::engine::api::construction::initial_rally(lua, id)?;
-    let obj = create_object(lua, id, &module, &class)?;
+    let obj = instantiate(lua, id, &class_table)?;
     UnitCallbacks::on_pre_create(lua, &obj, &bp_id)?;
     crate::engine::api::weapon::create_weapons(lua, &obj, id, &bp)?;
     // Before `OnCreate` (FAF's `Unit.OnLayerChange` checks for old == 'None'
@@ -1668,7 +1686,7 @@ fn note_unit_made(lua: &Lua, army: u32, cost: Fx) {
 /// (0x102ac820, 0x102acbaf, 0x102acf03) ask `Sim::CreateUnit` to notify, so
 /// the brain hears `OnUnitCapLimitReached`, and raise `CreateUnit(%s)
 /// failed` on its null.
-fn script_spawn_cap(lua: &Lua, bp: &str, army: u32) -> LuaResult<()> {
+pub(crate) fn script_spawn_cap(lua: &Lua, bp: &str, army: u32) -> LuaResult<()> {
     let cost = match blueprint_table(lua, BlueprintKind::Unit, &bp.to_lowercase())?.get::<Option<LuaTable>>("General")? {
         Some(g) => crate::engine::sim::math::from_lua(g.get::<Option<f64>>("CapCost")?.unwrap_or(1.0)),
         None => Fx::ONE,

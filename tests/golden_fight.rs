@@ -5,20 +5,16 @@
 //! Any change to sim behaviour changes the golden; when that is intended,
 //! regenerate it and review the diff:
 //!     UPDATE_GOLDEN=1 cargo test --test golden_fight
-//! Needs the FAF checkout (`../fa`) and game data; fails without them (`RTS_SKIP_DATA_TESTS=1` skips).
+//! Needs FAF's Lua and game data; fails without them (`RTS_SKIP_DATA_TESTS=1` skips).
 //! The same file must pass on x86 and ARM (lockstep determinism).
 
 use std::fmt::Write;
-use std::sync::{Arc, Mutex};
 
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine::{self, sim};
-
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data::GameData;
 
 /// Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
-fn have_data() -> bool {
+fn game_data() -> Option<GameData> {
     rts_core_engine::test_data::require_game("golden_fight")
 }
 const GOLDEN: &str = "tests/golden/fight.txt";
@@ -27,15 +23,15 @@ const TICKS: u32 = 250;
 /// The plain fight run, shared per process: `fight_matches_golden` and the
 /// GC-timing test compare against the very same run (`cargo test` runs both
 /// here; nextest runs one test per process and each computes its own).
-fn normal_run() -> &'static String {
+fn normal_run(data: &GameData) -> &'static String {
     static NORMAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    NORMAL.get_or_init(|| run_with(false))
+    NORMAL.get_or_init(|| run_with(data, false))
 }
 
 /// The fight's per-tick checksums; `collect_every_tick` forces a full Lua
 /// garbage collection after each tick.
-fn run_with(collect_every_tick: bool) -> String {
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+fn run_with(data: &GameData, collect_every_tick: bool) -> String {
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig {
         script: Some("dev/scenes/fight.lua".into()),
         ticks: Some(0),
@@ -63,10 +59,10 @@ fn run_with(collect_every_tick: bool) -> String {
 
 #[test]
 fn fight_matches_golden() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let actual = normal_run().as_str();
+    };
+    let actual = normal_run(&data).as_str();
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::write(GOLDEN, actual).expect("write golden");
         return;
@@ -86,14 +82,14 @@ fn fight_matches_golden() {
 /// objects. A run collecting after every tick has to match a normal one.
 #[test]
 fn garbage_collection_timing_does_not_change_the_sim() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     // Both engines run at once (the plain one reuses `normal_run`'s run when
     // one already happened on this process): the compare takes as long as one run.
     let (normal, collected) = std::thread::scope(|s| {
-        let normal = s.spawn(|| normal_run().clone());
-        let collected = s.spawn(|| run_with(true));
+        let normal = s.spawn(|| normal_run(&data).clone());
+        let collected = s.spawn(|| run_with(&data, true));
         (normal.join().expect("normal run"), collected.join().expect("collected run"))
     });
     if normal != collected {
@@ -106,11 +102,11 @@ fn garbage_collection_timing_does_not_change_the_sim() {
 /// per-tick checksums with a full collection every tick equal a normal run.
 #[test]
 fn garbage_collection_timing_does_not_change_an_ai_game() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     let run = |collect: bool| -> Vec<u64> {
-        let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut engine = data.engine();
         engine.start(&engine::session::SessionConfig { ticks: Some(0), ..Default::default() }).expect("session");
         (0..400)
             .map(|_| {
@@ -137,10 +133,10 @@ fn garbage_collection_timing_does_not_change_an_ai_game() {
 /// and the icon is the blueprint's.
 #[test]
 fn projectiles_carry_their_strategic_icon() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let mut engine = data.engine();
     engine.start(&engine::session::SessionConfig { script: Some("dev/scenes/fight.lua".into()), ticks: Some(0), ..Default::default() }).expect("session");
     let mut checked = 0;
     for _ in 0..200 {
@@ -173,11 +169,11 @@ fn projectiles_carry_their_strategic_icon() {
 /// must checksum the same, tick for tick, both times.
 #[test]
 fn a_second_session_on_the_thread_plays_the_same() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     let play = || {
-        let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut engine = data.engine();
         engine.start(&engine::session::SessionConfig { seed: 7, ticks: Some(0), ..Default::default() }).expect("session");
         (0..300).map(|_| {
             engine.tick().expect("tick");

@@ -10,6 +10,24 @@ use mlua::prelude::*;
 
 use super::ty::LuaTy;
 
+/// Where something is declared in the engine's source (the API browser
+/// links to it). Filled at registration or compile time, never per call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Src {
+    /// As `file!()` gives it: relative to the workspace root.
+    pub file: &'static str,
+    pub line: u32,
+}
+
+impl Src {
+    /// The caller's location (of the outermost `#[track_caller]` function).
+    #[track_caller]
+    pub fn caller() -> Self {
+        let at = std::panic::Location::caller();
+        Self { file: at.file(), line: at.line() }
+    }
+}
+
 /// How far a registered function is implemented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -43,6 +61,9 @@ pub struct FnEntry {
     pub rets: fn() -> Vec<LuaTy>,
     pub doc: &'static str,
     pub status: Status,
+    /// Where it is registered (a function written in Luau: where its
+    /// source is loaded).
+    pub src: Src,
 }
 
 /// A script callback the engine calls (`OnCreate`).
@@ -51,7 +72,12 @@ pub struct CallbackInfo {
     pub name: &'static str,
     pub params: &'static [&'static str],
     pub args: fn() -> Vec<LuaTy>,
+    /// What the engine reads from the result, when it reads one.
+    pub rets: Option<fn() -> Vec<LuaTy>>,
+    /// The engine raises when the script doesn't define it.
+    pub required: bool,
     pub doc: &'static str,
+    pub src: Src,
 }
 
 /// A `callbacks!` block: the callbacks the engine calls on a class's
@@ -63,6 +89,17 @@ pub struct CallbackBlock {
 }
 inventory::collect!(CallbackBlock);
 
+/// A `callbacks!` block of entry points: globals of VM `vm` (`module` is
+/// `""`) or functions of the Lua module at `module`, that the engine calls.
+#[derive(Debug)]
+pub struct EntryBlock {
+    /// `"sim"` or `"user"`.
+    pub vm: &'static str,
+    pub module: &'static str,
+    pub callbacks: &'static [CallbackInfo],
+}
+inventory::collect!(EntryBlock);
+
 /// A declared signature (`signatures!`) for a function registered without
 /// types (a stub, or one taking `LuaMultiValue`): parameters without `self`.
 #[derive(Debug)]
@@ -72,6 +109,7 @@ pub struct Signature {
     pub args: fn() -> Vec<LuaTy>,
     pub rets: fn() -> Vec<LuaTy>,
     pub doc: &'static str,
+    pub src: Src,
     /// Further ways to call it (`GetUnitsInRect(rect)` / `(x0, z0, x1, z1)`).
     pub overloads: &'static [Signature],
 }

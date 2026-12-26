@@ -12,7 +12,6 @@ pub const CORE: &[&str] = &[
     "AITarget",
     "BeginLoggingStats",
     "EndLoggingStats",
-    "EntityCategoryEmpty",
     "GetBlueprint",
     "PointVector",
     "RPCSound",
@@ -25,18 +24,15 @@ pub const SIM: &[&str] = &[
     "CreateUnit2",
     "EntityCategoryCountAroundPosition",
     "GenerateRandomOrientation",
-    "GetEntitiesInRect",
     "LUnitMove",
     "LUnitMoveNear",
     "PlayLoop",
     "SelectedUnit",
-    "SetAlliedVictory",
     "SetArmyStatsSyncArmy",
     "SetTerrainType",
     "SetTerrainTypeRect",
     "SimConExecute",
     "StopLoop",
-    "SubmitXMLArmyStats",
 ];
 
 /// Sim methods moho registers that we've reviewed and decided to leave as
@@ -58,7 +54,7 @@ pub const UNUSED: &[(&str, &[&str], &str)] = &[
     (
         "platoon_methods",
         &[
-            "CanConsiderFormingPlatoon", "Destroy", "DisbandOnIdle", "FerryToLocation", "FindClosestUnitToBase", "FindFurthestUnit",
+            "CanConsiderFormingPlatoon", "Destroy", "FerryToLocation", "FindClosestUnitToBase", "FindFurthestUnit",
             "FindHighestValueUnit", "GetAIPlan", "GetFerryBeacons", "GetPersonality", "GetPlatoonLifetimeStats",
             "SwitchAIPlan", "UseTeleporter",
         ],

@@ -4,6 +4,7 @@
 #![recursion_limit = "256"]
 
 mod audit;
+mod bench;
 mod cli;
 mod render;
 
@@ -14,13 +15,6 @@ use std::sync::{Arc, Mutex};
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::fmt;
 use tracing_subscriber::prelude::*;
-
-// The development layout the render tests run against (the program itself
-// finds its files with `install::locate`).
-#[cfg(test)]
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-#[cfg(test)]
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
 
 /// The Tracy layer with `--features tracy`, else nothing.
 #[cfg(feature = "tracy")]
@@ -36,9 +30,13 @@ fn tracy_layer() -> Option<tracing_subscriber::layer::Identity> {
 /// watchdog's).
 const EXIT_START_FAILED: u8 = 2;
 
+/// How long after a windowed `--ticks` run's sim ends the process may still
+/// be there (see the sim thread in `main`).
+const RUN_END_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Asks with folder pickers for what `install::locate` couldn't find,
 /// saving the answer to the settings file for next time. `None`: cancelled.
-fn ask_for_install(overrides: &install::Overrides, mut missing: install::Missing) -> Option<install::Install> {
+fn ask_for_install(overrides: &install::Overrides, mut missing: Box<install::Missing>) -> Option<install::Install> {
     let mut chosen = overrides.clone();
     let mut retry = false;
     loop {
@@ -109,12 +107,23 @@ fn console_colour(stderr: bool) -> bool {
 }
 
 fn main() -> std::process::ExitCode {
+    // Startup in `--bench`'s summary is from here.
+    let process_start = std::time::Instant::now();
     // Parse first: `--help` and argument errors exit before any setup.
-    let cli = cli::Cli::parse_args();
+    let mut cli = cli::Cli::parse_args();
     if cli.license {
         print!("{}", cli::LICENSE);
         return std::process::ExitCode::SUCCESS;
     }
+    // Before anything asks for a graphics adapter.
+    rts_core_engine::hardware::choose_gpu_backend(cli.gpu_backend.and_then(|c| c.0));
+    let player_bot = match cli.player_bot() {
+        Ok(bot) => bot,
+        Err(e) => {
+            eprintln!("{e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     // Before any Lua VM: level 2's zones are chosen as functions register.
     rts_core_engine::engine::tracy::set_level(cli.tracy_level);
     if cli.enable_disk_watch {
@@ -124,11 +133,11 @@ fn main() -> std::process::ExitCode {
         rts_core_engine::engine::set_vfs_dump(path.clone());
     }
     if let Some(dir) = &cli.dump_api {
-        let faf = cli.faf_compare.clone().map(|dir| dir.unwrap_or_else(|| std::env::var("FAF_REPO").unwrap_or_else(|_| "../fa".into()).into()));
+        let faf = cli.faf_compare.clone().map(|dir| dir.unwrap_or_else(install::fa_checkout_dir));
         if let Some(faf) = &faf
             && !faf.join("engine").is_dir()
         {
-            eprintln!("--faf-compare: no FAF checkout at {} (expected its `engine/` folder); pass the path or set FAF_REPO", faf.display());
+            eprintln!("--faf-compare: no FAF checkout at {} (expected its `engine/` folder); pass the path or set RTS_FA", faf.display());
             return std::process::ExitCode::FAILURE;
         }
         return match rts_core_engine::lua_api::dump::write(dir, faf.as_deref()) {
@@ -142,6 +151,43 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    if let Some(paths) = &cli.precompile_dx12_shaders {
+        #[cfg(windows)]
+        return match render::dx12_shaders::precompile(&paths[0], &paths[1]) {
+            Ok(done) => {
+                println!("--precompile-dx12-shaders: {done}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("--precompile-dx12-shaders failed: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+        #[cfg(not(windows))]
+        {
+            let _ = paths;
+            eprintln!("--precompile-dx12-shaders: Windows builds only");
+            return std::process::ExitCode::FAILURE;
+        }
+    }
+    // `--bench`: a stress test's fixed session (`all`: one process per case).
+    let bench = match cli.bench {
+        Some(bench::BenchCase::All) => return bench::run_all(cli.bench_out.as_deref(), cli.bench_graph.as_deref()),
+        Some(case) => match bench::apply(&mut cli, case) {
+            Ok((name, warmup, ticks)) => Some((name, warmup, ticks)),
+            Err(e) => {
+                eprintln!("--bench: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    // `--bench-window`: the render thread records each head's frames, and
+    // the report says the speed they were drawn at.
+    let bench_window = (bench.is_some() && cli.bench_window).then(|| {
+        engine::bench_frames::enable();
+        engine::snapshot::SimControl::label(cli.speed.unwrap_or(engine::snapshot::SimControl::MAX))
+    });
     // The in-game Logs window's events: INFO and up (the file log keeps
     // DEBUG), the last 20k. Unbounded at DEBUG it kept every doscript line
     // of the run, formatted on the sim thread as it logged.
@@ -150,7 +196,10 @@ fn main() -> std::process::ExitCode {
 
     // The audit-table run's table owns stdout: anything else the sim logs
     // goes to stderr (the file log keeps everything).
-    let audit_quiet_stdout = cli.audit_table || (cli.audit_test.is_some() && cli.headless);
+    // `--bench`'s summary likewise, and its console shows only errors (its
+    // progress line is on stderr; the log file keeps everything).
+    let audit_quiet_stdout = cli.audit_table || (cli.audit_test.is_some() && cli.headless) || bench.is_some();
+    let console_filter = if bench.is_some() { Targets::new().with_default(LevelFilter::ERROR) } else { ui_filter.clone() };
 
     // A given log that can't be created (a launcher's path to a folder that
     // isn't there) falls back to the default one rather than ending the run.
@@ -188,7 +237,7 @@ fn main() -> std::process::ExitCode {
                 } else {
                     tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stdout)
                 })
-                .with_filter(ui_filter),
+                .with_filter(console_filter),
         )
         // Filtered like the logs: unfiltered, a window's wgpu / naga TRACE
         // events (millions) outran the link to Tracy and the busiest
@@ -215,13 +264,30 @@ fn main() -> std::process::ExitCode {
     if !cli.ignored_moho_args.is_empty() {
         tracing::info!("ignored the game's command-line switches: {}", cli.ignored_moho_args.join(" "));
     }
+    // Launched by the FAF client: its control connection, from the start
+    // (moho says `GameState Idle` as it comes up).
+    if let Some(addr) = &cli.gpgnet {
+        rts_core_engine::net::gpgnet::start(addr);
+    }
 
     // FAF's Lua and the game's data: found, or (windowed) asked for.
-    let overrides = install::Overrides { fa: cli.fa.clone(), game: cli.game_dir.clone() };
+    let overrides = install::Overrides { fa: cli.fa.clone(), game: cli.game_dir.clone(), game_type: cli.game_type };
     let found = match install::locate(&overrides) {
         Ok(found) => found,
         // The audit-table run is a headless machine command even without
         // the flag's pair (it prints a table; it never asks for installs).
+        // `--game-type`'s init file not in the game folder: a picker for
+        // FAF's Lua would be the wrong question, so say what's missing.
+        Err(missing) if missing.game_type.is_some() && !cli.headless && !cli.audit_table => {
+            tracing::error!("{missing}");
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Game files not found")
+                .set_description(format!("{missing}"))
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            return std::process::ExitCode::from(EXIT_START_FAILED);
+        }
         Err(missing) if cli.headless || cli.audit_table => {
             tracing::error!("{missing}");
             return std::process::ExitCode::from(EXIT_START_FAILED);
@@ -231,7 +297,12 @@ fn main() -> std::process::ExitCode {
             None => return std::process::ExitCode::from(EXIT_START_FAILED),
         },
     };
-    let vault_shown = cli.vault.as_ref().map(|v| v.display().to_string()).unwrap_or_else(|| "none".into());
+    // LOUD's dev init file mounts no maps of the base game's: the game
+    // folder as the vault does (docs/guides/running.md, "LOUD").
+    if cli.game_type == Some(install::GameType::Loud) && cli.vault.is_none() {
+        cli.vault = Some(found.game.clone());
+    }
+        let vault_shown = cli.vault.as_ref().map(|v| v.display().to_string()).unwrap_or_else(|| "none".into());
     tracing::info!(init = %found.init.display(), init_from = found.init_from, game = %found.game.display(), game_from = found.game_from, vault = %vault_shown, log = %log_path.display(), "game files");
     // A `--vault` with neither folder mounts nothing: say so here, not as a
     // map or mod that's missing later.
@@ -275,13 +346,15 @@ fn main() -> std::process::ExitCode {
     // with the sim (`render::headless_ui`).
     let (mut ui_link, mut ui_input) = (None, None);
     let (sink, snapshots) = if cli.headless_with_ui {
-        let (mut sink, rx, _) = engine::snapshot::channel();
+        let (mut sink, rx, request) = engine::snapshot::channel();
         let handled = sink.lockstep();
         let (orders, link) = engine::sim::input::channel();
-        (ui_link, ui_input) = (Some((rx, handled, orders)), Some(link));
+        (ui_link, ui_input) = (Some((rx, request, handled, orders)), Some(link));
         (Some(sink), None)
     } else if headless && cli.headless_snapshots {
-        let (sink, rx, _) = engine::snapshot::channel();
+        // Nobody looks: built whole, as an observer's (its cost unfogged).
+        let (sink, rx, request) = engine::snapshot::channel();
+        request.lock().expect("debug request").view = engine::snapshot::View::Observer;
         std::thread::spawn(move || rx.into_iter().for_each(drop));
         (Some(sink), None)
     } else if headless {
@@ -301,7 +374,11 @@ fn main() -> std::process::ExitCode {
     let watchdog = cli.watchdog();
     // `--audit-test` plays on the audit map, in the repo's test vault.
     let vault = if cli.audit_test.is_some() { Some(std::path::PathBuf::from(audit::VAULT)) } else { cli.vault.clone() };
-    let (record, replay) = (cli.record.clone(), cli.replay.clone());
+    let (record, replay, load) = (cli.record.clone(), cli.replay.clone(), cli.load.clone());
+    // The interface saves the game (windowed, `--headless-with-ui`).
+    let serve_saves = !headless || cli.headless_with_ui;
+    let bench_out = cli.bench_out.clone();
+    let bench_graph = cli.bench_graph.clone();
     let (keyframes_out, keyframe_every) = (cli.keyframes_out.clone(), cli.keyframe_every);
     if cli.background {
         lower_priority();
@@ -311,8 +388,12 @@ fn main() -> std::process::ExitCode {
     }
     // Windowed games are recorded by default (not replays, not --record'ed
     // ones, which go where asked), into the player's profile folder.
-    let record_root = (!headless && !cli.no_record && record.is_none() && replay.is_none()).then(rts_core_engine::install::replays_dir).flatten();
+    let record_root = (!headless && !cli.no_record && !cli.model_viewer && record.is_none() && replay.is_none()).then(rts_core_engine::install::replays_dir).flatten();
     let (net_host, net_join, net_port, net_name) = (cli.net_host, cli.net_join.clone(), cli.net_port, cli.net_name.clone());
+    // Headless under the FAF client (or its test harness): the lobby is the
+    // GPGNet harness, launching once `/players` (FAF's, default 2) are in.
+    let gpgnet_players = (headless && cli.gpgnet.is_some()).then(|| moho_players().unwrap_or(2));
+    let mut save_replay = cli.save_replay.clone();
     // A window runs in real time at --speed (normal by default), --ticks or
     // not. A headless run goes flat out unless given a --speed.
     let pace = cli.pace(headless);
@@ -339,7 +420,7 @@ fn main() -> std::process::ExitCode {
         // The run-ahead process writing the watched replay's keyframes.
         let mut run_ahead: Option<RunAhead> = None;
         loop {
-            let mut engine = match engine::Engine::new_with_vault(&init_path, &game_path, debug_ui_engine.clone(), vault.as_deref()) {
+            let mut engine = match engine::Engine::new(&init_path, &game_path, debug_ui_engine.clone(), vault.as_deref()) {
                 Ok(engine) => engine,
                 Err(e) => {
                     tracing::error!("engine init failed: {e}");
@@ -347,6 +428,16 @@ fn main() -> std::process::ExitCode {
                 }
             };
             engine.profile_stages();
+            if serve_saves {
+                engine.serve_saves();
+            }
+            if let Some((name, warmup, ticks)) = &bench {
+                let recorder = engine::bench::Recorder::new(name, *warmup, *ticks, process_start, bench_out.clone(), bench_graph.clone());
+                engine.set_bench(match &bench_window {
+                    Some(speed) => recorder.windowed(speed.clone()),
+                    None => recorder,
+                });
+            }
             if let Some(config) = watchdog
                 && let Err(e) = engine.start_watchdog(config) {
                 tracing::warn!("stall watchdog not started: {e}");
@@ -410,6 +501,7 @@ fn main() -> std::process::ExitCode {
                     profile = p.clone();
                     engine::session::SessionConfig { launch: Some(config.clone()), ..session.clone() }
                 }
+                (Some(engine::session::Launch::Viewer { mods }), _) => session.model_viewer_session(mods),
                 (_, Some(path)) => match play_replay(&mut engine, path, session.clone()) {
                     Ok(s) => s,
                     Err(e) => {
@@ -418,6 +510,27 @@ fn main() -> std::process::ExitCode {
                     }
                 },
                 _ => session.clone(),
+            };
+            // A save game: its session, carried on from its keyframe.
+            let save_file = match &launched {
+                Some(engine::session::Launch::Save(path)) => Some(path.clone()),
+                Some(_) => None,
+                None => load.clone(),
+            };
+            let session = match &save_file {
+                Some(path) => match engine::save::SaveGame::read(path) {
+                    Ok(game) => {
+                        tracing::info!(path = %path.display(), name = %game.name, tick = game.keyframe.tick, "loading a save game");
+                        let saved = engine::session::SessionConfig { ticks: session.ticks, ..game.session.clone() };
+                        engine.load_save(game);
+                        saved
+                    }
+                    Err(e) => {
+                        tracing::error!("save game {}: {e}", path.display());
+                        return false;
+                    }
+                },
+                None => session,
             };
             // Keyframes for a replay: the run-ahead process's own (its
             // folder given), or the watched replay's, with a process playing
@@ -442,12 +555,26 @@ fn main() -> std::process::ExitCode {
             if replay_file.is_none_or(|p| run_ahead.as_ref().is_some_and(|r| r.replay != p)) {
                 run_ahead = None;
             }
+            // The FAF client's live replay: the first game played.
+            if replay_file.is_none() && (headless || matches!(launched, Some(engine::session::Launch::Game { .. })))
+                && let Some(url) = save_replay.take() {
+                engine.stream_replay(&url);
+            }
             last = launched;
-            if let Some(root) = record_root.as_deref().filter(|_| !engine.is_replay()) {
+            // A game carried on from a save isn't recorded: its commands
+            // from the start aren't in the save.
+            if let Some(root) = record_root.as_deref().filter(|_| !engine.is_replay() && !engine.is_loaded_save() && !session.model_viewer) {
                 engine.record_into(&engine::replay::profile_dir(root, profile.as_deref().unwrap_or(engine::replay::DEFAULT_PROFILE)));
             }
             // Headless network test: the lobby is the harness.
             let session = match (&net_host, &net_join) {
+                _ if gpgnet_players.is_some() => match rts_core_engine::net::harness::gpgnet(gpgnet_players.unwrap_or(2), &session) {
+                    Ok(launch) => engine::session::SessionConfig { launch: Some(launch), ..session },
+                    Err(e) => {
+                        tracing::error!("--gpgnet: {e}");
+                        return false;
+                    }
+                },
                 (Some(players), _) => match rts_core_engine::net::harness::host(*players, net_port, &net_name, &session) {
                     Ok(launch) => engine::session::SessionConfig { launch: Some(launch), ..session },
                     Err(e) => {
@@ -484,31 +611,49 @@ fn main() -> std::process::ExitCode {
     };
 
     // `--headless-with-ui`: the sim on its thread, the interface on this one.
-    if let Some((rx, handled, orders)) = ui_link {
+    if let Some((rx, request, handled, orders)) = ui_link {
         let sim = std::thread::Builder::new().name("sim".into()).spawn(move || {
             engine::tracy::name_thread("sim");
             run_engine()
         }).expect("sim thread");
         engine::tracy::name_thread("interface");
-        let options = render::headless_ui::Options { prefs: cli.prefs.clone(), ui_lua: cli.ui_lua.clone(), player: cli.player.filter(|&a| a > 0) };
-        render::headless_ui::run(rx, handled, orders, options);
-        return if sim.join().unwrap_or(false) { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
+        let options = render::headless_ui::Options { prefs: cli.prefs.clone(), ui_lua: cli.ui_lua.clone(), player: cli.player.filter(|&a| a > 0), player_bot: player_bot.clone() };
+        render::headless_ui::run(rx, request, handled, orders, options);
+        let ok = sim.join().unwrap_or(false);
+        close_gpgnet();
+        return if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
     }
     // `--headless`: run the engine to completion without opening a window
     // (used for the scripted run → fix missing API loop).
     if headless {
         engine::tracy::name_thread("sim");
-        return if run_engine() { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
+        let ok = run_engine();
+        close_gpgnet();
+        return if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(EXIT_START_FAILED) };
     }
 
     // Windowed, the engine runs beside the window: a failed start ends the
     // process from its thread (after a moment for the log writer to flush;
     // the window would otherwise stay open on nothing).
+    //
+    // And a `--ticks` run ends when its sim has: the window closes itself
+    // at the next frame, but frames come from the present thread, and one
+    // stuck in the graphics driver asks for none (Windows, a queue that
+    // never finished its work: the run stayed up until it was killed). A
+    // minute on (a last `--screenshot` frame is waited for half that), the
+    // process ends from here, with the stall watchdog's exit code.
+    let ticks_run = cli.ticks.is_some();
     std::thread::Builder::new().name("sim".into()).spawn(move || {
         engine::tracy::name_thread("sim");
         if !run_engine() {
             std::thread::sleep(std::time::Duration::from_millis(200));
             std::process::exit(EXIT_START_FAILED as i32);
+        }
+        if ticks_run {
+            std::thread::sleep(RUN_END_GRACE);
+            tracing::error!("the run's sim ended a minute ago and the window never closed (the present thread asks for no frames): exiting");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::process::exit(3);
         }
     }).expect("sim thread");
     engine::tracy::name_thread("render");
@@ -519,14 +664,30 @@ fn main() -> std::process::ExitCode {
     audio::Audio::start(cli.audio()).install();
 
     let (snapshots, request, control) = snapshots.expect("windowed runs have a snapshot channel");
+    // The player's Forged Alliance settings: what ours lacks of them (key
+    // bindings, interface options, UI mods in the --vault) comes over.
+    // (A screenshot or `--bench-window` run reads none unless given
+    // `--prefs`: it looks, and draws, the same on every machine.)
+    let prefs = rts_core_engine::install::choose_prefs(cli.prefs.clone(), cli.screenshot.is_some() || cli.bench_window);
+    if let (Some(faf), Some(own)) = (&prefs.import, &prefs.load) {
+        let ui_mods = cli.vault.as_deref().map(rts_core_engine::ui::prefs::ui_mods_in).unwrap_or_default();
+        match rts_core_engine::ui::prefs::import_faf_file(own, faf, &ui_mods) {
+            Ok(took) if !took.is_empty() => tracing::info!(from = %faf.display(), took = %took.join(", "), "imported Forged Alliance preferences"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("importing Forged Alliance preferences: {e}"),
+        }
+    }
     let options = render::Options {
         screenshot: cli.screenshot.clone().map(|p| (p, cli.screenshot_tick)),
         exit_when_sim_ends: cli.ticks.is_some(),
         camera: cli.camera,
-        prefs: rts_core_engine::install::choose_prefs(cli.prefs.clone(), cli.screenshot.is_some()),
+        camera_path: cli.camera_path.clone(),
+        prefs,
         player: cli.player.filter(|&a| a > 0),
-        select: cli.select,
-        ui_lua: cli.ui_lua,
+        select: cli.select.clone(),
+        ui_lua: cli.ui_lua.clone(),
+        player_bot,
+        startup_lua: cli.viewer_lua(),
         replay: cli.replay.clone(),
         front_end,
         launch: Some(launch),
@@ -536,6 +697,7 @@ fn main() -> std::process::ExitCode {
             let (w, h) = v.split_once('x')?;
             Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
         }),
+        ui_scale: cli.ui_scale.filter(|s| s.is_finite() && *s > 0.0),
         hold_shift: cli.hold_shift,
         cursor: cli.cursor.as_deref().and_then(|v| {
             let (x, y) = v.split_once(',')?;
@@ -549,9 +711,28 @@ fn main() -> std::process::ExitCode {
             spec
         }),
         orders,
+        bench_uncapped: cli.bench_window && cli.prefs.is_none(),
+        vsync: cli.vsync,
     };
     render::run(collector, debug_ui, snapshots, request, control, options);
+    close_gpgnet();
     std::process::ExitCode::SUCCESS
+}
+
+/// The FAF client's `/players` (how many players its lobby waits for).
+fn moho_players() -> Option<u32> {
+    let args: Vec<String> = std::env::args().collect();
+    let at = args.iter().position(|a| a.eq_ignore_ascii_case("/players"))?;
+    args.get(at + 1)?.parse().ok()
+}
+
+/// The game is closing: the replay stream gets a moment to send its tail,
+/// and the FAF client hears `GameState Ended`.
+fn close_gpgnet() {
+    rts_core_engine::net::replay_stream::finish(std::time::Duration::from_millis(1500));
+    if let Some(g) = rts_core_engine::net::gpgnet::current() {
+        g.close();
+    }
 }
 
 /// The process playing a watched replay ahead, writing its keyframes

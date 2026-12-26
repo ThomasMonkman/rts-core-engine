@@ -25,10 +25,22 @@ struct Out {
 // `MinimumGlow`: FA's water marker sits below it.
 const MINIMUM_GLOW: f32 = 0.02;
 
+// A glow value as the game's 8-bit frame alpha holds it. Measured in the
+// real game (a `terrain.fx` that writes set alphas; `GlowCopyScale` 2 and
+// the map's bloom as the add fit every reading): a value rounds up only
+// from about 0.55 of a step, not 0.5, so `glowMinimum` (0.01 = 2.55 / 255),
+// what the terrain and most of every unit write, is 2 / 255. As 3 / 255
+// the copy took 0.0198 of the frame instead of 0.0119, which on mid-tone
+// ground is the difference between a copied 2 and 1, and the blur's gain
+// turns those into +9 and +1.
+fn frame_alpha(glow: f32) -> f32 {
+    return floor(clamp(glow, 0.0, 1.0) * 255.0 + 0.44) / 255.0;
+}
+
 // `CopyGlowingPS` at one point.
 fn glowing(uv: vec2<f32>) -> vec4<f32> {
     let c = textureSample(source, smp, uv).rgb;
-    let a = clamp((textureSample(second, smp, uv).r - MINIMUM_GLOW) * p.copy.x + p.copy.y, 0.0, 1.0);
+    let a = clamp((frame_alpha(textureSample(second, smp, uv).r) - MINIMUM_GLOW) * p.copy.x + p.copy.y, 0.0, 1.0);
     return vec4<f32>(c * a, a * a);
 }
 
@@ -66,9 +78,23 @@ fn blur(uv: vec2<f32>, step: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(scene + glow, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
-// `TFrameAdd` (One, One) in gamma space, then onto the sRGB surface.
+// True when the frame goes to an sRGB surface (set per pipeline from the
+// surface's format: only where a plain one isn't offered). The surface encodes what's written with sRGB's
+// curve, so the frame's gamma-space colour is first decoded with its exact
+// inverse (a 2.2 power isn't: it turned a frame value of 10/255 into 2, 26
+// into 19, crushing the darks). On a plain surface (moho's Direct3D 9
+// backbuffer) the bytes go straight through.
+override SRGB_SURFACE: bool = false;
+
+fn surface_value(c: vec3<f32>) -> vec3<f32> {
+    let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (!SRGB_SURFACE) { return v; }
+    return select(pow((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), v / 12.92, v <= vec3<f32>(0.04045));
+}
+
+// `TFrameAdd` (One, One) in gamma space, then onto the surface.
 @fragment fn fs_add(i: Out) -> @location(0) vec4<f32> {
     let scene = textureSample(source, smp, i.uv).rgb;
     let glow = textureSample(second, smp, i.uv).rgb;
-    return vec4<f32>(pow(clamp(scene + glow, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)), 1.0);
+    return vec4<f32>(surface_value(scene + glow), 1.0);
 }

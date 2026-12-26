@@ -1,5 +1,5 @@
 //! Console commands the interface hands the engine (key map actions that
-//! aren't `UI_Lua`): unit selection by category, camera tracking, sim rate.
+//! aren't `UI_Lua`): expanding the selection, camera tracking, sim rate.
 //! The interface's own commands run in the user layer (`UserVm::console`).
 
 use rts_core_engine::engine::snapshot::ViewKind;
@@ -12,8 +12,58 @@ use crate::render::state::RenderState;
 pub fn run(s: &mut RenderState, line: &str) {
     let (cmd, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(c, r)| (c, r.trim()));
     match cmd.to_ascii_lowercase().as_str() {
-        "ui_selectbycategory" => select_by_category(s, rest),
         "ui_expandcurrentselection" => expand_selection(s),
+        // Ours, for scripted runs (`--ui-lua`): the mouse moved to a window
+        // point (physical pixels, as `--cursor`), a button pressed, released
+        // or clicked there, or the wheel turned there (`dev_wheel x y
+        // notches`, positive away from the user). Probes run the same
+        // script in the real game through the runner's `PROBE mouse` lines.
+        "dev_mouse" | "dev_move" | "dev_click" | "dev_lclick" | "dev_rclick" | "dev_ldown" | "dev_lup" | "dev_rdown" | "dev_rup" | "dev_mdown" | "dev_mup" | "dev_wheel" => {
+            let at: Vec<f64> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            let [x, y, ..] = at[..] else { return };
+            use crate::render::player::Event;
+            if let (Some((cx, cy)), true) = (s.input.cursor, s.input.middle_down) {
+                s.input.drag.0 += x - cx;
+                s.input.drag.1 += y - cy;
+            }
+            s.input.cursor = Some((x, y));
+            let mods = s.input.mods;
+            s.input.events.push((Event::Move(x, y), mods));
+            let mut events = Vec::new();
+            let mut push = |e: Event| events.push((e, mods));
+            match cmd.to_ascii_lowercase().as_str() {
+                "dev_click" | "dev_lclick" => {
+                    push(Event::LeftDown(x, y));
+                    push(Event::LeftUp(x, y));
+                }
+                "dev_rclick" => {
+                    push(Event::RightDown(x, y));
+                    push(Event::RightUp(x, y));
+                }
+                "dev_ldown" => push(Event::LeftDown(x, y)),
+                "dev_lup" => push(Event::LeftUp(x, y)),
+                "dev_rdown" => push(Event::RightDown(x, y)),
+                "dev_rup" => push(Event::RightUp(x, y)),
+                "dev_mdown" => s.input.middle_down = true,
+                "dev_mup" => s.input.middle_down = false,
+                "dev_wheel" => {
+                    let notches = at.get(2).copied().unwrap_or(1.0) as f32;
+                    // As the window's wheel: over a panel the interface's.
+                    let (ux, uy) = s.ui_point(x, y);
+                    match s.ui.as_ref().is_some_and(|vm| vm.hit_interface(ux, uy).unwrap_or(false)) {
+                        true => push(Event::Wheel(x, y, notches)),
+                        false => s.input.wheel += notches,
+                    }
+                }
+                _ => {}
+            }
+            s.input.events.extend(events);
+        }
+        // Ctrl-F (FAF's `cap_frame`): moho's `dump_Frame [folder]`, "Dump a
+        // single video frame" (ForgedAlliance.exe's help text). Moho wrote a
+        // .bmp and asked for a folder when given none; ours writes a .png in
+        // the background, into `install::screenshots_dir` by default.
+        "dump_frame" => dump_frame(s, rest),
         // Follow the (first) selected unit until the camera is moved.
         "ui_trackunit" => {
             if let Some(&id) = s.player.selection.first() {
@@ -156,6 +206,17 @@ pub fn run(s: &mut RenderState, line: &str) {
         // not supported, so its only choice is Disabled
         // (`list_display_modes`); FAF sends this to refill that list.
         "sc_secondaryadapter" => {}
+        // The second head closed as by its window's close button (a
+        // `--ui-lua` test of the game running on with one head).
+        "dev_close_second_head" => s.close_second_head(),
+        // The graphics device lost, as a driver reset loses it
+        // (`render::recovery` makes it again).
+        // (`dev_lose_device oom`: as one that ran out of memory.)
+        "dev_lose_device" => {
+            if let Some(gpu) = &s.gpu {
+                crate::render::lose_device(&gpu.device, rest.trim() == "oom");
+            }
+        }
         // Lifebars: the `Render_Unit_Bars` key action (bare: a toggle), and
         // Interface > Always Show Enemy Lifebars (`0` / `1`; FAF also sends
         // it at game start, `launchconsolecommands.lua`).
@@ -182,6 +243,35 @@ pub fn run(s: &mut RenderState, line: &str) {
         "graphics_fidelity" => {
             if let Ok(level) = rest.parse::<f32>() {
                 s.settings.fidelity = level.clamp(0.0, 2.0) as u8;
+            }
+        }
+        // Ours: whose unit shading is drawn (`render/look.rs`): `auto`
+        // (follow the mounted data), `classic`, `faf` or `loud`.
+        "eng_graphicslook" => match crate::render::look::Look::parse(rest) {
+            Some(look) => s.settings.look = look,
+            None => tracing::warn!(value = rest, "eng_GraphicsLook: auto, classic, faf or loud"),
+        },
+        // Ours: the most particles drawn at once (the Particle Limit
+        // option; `render/particles.rs`).
+        "eng_maxparticles" => match rest.trim().parse::<u32>() {
+            Ok(n) => s.settings.max_particles = n,
+            Err(_) => tracing::warn!(value = rest, "eng_MaxParticles: a number of particles"),
+        },
+        // Ours: every mesh at one level of detail (`auto`: by distance).
+        "eng_forcelod" => {
+            s.settings.force_lod = rest.trim().parse::<u8>().ok();
+        }
+        // Ours: whether a camera following a launcher goes with what it
+        // fires (moho's `CameraFollowsProjectile`).
+        "eng_camerafollowsprojectiles" => {
+            if let Some(on) = console_bool(rest) {
+                s.settings.follow_projectiles = on;
+            }
+        }
+        // FAF's binary patch's toggle for the minimap's range rings.
+        "ren_minimapranges" => {
+            if let Some(on) = console_bool(rest) {
+                s.settings.minimap_ranges = on;
             }
         }
         // FAF's overlay menu (Rollover / Selection): rings of selected and
@@ -281,6 +371,18 @@ pub fn apply_profile(s: &mut RenderState) {
     if let Some(mode) = read("primary_adapter").filter(|m| m != DEFAULT_ADAPTER && s.screenshot.is_none()) {
         lines.push(format!("SC_PrimaryAdapter {mode}"));
     }
+    // `--bench-window`: the frame rate the machine makes, not its
+    // display's or the Frametime option's (FAF's default is 8 ms a frame:
+    // 125 a second at most, and every frame under it reads as waiting).
+    if s.bench_uncapped {
+        lines.push("sc_FrameTimeClamp 0".into());
+    }
+    // `--vsync on|off` wins; a bench window without --prefs is vsync off.
+    match s.force_vsync {
+        Some(on) => lines.push(format!("SC_VerticalSync {}", on as u8)),
+        None if s.bench_uncapped => lines.push("SC_VerticalSync 0".into()),
+        None => {}
+    }
     for line in lines {
         run(s, &line);
     }
@@ -297,6 +399,19 @@ pub fn apply_displays(s: &mut RenderState) {
     s.secondary_display = secondary.filter(|k| k != crate::render::state::DEFAULT_DISPLAY).unwrap_or_default();
     if s.screenshot.is_none() {
         s.set_primary_display(primary.as_deref().unwrap_or(crate::render::state::DEFAULT_DISPLAY));
+    }
+}
+
+/// The profile's Texture Detail (`ren_MipSkipLevels`), read as the first
+/// interface boots: textures load at that detail, so it's set before the
+/// game's models are drawn (the rest of the profile waits for the
+/// interface to start, by when they'd have loaded whole, to load again).
+/// Unset, the engine's default stays.
+pub fn apply_texture_detail(s: &mut RenderState) {
+    let Some(vm) = s.ui.as_ref().or(s.ui_booting.as_ref()) else { return };
+    let level = vm.lua().load("local v = GetOptions('texture_level') return v ~= nil and tostring(v) or nil").eval::<Option<String>>().ok().flatten();
+    if let Some(level) = level {
+        run(s, &format!("ren_MipSkipLevels {level}"));
     }
 }
 
@@ -447,78 +562,42 @@ fn console_bool(v: &str) -> Option<bool> {
     }
 }
 
-/// The player's units (any army's when observing), with their blueprints.
-/// As the real game's `UISelectionByCategory('ALLUNITS')` (`probe_ui_units`):
-/// structures still being built count, cargo in a transport and units still
-/// inside their factory don't.
-fn own_units(s: &RenderState) -> Vec<(u32, String, [f32; 3])> {
-    let Some(blueprints) = s.world.blueprints.as_ref() else { return Vec::new() };
-    s.world
-        .entities()
-        .iter()
-        .filter(|e| matches!(e.kind, ViewKind::Unit | ViewKind::Structure) && !e.attached && !e.in_builder)
-        .filter(|e| s.player.player.is_none_or(|a| a == e.army))
-        .filter_map(|e| Some((e.id, blueprints.get(e.blueprint as usize)?.clone(), e.position)))
-        .collect()
+/// The longest screenshot name (before `.png`): the map's part is cut to fit.
+const SCREENSHOT_NAME: usize = 64;
+
+/// `Dump_Frame [folder]`: this frame is saved into `folder` (else the
+/// screenshots folder), named now, as it's taken: `<UTC time>_<map>`.
+fn dump_frame(s: &mut RenderState, folder: &str) {
+    use rts_core_engine::engine::replay;
+    let folder = folder.trim_matches('"');
+    let dir = if folder.is_empty() { rts_core_engine::install::screenshots_dir() } else { Some(folder.into()) };
+    let Some(dir) = dir else {
+        tracing::warn!("Dump_Frame: no screenshots folder");
+        return;
+    };
+    let map = s.world.terrain_view.as_ref().and_then(|t| t.map.as_deref()).map_or_else(|| "menu".to_owned(), replay::map_folder);
+    let name = replay::stamped_name(std::time::SystemTime::now(), &map, SCREENSHOT_NAME);
+    s.screenshot_request = Some(crate::render::present::Capture::Dump { dir, name, done: s.screenshot_tx.clone() });
 }
 
-/// `UI_SelectByCategory [+add] [+inview] [+idle] [+nearest]
-/// [+excludeengineers] [+goto] NAMES...`: the player's units in all the
-/// named categories, on screen / idle / the one nearest the cursor / without
-/// engineers; `+add` adds them to the selection; `+goto` centres the camera
-/// on the result. (FAF's `UISelectionByCategory` comes here too.)
-fn select_by_category(s: &mut RenderState, args: &str) {
-    let (flags, names): (Vec<&str>, Vec<&str>) = args.split_whitespace().partition(|w| w.starts_with('+'));
-    let has = |f: &str| flags.iter().any(|g| g.eq_ignore_ascii_case(f));
-    let Some(vm) = &s.ui else { return };
-    let units = own_units(s);
-    let pairs: Vec<(u32, &str)> = units.iter().map(|(id, bp, _)| (*id, bp.as_str())).collect();
-    let mut ids = vm.filter_category(&pairs, &names.join(" ")).unwrap_or_default();
-    if has("+excludeengineers") {
-        let engineers = vm.filter_category(&pairs, "ENGINEER").unwrap_or_default();
-        ids.retain(|id| engineers.binary_search(id).is_err());
-    }
-    if has("+idle") {
-        let busy = s.world.latest.as_ref().map(|l| l.busy.clone()).unwrap_or_default();
-        ids.retain(|id| busy.binary_search(id).is_err());
-    }
-    let position = |id: u32| units.iter().find(|u| u.0 == id).map(|u| u.2);
-    if has("+inview") {
-        ids.retain(|&id| position(id).is_some_and(|p| s.world.in_view(p.into())));
-    }
-    if has("+nearest") {
-        // Nearest the ground under the cursor (else the camera's focus).
-        let from = s
-            .input
-            .cursor
-            .and_then(|(x, y)| s.world.ground_at(x as f32, y as f32))
-            .or_else(|| s.world.camera().map(|c| c.target));
-        if let Some(from) = from {
-            let d2 = |id: u32| position(id).map_or(f32::MAX, |p| (p[0] - from.x).powi(2) + (p[2] - from.z).powi(2));
-            ids = ids.into_iter().min_by(|a, b| d2(*a).total_cmp(&d2(*b)).then(a.cmp(b))).into_iter().collect();
-        }
-    }
-    if has("+add") {
-        ids.extend(s.player.selection.iter().copied());
-        ids.sort_unstable();
-        ids.dedup();
-    }
-    if ids.is_empty() {
-        return;
-    }
-    ids.sort_unstable();
-    if has("+goto")
-        && let (Some(p), Some(cam)) = (position(ids[0]), s.world.camera_mut()) {
-        cam.target.x = p[0];
-        cam.target.z = p[2];
-    }
-    s.player.selection = ids;
+/// Army `army`'s units (`None`: any army's), with their blueprints. As the
+/// real game's `UISelectionByCategory('ALLUNITS')` (`probe_ui_units`):
+/// structures still being built count, cargo in a transport, units still
+/// inside their factory and upgrades' unfinished structures don't.
+fn own_units(s: &RenderState, army: Option<u32>) -> Vec<(u32, String, [f32; 3])> {
+    let Some(blueprints) = s.world.blueprints.as_ref() else { return Vec::new() };
+    s.world
+        .drawn()
+        .filter(|e| matches!(e.kind, ViewKind::Unit | ViewKind::Structure) && !e.attached && !e.in_builder)
+        .filter(|e| army.is_none_or(|a| a == e.army))
+        .filter_map(|e| Some((e.id, blueprints.get(e.blueprint as usize)?.clone(), e.position)))
+        .collect()
 }
 
 /// `UI_ExpandCurrentSelection`: every unit of the player's of the
 /// selected units' blueprints (on screen or not).
 fn expand_selection(s: &mut RenderState) {
-    let units = own_units(s);
+    let units = own_units(s, s.player.player);
     let kinds: Vec<&str> = units.iter().filter(|u| s.player.selection.binary_search(&u.0).is_ok()).map(|u| u.1.as_str()).collect();
     if kinds.is_empty() {
         return;

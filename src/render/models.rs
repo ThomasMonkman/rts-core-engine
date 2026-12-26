@@ -11,16 +11,25 @@
 //! Textures upload block-compressed (DXT1/3/5 as BC1/2/3) when the GPU
 //! samples BC, else decoded to RGBA8 on the worker.
 //!
+//! A draw has no instance buffer: the vertex shaders read each instance
+//! from the entity table through the frame's lists (`frame_compute.rs`,
+//! `shaders/mesh_data.wesl`). What the frame's compute passes need of the
+//! store goes to the GPU as tables when it changes ([`Models::tables`]: the
+//! mesh families with their levels of detail, the assets with their draw
+//! ranges and techniques).
+//!
 //! Animated entities (snapshot pose ops: turrets, rotators, walk clips)
-//! skin rigidly, one bone per vertex as FA does: their bone matrices
-//! (`render_pose`) go in a per-frame palette storage buffer and the
-//! instance names its first entry; static instances skip skinning.
+//! skin rigidly, one bone per vertex as FA does. Their bones are posed on
+//! the GPU (`shaders/pose.wesl`) from the skeletons, clips and clip
+//! bindings kept in the [`PoseStore`]; static instances skip skinning.
 
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, RwLock};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
+
+use super::frame_compute::{AssetRow, FamilyRow, LEVELS};
 
 use crate::engine::api::mesh::{BuildShader, RenderAsset};
 use crate::engine::assets::dds::{self, Format};
@@ -45,42 +54,16 @@ struct MeshVertex {
     uv1: [f32; 2],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct MeshInstance {
-    pub model: [[f32; 4]; 4],
-    /// rgb = team colour (negative: none, e.g. props), a = opacity.
-    pub team: [f32; 4],
-    /// x = wreck (0/1), y = alpha cutout (0/1), z unused, w = effect
-    /// overlay (0/1).
-    pub params: [f32; 4],
-    /// x = first palette entry ([`NO_BONES`]: unskinned), y =
-    /// [`crate::engine::api::mesh::VertexMotion`] (the vertex shader's sway),
-    /// z = 1 in the shadow casters' list for a Seraphim build-in mesh (its
-    /// shadow grows with it).
-    pub bones: [u32; 4],
-    /// x = [`crate::engine::api::mesh::Shading`] (FAF's pixel shader family).
-    pub shading: [f32; 4],
-}
-
-/// `MeshInstance::bones` of an instance drawn in its rest pose.
-pub const NO_BONES: u32 = u32::MAX;
-
 const MESH: (&str, &str) = ("vs_mesh", "fs_mesh");
 
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/models.wgsl"));
 
 const VERTEX_ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint32, 11 => Float32x3, 12 => Float32x3, 13 => Float32x2];
-const INSTANCE_ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Uint32x4, 14 => Float32x4];
-/// Mesh vertices and per-instance data (also the shadow casters' input).
-pub const VERTEX_LAYOUTS: [wgpu::VertexBufferLayout<'static>; 2] = [
-    wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<MeshVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &VERTEX_ATTRS },
-    wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<MeshInstance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &INSTANCE_ATTRS },
-];
+/// Mesh vertices (also the shadow casters' input). Instances are read from
+/// the entity table (`mesh_data.wesl`).
+pub const VERTEX_LAYOUTS: [wgpu::VertexBufferLayout<'static>; 1] = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<MeshVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &VERTEX_ATTRS }];
 
 pub struct GpuModel {
-    /// Its mesh's path (GPU labels).
-    name: String,
     /// Where its vertices and indices sit in the store's geometry
     /// ([`Geometry`]): the chunk, the first vertex (the draw's base vertex)
     /// and the first index.
@@ -89,11 +72,6 @@ pub struct GpuModel {
     first_index: u32,
     index_count: u32,
     textures: wgpu::BindGroup,
-    /// Its albedo, spec-team, normal and lookup textures (fallbacks in
-    /// place) and build secondary, kept to rebind them with a new sampler
-    /// (Texture Detail).
-    views: [wgpu::TextureView; 4],
-    secondary_view: Option<wgpu::TextureView>,
     pub wreck: bool,
     pub cutout: bool,
     pub effect: bool,
@@ -103,11 +81,167 @@ pub struct GpuModel {
     pub scrolling: bool,
     /// Its vertices sway or swell (`RenderAsset::vertex_motion`).
     pub vertex_motion: crate::engine::api::mesh::VertexMotion,
+    /// Its mesh blueprint's `SortOrder` (`RenderAsset::sort_order`).
+    pub sort_order: i32,
     secondary: Option<wgpu::BindGroup>,
     pub shading: crate::engine::api::mesh::Shading,
+    /// Its `ShaderName` where that is no technique of the games' own
+    /// (`RenderAsset::technique`), and the mod technique drawing it.
+    technique: Option<String>,
+    mod_technique: Option<u32>,
     /// Farthest vertex from the origin (mesh units).
     pub radius: f32,
-    pub skeleton: rts_core_engine::render_pose::Skeleton,
+    pub skeleton: Arc<rts_core_engine::render_pose::Skeleton>,
+    /// Where its skeleton is in the [`PoseStore`]'s data
+    /// (`frame_compute::NONE`: it has no bones).
+    pose_at: u32,
+}
+
+impl GpuModel {
+    /// What its instances carry as their technique (`mesh_data.wesl`
+    /// `MeshInstance::shading` x): its
+    /// [`Shading`](crate::engine::api::mesh::Shading), or a mod's technique
+    /// past them (`mod_shaders::FIRST`).
+    pub fn technique_value(&self) -> f32 {
+        self.mod_technique.map_or(self.shading as u8 as f32, |id| (super::mod_shaders::FIRST + id) as f32)
+    }
+
+    /// Its shader reads the mesh's age in ticks (moho's `time -
+    /// material.x`): the effect techniques, and the UEF build cube, whose
+    /// texture scrolls by it. (Any other technique's instances carry 0.)
+    pub fn timed(&self) -> bool {
+        self.shading.timed() || self.build == Some(BuildShader::UefBuildCube)
+    }
+
+    /// Casts no sun shadow: shield bubbles are see-through (moho's shield
+    /// techniques have no shadow pass); nor the effect techniques but the
+    /// cloaks; nor does the border round the map.
+    pub fn shadowless(&self) -> bool {
+        self.effect || !crate::engine::api::mesh::casts_shadow(self.shading, self.build)
+    }
+
+    /// Its row of the frame's asset table, as level `level` of `family`.
+    fn row(&self, family: u32, level: u32) -> AssetRow {
+        use super::frame_compute::asset as flag;
+        let on = |on: bool, bit: u32| if on { bit } else { 0 };
+        let flags = flag::READY
+            | on(self.wreck, flag::WRECK)
+            | on(self.cutout, flag::CUTOUT)
+            | on(self.effect, flag::EFFECT)
+            | on(self.scrolling, flag::SCROLLS)
+            | on(self.build.is_some(), flag::BUILD)
+            | on(self.build.is_none() && self.shading.is_shield(), flag::SHIELD)
+            | on(self.shadowless(), flag::NO_SHADOW)
+            | on(self.timed(), flag::TIMED)
+            | (self.vertex_motion as u32) << flag::MOTION_SHIFT
+            | self.build.map_or(0, |b| b as u32) << flag::STYLE_SHIFT
+            | level << flag::LEVEL_SHIFT;
+        AssetRow { index_count: self.index_count, first_index: self.first_index, base_vertex: self.base_vertex, flags, technique: self.technique_value(), shading: self.shading as u8 as f32, radius: self.radius, family }
+    }
+}
+
+/// The skeletons, clips and clip bindings the GPU poses bones from
+/// (`pose.wesl` documents the layout): one buffer of four-float words,
+/// appended as models and clips load, and a small index (where each clip
+/// is; which binding a family's skeleton has to a clip) rewritten when
+/// either is added.
+pub struct PoseStore {
+    data: Vec<[f32; 4]>,
+    uploaded: usize,
+    buffer: wgpu::Buffer,
+    index: wgpu::Buffer,
+    index_stale: bool,
+    /// Each clip's place in `data`, by clip index (`NONE`: not loaded).
+    clips: Vec<u32>,
+    /// (Family, clip) -> the binding's place in `data`.
+    bindings: std::collections::BTreeMap<(u32, u32), u32>,
+    /// Counts the times a buffer was remade (`Scene` binds them again).
+    generation: u64,
+}
+
+impl PoseStore {
+    fn new(device: &wgpu::Device) -> Self {
+        Self { data: Vec::new(), uploaded: 0, buffer: Self::data_buffer(device, 1024), index: Self::index_buffer(device, 16), index_stale: true, clips: Vec::new(), bindings: Default::default(), generation: 0 }
+    }
+
+    fn data_buffer(device: &wgpu::Device, words: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor { label: Some("models: skeletons + clips"), size: words as u64 * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+    }
+
+    fn index_buffer(device: &wgpu::Device, words: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor { label: Some("models: clip index"), size: words as u64 * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+    }
+
+    /// The buffers the frame's pose pass binds, and a count of the times
+    /// either was remade.
+    pub fn buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer, u64) {
+        (&self.buffer, &self.index, self.generation)
+    }
+
+    fn add_skeleton(&mut self, skeleton: &rts_core_engine::render_pose::Skeleton) -> u32 {
+        if skeleton.is_empty() {
+            return super::frame_compute::NONE;
+        }
+        let at = self.data.len() as u32;
+        skeleton.pack(&mut self.data);
+        at
+    }
+
+    fn add_clip(&mut self, index: u32, clip: &Clip) {
+        if self.clips.len() <= index as usize {
+            self.clips.resize(index as usize + 1, super::frame_compute::NONE);
+        }
+        self.clips[index as usize] = self.data.len() as u32;
+        rts_core_engine::render_pose::pack_clip(clip, &mut self.data);
+        self.index_stale = true;
+    }
+
+    fn add_binding(&mut self, family: u32, clip: u32, binding: &[Option<u32>]) {
+        self.bindings.insert((family, clip), self.data.len() as u32);
+        rts_core_engine::render_pose::pack_binding(binding, &mut self.data);
+        self.index_stale = true;
+    }
+
+    /// The index as `pose.wesl` reads it: the clip count, the binding
+    /// table's size, each clip's place, then the table (open addressed:
+    /// family, clip, binding).
+    fn index_words(&self) -> Vec<u32> {
+        const NONE: u32 = super::frame_compute::NONE;
+        let size = (self.bindings.len() * 2).next_power_of_two().max(1);
+        let mut words = vec![self.clips.len() as u32, size as u32];
+        words.extend_from_slice(&self.clips);
+        let table = words.len();
+        words.resize(table + size * 3, NONE);
+        for (&(family, clip), &at) in &self.bindings {
+            let mut h = (family.wrapping_mul(0x9E37_79B1) ^ clip.wrapping_mul(0x85EB_CA6B)) as usize & (size - 1);
+            while words[table + h * 3] != NONE {
+                h = (h + 1) & (size - 1);
+            }
+            words[table + h * 3..table + h * 3 + 3].copy_from_slice(&[family, clip, at]);
+        }
+        words
+    }
+
+    /// What was added since the last call, to the GPU.
+    fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.data.len() as u64 * 16 > self.buffer.size() {
+            self.buffer = Self::data_buffer(device, self.data.len().next_power_of_two());
+            self.uploaded = 0;
+            self.generation += 1;
+        }
+        if self.uploaded < self.data.len() {
+            queue.write_buffer(&self.buffer, self.uploaded as u64 * 16, bytemuck::cast_slice(&self.data[self.uploaded..]));
+            self.uploaded = self.data.len();
+        }
+        if std::mem::take(&mut self.index_stale) {
+            let words = self.index_words();
+            if words.len() as u64 * 4 > self.index.size() {
+                self.index = Self::index_buffer(device, words.len().next_power_of_two());
+                self.generation += 1;
+            }
+            queue.write_buffer(&self.index, 0, bytemuck::cast_slice(&words));
+        }
+    }
 }
 
 /// Every mesh's vertices and indices in a few big buffers, appended as the
@@ -165,21 +299,120 @@ impl Geometry {
 
 /// What a render pass has bound of the model store, so consecutive draws
 /// skip the binds they share ([`Models::begin`] starts one).
-#[derive(Default)]
-pub struct Bound {
+pub struct Bound<'a> {
+    data: super::frame_compute::MeshData<'a>,
     chunk: Option<u32>,
     mesh: Option<u32>,
+    /// Group 2 is the CPU's authored instances (else the frame's lists).
+    authored: Option<bool>,
 }
 
 /// See [`Models::view`].
 pub struct ModelsView<'a> {
+    force_lod: Option<u8>,
+    assets: &'a [Option<RenderAsset>],
     slots: &'a [Slot],
     interface_slots: &'a [Slot],
     clips: &'a [ClipSlot],
-    bindings: &'a std::collections::BTreeMap<(u32, u32), Vec<Option<u32>>>,
+    bindings: &'a std::collections::BTreeMap<(u32, u32), Arc<[Option<u32>]>>,
+}
+
+/// What placing something on a drawn mesh's bone reads of the models: the
+/// store's view ([`ModelsView`]) on the present thread, an owned copy
+/// ([`MeshLookup`]) in a tick's job.
+pub trait Meshes: Sync {
+    /// [`ModelsView::level`].
+    fn level(&self, index: u32, distance: f32) -> Option<u32>;
+    /// A loaded mesh's bounding radius.
+    fn radius(&self, index: u32) -> Option<f32>;
+    /// The skeleton that poses mesh family `family` ([`ModelsView::family_model`]'s).
+    fn skeleton(&self, family: u32) -> Option<&rts_core_engine::render_pose::Skeleton>;
+    /// [`ModelsView::clip_for`].
+    fn clip_for(&self, mesh: u32, clip: u32) -> Option<(&Clip, &[Option<u32>])>;
+}
+
+impl Meshes for ModelsView<'_> {
+    fn level(&self, index: u32, distance: f32) -> Option<u32> {
+        ModelsView::level(self, index, distance)
+    }
+    fn radius(&self, index: u32) -> Option<f32> {
+        self.ready(index).map(|m| m.radius)
+    }
+    fn skeleton(&self, family: u32) -> Option<&rts_core_engine::render_pose::Skeleton> {
+        self.family_model(family).map(|m| m.skeleton.as_ref())
+    }
+    fn clip_for(&self, mesh: u32, clip: u32) -> Option<(&Clip, &[Option<u32>])> {
+        ModelsView::clip_for(self, mesh, clip)
+    }
+}
+
+/// The sim's meshes as [`Meshes`] reads them, owned: a tick's job places
+/// effects on bones while the frames use the store ([`Models::lookup`]).
+/// Skeletons, clips and bindings are shared with the store, not copied.
+#[derive(Default)]
+pub struct MeshLookup {
+    force_lod: Option<u8>,
+    /// Per mesh: its run of `levels` (start, count; none: not a family).
+    lods: Vec<Option<(u32, u32)>>,
+    /// (Cutoff, level's mesh), nearest first.
+    levels: Vec<(f32, u32)>,
+    /// Per mesh, once loaded: its radius and skeleton.
+    ready: Vec<Option<(f32, Arc<rts_core_engine::render_pose::Skeleton>)>>,
+    clips: Vec<Option<Arc<Clip>>>,
+    bindings: std::collections::BTreeMap<(u32, u32), Arc<[Option<u32>]>>,
+}
+
+impl MeshLookup {
+    fn levels_of(&self, index: u32) -> Option<&[(f32, u32)]> {
+        let (start, count) = (*self.lods.get(index as usize)?)?;
+        Some(&self.levels[start as usize..(start + count) as usize])
+    }
+}
+
+impl Meshes for MeshLookup {
+    fn level(&self, index: u32, distance: f32) -> Option<u32> {
+        let Some(levels) = self.levels_of(index).filter(|l| !l.is_empty()) else { return Some(index) };
+        if let Some(level) = self.force_lod {
+            return Some(levels[(level as usize).min(levels.len() - 1)].1);
+        }
+        levels.iter().find(|(cutoff, _)| distance <= *cutoff).map(|&(_, m)| m)
+    }
+    fn radius(&self, index: u32) -> Option<f32> {
+        Some(self.ready.get(index as usize)?.as_ref()?.0)
+    }
+    fn skeleton(&self, family: u32) -> Option<&rts_core_engine::render_pose::Skeleton> {
+        let ready = |i: u32| self.ready.get(i as usize)?.as_ref().map(|r| r.1.as_ref());
+        ready(family).or_else(|| self.levels_of(family).unwrap_or(&[]).iter().find_map(|&(_, level)| ready(level)))
+    }
+    fn clip_for(&self, mesh: u32, clip: u32) -> Option<(&Clip, &[Option<u32>])> {
+        Some((self.clips.get(clip as usize)?.as_deref()?, self.bindings.get(&(mesh, clip))?.as_ref()))
+    }
 }
 
 impl<'a> ModelsView<'a> {
+    /// The first loaded level of mesh family `family`, nearest first: the
+    /// model whose skeleton poses the family (its levels are rebound to
+    /// their first's bones: `MeshData::rebind`).
+    pub fn family_model(&self, family: u32) -> Option<&'a GpuModel> {
+        let levels = self.assets.get(family as usize)?.as_ref().map_or(&[][..], |a| a.lods.as_slice());
+        self.ready(family).or_else(|| levels.iter().find_map(|&(_, level)| self.ready(level)))
+    }
+
+    /// The level of detail of mesh family `index` drawn at `distance` along
+    /// the view from the camera (the mesh blueprint's `LODCutoff`s): that
+    /// level's mesh, `None` beyond the last cutoff (not drawn). The CPU's
+    /// twin of `table.wesl` `mesh_level`.
+    pub fn level(&self, index: u32, distance: f32) -> Option<u32> {
+        let Some(a) = self.assets.get(index as usize).and_then(Option::as_ref) else { return Some(index) };
+        if a.lods.is_empty() {
+            return Some(index);
+        }
+        if let Some(level) = self.force_lod {
+            return Some(a.lods[(level as usize).min(a.lods.len() - 1)].1);
+        }
+        a.lods.iter().find(|(cutoff, _)| distance <= *cutoff).map(|&(_, m)| m)
+    }
+
     fn slot(&self, index: u32) -> Option<&'a Slot> {
         match index.checked_sub(INTERFACE_BASE) {
             Some(k) => self.interface_slots.get(k as usize),
@@ -198,9 +431,11 @@ impl<'a> ModelsView<'a> {
         matches!(self.slot(index), Some(Slot::Failed))
     }
 
+    /// Clip `clip` and its binding to mesh family `mesh`'s skeleton, once
+    /// both are loaded and bound.
     pub fn clip_for(&self, mesh: u32, clip: u32) -> Option<(&'a Clip, &'a [Option<u32>])> {
         let Some(ClipSlot::Ready(c)) = self.clips.get(clip as usize) else { return None };
-        Some((c.as_ref(), self.bindings.get(&(mesh, clip))?.as_slice()))
+        Some((c.as_ref(), self.bindings.get(&(mesh, clip))?.as_ref()))
     }
 }
 
@@ -228,13 +463,18 @@ enum Done {
 /// A worker's decoded files.
 struct Loaded {
     index: u32,
-    mesh: std::io::Result<MeshData>,
+    /// `None`: its textures only, loaded again for a ready model (the
+    /// Texture Detail changed).
+    mesh: Option<std::io::Result<MeshData>>,
     /// Uploaded by the loader ([`super::texture_load`]).
     albedo: Option<wgpu::TextureView>,
     specteam: Option<wgpu::TextureView>,
     normals: Option<wgpu::TextureView>,
     secondary: Option<wgpu::TextureView>,
     lookup: Option<wgpu::TextureView>,
+    /// The levels its textures were loaded without (`ren_MipSkipLevels`
+    /// when the load started).
+    skip: u32,
 }
 
 pub struct Models {
@@ -247,6 +487,9 @@ pub struct Models {
     interface_slots: Vec<Slot>,
     interface_index: std::collections::HashMap<(String, String, u8), u32>,
     vfs: Option<Arc<RwLock<Vfs>>>,
+    /// `eng_ForceLOD`: every mesh drawn at this level of detail (its last
+    /// where it has fewer), whatever the camera's distance.
+    pub force_lod: Option<u8>,
     /// Bounding boxes (mesh space, rest pose: min xyz, max xyz) of the sim's
     /// meshes loaded since last taken ([`Models::take_new_bounds`]): the
     /// main thread's picking and drag selection test them.
@@ -258,29 +501,45 @@ pub struct Models {
     gpu: (wgpu::Device, wgpu::Queue),
     /// The textures many models share (lookup, build), loaded once.
     shared: super::texture_load::Cache,
-    /// Every texture goes through `shared`, which another head's models
-    /// load through too (each head's scene has its own models; their
-    /// textures are loaded once between them).
-    share_all: bool,
     done_tx: Sender<Done>,
     done_rx: Receiver<Done>,
     clips: Vec<ClipSlot>,
     /// Each clip's file, by clip index (a clip changed on disk loads again).
     clip_paths: Vec<String>,
-    /// Per (mesh, clip): each mesh bone's clip bone.
-    bindings: std::collections::BTreeMap<(u32, u32), Vec<Option<u32>>>,
+    /// Per (mesh family, clip): each bone of the family's skeleton's clip
+    /// bone.
+    bindings: std::collections::BTreeMap<(u32, u32), Arc<[Option<u32>]>>,
+    /// The last [`MeshLookup`] made, and what it was made of (`version`,
+    /// `posing`, `force_lod`).
+    lookup: Option<(u64, u64, Option<u8>, Arc<MeshLookup>)>,
+    /// Counts the clips loaded and bound (what `version` doesn't count of
+    /// what a [`MeshLookup`] holds).
+    posing: u64,
+    /// (Family, clip) pairs pose ops have named that aren't bound yet (the
+    /// clip or the family's model still loading).
+    unbound: Vec<(u32, u32)>,
+    /// The skeletons, clips and bindings on the GPU.
+    pub pose: PoseStore,
+    /// Counts the changes to what [`Models::tables`] gives.
+    version: u64,
     /// Draw calls this frame (the status bar; `Scene::draw` resets it).
     pub draws: std::cell::Cell<u32>,
     geometry: Geometry,
-    pub(super) palette_layout: wgpu::BindGroupLayout,
-    palette: wgpu::Buffer,
-    palette_capacity: usize,
-    palette_group: wgpu::BindGroup,
+    /// Group 2 of the pipelines (`FrameCompute::mesh_layout`).
+    mesh_layout: wgpu::BindGroupLayout,
     /// Meshes / albedo textures that failed to load (render-state tests).
     failures: Vec<String>,
     /// The GPU samples BC1-3 directly.
     bc: bool,
+    /// `ren_MipSkipLevels`: each texture's largest levels left out at load.
+    skip: u32,
     pub(super) layout: wgpu::BindGroupLayout,
+    /// What the pipelines are built over, kept to build them again when
+    /// the mounted files bring mesh techniques of their own.
+    globals_layout: wgpu::BindGroupLayout,
+    formats: (wgpu::TextureFormat, wgpu::TextureFormat),
+    /// The mods' techniques linked into the pipelines' shader.
+    mod_shaders: super::mod_shaders::ModShaders,
     sampler: wgpu::Sampler,
     /// Stand-ins for a texture that failed to load: white albedo, no team
     /// colour / specular.
@@ -291,6 +550,11 @@ pub struct Models {
     /// Closed meshes (back faces culled) and alpha-tested two-sided ones.
     pub pipeline: wgpu::RenderPipeline,
     pub cutout_pipeline: wgpu::RenderPipeline,
+    /// The same two for the water's reflection pass: the scene mirrored in
+    /// the water's surface (so front faces wind the other way), written
+    /// whole, alpha included (the water's mask of what is reflected).
+    pub mirror_pipeline: wgpu::RenderPipeline,
+    pub mirror_cutout_pipeline: wgpu::RenderPipeline,
     /// Effect overlays: two-sided, blended, no depth writes.
     pub effect_pipeline: wgpu::RenderPipeline,
     /// The build placement ghost (FAF's `UnitPlace` technique).
@@ -300,16 +564,206 @@ pub struct Models {
     secondary_layout: wgpu::BindGroupLayout,
     pub build_pipeline: wgpu::RenderPipeline,
     pub build_overlay_pipeline: wgpu::RenderPipeline,
+    /// The same, blending the overlay's alpha into the glow (UEF, Cybran:
+    /// `AlphaBlend_SrcAlpha_InvSrcAlpha_Write_RGBA`).
+    pub build_overlay_glow_pipeline: wgpu::RenderPipeline,
     pub build_cube_pipeline: wgpu::RenderPipeline,
+    /// The cube at Low Fidelity (`UEFBuildCube_LowFidelity`): its block sets
+    /// no depth state, so the depth stays written (the structure inside it
+    /// fails the depth test: the real game's Low cube hides it).
+    pub build_cube_low_pipeline: wgpu::RenderPipeline,
     /// Shield bubbles (`fs_shield`): blended, the Cybran second pass, and
     /// the additive Seraphim one.
     pub shield_pipeline: wgpu::RenderPipeline,
+    /// `ShieldFill`: the bubbles' front faces into the depth, no colour.
+    pub shield_fill_pipeline: wgpu::RenderPipeline,
     pub shield_offset_pipeline: wgpu::RenderPipeline,
     pub shield_add_pipeline: wgpu::RenderPipeline,
     /// Effect techniques after the water (see [`Models::effect_pipeline`]).
     effect_pipelines: [wgpu::RenderPipeline; 7],
 }
 
+/// The models' pipelines: one set per shader module (the built-in one, or it
+/// with mods' techniques linked in).
+struct Pipelines {
+    pipeline: wgpu::RenderPipeline,
+    cutout_pipeline: wgpu::RenderPipeline,
+    mirror_pipeline: wgpu::RenderPipeline,
+    mirror_cutout_pipeline: wgpu::RenderPipeline,
+    effect_pipeline: wgpu::RenderPipeline,
+    place_pipeline: wgpu::RenderPipeline,
+    build_pipeline: wgpu::RenderPipeline,
+    build_overlay_pipeline: wgpu::RenderPipeline,
+    build_overlay_glow_pipeline: wgpu::RenderPipeline,
+    build_cube_pipeline: wgpu::RenderPipeline,
+    build_cube_low_pipeline: wgpu::RenderPipeline,
+    shield_pipeline: wgpu::RenderPipeline,
+    shield_fill_pipeline: wgpu::RenderPipeline,
+    shield_offset_pipeline: wgpu::RenderPipeline,
+    shield_add_pipeline: wgpu::RenderPipeline,
+    effect_pipelines: [wgpu::RenderPipeline; 7],
+}
+
+/// The pipelines of the models' shader `wgsl`, over the models' bind group
+/// layouts.
+#[allow(clippy::too_many_arguments)]
+fn pipelines(device: &wgpu::Device, wgsl: &str, globals: &wgpu::BindGroupLayout, layout: &wgpu::BindGroupLayout, mesh_layout: &wgpu::BindGroupLayout, secondary_layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Pipelines {
+    let shader = crate::render::shader_module(device, "models: shader", wgsl);
+    let pipeline_layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some("models: pipeline layout"), bind_group_layouts: &[Some(globals), Some(layout), Some(mesh_layout)], immediate_size: 0 });
+    let build_layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor {
+        label: Some("models: build pipeline layout"),
+        bind_group_layouts: &[Some(globals), Some(layout), Some(mesh_layout), Some(secondary_layout)],
+        immediate_size: 0,
+    });
+    use super::globals::GlowWrite;
+    let blended_pipeline = |label: &str, layout: &wgpu::PipelineLayout, cull: Option<wgpu::Face>, depth_write: bool, compare: wgpu::CompareFunction, blend: wgpu::BlendState, glow: GlowWrite, (vs, fs): (&str, &str)| crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some(vs),
+            buffers: &VERTEX_LAYOUTS,
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some(fs),
+            targets: &super::globals::scene_targets(format, Some(blend), glow),
+            compilation_options: Default::default(),
+        }),
+        // Triangles wind counter-clockwise about their stored normals in
+        // this (right-handed) view.
+        primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Ccw, cull_mode: cull, ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth,
+            depth_write_enabled: Some(depth_write),
+            depth_compare: Some(compare),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let pipeline_with = |label: &str, layout: &wgpu::PipelineLayout, cull: Option<wgpu::Face>, depth_write: bool, compare: wgpu::CompareFunction, glow: GlowWrite, entry: (&str, &str)| blended_pipeline(label, layout, cull, depth_write, compare, wgpu::BlendState::ALPHA_BLENDING, glow, entry);
+    let pipeline = |label, cull, depth_write, glow, entry| pipeline_with(label, &pipeline_layout, cull, depth_write, wgpu::CompareFunction::Less, glow, entry);
+    let build_pipeline = pipeline_with("models: build", &build_layout, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Less, GlowWrite::Keep, ("vs_build", "fs_build"));
+    let build_overlay_pipeline = pipeline_with("models: build overlay", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build_overlay"));
+    let build_overlay_glow_pipeline = pipeline_with("models: build overlay (glow)", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_build", "fs_build_overlay"));
+    let build_cube_pipeline = pipeline_with("models: UEF build cube", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build"));
+    let build_cube_low_pipeline = pipeline_with("models: UEF build cube (Low)", &build_layout, Some(wgpu::Face::Back), true, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build"));
+    // Shields (moho's scheme, `mesh.fx` ~7501-7713): each bubble's
+    // second, depth-only mesh (`MeshZ`, technique `ShieldFill`,
+    // `SortOrder` 999) writes its front faces into the depth first;
+    // then every shield's colour pass (`SortOrder` 1000) draws both
+    // faces, blended, writing no depth (`Rasterizer_Cull_None`,
+    // `Depth_Enable_LessEqual_Write_None`). So only the outer surface
+    // of overlapping bubbles shows, once: no rims inside other bubbles,
+    // no doubled tint. The Seraphim bubble adds
+    // (`AlphaBlend_SrcAlpha_One`). (Their alpha blends into the glow
+    // too: `Write_RGBA`.)
+    let shield_pipeline = pipeline_with("models: shield", &pipeline_layout, None, false, wgpu::CompareFunction::LessEqual, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_mesh", "fs_shield"));
+    let shield_offset_pipeline = pipeline_with("models: shield offset", &pipeline_layout, None, false, wgpu::CompareFunction::LessEqual, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_shield_offset", "fs_shield"));
+    // `ShieldFill`: `AlphaBlend_Disable_Write_None`, `Rasterizer_Cull_CW`
+    // (front faces), `Depth_Enable` (LessEqual, writing).
+    let shield_fill_pipeline = crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
+        label: Some("models: shield fill (depth only)"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_mesh"), buffers: &VERTEX_LAYOUTS, compilation_options: Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_fill"),
+            targets: &[
+                Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::empty() }),
+                Some(wgpu::ColorTargetState { format: super::globals::GLOW_FORMAT, blend: None, write_mask: wgpu::ColorWrites::empty() }),
+            ],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Ccw, cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let shield_add_pipeline = {
+        let add = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+        };
+        crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
+            label: Some("models: shield (additive)"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_mesh"), buffers: &VERTEX_LAYOUTS, compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shield"),
+                // `AlphaBlend_SrcAlpha_One_Write_RGB`: no alpha write,
+                // so nothing goes into the glow (bloom).
+                targets: &super::globals::scene_targets(format, Some(add), GlowWrite::Keep),
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    // Effect techniques after the water, by `EffectPass` (`fs_effect`).
+    let effect_pipelines = {
+        use wgpu::{BlendComponent as C, BlendFactor as F, BlendOperation as O, CompareFunction as Z};
+        let alpha = wgpu::BlendState::ALPHA_BLENDING;
+        let add = wgpu::BlendState { color: C { src_factor: F::SrcAlpha, dst_factor: F::One, operation: O::Add }, alpha: C { src_factor: F::Zero, dst_factor: F::One, operation: O::Add } };
+        let premultiplied = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        let fx = ("vs_mesh", "fs_effect");
+        let back = Some(wgpu::Face::Back);
+        [
+            blended_pipeline("models: effect alpha", &pipeline_layout, back, false, Z::LessEqual, alpha, GlowWrite::Keep, fx),
+            blended_pipeline("models: effect alpha + depth", &pipeline_layout, back, true, Z::Less, alpha, GlowWrite::Keep, fx),
+            blended_pipeline("models: effect alpha two-sided", &pipeline_layout, None, false, Z::LessEqual, alpha, GlowWrite::Blend(alpha), fx),
+            blended_pipeline("models: effect additive", &pipeline_layout, back, false, Z::LessEqual, add, GlowWrite::Blend(add), fx),
+            blended_pipeline("models: effect premultiplied", &pipeline_layout, back, false, Z::LessEqual, premultiplied, GlowWrite::Blend(premultiplied), fx),
+            blended_pipeline("models: effect overlay", &pipeline_layout, back, false, Z::LessEqual, alpha, GlowWrite::Blend(alpha), ("vs_overlay", "fs_effect")),
+            // `Depth_Disable`, `Write_RGB`: order feedback over everything.
+            blended_pipeline("models: order feedback", &pipeline_layout, back, false, Z::Always, alpha, GlowWrite::Keep, ("vs_feedback", "fs_effect")),
+        ]
+    };
+    Pipelines {
+    // Opaque meshes write their glow; alpha-tested and effect meshes
+    // keep what's behind (`Write_RGB`).
+    pipeline: pipeline("models: opaque", Some(wgpu::Face::Back), true, GlowWrite::Replace, MESH),
+    cutout_pipeline: pipeline("models: cutout", None, true, GlowWrite::Keep, MESH),
+    mirror_pipeline: blended_pipeline("models: opaque, mirrored in the water", &pipeline_layout, Some(wgpu::Face::Front), true, wgpu::CompareFunction::Less, wgpu::BlendState::REPLACE, GlowWrite::Keep, MESH),
+    mirror_cutout_pipeline: blended_pipeline("models: cutout, mirrored in the water", &pipeline_layout, None, true, wgpu::CompareFunction::Less, wgpu::BlendState::REPLACE, GlowWrite::Keep, MESH),
+    effect_pipeline: pipeline("models: effect (no technique)", None, false, GlowWrite::Keep, MESH),
+    // `UnitPlace_LowFidelity`: blended, back faces culled, depth
+    // tested and written (`Depth_Enable_Less`), so the ghost shows
+    // its outer surface only; the alpha blended too (`Write_RGBA`).
+    place_pipeline: pipeline("models: placement ghost", Some(wgpu::Face::Back), true, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_place", "fs_place")),
+    build_pipeline,
+    build_overlay_pipeline,
+    build_overlay_glow_pipeline,
+    build_cube_pipeline,
+    build_cube_low_pipeline,
+    shield_pipeline,
+    shield_fill_pipeline,
+    shield_offset_pipeline,
+    shield_add_pipeline,
+    effect_pipelines,
+    }
+}
 /// A 1x1 texture of one colour (a stand-in where a texture is missing).
 pub(super) fn solid(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, rgba: [u8; 4], format: wgpu::TextureFormat) -> wgpu::TextureView {
     let tex = device.create_texture_with_data(
@@ -340,6 +794,8 @@ pub(super) fn texture_format(format: Format, srgb: bool) -> wgpu::TextureFormat 
         (Format::Bc2, false) => F::Bc2RgbaUnorm,
         (Format::Bc3, true) => F::Bc3RgbaUnormSrgb,
         (Format::Bc3, false) => F::Bc3RgbaUnorm,
+        (Format::Bc7, true) => F::Bc7RgbaUnormSrgb,
+        (Format::Bc7, false) => F::Bc7RgbaUnorm,
         (Format::Rgba8, true) => F::Rgba8UnormSrgb,
         (Format::Rgba8, false) => F::Rgba8Unorm,
         (Format::Bgra8, true) => F::Bgra8UnormSrgb,
@@ -382,10 +838,12 @@ pub(super) fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, t: &dds
     Some(tex.create_view(&wgpu::TextureViewDescriptor { label: Some(label), ..Default::default() }))
 }
 
-/// The models' texture sampler: `mip_skip` is `ren_MipSkipLevels` (FAF's
-/// Texture Detail: 0 high, 1 medium, 2 low), the finest mip levels never
-/// sampled.
-fn model_sampler(device: &wgpu::Device, mip_skip: u32) -> wgpu::Sampler {
+/// The models' texture sampler (`ren_MipSkipLevels` leaves levels out at
+/// load instead: [`Models::set_mip_skip`]): trilinear, no anisotropy, as
+/// `mesh.fx`'s samplers state (`MinFilter = LINEAR`). (Anisotropic
+/// filtering left the UEF shield's 32-fold tiled noise grainier than the
+/// real game draws it.)
+fn model_sampler(device: &wgpu::Device) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("models: sampler"),
         address_mode_u: wgpu::AddressMode::Repeat,
@@ -393,8 +851,6 @@ fn model_sampler(device: &wgpu::Device, mip_skip: u32) -> wgpu::Sampler {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
-        lod_min_clamp: mip_skip as f32,
-        anisotropy_clamp: 4,
         ..Default::default()
     })
 }
@@ -423,14 +879,6 @@ fn secondary_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sample
     })
 }
 
-fn palette_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor { label: Some("models: bone palette"), size: (capacity * 64) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
-}
-
-fn palette_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("models: bone palette"), layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }] })
-}
-
 /// First index of the interface's meshes ([`Models::interface_mesh`]).
 pub const INTERFACE_BASE: u32 = 1 << 30;
 
@@ -438,14 +886,14 @@ pub const INTERFACE_BASE: u32 = 1 << 30;
 /// `base`: for a far level of detail, its LOD0's `.scm`, whose bones the
 /// mesh is rebound to ([`MeshData::rebind`]).
 #[allow(clippy::too_many_arguments)]
-fn load(gpu: &(wgpu::Device, wgpu::Queue), shared: &super::texture_load::Cache, share_all: bool, vfs: &RwLock<Vfs>, index: u32, asset: &RenderAsset, base: Option<&str>, bc: bool) -> Loaded {
+fn load(gpu: &(wgpu::Device, wgpu::Queue), shared: &super::texture_load::Cache, vfs: &RwLock<Vfs>, index: u32, asset: &RenderAsset, base: Option<&str>, bc: bool, skip: u32, with_mesh: bool) -> Loaded {
     let _s = rts_core_engine::prof_span!("load model");
     let read = |path: &str| vfs.read().ok().and_then(|v| v.read(path).ok());
-    let mut mesh = match read(&asset.mesh) {
+    let mut mesh = with_mesh.then(|| match read(&asset.mesh) {
         Some(b) => scm::read_mesh(&b),
         None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, asset.mesh.clone())),
-    };
-    if let (Ok(m), Some(base)) = (&mut mesh, base.filter(|b| !b.eq_ignore_ascii_case(&asset.mesh)))
+    });
+    if let (Some(Ok(m)), Some(base)) = (&mut mesh, base.filter(|b| !b.eq_ignore_ascii_case(&asset.mesh)))
         && let Some(Ok(bones)) = read(base).map(|b| scm::read_bones(&b))
     {
         m.rebind(bones);
@@ -454,9 +902,9 @@ fn load(gpu: &(wgpu::Device, wgpu::Queue), shared: &super::texture_load::Cache, 
     // are submitted as they load, before another model can use them).
     let mut encoder = gpu.0.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(&format!("upload: model textures {}", asset.mesh)) });
     let loaded = {
-        let Ok(vfs) = vfs.read() else { return Loaded { index, mesh, albedo: None, specteam: None, normals: None, secondary: None, lookup: None } };
-        let shared = |path: &str, srgb: bool, label: &str| shared.load(&gpu.0, &gpu.1, &vfs, path, srgb, bc, label);
-        let mut texture = |path: &str, srgb: bool, label: &str| if share_all { shared(path, srgb, label) } else { super::texture_load::load_into(&gpu.0, &gpu.1, &mut encoder, &vfs, path, srgb, bc, label) };
+        let Ok(vfs) = vfs.read() else { return Loaded { index, mesh, albedo: None, specteam: None, normals: None, secondary: None, lookup: None, skip } };
+        let shared = |path: &str, srgb: bool, label: &str| shared.load(&gpu.0, &gpu.1, &vfs, path, srgb, bc, skip, label);
+        let mut texture = |path: &str, srgb: bool, label: &str| super::texture_load::load_into(&gpu.0, &gpu.1, &mut encoder, &vfs, path, srgb, bc, skip, label);
         Loaded {
             index,
             albedo: texture(&asset.albedo, true, "albedo"),
@@ -465,6 +913,7 @@ fn load(gpu: &(wgpu::Device, wgpu::Queue), shared: &super::texture_load::Cache, 
             secondary: asset.secondary.as_deref().and_then(|p| shared(p, true, "build secondary")),
             lookup: asset.lookup.as_deref().and_then(|p| shared(p, false, "lookup")),
             mesh,
+            skip,
         }
     };
     gpu.1.submit([encoder.finish()]);
@@ -483,142 +932,36 @@ impl Models {
         self.bounds.get(index as usize).copied().flatten()
     }
 
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, mesh_layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
         let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
             count: None,
         };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("models: textures layout"),
             entries: &[tex_entry(0), tex_entry(1), wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None }, tex_entry(3), tex_entry(4)],
         });
-        let sampler = model_sampler(device, 0);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("models: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let palette_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("models: bone palette layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            }],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("models: pipeline layout"), bind_group_layouts: &[Some(globals), Some(&layout), Some(&palette_layout)], immediate_size: 0 });
-        let secondary_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let sampler = model_sampler(device);
+        let secondary_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("models: build texture layout"),
             entries: &[tex_entry(0), wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None }],
         });
-        let build_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("models: build pipeline layout"),
-            bind_group_layouts: &[Some(globals), Some(&layout), Some(&palette_layout), Some(&secondary_layout)],
-            immediate_size: 0,
-        });
-        use super::globals::GlowWrite;
-        let blended_pipeline = |label: &str, layout: &wgpu::PipelineLayout, cull: Option<wgpu::Face>, depth_write: bool, compare: wgpu::CompareFunction, blend: wgpu::BlendState, glow: GlowWrite, (vs, fs): (&str, &str)| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some(vs),
-                buffers: &VERTEX_LAYOUTS,
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(fs),
-                targets: &super::globals::scene_targets(format, Some(blend), glow),
-                compilation_options: Default::default(),
-            }),
-            // Triangles wind counter-clockwise about their stored normals in
-            // this (right-handed) view.
-            primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Ccw, cull_mode: cull, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth,
-                depth_write_enabled: Some(depth_write),
-                depth_compare: Some(compare),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let pipeline_with = |label: &str, layout: &wgpu::PipelineLayout, cull: Option<wgpu::Face>, depth_write: bool, compare: wgpu::CompareFunction, glow: GlowWrite, entry: (&str, &str)| blended_pipeline(label, layout, cull, depth_write, compare, wgpu::BlendState::ALPHA_BLENDING, glow, entry);
-        let pipeline = |label, cull, depth_write, glow, entry| pipeline_with(label, &pipeline_layout, cull, depth_write, wgpu::CompareFunction::Less, glow, entry);
-        let build_pipeline = pipeline_with("models: build", &build_layout, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Less, GlowWrite::Keep, ("vs_build", "fs_build"));
-        let build_overlay_pipeline = pipeline_with("models: build overlay", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build_overlay"));
-        let build_cube_pipeline = pipeline_with("models: UEF build cube", &build_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Keep, ("vs_build", "fs_build"));
-        // Shields: blended over everything, no depth writes; front faces
-        // only (FAF's `ShieldFill` depth pass does that); the Seraphim
-        // bubble adds (`AlphaBlend_SrcAlpha_One`).
-        // (Their alpha blends into the glow too: `Write_RGBA`.)
-        let shield_pipeline = pipeline_with("models: shield", &pipeline_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_mesh", "fs_shield"));
-        let shield_offset_pipeline = pipeline_with("models: shield offset", &pipeline_layout, Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, GlowWrite::Blend(wgpu::BlendState::ALPHA_BLENDING), ("vs_shield_offset", "fs_shield"));
-        let shield_add_pipeline = {
-            let add = wgpu::BlendState {
-                color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-                alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-            };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("models: shield (additive)"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_mesh"), buffers: &VERTEX_LAYOUTS, compilation_options: Default::default() },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_shield"),
-                    // `AlphaBlend_SrcAlpha_One_Write_RGB`: no alpha write,
-                    // so nothing goes into the glow (bloom).
-                    targets: &super::globals::scene_targets(format, Some(add), GlowWrite::Keep),
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Ccw, cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        // Effect techniques after the water, by `EffectPass` (`fs_effect`).
-        let effect_pipelines = {
-            use wgpu::{BlendComponent as C, BlendFactor as F, BlendOperation as O, CompareFunction as Z};
-            let alpha = wgpu::BlendState::ALPHA_BLENDING;
-            let add = wgpu::BlendState { color: C { src_factor: F::SrcAlpha, dst_factor: F::One, operation: O::Add }, alpha: C { src_factor: F::Zero, dst_factor: F::One, operation: O::Add } };
-            let premultiplied = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
-            let fx = ("vs_mesh", "fs_effect");
-            let back = Some(wgpu::Face::Back);
-            [
-                blended_pipeline("models: effect alpha", &pipeline_layout, back, false, Z::LessEqual, alpha, GlowWrite::Keep, fx),
-                blended_pipeline("models: effect alpha + depth", &pipeline_layout, back, true, Z::Less, alpha, GlowWrite::Keep, fx),
-                blended_pipeline("models: effect alpha two-sided", &pipeline_layout, None, false, Z::LessEqual, alpha, GlowWrite::Blend(alpha), fx),
-                blended_pipeline("models: effect additive", &pipeline_layout, back, false, Z::LessEqual, add, GlowWrite::Blend(add), fx),
-                blended_pipeline("models: effect premultiplied", &pipeline_layout, back, false, Z::LessEqual, premultiplied, GlowWrite::Blend(premultiplied), fx),
-                blended_pipeline("models: effect overlay", &pipeline_layout, back, false, Z::LessEqual, alpha, GlowWrite::Blend(alpha), ("vs_overlay", "fs_effect")),
-                // `Depth_Disable`, `Write_RGB`: order feedback over everything.
-                blended_pipeline("models: order feedback", &pipeline_layout, back, false, Z::Always, alpha, GlowWrite::Keep, ("vs_feedback", "fs_effect")),
-            ]
-        };
+        let p = pipelines(device, SHADER, globals, &layout, mesh_layout, &secondary_layout, format, depth);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let palette_capacity = 1024;
-        let palette = palette_buffer(device, palette_capacity);
-        let palette_group = palette_bind_group(device, &palette_layout, &palette);
         Self {
             clips: Vec::new(),
             clip_paths: Vec::new(),
             bindings: Default::default(),
+            lookup: None,
+            posing: 0,
+            unbound: Vec::new(),
+            pose: PoseStore::new(device),
+            version: 0,
             draws: Default::default(),
             geometry: Geometry { chunks: Vec::new() },
-            palette_layout,
-            palette,
-            palette_capacity,
-            palette_group,
+            mesh_layout: mesh_layout.clone(),
             failures: Vec::new(),
             assets: Vec::new(),
             slots: Vec::new(),
@@ -626,37 +969,75 @@ impl Models {
             interface_slots: Vec::new(),
             interface_index: Default::default(),
             vfs: None,
+            force_lod: None,
             new_bounds: Vec::new(),
             bounds: Vec::new(),
             gpu: (device.clone(), queue.clone()),
             shared: Default::default(),
-            share_all: false,
             done_tx,
             done_rx,
             bc: device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+            skip: 0,
             white: solid(device, queue, "models: white (missing albedo)", [255; 4], wgpu::TextureFormat::Rgba8UnormSrgb),
             plain_spec: solid(device, queue, "models: black (missing spec / lookup)", [0; 4], wgpu::TextureFormat::Rgba8Unorm),
             flat_normals: solid(device, queue, "models: flat normals (missing)", [128, 128, 255, 128], wgpu::TextureFormat::Rgba8Unorm),
             layout,
+            globals_layout: globals.clone(),
+            formats: (format, depth),
+            mod_shaders: Default::default(),
             sampler,
-            // Opaque meshes write their glow; alpha-tested and effect meshes
-            // keep what's behind (`Write_RGB`).
-            pipeline: pipeline("models: opaque", Some(wgpu::Face::Back), true, GlowWrite::Replace, MESH),
-            cutout_pipeline: pipeline("models: cutout", None, true, GlowWrite::Keep, MESH),
-            effect_pipeline: pipeline("models: effect (no technique)", None, false, GlowWrite::Keep, MESH),
-            // `UnitPlace_LowFidelity`: blended, back faces culled, depth
-            // tested and written (`Depth_Enable_Less`), so the ghost shows
-            // its outer surface only.
-            place_pipeline: pipeline("models: placement ghost", Some(wgpu::Face::Back), true, GlowWrite::Keep, ("vs_place", "fs_place")),
+            pipeline: p.pipeline,
+            cutout_pipeline: p.cutout_pipeline,
+            mirror_pipeline: p.mirror_pipeline,
+            mirror_cutout_pipeline: p.mirror_cutout_pipeline,
+            effect_pipeline: p.effect_pipeline,
+            place_pipeline: p.place_pipeline,
             secondary_layout,
-            build_pipeline,
-            build_overlay_pipeline,
-            build_cube_pipeline,
-            shield_pipeline,
-            shield_offset_pipeline,
-            shield_add_pipeline,
-            effect_pipelines,
+            build_pipeline: p.build_pipeline,
+            build_overlay_pipeline: p.build_overlay_pipeline,
+            build_overlay_glow_pipeline: p.build_overlay_glow_pipeline,
+            build_cube_pipeline: p.build_cube_pipeline,
+            build_cube_low_pipeline: p.build_cube_low_pipeline,
+            shield_pipeline: p.shield_pipeline,
+            shield_fill_pipeline: p.shield_fill_pipeline,
+            shield_offset_pipeline: p.shield_offset_pipeline,
+            shield_add_pipeline: p.shield_add_pipeline,
+            effect_pipelines: p.effect_pipelines,
         }
+    }
+
+    /// Takes the mounted files' mesh techniques (`mod_shaders::load`): the
+    /// pipelines are built again from the shader with them linked in (or
+    /// from the built-in one, when there were some and now are none), and
+    /// the loaded meshes that name one draw with it.
+    pub fn set_mod_shaders(&mut self, device: &wgpu::Device, mods: super::mod_shaders::ModShaders) {
+        if mods == self.mod_shaders {
+            return;
+        }
+        let p = pipelines(device, mods.wgsl.as_deref().unwrap_or(SHADER), &self.globals_layout, &self.layout, &self.mesh_layout, &self.secondary_layout, self.formats.0, self.formats.1);
+        self.pipeline = p.pipeline;
+        self.cutout_pipeline = p.cutout_pipeline;
+        self.mirror_pipeline = p.mirror_pipeline;
+        self.mirror_cutout_pipeline = p.mirror_cutout_pipeline;
+        self.effect_pipeline = p.effect_pipeline;
+        self.place_pipeline = p.place_pipeline;
+        self.build_pipeline = p.build_pipeline;
+        self.build_overlay_pipeline = p.build_overlay_pipeline;
+        self.build_overlay_glow_pipeline = p.build_overlay_glow_pipeline;
+        self.build_cube_pipeline = p.build_cube_pipeline;
+        self.build_cube_low_pipeline = p.build_cube_low_pipeline;
+        self.shield_pipeline = p.shield_pipeline;
+        self.shield_fill_pipeline = p.shield_fill_pipeline;
+        self.shield_offset_pipeline = p.shield_offset_pipeline;
+        self.shield_add_pipeline = p.shield_add_pipeline;
+        self.effect_pipelines = p.effect_pipelines;
+        for slot in self.slots.iter_mut().chain(&mut self.interface_slots) {
+            if let Slot::Ready(model) = slot {
+                model.mod_technique = model.technique.as_deref().and_then(|name| mods.id(name));
+            }
+        }
+        self.mod_shaders = mods;
+        self.version += 1;
     }
 
     /// The pipeline an effect technique's after-water pass draws with.
@@ -696,14 +1077,170 @@ impl Models {
                 self.slots.resize_with(i + 1, || Slot::Idle);
             }
             self.assets[i] = Some(asset);
+            self.version += 1;
         }
+    }
+
+    /// The sim's meshes as a tick's job reads them ([`MeshLookup`]): made
+    /// again only when a mesh was named or loaded, a clip loaded or bound,
+    /// or the forced level changed.
+    pub fn lookup(&mut self) -> Arc<MeshLookup> {
+        if let Some((version, posing, force, made)) = &self.lookup
+            && (*version, *posing, *force) == (self.version, self.posing, self.force_lod)
+        {
+            return made.clone();
+        }
+        let mut made = MeshLookup { force_lod: self.force_lod, bindings: self.bindings.clone(), ..Default::default() };
+        for asset in &self.assets {
+            made.lods.push(asset.as_ref().map(|a| {
+                let start = made.levels.len() as u32;
+                made.levels.extend_from_slice(&a.lods);
+                (start, a.lods.len() as u32)
+            }));
+        }
+        made.ready = self.slots.iter().map(|s| if let Slot::Ready(m) = s { Some((m.radius, m.skeleton.clone())) } else { None }).collect();
+        made.clips = self.clips.iter().map(|c| if let ClipSlot::Ready(c) = c { Some(c.clone()) } else { None }).collect();
+        let made = Arc::new(made);
+        self.lookup = Some((self.version, self.posing, self.force_lod, made.clone()));
+        made
+    }
+
+    /// Counts the changes to what [`Models::tables`] gives: a mesh named,
+    /// loaded, failed or set to load again, the mods' techniques.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The levels of detail of mesh family `index` as the frame's passes
+    /// take them: (cutoff, asset) nearest first, each asset once (a level
+    /// whose mesh isn't there keeps drawing the one before: its cutoff is
+    /// that one's), `LEVELS` at most (the nearest, and the last). One
+    /// level that always draws for a mesh without levels.
+    pub fn levels(&self, index: u32) -> Vec<(f32, u32)> {
+        let lods = self.asset(index).map_or(&[][..], |a| a.lods.as_slice());
+        let mut levels: Vec<(f32, u32)> = Vec::with_capacity(lods.len().max(1));
+        for &(cutoff, asset) in lods {
+            match levels.last_mut() {
+                Some(last) if last.1 == asset => last.0 = cutoff,
+                _ => levels.push((cutoff, asset)),
+            }
+        }
+        if levels.is_empty() {
+            levels.push((f32::MAX, index));
+        }
+        if levels.len() > LEVELS {
+            let last = levels[levels.len() - 1];
+            levels.truncate(LEVELS - 1);
+            levels.push(last);
+        }
+        levels
+    }
+
+    /// The store as the frame's compute passes read it
+    /// (`frame_compute.rs`): a family per sim mesh (its levels of detail;
+    /// none for a mesh that is another's level) and an asset per mesh (the
+    /// sim's by index, then the interface's). `first_only`: every family
+    /// draws at its first level whatever the distance (tests that read
+    /// bones); `eng_ForceLOD` likewise picks one level.
+    pub fn tables(&self, first_only: bool) -> (Vec<FamilyRow>, Vec<AssetRow>) {
+        const NONE: u32 = super::frame_compute::NONE;
+        let n = self.assets.len();
+        let mut families = vec![FamilyRow::zeroed(); n];
+        let mut assets = vec![AssetRow { family: NONE, ..Default::default() }; n + self.interface_slots.len()];
+        let mut is_level = vec![false; n];
+        for (i, a) in self.assets.iter().enumerate() {
+            for &(_, level) in a.as_ref().map_or(&[][..], |a| a.lods.as_slice()) {
+                if level as usize != i && (level as usize) < n {
+                    is_level[level as usize] = true;
+                }
+            }
+        }
+        for i in (0..n).filter(|&i| self.assets[i].is_some() && !is_level[i]) {
+            let index = i as u32;
+            let mut levels = self.levels(index);
+            let past = if first_only || self.force_lod.is_some() { f32::MAX } else { levels[levels.len() - 1].0 };
+            if first_only {
+                levels = vec![(f32::MAX, index)];
+            } else if let Some(forced) = self.force_lod {
+                // The forced level, with the first to stand in while it
+                // loads (never picked itself: nothing is that near).
+                let level = levels[(forced as usize).min(levels.len() - 1)].1;
+                levels = if level == index { vec![(f32::MAX, index)] } else { vec![(f32::MIN, index), (f32::MAX, level)] };
+            }
+            let row = &mut families[i];
+            for (k, &(cutoff, asset)) in levels.iter().enumerate() {
+                (row.cutoffs[k], row.assets[k]) = (cutoff, asset);
+                if let Some(m) = self.ready(asset) {
+                    assets[asset as usize] = m.row(index, k as u32);
+                } else if let Some(a) = assets.get_mut(asset as usize) {
+                    a.family = index;
+                }
+            }
+            let skeleton = self.view().family_model(index);
+            row.meta = [levels.len() as u32, skeleton.map_or(NONE, |m| m.pose_at), skeleton.map_or(0, |m| m.skeleton.len() as u32), 0];
+            row.past = [past, 0.0, 0.0, 0.0];
+        }
+        for (k, slot) in self.interface_slots.iter().enumerate() {
+            if let Slot::Ready(m) = slot {
+                assets[n + k] = m.row(NONE, 0);
+            }
+        }
+        (families, assets)
+    }
+
+    /// Where mesh `index` is in the asset table ([`Models::tables`]).
+    pub fn asset_index(&self, index: u32) -> u32 {
+        match index.checked_sub(INTERFACE_BASE) {
+            Some(k) => self.assets.len() as u32 + k,
+            None => index,
+        }
+    }
+
+    /// Pose ops named these (family, clip) pairs for the first time: each
+    /// clip is loaded and bound to the family's skeleton
+    /// ([`Models::bind_pending`]).
+    pub fn want_clips(&mut self, pairs: &[(u32, u32)]) {
+        self.unbound.extend_from_slice(pairs);
+    }
+
+    /// Binds the (family, clip) pairs waiting whose clip and model are
+    /// loaded by now, and sends what the pose store gained to the GPU.
+    pub fn bind_pending(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let mut waiting = std::mem::take(&mut self.unbound);
+        waiting.retain(|&(family, clip)| {
+            self.request_clip(clip);
+            let clip_ready = match self.clips.get(clip as usize) {
+                Some(ClipSlot::Ready(c)) => c.clone(),
+                // (Gone or failed: never bound.)
+                Some(ClipSlot::Failed) | None => return false,
+                _ => return true,
+            };
+            let Some(model) = self.view().family_model(family) else {
+                // (Waits for the model, unless it never loads.)
+                return !self.view().failed(family);
+            };
+            let binding = model.skeleton.bind(&clip_ready);
+            if self.pose.clips.get(clip as usize).is_none_or(|&at| at == super::frame_compute::NONE) {
+                self.pose.add_clip(clip, &clip_ready);
+            }
+            self.pose.add_binding(family, clip, &binding);
+            self.bindings.insert((family, clip), binding.into());
+            self.posing += 1;
+            false
+        });
+        self.unbound = waiting;
+        self.pose.flush(device, queue);
     }
 
     /// Files changed on disk (`--enable-disk-watch`; lowercase VFS paths):
     /// every model using one as its mesh or a texture, and every clip from
     /// one, loads again when next drawn (a model is a box until then).
     pub fn reload(&mut self, changed: &[String]) {
-        let hit = |p: &str| !p.is_empty() && changed.iter().any(|c| *c == crate::engine::vfs::normalise(p));
+        // (A texture's `.bc7.dds` override counts as the texture.)
+        let hit = |p: &str| {
+            let p = crate::engine::vfs::normalise(p);
+            !p.is_empty() && changed.iter().any(|c| *c == p || dds::bc7_sibling(&p).as_deref() == Some(c.as_str()))
+        };
         for p in changed {
             self.shared.forget(p);
         }
@@ -727,20 +1264,25 @@ impl Models {
             }
         }
         if !stale.is_empty() || !stale_clips.is_empty() {
-            self.bindings.retain(|(m, c), _| !stale.contains(m) && !stale_clips.contains(c));
+            // (Their bindings are made again from the new files. A family
+            // is stale with any of its levels: its skeleton may be one's.)
+            let stale_family = |f: u32| stale.contains(&f) || self.asset(f).is_some_and(|a| a.lods.iter().any(|l| stale.contains(&l.1)));
+            let again: Vec<(u32, u32)> = self.bindings.keys().copied().filter(|&(m, c)| stale_family(m) || stale_clips.contains(&c)).collect();
+            for key in &again {
+                self.bindings.remove(key);
+                self.pose.bindings.remove(key);
+            }
+            for &c in &stale_clips {
+                if let Some(at) = self.pose.clips.get_mut(c as usize) {
+                    *at = super::frame_compute::NONE;
+                }
+            }
+            self.pose.index_stale = true;
+            self.unbound.extend(again);
+            self.posing += 1;
+            self.version += 1;
             tracing::info!(models = stale.len(), clips = stale_clips.len(), "disk watch: reloading models");
         }
-    }
-
-    /// The level of detail of mesh `index` to draw at `distance` along the
-    /// view from the camera (the mesh blueprint's `LODCutoff`s): `Some(index)` of that
-    /// level's mesh, `None` beyond the last cutoff (not drawn).
-    pub fn lod(&self, index: u32, distance: f32) -> Option<u32> {
-        let Some(a) = self.asset(index) else { return Some(index) };
-        if a.lods.is_empty() {
-            return Some(index);
-        }
-        a.lods.iter().find(|(cutoff, _)| distance <= *cutoff).map(|&(_, m)| m)
     }
 
     /// Starts loading every level of detail of every known mesh (tests:
@@ -753,29 +1295,34 @@ impl Models {
         }
     }
 
-    /// `ren_MipSkipLevels`: samples every model from `skip` mips down (the
-    /// textures stay loaded whole, so a change rebinds them, no reload).
-    pub fn set_mip_skip(&mut self, device: &wgpu::Device, skip: u32) {
-        self.sampler = model_sampler(device, skip);
-        let (layout, secondary_layout, sampler) = (&self.layout, &self.secondary_layout, &self.sampler);
+    /// The texture detail in use (`set_mip_skip`).
+    #[cfg(test)]
+    pub fn mip_skip(&self) -> u32 {
+        self.skip
+    }
+
+    /// `ren_MipSkipLevels`: every texture loads without its `skip` largest
+    /// levels, as moho's do, so they never take GPU memory (a 2048 texture
+    /// at 1 takes a quarter). A change loads every ready model's textures
+    /// again, each drawn with its old ones until the new are in.
+    pub fn set_mip_skip(&mut self, skip: u32) {
+        if skip == self.skip {
+            return;
+        }
+        self.skip = skip;
+        self.shared.keep_skip(skip);
+        let loaded: Vec<u32> = (0..self.slots.len() as u32).chain((0..self.interface_slots.len() as u32).map(|k| INTERFACE_BASE + k)).filter(|&i| matches!(self.slot(i), Some(Slot::Ready(_)))).collect();
+        tracing::info!(skip, models = loaded.len(), "texture detail: reloading the drawn models' textures");
+        for i in loaded {
+            self.spawn_load(i, false);
+        }
+        // (A failed one may load at another detail: it's tried again.)
         for slot in self.slots.iter_mut().chain(&mut self.interface_slots) {
-            if let Slot::Ready(m) = slot {
-                m.textures = texture_group(device, layout, sampler, &m.views, &m.name);
-                m.secondary = m.secondary_view.as_ref().map(|v| secondary_group(device, secondary_layout, sampler, v, &m.name));
+            if matches!(slot, Slot::Failed) {
+                *slot = Slot::Idle;
             }
         }
-    }
-
-    /// Loads every texture through `cache` from now on: a second head's
-    /// models share it, so each texture is in GPU memory once.
-    pub fn share_textures(&mut self, cache: super::texture_load::Cache) {
-        self.shared = cache;
-        self.share_all = true;
-    }
-
-    /// The texture cache shared with another head, if any.
-    pub fn texture_share(&self) -> Option<super::texture_load::Cache> {
-        self.share_all.then(|| self.shared.clone())
+        self.version += 1;
     }
 
     /// The model for mesh `index`, starting its load on first request.
@@ -783,14 +1330,9 @@ impl Models {
         match self.slot(index)? {
             Slot::Ready(_) => {}
             Slot::Idle => {
-                let (Some(vfs), Some(asset)) = (self.vfs.clone(), self.asset(index).cloned()) else { return None };
-                *self.slot_mut(index)? = Slot::Loading;
-                // A far level of detail: the LOD0 mesh it belongs to.
-                let base = self.assets.iter().enumerate().find_map(|(i, a)| a.as_ref().filter(|a| i as u32 != index && a.lods.iter().any(|l| l.1 == index)).map(|a| a.mesh.clone()));
-                let (tx, bc, gpu, shared, share_all) = (self.done_tx.clone(), self.bc, self.gpu.clone(), self.shared.clone(), self.share_all);
-                rayon::spawn(move || {
-                    let _ = tx.send(Done::Model(load(&gpu, &shared, share_all, &vfs, index, &asset, base.as_deref(), bc)));
-                });
+                if self.spawn_load(index, true) {
+                    *self.slot_mut(index)? = Slot::Loading;
+                }
                 return None;
             }
             Slot::Loading | Slot::Failed => return None,
@@ -799,6 +1341,20 @@ impl Models {
             Slot::Ready(m) => Some(m),
             _ => None,
         }
+    }
+
+    /// Starts loading mesh `index` on a worker (`with_mesh`, else only its
+    /// textures); false if it can't (no VFS or asset). The slot is left as
+    /// it is.
+    fn spawn_load(&self, index: u32, with_mesh: bool) -> bool {
+        let (Some(vfs), Some(asset)) = (self.vfs.clone(), self.asset(index).cloned()) else { return false };
+        // A far level of detail: the LOD0 mesh it belongs to.
+        let base = self.assets.iter().enumerate().find_map(|(i, a)| a.as_ref().filter(|a| i as u32 != index && a.lods.iter().any(|l| l.1 == index)).map(|a| a.mesh.clone()));
+        let (tx, bc, skip, gpu, shared) = (self.done_tx.clone(), self.bc, self.skip, self.gpu.clone(), self.shared.clone());
+        super::spawn_load(move || {
+            let _ = tx.send(Done::Model(load(&gpu, &shared, &vfs, index, &asset, base.as_deref(), bc, skip, with_mesh)));
+        });
+        true
     }
 
     /// The model index of an interface mesh by its files and technique,
@@ -819,6 +1375,7 @@ impl Models {
         };
         let (specteam, normals) = (named("_specteam.dds"), named("_normalsts.dds"));
         self.interface_assets.push(RenderAsset {
+            technique: None,
             mesh: key.0.clone(),
             albedo: key.1.clone(),
             specteam,
@@ -832,10 +1389,12 @@ impl Models {
             shading,
             scrolling: false,
             vertex_motion: Default::default(),
+            sort_order: 0,
             lods: Vec::new(),
         });
         self.interface_slots.push(Slot::Idle);
         self.interface_index.insert(key, i);
+        self.version += 1;
         i
     }
 
@@ -897,33 +1456,11 @@ impl Models {
         });
     }
 
-    /// Makes sure mesh `mesh`'s binding to clip `clip` is cached (once both
-    /// are loaded).
-    pub fn bind(&mut self, mesh: u32, clip: u32) {
-        if self.bindings.contains_key(&(mesh, clip)) {
-            return;
-        }
-        let (Some(Slot::Ready(m)), Some(ClipSlot::Ready(c))) = (self.slot(mesh), self.clips.get(clip as usize)) else { return };
-        let b = m.skeleton.bind(c);
-        self.bindings.insert((mesh, clip), b);
-    }
-
-    /// Uploads this frame's bone palette.
-    pub fn upload_palette(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, palette: &[[[f32; 4]; 4]]) {
-        if palette.len() > self.palette_capacity {
-            self.palette_capacity = palette.len().next_power_of_two();
-            self.palette = palette_buffer(device, self.palette_capacity);
-            self.palette_group = palette_bind_group(device, &self.palette_layout, &self.palette);
-        }
-        if !palette.is_empty() {
-            queue.write_buffer(&self.palette, 0, bytemuck::cast_slice(palette));
-        }
-    }
-
     /// A read-only view of the store to share across threads (the store
-    /// itself can't be: its loader channel), for the pose pass.
+    /// itself can't be: its loader channel): the particles' placing reads
+    /// skeletons and clips through it.
     pub fn view(&self) -> ModelsView<'_> {
-        ModelsView { slots: &self.slots, interface_slots: &self.interface_slots, clips: &self.clips, bindings: &self.bindings }
+        ModelsView { force_lod: self.force_lod, assets: &self.assets, slots: &self.slots, interface_slots: &self.interface_slots, clips: &self.clips, bindings: &self.bindings }
     }
 
     /// The model for mesh `index` if it is loaded (no load request).
@@ -941,6 +1478,7 @@ impl Models {
             let l = match self.done_rx.try_recv() {
                 Ok(Done::Model(l)) => l,
                 Ok(Done::Clip(i, clip)) => {
+                    self.posing += 1;
                     self.clips[i as usize] = match clip {
                         Ok(c) => ClipSlot::Ready(Arc::new(c)),
                         Err(e) => {
@@ -954,11 +1492,28 @@ impl Models {
                 Err(_) => break,
             };
             let index = l.index;
+            // Started before the Texture Detail changed: load it again.
+            if l.skip != self.skip {
+                if !self.spawn_load(index, l.mesh.is_some())
+                    && let Some(slot) = self.slot_mut(index)
+                {
+                    *slot = Slot::Idle;
+                }
+                continue;
+            }
             let asset = self.asset(index).cloned();
             let asset = asset.as_ref();
             let (wreck, cutout, effect) = asset.map_or((false, false, false), |a| (a.wreck, a.cutout, a.effect));
             let build = asset.and_then(|a| a.build);
-            let loaded = match l.mesh {
+            let Some(mesh) = l.mesh else {
+                // New textures for a ready model.
+                let (textures, secondary) = self.texture_groups(device, asset, build.is_some(), [l.albedo, l.specteam, l.normals, l.lookup], l.secondary);
+                if let Some(Slot::Ready(m)) = self.slot_mut(index) {
+                    (m.textures, m.secondary) = (textures, secondary);
+                }
+                continue;
+            };
+            let loaded = match mesh {
                 Ok(mesh) if !mesh.indices.is_empty() => {
                     if index < INTERFACE_BASE {
                         let mut b = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
@@ -990,50 +1545,29 @@ impl Models {
                     if indices.len() % 2 == 1 {
                         indices.push(0);
                     }
-                    let albedo = l.albedo;
-                    if albedo.is_none() {
-                        let path = asset.map_or("?", |a| a.albedo.as_str());
-                        let name = asset.map_or("?", |a| a.mesh.as_str());
-                        tracing::warn!("model {name}: albedo {path} not found (white stand-in)");
-                        self.failures.push(format!("albedo {path}"));
-                    }
-                    let (spec, normals, lookup) = (l.specteam, l.normals, l.lookup);
-                    let views = [
-                        albedo.unwrap_or_else(|| self.white.clone()),
-                        spec.unwrap_or_else(|| self.plain_spec.clone()),
-                        normals.unwrap_or_else(|| self.flat_normals.clone()),
-                        lookup.unwrap_or_else(|| self.plain_spec.clone()),
-                    ];
-                    let name = asset.map_or("?", |a| a.mesh.as_str()).to_owned();
-                    let textures = texture_group(device, &self.layout, &self.sampler, &views, &name);
-                    let secondary_view = build.map(|_| {
-                        let view = l.secondary.clone();
-                        if view.is_none() {
-                            self.failures.push(format!("secondary {}", asset.and_then(|a| a.secondary.as_deref()).unwrap_or("?")));
-                        }
-                        view.unwrap_or_else(|| self.white.clone())
-                    });
-                    let secondary = secondary_view.as_ref().map(|v| secondary_group(device, &self.secondary_layout, &self.sampler, v, &name));
+                    let (textures, secondary) = self.texture_groups(device, asset, build.is_some(), [l.albedo, l.specteam, l.normals, l.lookup], l.secondary);
                     let (chunk, base_vertex, first_index) = self.geometry.push(device, queue, &verts, &indices);
+                    let skeleton = Arc::new(rts_core_engine::render_pose::Skeleton::new(&mesh.bones));
                     Slot::Ready(GpuModel {
-                        name,
+                        pose_at: self.pose.add_skeleton(&skeleton),
                         chunk,
                         base_vertex,
                         first_index,
                         index_count: mesh.indices.len() as u32,
                         textures,
-                        views,
-                        secondary_view,
                         wreck,
                         cutout,
                         effect,
                         build,
                         secondary,
                         shading: asset.map_or(Default::default(), |a| a.shading),
+                        mod_technique: asset.and_then(|a| a.technique.as_deref()).and_then(|name| self.mod_shaders.id(name)),
+                        technique: asset.and_then(|a| a.technique.clone()),
                         scrolling: asset.is_some_and(|a| a.scrolling),
                         vertex_motion: asset.map_or(Default::default(), |a| a.vertex_motion),
+                        sort_order: asset.map_or(0, |a| a.sort_order),
                         radius: mesh.positions.iter().map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()).fold(0.0, f32::max),
-                        skeleton: rts_core_engine::render_pose::Skeleton::new(&mesh.bones),
+                        skeleton,
                     })
                 }
                 Ok(_) => {
@@ -1049,24 +1583,56 @@ impl Models {
             if let Some(slot) = self.slot_mut(index) {
                 *slot = loaded;
             }
+            self.version += 1;
         }
+        self.pose.flush(device, queue);
     }
 
-    /// Starts drawing models in `pass` from `instances`: binds what every
-    /// draw shares (the bone palette, the instance buffer). Call again after
-    /// a pipeline of another layout (water, particles, the order lines) has
-    /// been used in the pass, with group 0; the returned state tracks the
-    /// per-mesh binds.
-    pub fn begin<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, instances: &'a wgpu::Buffer) -> Bound {
-        pass.set_bind_group(2, &self.palette_group, &[]);
-        pass.set_vertex_buffer(1, instances.slice(..));
-        Bound::default()
+    /// A loaded model's texture bind groups (and its build secondary's, if
+    /// it has a build-in technique), fallbacks standing in for those that
+    /// failed: `views` are its albedo, spec-team, normals and lookup.
+    fn texture_groups(&mut self, device: &wgpu::Device, asset: Option<&RenderAsset>, build: bool, views: [Option<wgpu::TextureView>; 4], secondary: Option<wgpu::TextureView>) -> (wgpu::BindGroup, Option<wgpu::BindGroup>) {
+        let name = asset.map_or("?", |a| a.mesh.as_str());
+        let [albedo, spec, normals, lookup] = views;
+        if albedo.is_none() {
+            let path = asset.map_or("?", |a| a.albedo.as_str());
+            tracing::warn!("model {name}: albedo {path} not found (white stand-in)");
+            self.failures.push(format!("albedo {path}"));
+        }
+        let views = [
+            albedo.unwrap_or_else(|| self.white.clone()),
+            spec.unwrap_or_else(|| self.plain_spec.clone()),
+            normals.unwrap_or_else(|| self.flat_normals.clone()),
+            lookup.unwrap_or_else(|| self.plain_spec.clone()),
+        ];
+        let textures = texture_group(device, &self.layout, &self.sampler, &views, name);
+        let secondary = build.then(|| {
+            if secondary.is_none() {
+                self.failures.push(format!("secondary {}", asset.and_then(|a| a.secondary.as_deref()).unwrap_or("?")));
+            }
+            let view = secondary.unwrap_or_else(|| self.white.clone());
+            secondary_group(device, &self.secondary_layout, &self.sampler, &view, name)
+        });
+        (textures, secondary)
     }
 
-    /// Draws `instances[range]` of model `index` (pipeline already set),
-    /// binding only what the last draw in `bound` did not.
-    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bound: &mut Bound, index: u32, range: std::ops::Range<u32>) {
-        let Some(m) = self.ready(index) else { return };
+    /// Starts drawing models from the frame's mesh data: the returned state
+    /// tracks what the pass has bound. Call again after a pipeline of
+    /// another layout (water, particles, the order lines) has been used in
+    /// the pass, with group 0.
+    pub fn begin<'a>(&'a self, data: super::frame_compute::MeshData<'a>) -> Bound<'a> {
+        Bound { data, chunk: None, mesh: None, authored: None }
+    }
+
+    /// Binds what a draw of model `index` needs that the last draw in
+    /// `bound` did not: its geometry's chunk, its textures, and group 2
+    /// (the frame's lists, or the CPU's `authored` instances).
+    fn bind<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bound: &mut Bound<'a>, index: u32, authored: bool) -> Option<&'a GpuModel> {
+        let m = self.ready(index)?;
+        if bound.authored != Some(authored) {
+            pass.set_bind_group(2, if authored { bound.data.authored } else { bound.data.lists }, &[]);
+            bound.authored = Some(authored);
+        }
         if bound.chunk != Some(m.chunk) {
             let c = &self.geometry.chunks[m.chunk as usize];
             pass.set_vertex_buffer(0, c.vertices.slice(..));
@@ -1080,7 +1646,28 @@ impl Models {
             }
             bound.mesh = Some(index);
         }
-        pass.draw_indexed(m.first_index..m.first_index + m.index_count, m.base_vertex, range);
         self.draws.set(self.draws.get() + 1);
+        Some(m)
+    }
+
+    /// Draws model `index`'s bucket of world view `view`'s mesh list `list`
+    /// (pipeline already set): the instances the frame's compute passes
+    /// listed for it, none if none.
+    pub fn draw_bucket<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bound: &mut Bound<'a>, index: u32, view: usize, list: usize) {
+        if self.bind(pass, bound, index, false).is_some() {
+            pass.draw_indexed_indirect(bound.data.args, bound.data.bucket(view, list, index));
+        }
+    }
+
+    /// Draws the authored instances `range` (`FrameCompute::set_authored`)
+    /// of model `index` (pipeline already set).
+    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bound: &mut Bound<'a>, index: u32, range: std::ops::Range<u32>) {
+        if let Some(m) = self.bind(pass, bound, index, true) {
+            pass.draw_indexed(m.first_index..m.first_index + m.index_count, m.base_vertex, range);
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "shader_lab.rs"]
+mod shader_lab;

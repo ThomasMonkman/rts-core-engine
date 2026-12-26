@@ -9,7 +9,19 @@ local data = {}
 rawset(_G, '__engine_unit_objects', objects)
 rawset(_G, '__engine_unit_data', data)
 
-local function d(self) return data[self._id] end
+-- The beat the engine is on: a held unit's basics written in an earlier one
+-- are written again from this beat's snapshot when first read (the engine
+-- doesn't rewrite every held unit each beat).
+local beat = 0
+function __engine_units_beat(n) beat = n end
+
+-- Unit `id`'s data, its basics this beat's.
+local function fresh(id)
+    local u = data[id]
+    if u and u.stamp ~= beat then __engine_refresh_unit(id) end
+    return u
+end
+local function d(self) return fresh(self._id) end
 
 methods.GetEntityId = function(self) return tostring(self._id) end
 methods.GetUnitId = function(self) local u = d(self) return u and u.bp end
@@ -28,7 +40,25 @@ methods.GetFractionComplete = function(self) local u = d(self) return u and u.bu
 methods.GetPosition = function(self) local u = d(self) return u and Vector(u.x, u.y, u.z) or Vector(0, 0, 0) end
 methods.GetInterpolatedPosition = methods.GetPosition
 methods.IsDead = function(self) return d(self) == nil end
-methods.IsIdle = function(self) local u = d(self) return not (u and u.queue and u.queue[1]) end
+-- No orders, by the latest snapshot's (every unit's, as moho's UserUnit
+-- replicates its queue whether selected or not; the details' `queue` is only
+-- the selected units', and is kept after they are deselected).
+methods.IsIdle = function(self)
+    local u = d(self)
+    if u == nil then return true end
+    local busy = __engine_unit_busy(self._id)
+    if busy then return false end
+    -- The details' queue holds orders the sim hasn't shown yet (predicted at
+    -- issue): current only while the unit is selected (or before any
+    -- snapshot).
+    if u.queue and u.queue[1] then
+        if busy == nil then return false end
+        for _, s in __engine_selection or {} do
+            if s._id == self._id then return false end
+        end
+    end
+    return true
+end
 methods.IsInCategory = function(self, category)
     local u = d(self)
     local cat = categories[category]
@@ -143,20 +173,19 @@ end
 methods.IsAutoMode = function(self) local u = d(self) return u and u.autoMode or false end
 methods.IsAutoSurfaceMode = function(self) local u = d(self) return u and u.autoSurface or false end
 methods.IsRepeatQueue = function(self) return self._repeat == true end
--- Unit settings sent to the sim like orders (`__engine_ui_orders`); the
+-- Unit settings sent to the sim like orders (`ui/orders.rs`); the
 -- repeat flag is remembered here for `IsRepeatQueue`.
 methods.ProcessInfo = function(self, command, value)
     local on = value == true or value == 'true'
-    local orders = rawget(_G, '__engine_ui_orders')
     if command == 'SetRepeatQueue' then
         self._repeat = on
-        table.insert(orders, { units = { self }, toggle = 'repeat', value = on and 1 or 0 })
+        __engine_unit_setting(self, 'repeat', on and 1 or 0)
     elseif command == 'SetPaused' then
         SetPaused({ self }, on)
     elseif command == 'SetFireState' then
         SetFireState({ self }, value)
     elseif command == 'PlayNoStagingPlatformsVO' or command == 'PlayBusyStagingPlatformsVO' then
-        table.insert(orders, { units = { self }, toggle = 'vo', value = command == 'PlayBusyStagingPlatformsVO' and 1 or 0 })
+        __engine_unit_setting(self, 'vo', command == 'PlayBusyStagingPlatformsVO' and 1 or 0)
     end
 end
 methods.IsStunned = function(self) local u = d(self) return u and u.stunned or false end
@@ -226,9 +255,9 @@ function __engine_unit(id)
     return o
 end
 
---- The factory build queue the construction panel shows: its factory build
---- and upgrade orders stacked by blueprint ({id, count}, front first; the
---- sim groups them the same way, `Commands::build_groups`).
+--- The build queue the construction panel shows: a factory's builds and
+--- upgrades, an engineer's structures, stacked by blueprint ({id, count},
+--- front first; the sim groups them the same way, `command::build_groups`).
 -- The factory whose queue the construction panel shows, and that queue's
 -- last shape: when the engine's data changes it, FAF hears OnQueueChanged.
 local queueFactory, queueShape
@@ -236,7 +265,7 @@ local function factoryQueue(id)
     local out = {}
     local u = id and data[id]
     for _, c in (u and u.queue) or {} do
-        if (c.type == 'BuildFactory' or c.type == 'Upgrade') and c.blueprintId then
+        if (c.type == 'BuildFactory' or c.type == 'BuildMobile' or c.type == 'Upgrade') and c.blueprintId then
             local last = out[table.getn(out)]
             local n = math.max(c.count or 1, 1)
             if last and last.id == c.blueprintId then
@@ -272,16 +301,17 @@ function ClearCurrentFactoryForQueueDisplay()
 end
 -- The construction panel's queue edits: the shown factory's entry `index`
 -- gets `count` more (its last build) or fewer (from its back; reaching the
--- build in progress cancels it). The panel shows the change with the next
--- unit data.
+-- build in progress cancels it). The panel shows the change once it is sent
+-- (`UserVm::build_count_changed`).
 local function changeBuildCount(index, delta)
     local unit = queueFactory and GetUnitById(tostring(queueFactory))
     if not unit or not index or delta == 0 then return end
-    table.insert(rawget(_G, '__engine_ui_orders'), { units = { unit }, toggle = 'count', index = index, value = delta })
+    __engine_unit_setting(unit, 'count', delta, index)
 end
 function IncreaseBuildCountInQueue(index, count) changeBuildCount(index, math.floor(count or 1)) end
 function DecreaseBuildCountInQueue(index, count) changeBuildCount(index, -math.floor(count or 1)) end
--- Called by the engine after new unit data (`UserVm::update_units`).
+-- Called by the engine after new unit data and after the player's orders
+-- (`UserVm::check_queue`).
 function __engine_check_queue()
     if not queueFactory then return end
     local q = factoryQueue(queueFactory)
@@ -292,26 +322,9 @@ function __engine_check_queue()
     end
 end
 
--- An order the player just gave, in its units' queues until the sim's
--- confirm it (moho's UserUnit queue has it at once; ours come a snapshot or
--- a lockstep turn later). FAF reads it straight from OnCommandIssued: an
--- enhancement order's IntegrateEnhancements counts the queue's Script
--- commands against its enhancement queue and drops the ones it can't find.
--- Called by the engine (`UserVm::command_issued`), which also drops a
--- prediction the sim never confirms.
-function __engine_predict_command(ids, kind, clear)
-    for _, id in ids do
-        local u = data[id]
-        if u then
-            local q = {}
-            if not clear then
-                for _, c in u.queue or {} do table.insert(q, c) end
-            end
-            table.insert(q, { type = kind, ID = table.getn(q) + 1, x = u.x, y = u.y, z = u.z, predicted = true })
-            u.queue = q
-        end
-    end
-end
+-- Unit `id`'s data, for the engine to put the player's orders in ahead of
+-- the sim (`UserVm::command_issued`).
+__engine_unit_fresh = fresh
 
 -- Toggles as the selected units have them (the first unit's state).
 local function first(units) local u = units and units[1] return u and data[u._id] end
@@ -339,3 +352,78 @@ function GetScriptBit(units, bit)
 end
 function GetIsPaused(units) local u = first(units) return u and u.paused or false end
 function GetIsPausedOfUnit(unit) local u = unit and data[unit._id] return u and u.paused or false end
+
+-- The selected structures as a template, offsets from the first one
+-- (inferred: FAF re-centres on the first entry's footprint itself).
+function GenerateBuildTemplateFromSelection()
+    local units = EntityCategoryFilterDown(categories.STRUCTURE, GetSelectedUnits() or {})
+    if not units[1] then
+        ClearBuildTemplates()
+        return
+    end
+    local origin = units[1]:GetPosition()
+    local t = { 0, 0 }
+    local minX, maxX, minZ, maxZ = 0, 0, 0, 0
+    for i, u in units do
+        local p = u:GetPosition()
+        local x, z = p[1] - origin[1], p[3] - origin[3]
+        minX, maxX = math.min(minX, x), math.max(maxX, x)
+        minZ, maxZ = math.min(minZ, z), math.max(maxZ, z)
+        table.insert(t, { u:GetUnitId(), i, x, z })
+    end
+    t[1], t[2] = math.ceil(maxX - minX), math.ceil(maxZ - minZ)
+    SetActiveBuildTemplate(t)
+end
+
+-- A unit's rollover table, as moho builds it (FA's exe 0x847d40):
+-- the economy as whole numbers per second (the per-tick rate times
+-- 10, truncated), the rest as the unit's getters give them. Not
+-- copied: moho's 'unknown' blueprint and hidden health for units
+-- the player can't identify (the interface only has units it sees).
+local rolloverEcon = { 'energyConsumed', 'massConsumed', 'energyRequested', 'massRequested', 'energyProduced', 'massProduced' }
+local function rolloverInfo(unit)
+    local info = { blueprintId = unit:GetUnitId(), health = unit:GetHealth(), maxHealth = unit:GetMaxHealth() }
+    info.kills = unit:GetStat('KILLS', 0).Value
+    local econ = unit:GetEconData()
+    for _, k in rolloverEcon do
+        info[k] = math.floor(econ[k] or 0)
+    end
+    for k, v in unit:GetMissileInfo() do
+        info[k] = v
+    end
+    info.fuelRatio = unit:GetFuelRatio()
+    info.shieldRatio = unit:GetShieldRatio()
+    info.workProgress = unit:GetWorkProgress()
+    info.userUnit = unit
+    info.entityId = unit:GetEntityId()
+    local army = unit:GetArmy()
+    info.armyIndex = army - 1
+    local a = (rawget(_G, '__engine_armies') or {})[army]
+    info.teamColor = a and a.color
+    local name = unit:GetCustomName()
+    if name and name ~= '' then info.customName = name end
+    return info
+end
+-- The unit under the mouse (the engine sets `__engine_rollover` each
+-- frame, nil over the interface or empty ground), as moho's binding
+-- builds it (FA's exe 0x848470): the unit it works on as `focus`
+-- (`focusUpgrade` while upgrading), else the unit it guards as
+-- `guarded`, one level deep. Not copied: moho's brief `focus` for a
+-- unit it targets (blueprint and health) and `focusProp` for a prop
+-- it works on; the interface has neither.
+function GetRolloverInfo()
+    local id = rawget(_G, '__engine_rollover')
+    local unit = id and GetUnitById(id)
+    if not unit or unit:IsDead() then return nil end
+    local info = rolloverInfo(unit)
+    local focus = unit:GetFocus()
+    if focus then
+        local queue = unit:GetCommandQueue()
+        local upgrading = queue[1] and queue[1].type == 'Upgrade'
+        info[upgrading and 'focusUpgrade' or 'focus'] = rolloverInfo(focus)
+    else
+        local guarded = unit:GetGuardedEntity()
+        if guarded then info.guarded = rolloverInfo(guarded) end
+    end
+    return info
+end

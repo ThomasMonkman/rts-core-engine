@@ -253,6 +253,11 @@ pub struct Armies {
     /// Bumped on every change to how armies are shown (colours, score),
     /// likewise.
     display_version: u32,
+    /// `GameColors.ArmyColors` as ARGB, read once at start (`create_armies`):
+    /// the base game's Seraphim shader picks its falloff ramp's band by
+    /// where the army's colour stands in it ([`Armies::ramp_band`]).
+    #[serde(default)]
+    palette: Vec<u32>,
 }
 
 impl Armies {
@@ -301,6 +306,28 @@ impl Armies {
         }
     }
 
+    /// The lobby's colour list (`GameColors.ArmyColors`, ARGB).
+    pub fn set_palette(&mut self, palette: Vec<u32>) {
+        self.palette = palette;
+        self.display_version = self.display_version.wrapping_add(1);
+    }
+
+    /// The band of the Seraphim falloff ramp (the base game's `mesh.fx`
+    /// `UnitFalloffPS`, moho's per-instance `colorLookup`) an army of
+    /// colour `color` is drawn with: the colour's place in the lobby's
+    /// list, `None` for a colour not in it. Real base game
+    /// (`probe_gfx_serarmy`, `probe_gfx_serarmy2`): armies set up with
+    /// colours 3-7 show bands 2-6; recoloured by `SetArmyColor` to the
+    /// list's red or dark green they show bands 0 and 1, to colours off the
+    /// list the ramp's yellow past its ten colours. Neither `SetArmyColor`
+    /// nor `SetArmyColorIndex` keeps an index (FA exe 0x70a320 / 0x709ed0
+    /// write only the army's two colours, +0x150 / +0x154), so the engine
+    /// matches the colour; which of the two colours it matches isn't known
+    /// (the lobby sets both the same): the army colour here.
+    pub fn ramp_band(&self, color: u32) -> Option<u32> {
+        self.palette.iter().position(|&c| c == color).map(|i| i as u32)
+    }
+
     pub fn display_version(&self) -> u32 {
         self.display_version
     }
@@ -313,6 +340,17 @@ impl Armies {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The falloff ramp's band is the colour's place in the lobby's list;
+    /// a colour off the list has none.
+    #[test]
+    fn ramp_band_is_the_colour_s_place_in_the_palette() {
+        let mut armies = Armies::default();
+        armies.set_palette(vec![0xFFE8_0A0A, 0xFF00_6400, 0xFF13_1CD3]);
+        assert_eq!(armies.ramp_band(0xFF13_1CD3), Some(2));
+        assert_eq!(armies.ramp_band(0xFFE8_0A0A), Some(0));
+        assert_eq!(armies.ramp_band(0xFF13_1CD4), None);
+    }
 
     #[test]
     fn stat_triggers_fire_once_in_registration_order() {

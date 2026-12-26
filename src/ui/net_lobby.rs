@@ -13,6 +13,8 @@ use mlua::prelude::*;
 use crate::engine::sim::lua_data::LuaData;
 use crate::lua_api::shapes::{List, Shaped};
 use crate::lua_api::lua_fn;
+use crate::ui::shapes::Loose;
+use mlua::Either;
 use crate::net::core::{Event, NetCore};
 use crate::net::discovery::{BEACON_EVERY, Beacon, Found, Listener};
 use crate::net::wire::Msg;
@@ -67,6 +69,31 @@ struct MapDownloadData {
     total: Option<f64>,
     /// Why it failed (failed).
     reason: Option<String>,
+}
+
+/// How the download of one of the host's game mods from FAF's vault is
+/// going (`__mod_download`).
+#[derive(crate::lua_api::LuaTable)]
+#[allow(dead_code)]
+#[lua(name = "EngineModDownload", write_only)]
+struct ModDownloadData {
+    /// `"waiting"` (for the host's mod list, or our own mods' hashing),
+    /// `"downloading"`, `"done"` or `"failed"`.
+    state: String,
+    /// The mod's name, as the host has it.
+    name: Option<String>,
+    /// Bytes so far (downloading).
+    received: Option<f64>,
+    /// The zip's size in bytes, when the vault said (downloading).
+    total: Option<f64>,
+    /// Why it failed (failed).
+    reason: Option<String>,
+    /// Downloaded, but its files differ from the host's copy (done): the
+    /// host's launch check still names it.
+    differs: Option<bool>,
+    /// Where older copies in its way were moved, from the vault
+    /// (`mods/.replaced/<folder>.<uid>`, comma separated; done).
+    replaced: Option<String>,
 }
 
 /// A connected peer (`__net_peers`).
@@ -210,6 +237,18 @@ struct DiscoveryEvent {
     info: Option<LuaTable>,
 }
 
+/// A command from the FAF client (`__gpgnet_poll`).
+#[derive(crate::lua_api::LuaTable)]
+#[allow(dead_code)]
+#[lua(name = "EngineGpgNetCommand", write_only)]
+struct GpgNetCommand {
+    /// `"CreateLobby"`, `"HostGame"`, `"JoinGame"`, `"ConnectToPeer"`,
+    /// `"DisconnectFromPeer"`, ...
+    command: String,
+    /// Its arguments: numbers and strings.
+    args: Vec<LuaValue>,
+}
+
 /// The LAN screen's listener and the host's beacon (user VM app data).
 #[derive(Default)]
 struct Discovery {
@@ -219,6 +258,17 @@ struct Discovery {
 
 fn net() -> LuaResult<Arc<NetCore>> {
     crate::net::core::current().ok_or_else(|| LuaError::runtime("no network lobby"))
+}
+
+/// A peer id from Lua: moho passes the FAF client's ids as numbers, the
+/// lobby's own are strings.
+fn peer_number(id: &Loose<Either<String, f64>>) -> Option<u32> {
+    match &**id {
+        LuaValue::Integer(i) => u32::try_from(*i).ok(),
+        LuaValue::Number(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= u32::MAX as f64 => Some(*n as u32),
+        LuaValue::String(s) => s.to_str().ok()?.trim().parse().ok(),
+        _ => None,
+    }
 }
 
 fn id_of(s: &str) -> LuaResult<u32> {
@@ -233,12 +283,21 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     lua.set_app_data(Discovery::default());
     lua_fn!(lua, global,
         /// Opens the lobby's connection on `port` (0 = any) under `name`/`uid`. Returns true and the bound port, or false and nil when it can't.
+        /// Launched by the FAF client (GPGNet), `uid` is the player's FAF id
+        /// and stays its peer id (`NetCore::create_with_id`).
         #[lua(internal)]
-        __net_create = |_, (port, name, uid): (Option<u16>, String, Option<String>)| match NetCore::create(port.unwrap_or(0), &name, &uid.unwrap_or_default()) {
+        __net_create = |_, (port, name, uid): (Option<u16>, String, Option<String>)| {
+            let uid = uid.unwrap_or_default();
+            let created = match uid.parse::<u32>() {
+                Ok(id) if crate::net::gpgnet::active() => NetCore::create_with_id(port.unwrap_or(0), &name, id),
+                _ => NetCore::create(port.unwrap_or(0), &name, &uid),
+            };
+            match created {
             Ok(net) => Ok((true, LuaValue::Number(net.port() as f64))),
             Err(e) => {
                 tracing::warn!(e, "network: lobby not created");
                 Ok((false, LuaValue::Nil))
+            }
             }
         })?;
     lua_fn!(lua, global,
@@ -246,9 +305,49 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         #[lua(internal)]
         __net_host = |_, ()| net().map(|n| n.host()))?;
     lua_fn!(lua, global,
-        /// Joins the lobby at `addr`.
+        /// Joins the lobby at `addr`; in a FAF client's lobby, the host's
+        /// `name` and FAF `id` (its `JoinGame`).
         #[lua(internal)]
-        __net_join = |_, addr: String| net().map(|n| n.join(&addr)))?;
+        __net_join = |_, (addr, name, id): (String, Option<String>, Option<Loose<Either<String, f64>>>)| {
+            let net = net()?;
+            match id.as_ref().and_then(peer_number) {
+                Some(id) => net.join_peer(&addr, name.as_deref().unwrap_or(""), id),
+                None => net.join(&addr),
+            }
+            Ok(())
+        })?;
+    lua_fn!(lua, global,
+        /// The FAF client's `ConnectToPeer`: connect to player `id` (`name`)
+        /// at `addr`. Nothing on a LAN, where the host introduces everyone.
+        #[lua(internal)]
+        __net_connect = |_, (addr, name, id): (String, String, Loose<Either<String, f64>>)| {
+            let Some(id) = peer_number(&id) else { return Err(LuaError::runtime("bad peer id")) };
+            net()?.connect_peer(&addr, &name, id);
+            Ok(())
+        })?;
+    lua_fn!(lua, global,
+        /// The FAF client's commands (GPGNet) since the last call, each
+        /// `{command, args}` (numbers and strings), for the front end to act
+        /// on as moho does.
+        #[lua(internal)]
+        __gpgnet_poll = |lua, ()| {
+            let messages = crate::net::gpgnet::current().map(|g| g.poll()).unwrap_or_default();
+            let out = lua.create_table_with_capacity(messages.len(), 0)?;
+            for m in messages {
+                let t = lua.create_table_with_capacity(0, 2)?;
+                t.raw_set("command", m.command)?;
+                let args = lua.create_table_with_capacity(m.args.len(), 0)?;
+                for a in m.args {
+                    match a {
+                        crate::net::gpgnet::Value::Int(i) => args.raw_push(i as f64)?,
+                        crate::net::gpgnet::Value::Str(s) => args.raw_push(s)?,
+                    }
+                }
+                t.raw_set("args", args)?;
+                out.raw_push(t)?;
+            }
+            Ok(List::<Shaped<GpgNetCommand>>::new(out))
+        })?;
     lua_fn!(lua, global,
         /// Our peer id (string), nil outside a networked lobby or before it is assigned.
         #[lua(internal)]
@@ -311,6 +410,64 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
                 }
             }
             Ok(Some(Shaped::<MapDownloadData>::new(out)))
+        })?;
+    lua_fn!(lua, global,
+        /// Downloads the host's game sim mod `uid` from FAF's vault when we
+        /// don't have it, unless that has started already
+        /// (`net::mod_download`), and says how it is going; nil when there's
+        /// nothing to download (we have the host's copy, we're the host, or
+        /// the host hasn't it either). An older or different copy of ours in
+        /// the vault's `mods` folder is moved to `mods/.replaced`, never
+        /// deleted; one from elsewhere fails it, with the reason.
+        #[lua(internal)]
+        __mod_download = |lua, uid: String| {
+            use crate::net::mod_download::{self, Status};
+            let Some(net) = crate::net::core::current() else { return Ok(None) };
+            if net.is_host() {
+                return Ok(None);
+            }
+            let out = lua.create_table_with_capacity(0, 4)?;
+            let (Some(ours), Some(host)) = (crate::engine::mods::installed_now(), net.host_mods()) else {
+                out.set("state", "waiting")?;
+                return Ok(Some(Shaped::<ModDownloadData>::new(out)));
+            };
+            let Some(entry) = host.into_iter().find(|m| m.uid == uid) else { return Ok(None) };
+            out.set("name", if entry.name.is_empty() { entry.uid.clone() } else { entry.name.clone() })?;
+            let status = match mod_download::status(&uid) {
+                Some(status) => status,
+                None => {
+                    // Our own copy with other files (edited, or another
+                    // build) is replaced too: lockstep needs the host's.
+                    let ours = match ours.get(&uid) {
+                        Some(m) if m.hash == entry.hash => return Ok(None),
+                        Some(m) => Some(m.folder.clone()),
+                        None => None,
+                    };
+                    let Some(vfs) = lua.app_data_ref::<Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>().map(|v| v.clone()) else { return Ok(None) };
+                    mod_download::start(&entry, ours, vfs).unwrap_or_else(|| Status::Failed("there's no vault folder to put it in".to_owned()))
+                }
+            };
+            match status {
+                Status::Downloading { received, total } => {
+                    out.set("state", "downloading")?;
+                    out.set("received", received as f64)?;
+                    out.set("total", total.map(|t| t as f64))?;
+                }
+                Status::Done => {
+                    out.set("state", "done")?;
+                    let now = crate::engine::mods::installed_now();
+                    out.set("differs", now.and_then(|i| i.get(&uid).map(|m| m.hash)) != Some(entry.hash))?;
+                    let replaced = mod_download::replaced(&uid);
+                    if !replaced.is_empty() {
+                        out.set("replaced", replaced.join(", "))?;
+                    }
+                }
+                Status::Failed(reason) => {
+                    out.set("state", "failed")?;
+                    out.set("reason", reason)?;
+                }
+            }
+            Ok(Some(Shaped::<ModDownloadData>::new(out)))
         })?;
     lua_fn!(lua, global,
         /// The port the lobby's connection listens on, nil outside a networked lobby.

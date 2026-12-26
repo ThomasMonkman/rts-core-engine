@@ -2,8 +2,8 @@
 """Engine API audit (docs/guides/audits.md).
 
 Compares what the sim and interface VMs register (APIDUMP lines from
-dev/audit/api_dump.lua) with FAF's engine declarations (../fa/engine), and
-ranks each gap by how often FAF's Lua calls it.
+dev/audit/api_dump.lua) with FAF's engine declarations (`engine/` in
+`RTS_FA`, else ../fa), and ranks each gap by how often FAF's Lua calls it.
 
     python3 dev/audit/api_audit.py sim.log ui.log
 
@@ -16,7 +16,8 @@ import os
 import re
 import sys
 
-FA = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'fa')
+from data_paths import FA, require_checkout
+
 UI_DIRS = ('lua/ui/', 'lua/maui/', 'lua/user/', 'lua/options/', 'lua/keymap/', 'lua/modules/',
            'lua/multiplayer/', 'lua/UserSync', 'lua/userInit', 'lua/debug/')
 SIM_DIRS = ('lua/sim/', 'lua/AI/', 'lua/aibrains/', 'units/', 'projectiles/', 'props/', 'effects/',
@@ -27,7 +28,7 @@ RENAMED = {'Camera': 'moho.CameraImpl_methods', 'UserUnit': 'moho.userunit_metho
 
 def faf_api():
     """{(layer, class): set(names)} from FAF's /engine annotations."""
-    root = os.path.join(FA, 'engine')
+    root = os.path.join(require_checkout(FA), 'engine')
     out = {}
     for f in sorted(glob.glob(root + '/**/*.lua', recursive=True)):
         rel = os.path.relpath(f, root)

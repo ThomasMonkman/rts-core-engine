@@ -32,7 +32,6 @@ signatures! {
         EndGame();
         EndLoggingStats(exit: Option<bool>);
         EntityCategoryCountAroundPosition(category: EntityCategory, position: Vector, radius: f64, army: LuaValue) -> f64;
-        EntityCategoryEmpty(category: EntityCategory) -> bool;
         GenerateRandomOrientation() -> Quaternion;
         GetBlueprint(object: LuaValue) -> Blueprint;
         GetEntitiesInRect(rectangle: Rect) -> Option<Vec<Obj<moho::Entity>>>;
@@ -50,14 +49,12 @@ signatures! {
         LOG(out: LuaValue, rest: mlua::Variadic<LuaValue>);
         SPEW(out: LuaValue, rest: mlua::Variadic<LuaValue>);
         SelectedUnit() -> Obj<moho::Unit>;
-        SetAlliedVictory(army: Army, state: bool);
         SetArmyStatsSyncArmy(army: Army);
         SetTerrainType(x: f64, z: f64, type_: LuaTable);
         SetTerrainTypeRect(rect: Rect, type_: LuaTable);
         SimConExecute(command: String);
         StopLoop(handle: SoundHandle);
         WaitFor(object: LuaValue);
-        SubmitXMLArmyStats();
         Trace(enable: bool);
         // The Luau shims (`src/engine/lua/shims/`): implemented, typed here.
         /// `a + b`, componentwise.
@@ -194,7 +191,6 @@ signatures! {
         /// `template` isn't converted where it's read (passed on as is).
         CanConsiderFormingPlatoon(template: LuaValue, name: String) -> bool;
         Destroy(squad: Option<String>);
-        DisbandOnIdle();
         FerryToLocation(position: Vector) -> LuaTable;
         FindClosestUnitToBase(squad: String, alliance: String, can_attack: bool, category: EntityCategory) -> Option<Obj<moho::Unit>>;
         FindFurthestUnit(squad: String, alliance: String, can_attack: bool, category: EntityCategory) -> Option<Obj<moho::Unit>>;

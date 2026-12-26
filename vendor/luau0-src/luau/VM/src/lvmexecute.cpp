@@ -194,6 +194,12 @@ inline bool luau_skipstep(uint8_t op)
     return op == LOP_PREPVARARGS || op == LOP_BREAK;
 }
 
+// RTS-CORE-ENGINE FASTBUILTIN: whether a loop's generator is Luau's own `next`
+// / `ipairs` step (lbaselib.cpp), whatever the environment
+int luaB_next(lua_State* L);
+int luaB_inext(lua_State* L);
+#define rts_iscfunction(o, fn) (ttisfunction(o) && clvalue(o)->isC && clvalue(o)->c.f == (fn))
+
 // RTS-CORE-ENGINE DEBUGGER: `resumeop` >= 0 resumes a call at the LOP_BREAK
 // it stopped on, running the patched-out opcode `resumeop` first (see LOP_BREAK).
 template<bool SingleStep>
@@ -2288,7 +2294,14 @@ reentry:
                 Instruction insn = *pc++;
                 StkId ra = VM_REG(LUAU_INSN_A(insn));
 
-                if (ttisfunction(ra))
+                // RTS-CORE-ENGINE FASTBUILTIN: `next, t` from a function (the
+                // translation's `__forin(t)`) walks the table as `pairs(t)` does
+                if (rts_iscfunction(ra, luaB_next) && ttistable(ra + 1) && ttisnil(ra + 2))
+                {
+                    setnilvalue(ra);
+                    setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(0)), LU_TAG_ITERATOR);
+                }
+                else if (ttisfunction(ra))
                 {
                     // will be called during FORGLOOP
                 }
@@ -2447,7 +2460,7 @@ reentry:
                 StkId ra = VM_REG(LUAU_INSN_A(insn));
 
                 // fast-path: ipairs/inext
-                if (cl->env->safeenv && ttistable(ra + 1) && ttisnumber(ra + 2) && nvalue(ra + 2) == 0.0)
+                if ((cl->env->safeenv || rts_iscfunction(ra, luaB_inext)) && ttistable(ra + 1) && ttisnumber(ra + 2) && nvalue(ra + 2) == 0.0)
                 {
                     setnilvalue(ra);
                     // ra+1 is already the table
@@ -2470,7 +2483,7 @@ reentry:
                 StkId ra = VM_REG(LUAU_INSN_A(insn));
 
                 // fast-path: pairs/next
-                if (cl->env->safeenv && ttistable(ra + 1) && ttisnil(ra + 2))
+                if ((cl->env->safeenv || rts_iscfunction(ra, luaB_next)) && ttistable(ra + 1) && ttisnil(ra + 2))
                 {
                     setnilvalue(ra);
                     // ra+1 is already the table
@@ -2674,7 +2687,7 @@ reentry:
                 luau_FastFunction f = luauF_table[bfid];
                 LUAU_ASSERT(f);
 
-                if (cl->env->safeenv)
+                if (cl->env->safeenv || L->global->rts_fastbuiltin[bfid]) // RTS-CORE-ENGINE FASTBUILTIN
                 {
                     VM_PROTECT_PC(); // f may fail due to OOM
 
@@ -2790,7 +2803,7 @@ reentry:
                 luau_FastFunction f = luauF_table[bfid];
                 LUAU_ASSERT(f);
 
-                if (cl->env->safeenv)
+                if (cl->env->safeenv || L->global->rts_fastbuiltin[bfid]) // RTS-CORE-ENGINE FASTBUILTIN
                 {
                     VM_PROTECT_PC(); // f may fail due to OOM
 
@@ -2840,7 +2853,7 @@ reentry:
                 luau_FastFunction f = luauF_table[bfid];
                 LUAU_ASSERT(f);
 
-                if (cl->env->safeenv)
+                if (cl->env->safeenv || L->global->rts_fastbuiltin[bfid]) // RTS-CORE-ENGINE FASTBUILTIN
                 {
                     VM_PROTECT_PC(); // f may fail due to OOM
 
@@ -2890,7 +2903,7 @@ reentry:
                 luau_FastFunction f = luauF_table[bfid];
                 LUAU_ASSERT(f);
 
-                if (cl->env->safeenv)
+                if (cl->env->safeenv || L->global->rts_fastbuiltin[bfid]) // RTS-CORE-ENGINE FASTBUILTIN
                 {
                     VM_PROTECT_PC(); // f may fail due to OOM
 
@@ -2941,7 +2954,7 @@ reentry:
                 luau_FastFunction f = luauF_table[bfid];
                 LUAU_ASSERT(f);
 
-                if (cl->env->safeenv)
+                if (cl->env->safeenv || L->global->rts_fastbuiltin[bfid]) // RTS-CORE-ENGINE FASTBUILTIN
                 {
                     VM_PROTECT_PC(); // f may fail due to OOM
 

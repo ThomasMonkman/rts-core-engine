@@ -8,6 +8,7 @@ use mlua::prelude::*;
 
 use crate::lua_api::shapes::Shaped;
 use crate::lua_api::{Obj, Status, lua_fn};
+use crate::ui::session::UiState;
 use crate::ui::shapes::Loose;
 use std::collections::BTreeMap;
 
@@ -185,7 +186,6 @@ pub const USER_GLOBALS: &[&str] = &[
     "InternalCreateText",
     "InternalCreateWldUIProvider",
     "InternalCreateWorldMesh",
-    "InternalSaveGame",
     "IsKeyDown",
     "IsObserver",
     "IssueBlueprintCommand",
@@ -199,7 +199,6 @@ pub const USER_GLOBALS: &[&str] = &[
     "LaunchGPGNet",
     "LaunchReplaySession",
     "LaunchSinglePlayerSession",
-    "LoadSavedGame",
     "MapBorderAdd",
     "MapBorderClear",
     "OpenURL",
@@ -288,7 +287,6 @@ pub const CORE_GLOBALS: &[&str] = &[
     "DiskToLocal",
     "EndLoggingStats",
     "EntityCategoryContains",
-    "EntityCategoryEmpty",
     "EntityCategoryFilterDown",
     "EntityCategoryGetUnitList",
     "EnumColorNames",
@@ -354,27 +352,21 @@ pub const CORE_GLOBALS: &[&str] = &[
     "exists",
 ];
 
-/// Where moho keeps its saves: the game's folder under Documents (the
-/// layout is inferred; docs/research/verifying-against-the-binary.md). Saves aren't
-/// supported yet, so this is only a name.
-fn saves_dir() -> String {
-    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
-    format!("{home}/Documents/My Games/Gas Powered Games/Supreme Commander Forged Alliance/savegames/").replace('\\', "/")
-}
-
 /// moho's special file types: their folder (`/`-terminated, with a folder
-/// per profile in it) and extension. Replays are our recordings
-/// (`engine::replay`: our own format, in the engine's replays folder), not
-/// moho's `.SCFAReplay`s. `None` for an unknown type.
+/// per profile in it) and extension. Replays and saves are ours
+/// (`engine::replay`, `engine::save`: our own formats, in the engine's
+/// folders), not moho's `.SCFAReplay`, `.SCFASaveGame` and
+/// `.SCFACampaignSave` (moho's extension is `SCFA` and the type's name;
+/// both kinds of save share its `savegames` folder, as ours do). `None`
+/// for an unknown type.
 fn special_folder(kind: &str) -> Option<(String, &'static str)> {
-    match kind {
-        "SaveGame" | "CampaignSave" => Some((saves_dir(), "SCFAsave")),
-        "Replay" => {
-            let root = crate::install::replays_dir()?;
-            Some((format!("{}/", root.to_string_lossy().replace('\\', "/").trim_end_matches('/')), crate::engine::replay::EXTENSION))
-        }
-        _ => None,
-    }
+    let (root, ext) = match kind {
+        "SaveGame" => (crate::install::saves_dir()?, crate::engine::save::EXTENSION),
+        "CampaignSave" => (crate::install::saves_dir()?, crate::engine::save::CAMPAIGN_EXTENSION),
+        "Replay" => (crate::install::replays_dir()?, crate::engine::replay::EXTENSION),
+        _ => return None,
+    };
+    Some((format!("{}/", root.to_string_lossy().replace('\\', "/").trim_end_matches('/')), ext))
 }
 
 /// moho `GetSpecialFilePath(profile, basename, type)`: where a save or
@@ -388,13 +380,10 @@ fn special_file_path(profile: &str, name: &str, kind: &str) -> Option<String> {
 /// moho `GetSpecialFiles(type)`: `{directory, extension, files = {[profile]
 /// = {basename, ...}}}` (FAF's file picker builds a file's path as
 /// `directory .. profile .. '/' .. name .. '.' .. extension`). Profiles and
-/// names in sorted order. No saves are listed (not supported).
+/// names in sorted order.
 fn special_files(lua: &Lua, kind: &str) -> LuaResult<Option<Shaped<SpecialFiles>>> {
     let Some((dir, ext)) = special_folder(kind) else { return Ok(None) };
-    let listed = match kind {
-        "Replay" => crate::install::replays_dir().map(|root| crate::engine::replay::list(&root)).unwrap_or_default(),
-        _ => Default::default(),
-    };
+    let listed = crate::engine::replay::list_files(std::path::Path::new(&dir), ext);
     let files = lua.create_table_with_capacity(0, listed.len())?;
     for (profile, names) in listed {
         files.raw_set(profile, lua.create_sequence_from(names)?)?;
@@ -443,6 +432,89 @@ fn front_end_data() -> std::sync::MutexGuard<'static, BTreeMap<String, crate::en
     FRONT_END_DATA.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The interface's save requests waiting for their outcome: id to the
+/// `oncompletion` function (`InternalSaveGame`).
+const SAVE_CALLBACKS: &str = "user.save_callbacks";
+
+/// A networked game: no saving or loading in it.
+fn networked() -> bool {
+    crate::net::core::current().is_some_and(|n| !n.session_clients().is_empty())
+}
+
+/// moho `InternalSaveGame(filename, friendlyname, oncompletion)`.
+fn internal_save_game(lua: &Lua, filename: String, name: String, done: LuaFunction) -> LuaResult<()> {
+    let refusal = if crate::ui::session::state(lua).ui_state != UiState::Game {
+        Some("No game is running.")
+    } else if lua.globals().raw_get::<Option<bool>>("__engine_replay")?.unwrap_or(false) {
+        Some("A replay can't be saved.")
+    } else if networked() {
+        Some("A multiplayer game can't be saved.")
+    } else {
+        None
+    };
+    let id = match refusal {
+        Some(why) => {
+            tracing::warn!(target: "lua", filename, "InternalSaveGame: {why}");
+            crate::engine::save::refuse(why)
+        }
+        None => crate::engine::save::request(crate::engine::replay::find_file(filename.as_ref()), name),
+    };
+    let waiting = match lua.named_registry_value::<Option<LuaTable>>(SAVE_CALLBACKS)? {
+        Some(t) => t,
+        None => {
+            let t = lua.create_table()?;
+            lua.set_named_registry_value(SAVE_CALLBACKS, &t)?;
+            t
+        }
+    };
+    waiting.raw_set(id, done)
+}
+
+/// Calls the `oncompletion` of each of this interface's saves that's done:
+/// `(true)` or `(false, why)`. Each frame.
+pub(crate) fn deliver_save_results(lua: &Lua) -> LuaResult<()> {
+    let Some(waiting) = lua.named_registry_value::<Option<LuaTable>>(SAVE_CALLBACKS)? else { return Ok(()) };
+    let done = crate::engine::save::take_results(|id| waiting.raw_get::<Option<LuaFunction>>(id).ok().flatten().is_some());
+    for (id, outcome) in done {
+        let Some(f) = waiting.raw_get::<Option<LuaFunction>>(id)? else { continue };
+        waiting.raw_set(id, LuaNil)?;
+        let called = match outcome {
+            Ok(()) => f.call::<()>(true),
+            Err(why) => f.call::<()>((false, why)),
+        };
+        if let Err(e) = called {
+            tracing::warn!(target: "lua", "InternalSaveGame's oncompletion: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// moho `LoadSavedGame(filename)`: checks the save (read whole, so a bad one
+/// is reported here, not by a session that won't start) and leaves it for
+/// the renderer to launch (`__engine_load_save`).
+fn load_saved_game(lua: &Lua, filename: &str) -> LuaResult<(bool, Option<String>, Option<String>)> {
+    if networked() {
+        return Ok((false, Some("InternalError".into()), Some("a networked game can't load a save".into())));
+    }
+    let path = crate::engine::replay::find_file(filename.as_ref());
+    match crate::engine::save::SaveGame::read(&path) {
+        Ok(_) => {
+            lua.globals().raw_set("__engine_load_save", path.to_string_lossy())?;
+            Ok((true, None, None))
+        }
+        Err(e) => {
+            // No file there is an answer, not a fault (the quick load key
+            // with no quick save yet): the interface reports it.
+            if matches!(e, crate::engine::save::LoadError::CantOpen(_)) {
+                tracing::info!(target: "lua", filename, "LoadSavedGame: {e}");
+            } else {
+                tracing::warn!(target: "lua", filename, "LoadSavedGame: {e}");
+            }
+            Ok((false, Some(e.code().into()), Some(e.detail().into())))
+        }
+    }
+}
+
 /// moho `LaunchReplaySession(filename)`: from the main menu, leaves the
 /// recording for the renderer to start (`__engine_launch_replay`, taken by
 /// `UserVm::take_replay_request`) and returns true; false (FAF says it
@@ -452,7 +524,7 @@ fn front_end_data() -> std::sync::MutexGuard<'static, BTreeMap<String, crate::en
 /// `replay_filename`, which FAF's restart reads (`tabs.lua`
 /// `RestartReplay`, `misckeyactions.lua` `RestartSessionOrReplay`).
 fn launch_replay_session(lua: &Lua, filename: &str) -> LuaResult<bool> {
-    if lua.globals().raw_get::<Option<String>>("__engine_ui_state")?.as_deref() != Some("frontend") {
+    if crate::ui::session::state(lua).ui_state != UiState::Frontend {
         tracing::warn!(target: "lua", filename, "LaunchReplaySession: only from the main menu for now");
         return Ok(false);
     }
@@ -524,7 +596,26 @@ pub fn register_stubs(lua: &Lua) -> LuaResult<()> {
     Ok(())
 }
 
-/// The ones implemented (simple ones here; controls, prefs in their modules).
+/// `GpgNetSend`'s arguments as GPGNet values. A boolean goes as the int
+/// `0`/`1`, as moho sends it: FAF's lobby sends
+/// `GpgNetSend('GameOption', 'RestrictedCategories', false)` and the server
+/// takes anything but int `0` there for unit restrictions (an unranked game).
+fn gpgnet_args(args: &[LuaValue]) -> LuaResult<Vec<crate::net::gpgnet::Value>> {
+    use crate::net::gpgnet::Value;
+    let mut out = Vec::with_capacity(args.len());
+    for a in args {
+        out.push(match a {
+            LuaNil => continue,
+            LuaValue::Integer(i) => Value::Int(*i),
+            LuaValue::Number(n) => Value::Int(n.trunc().clamp(i32::MIN as f64, i32::MAX as f64) as i32),
+            LuaValue::String(s) => Value::Str(s.to_string_lossy()),
+            LuaValue::Boolean(b) => Value::Int(i32::from(*b)),
+            other => Value::Str(other.to_string()?),
+        });
+    }
+    Ok(out)
+}
+
 /// The values after option `name` (`/nomusic`, also `--nomusic`) on the
 /// process command line, up to the next option; `None` when it isn't there.
 fn command_line_arg(name: &str) -> Option<Vec<String>> {
@@ -533,7 +624,7 @@ fn command_line_arg(name: &str) -> Option<Vec<String>> {
 
 fn command_line_arg_in(args: &[String], name: &str) -> Option<Vec<String>> {
     let bare = name.trim_start_matches(['/', '-']).to_lowercase();
-    let is_option = |a: &str| a.starts_with('/') || a.starts_with('-');
+    let is_option = |a: &str| a.starts_with('/') || a.strip_prefix('-').is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit() || c == '.'));
     let at = args.iter().position(|a| is_option(a) && a.trim_start_matches(['/', '-']).eq_ignore_ascii_case(&bare))?;
     Some(args[at + 1..].iter().take_while(|a| !is_option(a)).cloned().collect())
 }
@@ -541,18 +632,18 @@ fn command_line_arg_in(args: &[String], name: &str) -> Option<Vec<String>> {
 /// One blueprint's part of [`unit_command_data`]: its command and toggle
 /// caps, and what its `Economy.BuildableCategory` expressions name.
 struct BlueprintCommands {
-    orders: Vec<String>,
-    toggles: Vec<String>,
+    /// Bits of `COMMAND_CAPS` / `TOGGLE_CAPS`.
+    orders: u32,
+    toggles: u32,
     buildable: Option<CategorySet>,
 }
 
 /// `General.CommandCaps` / `ToggleCaps` that are on, and the union of the
 /// `Economy.BuildableCategory` expressions that parse (moho skips bad ones).
 fn blueprint_commands(domain: &CategoryDomain, bp: &LuaTable) -> LuaResult<BlueprintCommands> {
-    let caps = |field: &str, names: &[&str]| -> LuaResult<Vec<String>> {
-        let Some(general) = bp.raw_get::<Option<LuaTable>>("General")? else { return Ok(Vec::new()) };
-        let bits = crate::engine::sim::unit_state::bitfield_bits(names, "", &general.raw_get::<LuaValue>(field)?)?;
-        Ok(names.iter().enumerate().filter(|(i, _)| bits & 1 << i != 0).map(|(_, n)| n.to_string()).collect())
+    let caps = |field: &str, names: &[&str]| -> LuaResult<u32> {
+        let Some(general) = bp.raw_get::<Option<LuaTable>>("General")? else { return Ok(0) };
+        crate::engine::sim::unit_state::bitfield_bits(names, "", &general.raw_get::<LuaValue>(field)?)
     };
     let mut buildable: Option<CategorySet> = None;
     let exprs = match bp.raw_get::<Option<LuaTable>>("Economy")? {
@@ -571,9 +662,13 @@ fn blueprint_commands(domain: &CategoryDomain, bp: &LuaTable) -> LuaResult<Bluep
 }
 
 /// moho's `GetUnitCommandData`: the command caps and toggle caps any of
-/// `units` has (sorted), and what every one of them can build, or will once the
-/// upgrades it has queued are done (a factory upgrading to T2 offers T2
-/// units to queue behind the upgrade), less what the sim's build
+/// `units` has now (sorted; a unit's own where a script has changed them
+/// from its blueprint's, as the Nomads commander's orbital strike upgrade
+/// adds the launch and silo build orders; never `RULEUCC_Script`), and what every one of them can build, or, with
+/// upgrades queued, what the last of them will build (a factory upgrading
+/// to T2 offers T2 units to queue behind the upgrade; an extractor
+/// upgrading to T3 offers nothing, so the interface opens its selection
+/// tab, not its construction tab: `probe_rf_visual3`), less what the sim's build
 /// restrictions forbid that unit now (the ACU's T2/T3 until its engineering
 /// upgrade, HQ-gated units). Each blueprint is read once: FAF calls this
 /// twice per selection change, and a selection is thousands of units of a
@@ -585,6 +680,8 @@ fn unit_command_data(lua: &Lua, units: &[Obj<moho::UserUnit>]) -> LuaResult<(Vec
         commands: Option<BlueprintCommands>,
         plain: bool,
         any: bool,
+        /// Whether a unit has its caps as they are.
+        caps: bool,
     }
     let domain = crate::engine::api::categories::domain(lua)?;
     let data: LuaTable = lua.globals().raw_get("__engine_unit_data")?;
@@ -593,22 +690,40 @@ fn unit_command_data(lua: &Lua, units: &[Obj<moho::UserUnit>]) -> LuaResult<(Vec
     let part = |used: &mut BTreeMap<String, Used>, id: &str| -> LuaResult<()> {
         if !used.contains_key(id) {
             let commands = blueprints.get::<Option<LuaTable>>(id)?.map(|bp| blueprint_commands(&domain, &bp)).transpose()?;
-            used.insert(id.to_string(), Used { commands, plain: false, any: false });
+            used.insert(id.to_string(), Used { commands, plain: false, any: false, caps: false });
         }
         Ok(())
     };
     let key = |k: &str| lua.create_string(k);
-    let (id_key, bp_key, queue_key, restricted_key) = (key("_id")?, key("bp")?, key("queue")?, key("restricted")?);
+    let (id_key, bp_key, queue_key, restricted_key, command_caps_key, toggle_caps_key) = (key("_id")?, key("bp")?, key("queue")?, key("restricted")?, key("commandCaps")?, key("toggleCaps")?);
+    // Caps of the units a script has changed them on.
+    let (mut order_bits, mut toggle_bits) = (0u32, 0u32);
     // Units with an upgrade queued or a restriction: their own sets.
     let mut own_sets: Vec<CategorySet> = Vec::new();
+    // A player commands only its own army's units: another army's (an
+    // enemy's or an ally's, clicked to inspect) give no orders and build
+    // nothing, so FAF opens no construction or orders panel for them
+    // (#253). An observer (focus -1) sees any army's.
+    let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
+    let army_key = key("army")?;
     for u in units {
         // A dead unit (its data gone) has no blueprint.
         let Some(d) = data.raw_get::<Option<LuaTable>>(u.raw_get::<LuaValue>(&id_key)?)? else { continue };
+        if focus >= 1 && d.raw_get::<Option<i64>>(&army_key)? != Some(focus) {
+            continue;
+        }
         let Some(bp) = d.raw_get::<Option<LuaString>>(&bp_key)? else { continue };
         let bp = bp.to_str()?;
         part(&mut used, &bp)?;
         let Some(entry) = used.get_mut(&*bp).filter(|e| e.commands.is_some()) else { continue };
         entry.any = true;
+        match d.raw_get::<Option<u32>>(&command_caps_key)?.zip(d.raw_get::<Option<u32>>(&toggle_caps_key)?) {
+            Some((orders, toggles)) => {
+                order_bits |= orders;
+                toggle_bits |= toggles;
+            }
+            None => entry.caps = true,
+        }
         let mut upgrades: Vec<String> = Vec::new();
         if let Some(queue) = d.raw_get::<Option<LuaTable>>(&queue_key)? {
             for c in queue.sequence_values::<LuaTable>() {
@@ -623,13 +738,20 @@ fn unit_command_data(lua: &Lua, units: &[Obj<moho::UserUnit>]) -> LuaResult<(Vec
             used.get_mut(&*bp).expect("just read").plain = true;
             continue;
         }
-        let mut own = used[&*bp].commands.as_ref().and_then(|c| c.buildable.clone());
-        for up in &upgrades {
-            part(&mut used, up)?;
-            if let Some(cat) = used[up.as_str()].commands.as_ref().and_then(|c| c.buildable.as_ref()) {
-                own = Some(own.map_or_else(|| cat.clone(), |o| o.union(cat)));
+        // The last upgrade queued decides: what that structure builds, less
+        // itself (MohoEngine.dll 0x10406b10..0x10406bf1 over the queue's
+        // `UNITCOMMAND_Upgrade`s from 0x10482800).
+        let own = match upgrades.last() {
+            Some(up) => {
+                part(&mut used, up)?;
+                let target = used[up.as_str()].commands.as_ref().and_then(|c| c.buildable.clone());
+                match (target, domain.parse(up)) {
+                    (Some(t), Ok(itself)) => Some(t.difference(&itself)),
+                    (t, _) => t,
+                }
             }
-        }
+            None => used[&*bp].commands.as_ref().and_then(|c| c.buildable.clone()),
+        };
         let mut o = own.unwrap_or_else(|| CategorySet::empty(domain.entries.len()));
         for id in &restricted {
             if let Ok(cat) = domain.parse(id) {
@@ -641,14 +763,15 @@ fn unit_command_data(lua: &Lua, units: &[Obj<moho::UserUnit>]) -> LuaResult<(Vec
     // Orders are what any unit has; what can be built is what every unit can
     // build (the real game: engineer + factory, or engineer + tank, offer
     // nothing; `probe_ui_hover` build).
-    let (mut orders, mut toggles) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
     let empty = CategorySet::empty(domain.entries.len());
     let mut buildable: Option<CategorySet> = None;
     let mut meet = |set: &CategorySet| buildable = Some(buildable.as_ref().map_or_else(|| set.clone(), |b| b.intersection(set)));
     for e in used.values().filter(|e| e.any) {
         let c = e.commands.as_ref().expect("only blueprints that exist are used");
-        orders.extend(c.orders.iter().cloned());
-        toggles.extend(c.toggles.iter().cloned());
+        if e.caps {
+            order_bits |= c.orders;
+            toggle_bits |= c.toggles;
+        }
         if e.plain {
             meet(c.buildable.as_ref().unwrap_or(&empty));
         }
@@ -656,7 +779,18 @@ fn unit_command_data(lua: &Lua, units: &[Obj<moho::UserUnit>]) -> LuaResult<(Vec
     for o in &own_sets {
         meet(o);
     }
-    Ok((orders.into_iter().collect(), toggles.into_iter().collect(), EntityCategory(buildable.unwrap_or(empty))))
+    let named = |names: &[&str], bits: u32| {
+        let mut on: Vec<String> = names.iter().enumerate().filter(|(i, _)| bits & 1 << i != 0).map(|(_, n)| n.to_string()).collect();
+        on.sort_unstable();
+        on
+    };
+    use crate::engine::sim::unit_state::{cap_bit, COMMAND_CAPS, TOGGLE_CAPS};
+    // The script order is never listed, though a unit has the cap (the
+    // Nomads commander's blueprint; a tank given it): its buttons are the
+    // abilities' own. Nor is `RULEUCC_Invalid`. Every other command cap and
+    // every toggle cap is (`probe_script_click`: a tank given all of them).
+    order_bits &= !(cap_bit(&COMMAND_CAPS, "RULEUCC_Script").expect("a command cap") | cap_bit(&COMMAND_CAPS, "RULEUCC_Invalid").expect("a command cap"));
+    Ok((named(&COMMAND_CAPS, order_bits), named(&TOGGLE_CAPS, toggle_bits), EntityCategory(buildable.unwrap_or(empty))))
 }
 
 /// `loadstring`, on its own so it can be tested without the whole layer.
@@ -676,16 +810,20 @@ fn register_loadstring(lua: &Lua) -> LuaResult<()> {
         })
 }
 
-/// `SetFocusArmy(index)` (the user function and the console command, which
-/// FAF's score board sends): view the game as army `index` (0-based; -1 every
-/// army). As moho's `CWldSession::RequestFocusArmy` (MohoEngine.dll
-/// 0x10458d20): an index outside -1 .. armies - 1 is refused; then
-/// `ValidateFocusArmyRequest` (0x10458da0) allows it when the session is a
-/// replay (no command source), cheats are on, the army is one this client
-/// commands, the game is over, or this client commands no army still in the
-/// game (an observer, or a defeated player; moho also wants the session to
-/// allow observers, which ours always do). So a player in a live game keeps
-/// their own army's view.
+/// A focus request with a 0-based `index` (-1 every army): the console
+/// command `SetFocusArmy` (FAF's score board sends `armyID - 1`) and the
+/// user function, which is 1-based (`set_focus_army_user`). As moho's
+/// `CWldSession::RequestFocusArmy` (MohoEngine.dll 0x10458d20): an index
+/// outside -1 .. armies - 1 is refused; then `ValidateFocusArmyRequest`
+/// (0x10458da0; FAF's exe 0x896670) allows it when the session is a replay
+/// (no command source), cheats are on, the army is one this client commands,
+/// the game is over, or this client commands no army at all (an observer;
+/// moho also wants the session to allow observers, which ours always do).
+/// Retail moho also let a client whose armies are all out of the game
+/// through; FAF's `ObserverFix` patch (a jump at 0x89671a) dropped that, so a
+/// defeated player becomes an observer only when the sim takes their command
+/// source away (FAF's victory rules, once no allied human is left). So a
+/// player in a live game keeps their own army's view.
 ///
 /// It's the view's alone: the sim, its Lua and the command stream don't
 /// hear of it (moho tells its sim driver, whose `NoteFocusArmyChanged` only
@@ -712,15 +850,10 @@ pub fn request_focus_army(lua: &Lua, index: i64) -> LuaResult<bool> {
             _ => false,
         })
     };
+    // The army this client commands (FAF: one command source, one army;
+    // moho's check walks every army's authorised sources).
     let own = lua.named_registry_value::<Option<i64>>("user.own_army")?.unwrap_or(-1);
-    let own_in_game = || -> LuaResult<bool> {
-        if own < 1 {
-            return Ok(false);
-        }
-        let army = armies.as_ref().map(|a| a.raw_get::<Option<LuaTable>>(own)).transpose()?.flatten();
-        Ok(army.is_some_and(|a| !a.raw_get::<Option<bool>>("outOfGame").ok().flatten().unwrap_or(false)))
-    };
-    let allowed = flag("__engine_replay")? || cheats()? || (new >= 1 && new == own) || flag("__engine_game_over")? || !own_in_game()?;
+    let allowed = flag("__engine_replay")? || cheats()? || (new >= 1 && new == own) || crate::ui::session::state(lua).game_over || own < 1;
     if !allowed {
         tracing::info!(target: "lua", index, "SetFocusArmy: refused (a player in a live game keeps their army's view)");
         return Ok(false);
@@ -747,14 +880,6 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// The selection's orders, toggles and buildable categories
         /// ([`unit_command_data`]).
         GetUnitCommandData = |lua, unit_set: Option<Vec<Obj<moho::UserUnit>>>| unit_command_data(lua, &unit_set.unwrap_or_default()))?;
-    lua_fn!(lua, global,
-        #[lua(internal)]
-        __engine_con_execute = |lua, line: String| {
-            if let Err(e) = crate::ui::console(lua, &line) {
-                tracing::warn!(target: "lua", line, "ConExecute failed: {e}");
-            }
-            Ok(())
-        })?;
     lua_fn!(lua, global,
         /// The user layer's clock: seconds of UI frames run (`UserVm::frame`),
         /// which is what animations and `WaitSeconds` count in.
@@ -792,8 +917,20 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             }))
         })?;
     lua_fn!(lua, global, CopyToClipboard = |_, text: LuaString| Ok(crate::ui::clipboard::set(&text.to_string_lossy())))?;
-    lua_fn!(lua, global, GpgNetActive = |_, ()| Ok(false))?;
-    lua_fn!(lua, global, GpgNetSend = |_, _args: LuaMultiValue| Ok(()))?;
+    lua_fn!(lua, global,
+        /// Whether the game was started by the FAF client (`/gpgnet
+        /// host:port`) and talks to it (`net::gpgnet`).
+        GpgNetActive = |_, ()| Ok(crate::net::gpgnet::active()))?;
+    lua_fn!(lua, global,
+        /// Sends `command` and its arguments to the FAF client (nothing
+        /// without `/gpgnet`). Numbers go as 32-bit integers (a fraction is
+        /// dropped), strings as strings; anything else as its `tostring`
+        /// (`true`, `false`), and nil is left out.
+        GpgNetSend = |_, (command, rest): (String, mlua::Variadic<LuaValue>)| {
+            let Some(net) = crate::net::gpgnet::current() else { return Ok(()) };
+            net.send(&command, gpgnet_args(&rest)?);
+            Ok(())
+        })?;
     lua_fn!(lua, global,
         /// Whether moho's command line (`/nomusic`, `/faction 2`, ...: the
         /// process arguments, `/name` or `--name`) has the option.
@@ -825,7 +962,45 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             }
             Ok(())
         })?;
+    lua_fn!(lua, global,
+        /// The economy overlay: each of the player's units shows its net mass
+        /// and energy a second over it (`UserVm::econ_overlay`). Turned on, it
+        /// reads its look from `/lua/ui/game/econoverlayparams.lua`'s
+        /// `EconOverlayParams` (moho reads that table when the overlay is
+        /// first drawn).
+        RenderOverlayEconomy = |lua, render: bool| {
+            if render && lua.named_registry_value::<Option<LuaTable>>("user.econ_params")?.is_none() {
+                let import: LuaFunction = lua.globals().get("import")?;
+                match import.call::<LuaTable>("/lua/ui/game/econoverlayparams.lua").and_then(|m| m.get::<LuaTable>("EconOverlayParams")) {
+                    Ok(params) => lua.set_named_registry_value("user.econ_params", params)?,
+                    Err(e) => tracing::warn!(target: "lua", "RenderOverlayEconomy: no EconOverlayParams: {e}"),
+                }
+            }
+            lua.set_named_registry_value("user.econ_overlay", render)
+        })?;
     lua_fn!(lua, global, LaunchReplaySession = |lua, filename: String| launch_replay_session(lua, &filename))?;
+    lua_fn!(lua, global,
+        /// Starts a game with no lobby (the campaign's operations and
+        /// tutorial, FAF's command-line skirmish) from the main menu, from
+        /// the session info `/lua/SinglePlayerLaunch.lua` makes: it becomes
+        /// the launch a lobby leaves (`single_player.lua`).
+        LaunchSinglePlayerSession = |lua, session_info: LuaTable| {
+            if crate::ui::session::state(lua).ui_state != UiState::Frontend {
+                tracing::warn!(target: "lua", "LaunchSinglePlayerSession: only from the main menu for now");
+                return Ok(());
+            }
+            lua.load(include_str!("single_player.lua")).set_name("=[engine LaunchSinglePlayerSession]").call::<()>(session_info)
+        })?;
+    lua_fn!(lua, global,
+        /// Ours: starts the model viewer's session from the main menu (its
+        /// Extras entry, `engine/model_viewer.rs`); false during a game.
+        LaunchModelViewer = |lua, ()| {
+            if crate::ui::session::state(lua).ui_state != UiState::Frontend {
+                return Ok(false);
+            }
+            lua.globals().raw_set("__engine_launch_viewer", true)?;
+            Ok(true)
+        })?;
     lua_fn!(lua, global,
         /// A copy of what `SetFrontEndData` kept under `key` (nil if nothing).
         GetFrontEndData = |lua, key: String| match front_end_data().get(&key) {
@@ -844,9 +1019,21 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             Ok(())
         })?;
     lua_fn!(lua, global,
-        /// Saved games aren't supported: every load fails as moho's does for a
-        /// file it can't open, which FAF reports in its own dialog.
-        LoadSavedGame = |_, _args: LuaMultiValue| Ok((false, "CantOpen")))?;
+        /// Loads a save game (`engine::save`) and plays on from it: true, or
+        /// false with moho's reason (`CantOpen`, `InvalidFormat`,
+        /// `WrongVersion`) and the detail. From the main menu or a game, not
+        /// a networked one. The renderer starts it
+        /// (`UserVm::take_load_request`); this interface makes way.
+        LoadSavedGame = |lua, filename: String| load_saved_game(lua, &filename))?;
+    lua_fn!(lua, global,
+        /// Saves the game to `filename` (where `GetSpecialFilePath` says; an
+        /// `engine::save` file): the sim saves at the end of its next
+        /// collection tick (at once while paused), and `oncompletion` is
+        /// called on a later frame with true, or false and why. Refused (false)
+        /// in a replay, a networked game or the main menu.
+        InternalSaveGame = |lua, (filename, friendlyname, oncompletion): (String, String, LuaFunction)| {
+            internal_save_game(lua, filename, friendlyname, oncompletion)
+        })?;
     lua_fn!(lua, global, WorldIsLoading = |_, ()| Ok(false))?;
     lua_fn!(lua, global,
         /// The modifier keys, by name or Windows virtual key (the renderer sets
@@ -872,13 +1059,13 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         })?;
     lua_fn!(lua, global,
         /// A game is running (not the main menu).
-        SessionIsActive = |lua, ()| Ok(lua.globals().raw_get::<Option<String>>("__engine_ui_state")?.as_deref() == Some("game")))?;
+        SessionIsActive = |lua, ()| Ok(crate::ui::session::state(lua).ui_state == UiState::Game))?;
     lua_fn!(lua, global, SessionIsReplay = |lua, ()| Ok(lua.globals().raw_get::<Option<bool>>("__engine_replay")?.unwrap_or(false)))?;
     lua_fn!(lua, global, SessionIsMultiplayer = |_, ()| Ok(crate::net::core::current().is_some_and(|n| !n.session_clients().is_empty())))?;
     lua_fn!(lua, global,
         /// A game (not the main menu) that isn't networked: a skirmish or a
         /// replay starts again on this machine alone.
-        SessionCanRestart = |lua, ()| Ok(lua.globals().raw_get::<Option<String>>("__engine_ui_state")?.as_deref() == Some("game")
+        SessionCanRestart = |lua, ()| Ok(crate::ui::session::state(lua).ui_state == UiState::Game
             && !crate::net::core::current().is_some_and(|n| !n.session_clients().is_empty())))?;
     lua_fn!(lua, global,
         /// Starts the session again from its first tick (`SessionCanRestart`):
@@ -896,7 +1083,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     lua_fn!(lua, global,
         /// The game ended (the sim's `EndGame`, `UserVm::set_game_over`) or this
         /// player left it (`SessionEndGame`).
-        SessionIsGameOver = |lua, ()| Ok(lua.globals().raw_get::<Option<bool>>("__engine_game_over")?.unwrap_or(false)))?;
+        SessionIsGameOver = |lua, ()| Ok(crate::ui::session::state(lua).game_over))?;
     lua_fn!(lua, global,
         /// This client has no army of its own (watching, or a replay).
         IsObserver = |lua, ()| Ok(lua.globals().raw_get::<Option<bool>>("__engine_observer")?.unwrap_or(false)))?;
@@ -904,592 +1091,74 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     lua_fn!(lua, global, SetUIControlsAlpha = |_, _alpha: Loose<f64>| Ok(()))?;
     lua_fn!(lua, global, AddConsoleOutputReciever = |_, _receiver: Loose<LuaFunction>| Ok(()))?;
     lua_fn!(lua, global, RemoveConsoleOutputReciever = |_, _receiver: Loose<LuaFunction>| Ok(()))?;
+    lua_fn!(lua, global,
+        /// Moho runs the sim at 10 ticks a second, whatever the game speed.
+        GetSimTicksPerSecond = |_, ()| Ok(10.0f64))?;
+    lua_fn!(lua, global,
+        /// The Anti-Aliasing choices besides Off (FAF's presets pick the middle
+        /// one for High, the last for Ultra): 1 is SMAA (render/smaa.rs);
+        /// MSAA counts (2, 4, 8) join it once MSAA is drawn.
+        GetAntiAliasingOptions = |_, ()| Ok(vec![1.0f64]))?;
+    lua_fn!(lua, global,
+        /// Sound globals are ui/sound.rs; the tutorial's voice-overs aren't.
+        #[lua(stub)]
+        PlayTutorialVO = |_, _args: LuaMultiValue| Ok(()))?;
+    lua_fn!(lua, global,
+        #[lua(stub)]
+        FlushEvents = |_, _args: LuaMultiValue| Ok(()))?;
+    lua_fn!(lua, global,
+        /// Console commands matching `text`: none.
+        ConTextMatches = |_, _text: Loose<String>| Ok(Vec::<String>::new()))?;
+    lua_fn!(lua, global,
+        /// The units handed in, unfiltered.
+        GetValidAttackingUnits = |_, units: Loose<Vec<Obj<crate::engine::api::moho::UserUnit>>>| Ok(units))?;
+    lua_fn!(lua, global,
+        /// The current profile's options, where FAF's options dialog keeps
+        /// them (`Prefs.SetToCurrentProfile('options', ...)`), or just the
+        /// option `key`. No profile: an empty table (nil for one option),
+        /// and FAF falls back to each option's default from optionslogic.lua.
+        GetOptions = |lua, key: Option<String>| {
+            let preference: LuaFunction = lua.globals().get("GetPreference")?;
+            let Some(current) = lua.coerce_string(preference.call::<LuaValue>("profile.current")?)? else {
+                return Ok(if key.is_none() { LuaValue::Table(lua.create_table()?) } else { LuaNil });
+            };
+            let options = format!("profile.profiles.{}.options", current.to_string_lossy());
+            // One option: read just it (a preference comes out as a copy).
+            match key {
+                Some(key) => preference.call(format!("{options}.{key}")),
+                None => preference.call((options, lua.create_table()?)),
+            }
+        })?;
+    lua_fn!(lua, global,
+        /// The sim's playable area (`SetPlayableArea`: campaign operations
+        /// grow it as they go), as the user layer's camera bounds: the world
+        /// cameras keep over it rather than the whole map
+        /// (`UserVm::playable_rect`). `region` is `{x0, y0, x1, y1}` in
+        /// world units, y along the map's z.
+        SyncPlayableRect = |lua, region: crate::lua_api::shapes::Rect| {
+            let t = region.0;
+            let rect = lua.create_sequence_from([t.get::<f64>("x0")?, t.get::<f64>("y0")?, t.get::<f64>("x1")?, t.get::<f64>("y1")?])?;
+            lua.set_named_registry_value("user.playable_rect", rect)
+        })?;
     lua.set_named_registry_value("user.focus_army", -1)?;
     lua_fn!(lua, global,
         /// The army the player sees as, 1-based (`--player`, else observer: -1).
         GetFocusArmy = |lua, ()| lua.named_registry_value::<i64>("user.focus_army"))?;
     lua_fn!(lua, global,
-        /// `index` is 0-based (-1: observer); `GetFocusArmy` is 1-based. A
-        /// request, allowed only as moho allows it ([`request_focus_army`]).
-        SetFocusArmy = |lua, a: i64| request_focus_army(lua, a).map(|_| ()))?;
-    crate::lua_api::script::exec(
-        lua,
-        r#"
-        -- The current profile's options, where FAF's options dialog keeps
-        -- them (`Prefs.SetToCurrentProfile('options', ...)`; none set: FAF
-        -- falls back to each option's default from optionslogic.lua).
-        function GetOptions(key)
-            local current = GetPreference('profile.current')
-            if not current then return key == nil and {} or nil end
-            local opts = 'profile.profiles.' .. current .. '.options'
-            -- One option: read just it (a preference comes out as a copy).
-            if key then return GetPreference(opts .. '.' .. key) end
-            return GetPreference(opts, {})
-        end
-        -- Sound globals are ui/sound.rs; the tutorial's voice-overs aren't.
-        function PlayTutorialVO(...) end
-        -- The Anti-Aliasing choices besides Off (FAF's presets pick the middle
-        -- one for High, the last for Ultra): 1 is SMAA (render/smaa.rs);
-        -- MSAA counts (2, 4, 8) join it once MSAA is drawn.
-        function GetAntiAliasingOptions() return { 1 } end
-        -- Range overlays (the military / intel rings): filters defined by
-        -- name, then the active set chosen. Kept, not drawn yet.
-        local overlayFilters, activeOverlays, overlayVersion = {}, {}, 0
-        function SetOverlayFilter(name, categories, normal, select, rollover, innerMin, innerMax, outerMin, outerMax)
-            overlayFilters[name] = { Categories = categories, NormalColor = normal, SelectColor = select, RolloverColor = rollover,
-                Inner = { innerMin, innerMax }, Outer = { outerMin, outerMax } }
-            overlayVersion = overlayVersion + 1
-        end
-        function SetOverlayFilters(names) activeOverlays = names or {} overlayVersion = overlayVersion + 1 end
-        function __engine_overlay_version() return overlayVersion end
-        -- The active filters for the renderer: colours, thicknesses, which
-        -- of `ids` (blueprints) each covers, and which range kinds (OVERLAY<kind>
-        -- categories) it takes in: those whose every blueprint it covers, so
-        -- the anti-air filter doesn't also draw a destroyer's guns.
-        function __engine_overlay_filters(ids, kinds)
-            local out = {}
-            for _, name in activeOverlays do
-                local f = overlayFilters[name]
-                if f and f.Categories then
-                    local members = {}
-                    for i, id in ids do members[i] = EntityCategoryContains(f.Categories, id) end
-                    local mask = 0
-                    for k, kind in kinds do
-                        local cat = categories['OVERLAY' .. kind]
-                        local any, all = false, true
-                        if cat then
-                            for i, id in ids do
-                                if EntityCategoryContains(cat, id) then
-                                    any = true
-                                    if not members[i] then all = false break end
-                                end
-                            end
-                        end
-                        if any and all then mask = mask + 2 ^ (k - 1) end
-                    end
-                    table.insert(out, { name = name, normal = f.NormalColor, select = f.SelectColor, rollover = f.RolloverColor,
-                        inner = f.Inner, outer = f.Outer, members = members, kinds = mask })
-                end
-            end
-            return out
-        end
-        -- Units added to the selection from the interface (a transport's
-        -- carried units in the construction panel), by entity id. Kept;
-        -- orders don't go to them yet.
-        local extraSelect = {}
-        function AddToSessionExtraSelectList(unit) if unit then extraSelect[unit:GetEntityId()] = unit end end
-        function RemoveFromSessionExtraSelectList(unit) if unit then extraSelect[unit:GetEntityId()] = nil end end
-        function ClearSessionExtraSelectList() extraSelect = {} end
-        -- Console commands: the interface's own run here, the engine's go to
-        -- the renderer (`ui::console`).
-        function ConExecute(command) __engine_con_execute(command) end
-        function ConExecuteSave(command) __engine_con_execute(command) end
-        function ConTextMatches(text) return {} end
-        function GetSimTicksPerSecond() return 10 end
-        -- Game speed as moho's step (-10..10, 0 normal; rate 10^(step/10)):
-        -- the engine keeps `__engine_game_speed` current and takes requests
-        -- (`UserVm::set_game_speed` / `take_speed_request`).
-        function GetGameSpeed() return rawget(_G, '__engine_game_speed') or 0 end
-        function SetGameSpeed(speed) rawset(_G, '__engine_speed_request', math.max(-10, math.min(10, math.floor(speed or 0)))) end
-        function GameTick() return rawget(_G, '__engine_ui_tick') or 0 end
-        function GameTime() return (rawget(_G, '__engine_ui_tick') or 0) / 10 end
-        function GetGameTime() return FormatTime((rawget(_G, '__engine_ui_tick') or 0) / 10) end
-        function GetGameTimeSeconds() return (rawget(_G, '__engine_ui_tick') or 0) / 10 end
-        function FormatTime(seconds)
-            local s = math.floor(seconds or 0)
-            return string.format('%02d:%02d:%02d', math.floor(s / 3600), math.floor(s / 60) % 60, s % 60)
-        end
-        -- The rate the sim actually runs at (1 = normal).
-        function GetSimRate() return rawget(_G, '__engine_sim_rate') or 0 end
-        -- The player's selection, set by the engine from the renderer's
-        -- selection (`UserVm::set_selection`): a new table each call, nil
-        -- when nothing is selected, as moho's. FAF adds to the table it gets
-        -- (`AppendSetToSelection`) and tells calls apart by table identity
-        -- (selection sets' double tap).
-        -- Interface ground decals (`UserDecal`: FAF's range rings under the
-        -- cursor): a texture, a centre and a size, drawn on the terrain.
-        -- The engine reads them when `version` moves (`UserVm::user_decals`).
-        do
-            local decals, nextId, version = {}, 0, 0
-            local function bump() version = version + 1 end
-            function _c_CreateDecal(self)
-                nextId = nextId + 1
-                rawset(self, '_decal', nextId)
-                decals[nextId] = { x = 0, y = 0, z = 0, sx = 1, sy = 1, sz = 1 }
-                bump()
-            end
-            local m = moho.userDecal_methods
-            local function of(self) return decals[rawget(self, '_decal') or 0] end
-            m.SetTexture = function(self, tex) local d = of(self) if d then d.texture = tex bump() end end
-            m.SetPosition = function(self, v) local d = of(self) if d and v then d.x, d.y, d.z = v[1] or v.x, v[2] or v.y, v[3] or v.z bump() end end
-            m.SetPositionByScreen = function(self, v)
-                local p = v and UnProject(nil, { v[1] or v.x, v[2] or v.y })
-                if p then m.SetPosition(self, p) end
-            end
-            m.SetScale = function(self, v) local d = of(self) if d and v then d.sx, d.sy, d.sz = v[1] or v.x, v[2] or v.y, v[3] or v.z bump() end end
-            m.Destroy = function(self) local id = rawget(self, '_decal') if id and decals[id] then decals[id] = nil bump() end end
-            -- (version, { texture, x, y, z, sx, sy, sz, ... }) of the textured ones, id order.
-            function __engine_user_decals()
-                local out = {}
-                for id = 1, nextId do
-                    local d = decals[id]
-                    if d and d.texture then
-                        for _, v in { d.texture, d.x, d.y, d.z, d.sx, d.sy, d.sz } do table.insert(out, v) end
-                    end
-                end
-                return version, out
-            end
-        end
-        -- The command-graph waypoint under the mouse (the engine sets it each
-        -- frame), nil when none.
-        function GetHighlightCommand() return rawget(_G, '__engine_highlight_command') end
-        -- Build templates (`UIBuildTemplate`: { width, height, { bp, id, x, z },
-        -- ... }, x / z offsets from the cursor). The active one is placed in
-        -- build mode, every structure at once (render/frame.rs); FAF mutates
-        -- what it gets (rotating), so copies go both ways.
-        local function copy_template(t)
-            if type(t) ~= 'table' then return {} end
-            local out = { t[1], t[2] }
-            for i = 3, table.getn(t) do
-                local e = t[i]
-                if type(e) == 'table' then out[i] = { e[1], e[2], e[3], e[4] } end
-            end
-            return out
-        end
-        function SetActiveBuildTemplate(t) rawset(_G, '__engine_build_template', copy_template(t)) end
-        function GetActiveBuildTemplate() return copy_template(rawget(_G, '__engine_build_template')) end
-        function ClearBuildTemplates() rawset(_G, '__engine_build_template', nil) end
-        -- The selected structures as a template, offsets from the first one
-        -- (inferred: FAF re-centres on the first entry's footprint itself).
-        function GenerateBuildTemplateFromSelection()
-            local units = EntityCategoryFilterDown(categories.STRUCTURE, GetSelectedUnits() or {})
-            if not units[1] then
-                ClearBuildTemplates()
-                return
-            end
-            local origin = units[1]:GetPosition()
-            local t = { 0, 0 }
-            local minX, maxX, minZ, maxZ = 0, 0, 0, 0
-            for i, u in units do
-                local p = u:GetPosition()
-                local x, z = p[1] - origin[1], p[3] - origin[3]
-                minX, maxX = math.min(minX, x), math.max(maxX, x)
-                minZ, maxZ = math.min(minZ, z), math.max(maxZ, z)
-                table.insert(t, { u:GetUnitId(), i, x, z })
-            end
-            t[1], t[2] = math.ceil(maxX - minX), math.ceil(maxZ - minZ)
-            SetActiveBuildTemplate(t)
-        end
-        -- The focus army's idle engineers (not commanders) and factories (gates
-        -- too: FAF filters those out itself), nil when none (avatars.lua).
-        local function idle(category)
-            local units = {}
-            for _, id in __engine_idle_units(category) do
-                local u = GetUnitById(id)
-                if u then table.insert(units, u) end
-            end
-            if units[1] then return units end
-        end
-        function GetIdleEngineers() return idle('ENGINEER - COMMAND') end
-        function GetIdleFactories() return idle('FACTORY STRUCTURE') end
-        -- A session's world is loaded and running: moho's world state is
-        -- "playing" (6 of 0..8; the binding in SupremeCommander.exe compares
-        -- it), which pausing, the game ending and `SessionEndGame` leave
-        -- alone. False at the main menu, where there is no world.
-        function WorldIsPlaying() return rawget(_G, '__engine_ui_state') == 'game' end
-        -- Selecting from the interface is synchronous, as in moho: the new
-        -- selection is what `GetSelectedUnits()` returns on the next line and
-        -- what selection orders given after it go to (FAF selects a factory,
-        -- issues a build and reselects in one frame: construction.lua,
-        -- hotbuild.lua). The engine adopts it as the player's selection at
-        -- the end of the frame (`UserVm::take_selection_request`), which then
-        -- runs `OnSelectionChanged`. Dead units are left out.
-        local function select_units(units)
-            local list, seen = {}, {}
-            for _, u in units or {} do
-                local id = type(u) == 'table' and rawget(u, '_id')
-                if id and not seen[id] and not u:IsDead() then
-                    seen[id] = true
-                    table.insert(list, u)
-                end
-            end
-            table.sort(list, function(a, b) return rawget(a, '_id') < rawget(b, '_id') end)
-            rawset(_G, '__engine_selection', list[1] and list or nil)
-            local request = {}
-            for i, u in ipairs(list) do request[i] = u end
-            rawset(_G, '__engine_select_request', request)
-        end
-        -- Selects the player's units in a category expression (moho's own
-        -- rules: `__engine_select_by_category`), at once like `SelectUnits`.
-        function UISelectionByCategory(expression, addToCurSel, inViewFrustum, nearestToMouse, mustBeIdle)
-            local ids = __engine_select_by_category(expression, addToCurSel and true or false, inViewFrustum and true or false, nearestToMouse and true or false, mustBeIdle and true or false)
-            if not ids then return end
-            local units = {}
-            for _, id in ids do
-                local u = GetUnitById(id)
-                if u then table.insert(units, u) end
-            end
-            select_units(units)
-        end
-        function GetSelectedUnits()
-            local sel = rawget(_G, '__engine_selection')
-            if not sel or not sel[1] then return nil end
-            local copy = {}
-            for i, u in ipairs(sel) do copy[i] = u end
-            return copy
-        end
-        function SelectUnits(units) select_units(units) end
-        function AddSelectUnits(units)
-            local all = {}
-            for _, u in rawget(_G, '__engine_selection') or {} do table.insert(all, u) end
-            for _, u in units or {} do table.insert(all, u) end
-            select_units(all)
-        end
-        -- The session's scenario (the engine fills __engine_session when it
-        -- knows the map; until then a minimal one). `Share` is the lobby's
-        -- default: FAF's score panel looks it up and fails without it.
-        function SessionGetScenarioInfo()
-            return rawget(_G, '__engine_session') or { Options = { Share = 'ShareUntilDeath' }, size = {1024, 1024}, name = '', type = 'skirmish' }
-        end
-        function GetEconomyTotals()
-            return rawget(_G, '__engine_economy') or {
-                stored = {MASS = 0, ENERGY = 0}, maxStorage = {MASS = 0, ENERGY = 0}, income = {MASS = 0, ENERGY = 0},
-                lastUseRequested = {MASS = 0, ENERGY = 0}, lastUseActual = {MASS = 0, ENERGY = 0}, reclaimed = {MASS = 0, ENERGY = 0},
+        /// `SetFocusArmy(armyIndex or -1)`: 1-based like `GetFocusArmy` (-1:
+        /// observer), unlike the console command of the same name. MohoEngine.dll
+        /// 0x10409440: an index outside 1 .. armies (other than -1) raises
+        /// "Invalid army index of %d; must be between 1 and %d inclusive.",
+        /// then the request goes on 0-based, allowed only as moho allows it
+        /// ([`request_focus_army`]). Real game (`probe_focus_rule`):
+        /// `SetFocusArmy(1)` is army 1, `SetFocusArmy(0)` raises.
+        SetFocusArmy = |lua, index: i64| {
+            let count = lua.globals().raw_get::<Option<LuaTable>>("__engine_armies")?.map_or(0, |a| a.raw_len() as i64);
+            if index != -1 && !(1..=count).contains(&index) {
+                return Err(LuaError::runtime(format!("Invalid army index of {index}; must be between 1 and {count} inclusive.")));
             }
-        end
-        -- Alliances between army indices, from the sim's (`UserVm::set_alliances`).
-        local function alliance(a, b)
-            if a == b then return 'Ally' end
-            local row = (rawget(_G, '__engine_alliances') or {})[a]
-            return row and row[b] or 'Enemy'
-        end
-        function IsAlly(a, b) return alliance(a, b) == 'Ally' end
-        function IsEnemy(a, b) return alliance(a, b) == 'Enemy' end
-        function IsNeutral(a, b) return alliance(a, b) == 'Neutral' end
-        function GetArmiesTable()
-            local armies = rawget(_G, '__engine_armies') or {}
-            return { numArmies = table.getn(armies), focusArmy = GetFocusArmy(), armiesTable = armies }
-        end
-        function GetSessionClients()
-            local net = __net_session_clients()
-            if net then return net end
-            local out = {}
-            for i, a in rawget(_G, '__engine_armies') or {} do
-                if a.human then
-                    table.insert(out, { name = a.nickname, uid = tostring(i), connected = true, ['local'] = true, ejectedBy = {}, authorizedCommandSources = { table.getn(out) + 1 } })
-                end
-            end
-            -- Watching (no human army): moho still lists the local client,
-            -- an observer with no command source.
-            if table.getn(out) == 0 then
-                table.insert(out, { name = 'Observer', uid = '0', connected = true, ['local'] = true, ejectedBy = {}, authorizedCommandSources = {} })
-            end
-            return out
-        end
-        -- Command sources (1-based): each human army's player in army
-        -- order, then observers (the sim's numbering, `command_source.rs`).
-        function SessionGetCommandSourceNames()
-            local names = {}
-            for _, a in rawget(_G, '__engine_armies') or {} do
-                if a.human then table.insert(names, a.nickname) end
-            end
-            return names
-        end
-        function SessionGetLocalCommandSource()
-            local source, focus = 0, GetFocusArmy()
-            for i, a in rawget(_G, '__engine_armies') or {} do
-                if a.human then
-                    source = source + 1
-                    if i == focus then return source end
-                end
-            end
-            return source + 1
-        end
-        -- Engine-populated globals (/engine/Library.lua). `__EngineStats` is
-        -- moho's stats tree (`{Name, Type, Value, Children}` nodes), with
-        -- only the nodes FAF and mods read, kept up by the engine
-        -- (`ui::engine_stats`): `Frame` / `FPS` (AI-Uveso's interface hook,
-        -- FAF's debug FPS panel), `EntityCount` (FAF's performance
-        -- tracking samples `Unit`), `Camera` / `Cursor` (FAF's
-        -- `GetMouseTerrainElevation`: the water depth indicator, the
-        -- context-based build templates), `Heap` (FAF's session logger, AI-Uveso),
-        -- `Instance Counts` (AI-Uveso's hook; only the classes ours has).
-        -- The cursor's are 0 until the mouse is first over a world view.
-        local function stat(name, type) return { Name = name, Type = type, Value = 0 } end
-        rawset(_G, '__EngineStats', rawget(_G, '__EngineStats') or {
-            Name = 'Root', Children = {
-                { Name = 'Frame', Children = { stat('FPS', 'Float') } },
-                { Name = 'EntityCount', Children = { stat('Prop', 'Integer'), stat('Unit', 'Integer'), stat('Projectile', 'Integer'), stat('Shield', 'Integer'), stat('Other', 'Integer') } },
-                { Name = 'Instance Counts', Children = {
-                    stat('class Moho::Entity', 'Integer'), stat('class Moho::Prop', 'Integer'), stat('class Moho::Unit', 'Integer'),
-                    stat('class Moho::CPlatoon', 'Integer'), stat('class Moho::CDecalHandle', 'Integer'), stat('class Moho::CLuaTask', 'Integer'),
-                } },
-                { Name = 'Heap', Children = { { Name = 'Committed', Type = 'String', Value = '0.000M' }, { Name = 'Total', Type = 'String', Value = '0.000M' }, { Name = 'InUse', Type = 'String', Value = '0.000M' } } },
-                { Name = 'Camera', Children = { { Name = 'Cursor', Children = { { Name = 'Position', Type = 'String', Value = 'x=0.00,y=0.00,z=0.00' }, stat('Elevation', 'Float') } } } },
-            },
-        })
-        rawset(_G, 'LaunchDir', rawget(_G, 'LaunchDir') or '')
-        -- Input capture: controls that take all input (modal dialogs), last
-        -- added first.
-        local captures = {}
-        function AddInputCapture(control) table.insert(captures, control) end
-        function RemoveInputCapture(control)
-            for i = table.getn(captures), 1, -1 do
-                if captures[i] == control then table.remove(captures, i) end
-            end
-        end
-        function GetInputCapture() return captures[table.getn(captures)] end
-        function AnyInputCapture() return table.getn(captures) > 0 end
-        function FlushEvents() end
-        function GetMouseScreenPos() return { rawget(_G, '__engine_mouse_x') or 0, rawget(_G, '__engine_mouse_y') or 0 } end
-        -- A unit's rollover table, as moho builds it (FA's exe 0x847d40):
-        -- the economy as whole numbers per second (the per-tick rate times
-        -- 10, truncated), the rest as the unit's getters give them. Not
-        -- copied: moho's 'unknown' blueprint and hidden health for units
-        -- the player can't identify (the interface only has units it sees).
-        local rolloverEcon = { 'energyConsumed', 'massConsumed', 'energyRequested', 'massRequested', 'energyProduced', 'massProduced' }
-        local function rolloverInfo(unit)
-            local info = { blueprintId = unit:GetUnitId(), health = unit:GetHealth(), maxHealth = unit:GetMaxHealth() }
-            info.kills = unit:GetStat('KILLS', 0).Value
-            local econ = unit:GetEconData()
-            for _, k in rolloverEcon do
-                info[k] = math.floor(econ[k] or 0)
-            end
-            for k, v in unit:GetMissileInfo() do
-                info[k] = v
-            end
-            info.fuelRatio = unit:GetFuelRatio()
-            info.shieldRatio = unit:GetShieldRatio()
-            info.workProgress = unit:GetWorkProgress()
-            info.userUnit = unit
-            info.entityId = unit:GetEntityId()
-            local army = unit:GetArmy()
-            info.armyIndex = army - 1
-            local a = (rawget(_G, '__engine_armies') or {})[army]
-            info.teamColor = a and a.color
-            local name = unit:GetCustomName()
-            if name and name ~= '' then info.customName = name end
-            return info
-        end
-        -- The unit under the mouse (the engine sets `__engine_rollover` each
-        -- frame, nil over the interface or empty ground), as moho's binding
-        -- builds it (FA's exe 0x848470): the unit it works on as `focus`
-        -- (`focusUpgrade` while upgrading), else the unit it guards as
-        -- `guarded`, one level deep. Not copied: moho's brief `focus` for a
-        -- unit it targets (blueprint and health) and `focusProp` for a prop
-        -- it works on; the interface has neither.
-        function GetRolloverInfo()
-            local id = rawget(_G, '__engine_rollover')
-            local unit = id and GetUnitById(id)
-            if not unit or unit:IsDead() then return nil end
-            local info = rolloverInfo(unit)
-            local focus = unit:GetFocus()
-            if focus then
-                local queue = unit:GetCommandQueue()
-                local upgrading = queue[1] and queue[1].type == 'Upgrade'
-                info[upgrading and 'focusUpgrade' or 'focus'] = rolloverInfo(focus)
-            else
-                local guarded = unit:GetGuardedEntity()
-                if guarded then info.guarded = rolloverInfo(guarded) end
-            end
-            return info
-        end
-        -- Moho's interface states: 'frontend' (the main menu) or 'game'.
-        rawset(_G, '__engine_ui_state', 'game')
-        function GetCurrentUIState() return rawget(_G, '__engine_ui_state') end
-        -- The renderer closes the window (`UserVm::exit_requested`).
-        function ExitApplication() rawset(_G, '__engine_exit_request', true) end
-        -- Session control: the engine keeps `__engine_paused` current; pause
-        -- requests are taken by the renderer (`UserVm::take_pause_request`).
-        -- A request not yet taken shows in `SessionIsPaused` at once, as the
-        -- real game's does in the same frame (dev/probes probe_ui_globals,
-        -- probe_re2_ui).
-        rawset(_G, '__engine_paused', false)
-        function SessionIsPaused()
-            local asked = rawget(_G, '__engine_pause_request')
-            if asked ~= nil then return asked end
-            return rawget(_G, '__engine_paused')
-        end
-        function SessionRequestPause() rawset(_G, '__engine_pause_request', true) end
-        function SessionResume() rawset(_G, '__engine_pause_request', false) end
-        -- Every game played in the window is recorded (a replay being
-        -- watched isn't).
-        function SessionIsBeingRecorded() return not SessionIsReplay() end
-        -- Moho's session works this out once, as it is made
-        -- (SupremeCommander.exe, beside its replay / recorded / multiplayer
-        -- flags): a replay may always be observed; a game takes its
-        -- `AllowObservers` option (a boolean, the lobby's), false without
-        -- one, as in a game started without a lobby (`probe_api_spot`
-        -- ui.session3).
-        function SessionIsObservingAllowed()
-            if SessionIsReplay() then return true end
-            local options = SessionGetScenarioInfo().Options
-            return options ~= nil and options.AllowObservers == true
-        end
-        -- In-game chat (`net::core`): `SessionSendChatMessage([clients,]
-        -- message)`; received messages go to FAF's gamemain.ReceiveChat.
-        -- FAF's disconnect dialog's Eject button (a vote; `net::lockstep`).
-        function EjectSessionClient(index) __net_eject(index) end
-        function SessionSendChatMessage(client, message)
-            if message == nil then client, message = nil, client end
-            if type(client) == 'number' then client = { client } end
-            __net_chat_send(client, message)
-        end
-        -- This player leaves the session (FAF's score screen, quitting):
-        -- the sim stops here and a networked game is told we left
-        -- (`UserVm::take_session_left`). A session's end is when moho hands
-        -- the interface its score data, which FAF's score screen waits for
-        -- (`hotstats.scoreData`); ours fills it in here at `SessionEndGame`,
-        -- whichever end took it, in the shape of FAF's sim score table.
-        function SessionEndGame()
-            rawset(_G, '__engine_game_over', true)
-            rawset(_G, '__engine_session_left', true)
-            local scoreData = import('/lua/ui/dialogs/hotstats.lua').scoreData
-            if scoreData.interval and scoreData.current and scoreData.history then return end
-            local current = {}
-            for index, info in GetArmiesTable().armiesTable do
-                if not info.civilian then
-                    current[index] = {
-                        name = info.nickname,
-                        general = { score = 0, kills = { count = 0, mass = 0, energy = 0 },
-                            built = { count = 0, mass = 0, energy = 0 },
-                            lost = { count = 0, mass = 0, energy = 0 },
-                            currentunits = 0, currentcap = 0 },
-                        units = { cdr = { kills = 0, built = 0, lost = 0 }, land = { kills = 0, built = 0, lost = 0 },
-                            naval = { kills = 0, built = 0, lost = 0 }, air = { kills = 0, built = 0, lost = 0 },
-                            experimental = { kills = 0, built = 0, lost = 0 }, structures = { kills = 0, built = 0, lost = 0 } },
-                        resources = {
-                            massin = { total = 0, rate = 0, reclaimed = 0, reclaimRate = 0 },
-                            massout = { total = 0, rate = 0, excess = 0 },
-                            energyin = { total = 0, rate = 0, reclaimed = 0, reclaimRate = 0 },
-                            energyout = { total = 0, rate = 0, excess = 0 },
-                            storage = { storedMass = 0, storedEnergy = 0, maxMass = 0, maxEnergy = 0 } },
-                    }
-                end
-            end
-            scoreData.interval = 30
-            scoreData.current = current
-            scoreData.history = {}
-        end
-        -- Moho returns to the main menu (the score screen's Continue): the
-        -- renderer tears the game's interface down and starts the front end
-        -- (`UserVm::take_menu_request`).
-        function ExitGame()
-            SessionEndGame()
-            rawset(_G, '__engine_menu_request', true)
-        end
-        -- The focus army's synced overflow flag (moho: false for an
-        -- observer; on until the first beat, as a new army's is).
-        function GetResourceSharing()
-            local focus = GetFocusArmy()
-            if focus < 1 then return false end
-            local flags = rawget(_G, '__engine_resource_sharing')
-            local on = flags and flags[focus]
-            if on == nil then return true end
-            return on
-        end
-        -- Unit toggles as the panels query them (defaults until they're
-        -- bridged to the sim: return fire, not paused, script bits off).
-        -- Unit toggles and lists over the units' details (selected units).
-        local function detail(u) return rawget(_G, '__engine_unit_data')[u._id] end
-        -- Any of the units in auto mode / auto-surfacing.
-        function GetIsAutoMode(units)
-            for _, u in units or {} do local d = detail(u) if d and d.autoMode then return true end end
-            return false
-        end
-        function GetIsAutoSurfaceMode(units)
-            for _, u in units or {} do local d = detail(u) if d and d.autoSurface then return true end end
-            return false
-        end
-        -- -1 all submerged, 1 none, 0 a mix (or no units).
-        function GetIsSubmerged(units)
-            local sub, surf = false, false
-            for _, u in units or {} do
-                local d = detail(u)
-                if d and d.submerged then sub = true else surf = true end
-            end
-            if sub and not surf then return -1 elseif surf and not sub then return 1 end
-            return 0
-        end
-        -- Settings for the sim, like orders (`__engine_ui_orders`).
-        function SetAutoMode(units, on)
-            table.insert(rawget(_G, '__engine_ui_orders'), { units = units, toggle = 'auto', value = on and 1 or 0 })
-        end
-        function SetAutoSurfaceMode(units, on)
-            table.insert(rawget(_G, '__engine_ui_orders'), { units = units, toggle = 'autosurface', value = on and 1 or 0 })
-        end
-        -- Units carried by / assisting any of `units`, each once.
-        local function gather(units, field)
-            local out, seen = {}, {}
-            for _, u in units or {} do
-                local d = detail(u)
-                for _, id in (d and d[field]) or {} do
-                    if not seen[id] then
-                        seen[id] = true
-                        local o = GetUnitById(id)
-                        if o then table.insert(out, o) end
-                    end
-                end
-            end
-            return out
-        end
-        function GetAttachedUnitsList(units) return gather(units, 'cargo') end
-        function GetAssistingUnitsList(units) return gather(units, 'assisters') end
-        function GetValidAttackingUnits(units) return units end
-        -- Orders from the interface: queued for the engine, which turns them
-        -- into player commands for the selection (`UserVm::take_orders`).
-        local orders = {}
-        rawset(_G, '__engine_ui_orders', orders)
-        -- Orders to "the selection" go to the selection as it is when given
-        -- (see `select_units` above), not at the end of the frame.
-        local function selected() return GetSelectedUnits() or {} end
-        function GetUnitCommandFromCommandCap(cap) return 'UNITCOMMAND_' .. string.gsub(cap, '^RULEUCC_', '') end
-        function IssueCommand(command, a, b) table.insert(orders, { units = selected(), command = command, arg = a, clear = b }) end
-        function IssueUnitCommand(units, command, a, b) table.insert(orders, { units = units, command = command, arg = a, clear = b }) end
-        function IssueUnitCommandToUnit(unit, command, a, b) table.insert(orders, { units = { unit }, command = command, arg = a, clear = b }) end
-        function IssueBlueprintCommand(command, bp, count, clear) table.insert(orders, { units = selected(), command = command, bp = bp, count = count, clear = clear }) end
-        function IssueBlueprintCommandToUnits(units, command, bp, count, clear) table.insert(orders, { units = units, command = command, bp = bp, count = count, clear = clear }) end
-        function IssueBlueprintCommandToUnit(unit, command, bp, count, clear) table.insert(orders, { units = { unit }, command = command, bp = bp, count = count, clear = clear }) end
-        -- Unit settings (the order panel's toggles), sent like orders.
-        local fireStates = { ReturnFire = 0, HoldFire = 1, HoldGround = 2 }
-        function SetFireState(units, state) table.insert(orders, { units = units, toggle = 'fire', value = fireStates[state] or tonumber(state) or 0 }) end
-        -- `state` is the units' current fire state (FAF's cycle hotkey passes
-        -- `GetFireState`, -1 for a mix): they move on to the next of the
-        -- three, as the sim's `Unit:ToggleFireState` (probe_ui_units C).
-        function ToggleFireState(units, state)
-            local current = fireStates[state] or tonumber(state) or -1
-            table.insert(orders, { units = units, toggle = 'fire', value = math.mod(current + 1, 3) })
-        end
-        function SetPaused(units, paused) table.insert(orders, { units = units, toggle = 'pause', value = paused and 1 or 0 }) end
-        function SetPausedOfUnit(unit, paused) SetPaused({ unit }, paused) end
-        -- `state` is the bit's current state: it flips.
-        function ToggleScriptBit(units, bit, state) table.insert(orders, { units = units, toggle = 'bit', bit = bit, value = (not state) and 1 or 0 }) end
-        function IssueDockCommand(clear) table.insert(orders, { units = selected(), command = 'UNITCOMMAND_Dock', clear = clear }) end
-        -- Key maps (key name -> action), the most recently added first.
-        local keymaps = {}
-        function IN_AddKeyMapTable(map) table.insert(keymaps, map) end
-        function IN_RemoveKeyMapTable(map)
-            for i = table.getn(keymaps), 1, -1 do
-                if keymaps[i] == map then table.remove(keymaps, i) end
-            end
-        end
-        function IN_ClearKeyMap() keymaps = {} end
-        --- The action bound to the first of `names` found (newest map first).
-        function __engine_key_action(names)
-            for i = table.getn(keymaps), 1, -1 do
-                for _, name in names do
-                    local entry = keymaps[i][name]
-                    if entry then
-                        if type(entry) == 'table' then return entry.action end
-                        return entry
-                    end
-                end
-            end
-            return nil
-        end
-        "#,
-        "=[engine user strings]",
-    )?;
+            request_focus_army(lua, if index < 0 { -1 } else { index - 1 }).map(|_| ())
+        })?;
     // Engine objects that only need to exist as handles for now: the world
     // UI provider (gamemain drives the game interface through it) and the
     // cursor (its textures are kept by `ui::cursor`).
@@ -1514,19 +1183,9 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     }
     bind_handle::<crate::engine::api::moho::WldUIProvider>(lua, "InternalCreateWldUIProvider")?;
     bind_handle::<crate::engine::api::moho::Cursor>(lua, "_c_CreateCursor")?;
-    crate::lua_api::script::exec(
-        lua,
-        r#"
-        local cursor = nil
-        function SetCursor(c) cursor = c end
-        function GetCursor() return cursor end
-        "#,
-        "=[engine cursor]",
-    )?;
     lua_fn!(lua, global,
         #[lua(internal)]
         __engine_wld_provider = |lua, ()| lua.named_registry_value::<Option<Obj<crate::engine::api::moho::WldUIProvider>>>("user.wld_provider"))?;
-    lua.set_app_data(PendingSimCallbacks::default());
     lua_fn!(lua, global,
         /// `SimCallback{Func, Args}`: converted now (FAF changes some Args tables
         /// after sending them) with the selection as it is now (when
@@ -1544,35 +1203,18 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             let with_selection = with_selection.unwrap_or(false);
             // The selection as the interface sees it now (`SelectUnits` is
             // synchronous).
-            let units: Vec<u32> = match lua.globals().raw_get::<Option<LuaTable>>("__engine_selection")? {
-                Some(t) if with_selection => t.sequence_values::<LuaTable>().filter_map(|u| u.ok()?.raw_get::<Option<u32>>("_id").ok().flatten()).collect(),
-                _ => Vec::new(),
-            };
+            let units = if with_selection { crate::ui::orders::selection(lua)? } else { Vec::new() };
             let callback = crate::engine::sim::input::SimCallback {
                 func: func.to_string_lossy(),
                 args: crate::engine::sim::lua_data::LuaData::from_lua(&callback.raw_get::<LuaValue>("Args")?),
                 with_selection,
             };
-            let index = {
-                let mut pending = lua.app_data_mut::<PendingSimCallbacks>().expect("PendingSimCallbacks");
-                pending.0.push((callback, units));
-                pending.0.len()
-            };
-            let orders: LuaTable = lua.globals().raw_get("__engine_ui_orders")?;
-            let entry = lua.create_table_with_capacity(0, 1)?;
-            entry.raw_set("callback", index)?;
-            orders.raw_push(entry)
+            crate::ui::orders::push(lua, crate::ui::UiOrder { units: Some(units), callback: Some(callback), ..Default::default() });
+            Ok(())
         })?;
     lua_fn!(lua, global, GetTextureDimensions = |lua, (path, _scale): (String, Option<f64>)| Ok(crate::ui::controls::texture_dimensions(lua, &path)))?;
     Ok(())
 }
-
-/// `SimCallback`s given since the orders were last taken, with the
-/// selection each carries (its entry in `__engine_ui_orders` holds the
-/// 1-based index here).
-#[derive(Default)]
-pub struct PendingSimCallbacks(pub Vec<(crate::engine::sim::input::SimCallback, Vec<u32>)>);
-
 
 /// Every method FAF documents for a user class (`/engine/User/*.lua`
 /// annotations, from the VFS) that isn't implemented gets a stub that warns
@@ -1634,6 +1276,29 @@ fn has_method(class: &LuaTable, name: &str) -> LuaResult<bool> {
 }
 
 #[cfg(test)]
+mod gpgnet_args_tests {
+    use super::*;
+    use crate::net::gpgnet::Value;
+
+    #[test]
+    fn booleans_go_as_ints() {
+        let lua = Lua::new();
+        let args = [
+            LuaValue::String(lua.create_string("GameOption").unwrap()),
+            LuaValue::String(lua.create_string("RestrictedCategories").unwrap()),
+            LuaValue::Boolean(false),
+            LuaValue::Boolean(true),
+            LuaNil,
+            LuaValue::Number(3.7),
+        ];
+        assert_eq!(
+            gpgnet_args(&args).unwrap(),
+            vec![Value::Str("GameOption".into()), Value::Str("RestrictedCategories".into()), Value::Int(0), Value::Int(1), Value::Int(3)]
+        );
+    }
+}
+
+#[cfg(test)]
 mod command_line_tests {
     use super::command_line_arg_in;
 
@@ -1644,6 +1309,11 @@ mod command_line_tests {
         assert_eq!(command_line_arg_in(&args, "/victory"), Some(vec!["demoralization".to_string()]));
         assert_eq!(command_line_arg_in(&args, "/nomusic"), Some(vec![]));
         assert_eq!(command_line_arg_in(&args, "/nofog"), None);
+        // The FAF client's: a negative rating is a value (lobby.lua reads
+        // `/mean`), `/gameoptions` takes every word after it.
+        let args: Vec<String> = ["/mean", "-120.5", "/deviation", "250", "/gameoptions", "Share:FullShare", "UnitCap:1000"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(command_line_arg_in(&args, "/mean"), Some(vec!["-120.5".to_string()]));
+        assert_eq!(command_line_arg_in(&args, "/gameoptions").map(|v| v.len()), Some(2));
     }
 }
 
@@ -1676,15 +1346,49 @@ mod special_file_tests {
         std::fs::write(&theirs, "12 0 0 1 2 0 - - - 5 - 0 - - -\n").unwrap();
         let (ours, theirs) = (ours.to_string_lossy().into_owned(), theirs.to_string_lossy().into_owned());
 
-        lua.globals().raw_set("__engine_ui_state", "game").unwrap();
+        crate::ui::session::state(&lua).ui_state = UiState::Game;
         assert!(!launch_replay_session(&lua, &ours).unwrap(), "not mid-game");
-        lua.globals().raw_set("__engine_ui_state", "frontend").unwrap();
+        crate::ui::session::state(&lua).ui_state = UiState::Frontend;
         assert!(!launch_replay_session(&lua, &theirs).unwrap(), "no header");
         assert!(!launch_replay_session(&lua, "/no/such/file.rtsreplay").unwrap());
         assert!(lua.globals().raw_get::<LuaValue>("__engine_launch_replay").unwrap().is_nil());
         assert!(launch_replay_session(&lua, &ours).unwrap());
         assert_eq!(lua.globals().raw_get::<String>("__engine_launch_replay").unwrap(), ours);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `LaunchSinglePlayerSession`'s session info (the retail campaign's
+    /// `SetupCampaignSession`) becomes a single-player launch: the options as
+    /// given, each army's player as given (no owner, as the real game's
+    /// ArmySetup: `probe_sp_launch`), the mods, and the scenario info's other
+    /// fields, its `file` among them.
+    #[test]
+    fn single_player_session_becomes_a_launch() {
+        let lua = Lua::new();
+        let info: LuaTable = lua
+            .load(
+                r#"return {
+                    scenarioInfo = { file = '/maps/X1CA_001/X1CA_001_scenario.lua', name = 'Op 1',
+                        Options = { Difficulty = 3, FACampaignFaction = 'aeon' },
+                        campaignInfo = { opKey = 'X1CA_001' }, tutorial = false },
+                    teamInfo = { { PlayerName = 'Me', Human = true, Faction = 2 }, { PlayerName = 'Seraphim', Human = false, Faction = 1 } },
+                    scenarioMods = { { uid = 'abc' } },
+                }"#,
+            )
+            .eval()
+            .unwrap();
+        lua.load(include_str!("single_player.lua")).call::<()>(info).unwrap();
+        let report: String = lua
+            .load(
+                r#"local r = __engine_launch_request
+                local c = r.Config
+                return table.concat({ r.LocalID, tostring(r.SinglePlayer), tostring(c.GameOptions.ScenarioFile), tostring(c.GameOptions.Difficulty),
+                    tostring(c.PlayerOptions[1].Human), tostring(c.PlayerOptions[1].OwnerID), c.GameMods[1].uid,
+                    c.ScenarioInfo.campaignInfo.opKey, tostring(c.ScenarioInfo.tutorial), tostring(c.ScenarioInfo.file) }, ' ')"#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(report, "0 true nil 3 true nil abc X1CA_001 false /maps/X1CA_001/X1CA_001_scenario.lua");
     }
 }
 

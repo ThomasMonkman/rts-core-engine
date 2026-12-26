@@ -13,13 +13,16 @@
 //! - Loading onto an air transport (a pick-up, [`join_pickup`] /
 //!   [`pick_up`]): the transport joins the load order given to its cargo
 //!   and flies to the cargo, which gathers at its group's centre
-//!   (movement); it comes down to its `TransportHoverHeight` over it, and
-//!   the cargo standing in reach goes up the beam together:
+//!   (movement); it comes down to its `TransportHoverHeight` over it and
+//!   sets down there (`Land` layer, [`set_down`]), and the cargo standing
+//!   in reach goes up the beam together:
 //!   `OnStartTransportBeamUp(transport, bone)` runs, the unit holds still
 //!   and rises to its slot over ~9 ticks (~0.9 s, cosine-eased), then it is
 //!   attached at the reserved slot, `transport:OnTransportAttach(bone,
 //!   unit)` runs (FAF's handler calls `unit:OnAttachedToTransport`), and
-//!   the order ends. No fitting slot: the order ends unloaded.
+//!   the order ends, the cargo still in the `Land` layer. The next tick
+//!   the transport lifts off, it and its cargo going `Air` together
+//!   ([`lift_off`]). No fitting slot: the order ends unloaded.
 //! - Loading otherwise (a carrier, an air staging platform, a ferrying
 //!   transport at its beacon, a transport that has left the load order for
 //!   another): a unit whose current order is `TransportLoadUnits` on a live
@@ -35,14 +38,19 @@
 //!   `TransportHoverHeight` over it (movement); there, each passenger (id
 //!   order) is let go, `transport:OnTransportDetach(bone, unit)` runs, and
 //!   it falls to the ground under its slot ([`detach`]); the order ends. `TransportUnloadSpecificUnits` unloads only cargo
-//!   in the command's category (`IssueTransportUnloadSpecific`). With
+//!   in the command's category (`IssueTransportUnloadSpecific`), and of
+//!   that, the cargo sharing the order when any does (picked in FAF's
+//!   construction panel: [`to_unload`]); picked cargo holds the order
+//!   aboard until it's let off. With
 //!   nothing aboard (of that category) the order ends at once; a submerged
 //!   `SurfacingSub` surfaces before it sets off (moho's `CUnitUnloadUnits`).
 //! - Detaching: a passenger ordered out (`DetachFromTransport`) leaves the
 //!   transport at once and falls, its order done. Script's
-//!   `Entity:DetachFrom` on cargo does the same ([`script_detach`]): FAF
+//!   `Entity:DetachFrom` on cargo lets it fall too ([`script_detach`]): FAF
 //!   detaches a unit killed aboard that way, so a killed transport's cargo
-//!   (which FAF kills first) comes off it, falls and gets `OnImpact`.
+//!   (which FAF kills first) comes off it, falls and gets `OnImpact`. Live
+//!   cargo let go so hears no transport callbacks, and with `skipBallistic`
+//!   stays in the air.
 //! - Ferrying: a transport on a ferry route reads `Ferrying` and loops it
 //!   for as long as the order stands: to the beacon, picking up the units
 //!   waiting there, out along the route, unloading at its end, and back
@@ -262,6 +270,10 @@ pub struct Launch {
     submerged: bool,
     /// Empty: the order ends at `ready_at`.
     finishing: bool,
+    /// The order picked units to let off (`to_unload`): only those holding
+    /// this guard order (given them at the start) leave.
+    #[serde(default)]
+    only: Option<crate::engine::sim::command::CommandId>,
 }
 
 /// Transports being loaded, with how many units have boarded since.
@@ -278,6 +290,13 @@ pub struct Loading(BTreeMap<EntityId, u32>);
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Default)]
 pub struct Beaming(BTreeMap<EntityId, Beam>);
+
+impl Beaming {
+    /// `unit` is rising into a transport (its slot already reserved).
+    pub(crate) fn contains(&self, unit: EntityId) -> bool {
+        self.0.contains_key(&unit)
+    }
+}
 
 /// One unit's rise into a transport.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -378,40 +397,51 @@ pub fn slot_class(bone: &str) -> Option<u8> {
     Some(if b.contains("spr") { 4 } else if b.contains("lrg") { 3 } else if b.contains("med") { 2 } else { 1 })
 }
 
-/// The transport's `Transport.ClassGenericUpTo` (0 when unset).
-pub(crate) fn generic_up_to(lua: &Lua, transport: EntityId) -> u8 {
+/// `transport`'s attach layout ([`crate::engine::sim::carry::Layout`]): its
+/// attach bones in bone order with their rest positions, `ClassGenericUpTo`
+/// and `ClassNAttachSize` (moho's defaults 2 / 6 / 1 when unset, blueprint
+/// constructor 0x1010e1d0).
+pub(crate) fn layout(lua: &Lua, transport: EntityId) -> crate::engine::sim::carry::Layout {
+    use crate::engine::sim::carry::{AttachPoint, Layout};
     let bp_id = entity::world(lua).get(transport).map(|e| e.cold.blueprint_id.clone()).unwrap_or_default();
-    entity::blueprint_table(lua, crate::engine::api::blueprints::BlueprintKind::Unit, &bp_id)
-        .ok()
-        .and_then(|bp| bp.get::<Option<LuaTable>>("Transport").ok().flatten())
-        .and_then(|t| t.get::<Option<f64>>("ClassGenericUpTo").ok().flatten())
-        .map_or(0, |n| n.clamp(0.0, 255.0) as u8)
+    let bp = entity::blueprint_table(lua, crate::engine::api::blueprints::BlueprintKind::Unit, &bp_id).ok().and_then(|bp| bp.get::<Option<LuaTable>>("Transport").ok().flatten());
+    let field = |name: &str, default: f64| bp.as_ref().and_then(|t| t.get::<Option<f64>>(name).ok().flatten()).unwrap_or(default).clamp(0.0, 255.0);
+    let w = entity::world(lua);
+    let points = w
+        .get(transport)
+        .and_then(|t| t.cold.skeleton.as_ref())
+        .map(|sk| {
+            sk.bones
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| Some(AttachPoint { bone: i as u32, class: slot_class(&b.name)?, at: sk.model.get(i).map_or(FxVec3::default(), |m| m.0) }))
+                .collect()
+        })
+        .unwrap_or_default();
+    Layout { points, generic_up_to: field("ClassGenericUpTo", 0.0) as u8, attach_size: [field("Class2AttachSize", 2.0) as u32, field("Class3AttachSize", 6.0) as u32, field("Class4AttachSize", 1.0) as u32] }
 }
 
-/// The transport's attach bones of `class` not holding a passenger, in bone
-/// order. Bones with a unit still rising to them (`Beaming`) are reserved,
-/// as moho's `ReserveBone`. A class up to the transport's
-/// `ClassGenericUpTo` takes any of its generic points, the bones of class
-/// up to it (`TransportFindAttachList` 0x101d343f).
-pub(crate) fn free_slots(lua: &Lua, transport: EntityId, class: u8) -> Vec<u32> {
-    let up_to = generic_up_to(lua, transport);
-    let fits = |c: u8| if class <= up_to { c <= up_to } else { c == class };
-    let w = entity::world(lua);
-    let bones = match w.get(transport).and_then(|t| t.cold.skeleton.as_ref()) {
-        Some(sk) => &sk.bones,
-        None => return Vec::new(),
+/// The attach bones `transport` has taken: those each passenger holds (its
+/// point and the small points it blocks) and those reserved by units
+/// rising to it on the beam (moho's `ReserveBone`, from the slot's
+/// assignment to the detach).
+pub(crate) fn reserved(lua: &Lua, transport: EntityId, layout: &crate::engine::sim::carry::Layout) -> Vec<u32> {
+    let mut held: Vec<(EntityId, u32)> = {
+        let w = entity::world(lua);
+        w.attached_to(transport).into_iter().filter_map(|id| w.get(id)).filter(|e| !e.destroyed).filter_map(|e| Some((e.id, e.attachment?.parent_bone?))).collect()
     };
-    let taken: Vec<u32> = w.attached_to(transport).into_iter().filter_map(|id| w.get(id)).filter(|e| !e.destroyed).filter_map(|e| e.attachment.and_then(|a| a.parent_bone)).collect();
-    let reserved: Vec<u32> = match lua.app_data_ref::<Beaming>() {
-        Some(b) => b.0.values().filter(|beam| beam.transport == transport).map(|beam| beam.bone).collect(),
-        None => Vec::new(),
-    };
-    bones
-        .iter()
-        .enumerate()
-        .filter(|(i, b)| slot_class(&b.name).is_some_and(fits) && !taken.contains(&(*i as u32)) && !reserved.contains(&(*i as u32)))
-        .map(|(i, _)| i as u32)
-        .collect()
+    if let Some(b) = lua.app_data_ref::<Beaming>() {
+        held.extend(b.0.iter().filter(|(_, beam)| beam.transport == transport).map(|(&u, beam)| (u, beam.bone)));
+    }
+    held.into_iter().flat_map(|(unit, bone)| layout.held_by(class_of(lua, unit), bone)).collect()
+}
+
+/// The attach bone `unit` would take on `transport` now, if there's room
+/// ([`crate::engine::sim::carry::Layout::assign`]).
+pub(crate) fn assign_slot(lua: &Lua, transport: EntityId, unit: EntityId) -> Option<u32> {
+    let layout = layout(lua, transport);
+    let taken = reserved(lua, transport, &layout);
+    layout.assign(class_of(lua, unit), &taken).map(|(bone, _)| bone)
 }
 
 /// A unit's transport class (blueprint `Transport.TransportClass`, 1 when
@@ -463,7 +493,7 @@ pub(crate) fn carry_sides_in(lua: &Lua, w: &crate::engine::sim::entity::EntityWo
 
 /// `transport` has a free slot `unit` fits (`TransportHasSpaceFor`).
 pub fn has_space_for(lua: &Lua, transport: EntityId, unit: EntityId) -> bool {
-    !free_slots(lua, transport, class_of(lua, unit)).is_empty()
+    assign_slot(lua, transport, unit).is_some()
 }
 
 pub(crate) fn set_state(lua: &Lua, unit: EntityId, name: &str, on: bool) {
@@ -499,33 +529,38 @@ fn is_staging(lua: &Lua, unit: EntityId) -> bool {
 }
 
 /// Attaches `unit` to `transport` at `bone` and runs the callbacks.
-/// Externally carried cargo hangs below the attach point: the child's origin
-/// sits its collision-box top under the bone (stock slings units underneath
-/// the airframe). Air-staging docks keep `hang` false so aircraft sit on the
-/// pad; carrier storage never reaches here.
+/// Transported cargo (`hang`) hangs by its own `AttachPoint` bone (the
+/// unit's origin without one; an aircraft's root bone) at the transport's
+/// bone, facing as that bone does, as moho's `AttachUnitToBone`
+/// (0x101d1a30) attaches the bone `GetBestAttachPoint` (0x101d1960) finds:
+/// the real game's T1 tanks sit 0.36 under the bone (their `AttachPoint`'s
+/// height) and face out to the side on a T1 transport's small points, a T3
+/// bot 1.29 under, facing forward (dev/probes probe_transportslots).
+/// Air-staging docks keep `hang` false so aircraft sit on the pad; carrier
+/// storage never reaches here.
 fn attach(lua: &Lua, transport: EntityId, unit: EntityId, bone: u32, hang: bool) -> LuaResult<()> {
     {
+        let manips = lua.app_data_ref::<crate::engine::sim::manipulator::Manipulators>();
+        let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
+        let clips = lua.app_data_ref::<crate::engine::sim::pose::Clips>();
         let mut w = entity::world(lua);
-        w.attach(unit, Attachment { parent: transport, parent_bone: Some(bone), self_bone: None });
-        if hang {
-            use crate::engine::sim::entity::CollisionShape as S;
-            let top = match w.get(unit).map(|e| e.collision_shape()) {
-                Some(S::Box { center, half }) => center.y + half.y,
-                Some(S::Sphere { center, radius }) => center.y + radius,
-                _ => Fx::ZERO,
-            };
-            w.set_parent_offset(unit, FxVec3 { x: Fx::ZERO, y: -top.max(Fx::ZERO), z: Fx::ZERO });
-        } else {
-            w.set_parent_offset(unit, FxVec3::default());
-        }
+        let self_bone = if hang { w.get(unit).and_then(hang_bone) } else { None };
+        w.attach(unit, Attachment { parent: transport, parent_bone: Some(bone), self_bone });
+        w.set_parent_offset(unit, FxVec3::default());
+        // Placed by its bones as posed (as each tick after places it), so
+        // a bot already folding doesn't jump on the next tick.
+        w.set_bone_facing_posed(unit, hang, |p, b| manips.as_deref().is_some_and(|m| m.of(p.id).next().is_some()).then(|| crate::engine::sim::pose::bone_world(p, Some(b), manips.as_deref(), weapons.as_deref(), clips.as_deref())));
     }
     set_state(lua, unit, "Attached", true);
     // Down (on a pad, or picked up): no longer coming down.
     set_state(lua, unit, "MovingDown", false);
-    // Passengers ride in the air (FAF's drop logic waits for the change
-    // back on landing).
+    // Passengers take the transport's layer: `Land` on one set down over
+    // them to load (the real game's cargo attaches in `Land` and goes `Air`
+    // with the transport as it lifts off, [`lift_off`]), `Air` on one
+    // hovering (FAF's drop logic waits for the change back on landing).
     if !is_staging(lua, transport) {
-        crate::engine::api::movement::set_layer(lua, unit, crate::engine::sim::layer::Layer::Air)?;
+        let layer = entity::world(lua).get(transport).and_then(|e| e.unit.as_deref()).map_or(crate::engine::sim::layer::Layer::Air, |u| u.layer);
+        crate::engine::api::movement::set_layer(lua, unit, layer)?;
     }
     if is_staging(lua, transport) {
         set_state(lua, unit, "Refueling", true);
@@ -567,6 +602,12 @@ fn bone_name(lua: &Lua, entity: EntityId, bone: u32) -> String {
 /// layer of where it stands (after the detach callbacks, which expect the
 /// unit still airborne).
 fn detach(lua: &Lua, transport: EntityId, unit: EntityId) -> LuaResult<()> {
+    detach_notified(lua, transport, unit, true)
+}
+
+/// [`detach`], with the transport callbacks (`OnTransportDetach`, and
+/// FAF's `OnDetachedFromTransport` from it) only when `notify`.
+fn detach_notified(lua: &Lua, transport: EntityId, unit: EntityId, notify: bool) -> LuaResult<()> {
     end_service(lua, unit);
     let (bone, drop) = {
         let mut w = entity::world(lua);
@@ -587,7 +628,7 @@ fn detach(lua: &Lua, transport: EntityId, unit: EntityId) -> LuaResult<()> {
     set_state(lua, unit, "Attached", false);
     set_state(lua, unit, "Refueling", false);
     let name = bone.map(|b| bone_name(lua, transport, b)).unwrap_or_default();
-    if let (Some(t), Some(u)) = (object(lua, transport)?, object(lua, unit)?) {
+    if notify && let (Some(t), Some(u)) = (object(lua, transport)?, object(lua, unit)?) {
         UnitCallbacks::on_transport_detach(lua, &t, "unit", name, Obj::new(u))?;
     }
     if let Some(velocity) = drop {
@@ -609,7 +650,11 @@ fn detach(lua: &Lua, transport: EntityId, unit: EntityId) -> LuaResult<()> {
 /// unit stored inside a carrier, on a factory's build bone, or on any
 /// other `AttachBoneTo` parent.
 fn carried_by(lua: &Lua, unit: EntityId) -> Option<EntityId> {
-    let w = entity::world(lua);
+    on_attach_point(&entity::world(lua), unit)
+}
+
+/// [`carried_by`] with the world in hand.
+fn on_attach_point(w: &crate::engine::sim::entity::EntityWorld, unit: EntityId) -> Option<EntityId> {
     let e = w.get(unit)?;
     let a = e.attachment?;
     if e.unit.as_deref()?.stored_in.is_some() {
@@ -621,18 +666,46 @@ fn carried_by(lua: &Lua, unit: EntityId) -> Option<EntityId> {
     (carries && slot).then_some(a.parent)
 }
 
-/// `Entity:DetachFrom` on a transport's cargo: the transport hears
-/// `OnTransportDetach(bone, unit)` and the unit falls (unless
-/// `skip_ballistic`: it stays where it was let go). So a unit killed aboard
-/// leaves its transport: FAF's `OnAttachedKilled` detaches it, and the real
-/// game's log reads `OnTransportDetach`, `OnDetachedFromTransport`, then
-/// the cargo's `OnKilled` (dev/probes probe_mov_air TR3); ours left the
-/// dead cargo attached, with no callbacks. False: not cargo, nothing done.
+/// Moho's `Unit::GetTransportedBy` (unit +0x4b0): the transport carrying
+/// `unit` on an attach point or holding it in storage. Only a transport's
+/// own attach sets it (`CAiTransportImpl::TransportAttachUnit`,
+/// MohoEngine.dll 0x101d3a50, and `TransportAddToStorage`, 0x101d44d2);
+/// script `AttachBoneTo` / `AttachTo` (`Unit::AttachTo`, 0x1028aa80) never
+/// does, so a unit on its factory's build bone isn't transported.
+pub(crate) fn transported_by(w: &crate::engine::sim::entity::EntityWorld, unit: EntityId) -> Option<EntityId> {
+    w.get(unit)?.unit.as_deref()?.stored_in.or_else(|| on_attach_point(w, unit))
+}
+
+/// `Entity:DetachFrom` on a transport's cargo. A unit killed aboard leaves
+/// its transport so (FAF's `OnAttachedKilled` detaches it) with the
+/// callbacks: the real game's log reads `OnTransportDetach`,
+/// `OnDetachedFromTransport`, then the cargo's `OnKilled` (dev/probes
+/// probe_mov_air TR3). A live unit let go by script hears none of them
+/// (`probe_cargodrop2`, either form), so FAF doesn't make it immobile.
+/// It falls with the transport's velocity; with `skip_ballistic` it
+/// doesn't: it stays where it was let go, in the `Air` layer for good (it
+/// can still move; moho's `UpdateCurrentLayer` has no way out of `Air` for
+/// a ground unit): real game, `probe_cargodrop`, 600 ticks. (The real one
+/// slides on 2.7 with the transport's speed: not done. Moving, it keeps its
+/// height above the ground; ours walks on the ground: not done.)
+/// False: not cargo, nothing done.
 pub(crate) fn script_detach(lua: &Lua, unit: EntityId, skip_ballistic: bool) -> LuaResult<bool> {
     let Some(transport) = carried_by(lua, unit) else { return Ok(false) };
-    detach(lua, transport, unit)?;
-    if skip_ballistic && let Some(mut f) = lua.app_data_mut::<crate::engine::api::movement::Falling>() {
-        f.0.remove(&unit);
+    let killed = entity::world(lua).get(unit).is_some_and(|e| e.cold.killed);
+    detach_notified(lua, transport, unit, killed)?;
+    let held = skip_ballistic && lua.app_data_mut::<crate::engine::api::movement::Falling>().is_some_and(|mut f| f.0.remove(&unit).is_some());
+    if held {
+        // It sinks up to 8 (fitted: 7.8..8.3 in four of five real drops,
+        // the fifth 4.7), never below 0.25 above the ground, and settles
+        // there: not stood on the ground below.
+        let mut w = entity::world(lua);
+        if let Some(p) = w.get(unit).map(|e| e.position()) {
+            let floor = lua.app_data_ref::<crate::engine::sim::terrain::Terrain>().map_or(p.y, |t| t.surface_at(p.x, p.z)) + Fx::from_num(0.25);
+            w.set_position(unit, FxVec3 { y: (p.y - Fx::from_num(8)).max(floor.min(p.y)), ..p });
+        }
+        if let Some(u) = w.get_mut(unit).and_then(|e| e.unit.as_deref_mut()) {
+            u.on_ground = true;
+        }
     }
     Ok(true)
 }
@@ -824,7 +897,9 @@ fn beam_tick(lua: &Lua) -> LuaResult<()> {
     };
     for (unit, beam) in rising {
         let Some(now) = lua.app_data_ref::<Beaming>().and_then(|b| b.0.get(&unit).copied()) else { continue };
-        let gone = |id| entity::world(lua).get(id).is_none_or(|e| e.destroyed);
+        // (A killed transport is gone too, though its wreck lingers: a unit
+        // rising to it stops, and keeps its orders.)
+        let gone = |id| entity::world(lua).get(id).is_none_or(|e| e.destroyed || e.cold.killed);
         // The slot filled underneath (or the transport died): abort and let
         // the load order pick another slot.
         let slot_free = !gone(beam.transport)
@@ -863,8 +938,11 @@ fn beam_tick(lua: &Lua) -> LuaResult<()> {
         // countdown (moho 0x101eb661: `0.5*cos(pi*0.1*t) + 0.5` with t
         // down from 10; here the ease runs 0 at the ground to 1 at the
         // slot). One world borrow at a time.
+        // The unit rises by the bone it will hang from (its `AttachPoint`,
+        // as posed: a T3 bot's fold clip lifts it), so the attach puts it
+        // where the rise left it rather than dropping it from the slot.
         let from = entity::world(lua).get(unit).map(|e| e.position());
-        let to = slot_world(lua, beam.transport, beam.bone);
+        let to = slot_world(lua, beam.transport, beam.bone).map(|slot| slot - hang_offset(lua, unit));
         let (Some(from), Some(to)) = (from, to) else {
             stop_beam(lua, unit);
             continue;
@@ -902,8 +980,34 @@ fn stop_beam(lua: &Lua, unit: EntityId) {
 
 /// World position of `transport`'s attach `bone` in its rest pose (see
 /// `Entity::bone_world_position`; posed bones don't move transports).
+/// Where `unit`'s hang bone is posed, from its origin: its `AttachPoint`
+/// (an aircraft without one, its root bone), as [`attach`] picks; zero
+/// for none.
+fn hang_offset(lua: &Lua, unit: EntityId) -> FxVec3 {
+    let manips = lua.app_data_ref::<crate::engine::sim::manipulator::Manipulators>();
+    let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
+    let clips = lua.app_data_ref::<crate::engine::sim::pose::Clips>();
+    let w = entity::world(lua);
+    let Some(e) = w.get(unit) else { return FxVec3::default() };
+    let Some(bone) = hang_bone(e) else { return FxVec3::default() };
+    crate::engine::sim::pose::bone_world(e, Some(bone), manips.as_deref(), weapons.as_deref(), clips.as_deref()).0 - e.position()
+}
+
+/// The bone cargo hangs from: its `AttachPoint`, else an aircraft's root.
+fn hang_bone(e: &crate::engine::sim::entity::Entity) -> Option<u32> {
+    let sk = e.cold.skeleton.as_ref()?;
+    let found = sk.bones.iter().position(|b| b.name.eq_ignore_ascii_case("AttachPoint")).map(|i| i as u32);
+    let air = e.unit.as_deref().is_some_and(|u| u.motion_params.kind == crate::engine::sim::movement::MotionKind::Air);
+    found.or(air.then_some(0))
+}
+
 fn slot_world(lua: &Lua, transport: EntityId, bone: u32) -> Option<FxVec3> {
-    entity::world(lua).get(transport).map(|e| e.bone_world_position(Some(bone)))
+    // As posed, as the attach places cargo on it (a uea0104's large points
+    // ride 0.6 above their rest pose).
+    let manips = lua.app_data_ref::<crate::engine::sim::manipulator::Manipulators>();
+    let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
+    let clips = lua.app_data_ref::<crate::engine::sim::pose::Clips>();
+    entity::world(lua).get(transport).map(|e| crate::engine::sim::pose::bone_world(e, Some(bone), manips.as_deref(), weapons.as_deref(), clips.as_deref()).0)
 }
 
 /// The transport's brain hears it has no room (`OnTransportFull`).
@@ -949,7 +1053,7 @@ fn load_aboard(lua: &Lua, transport: EntityId, unit: EntityId, id: crate::engine
     // (One world borrow at a time: a second `world()` while one lives is a
     // `BorrowMutError`.)
     let pos = entity::world(lua).get(unit).filter(|e| !e.destroyed).map(|e| e.position());
-    let tpos = entity::world(lua).get(transport).filter(|e| !e.destroyed).map(|e| e.position());
+    let tpos = entity::world(lua).get(transport).filter(|e| !e.destroyed && !e.cold.killed).map(|e| e.position());
     let done = |lua: &Lua| {
         if !reverse && lua.app_data_ref::<Commands>().and_then(|c| c.current(unit).map(|c| c.id)) == Some(id) {
             pop(lua, unit);
@@ -999,7 +1103,7 @@ fn load_aboard(lua: &Lua, transport: EntityId, unit: EntityId, id: crate::engine
         done(lua);
         return Ok(Boarding::Full);
     }
-    let free = free_slots(lua, transport, class_of(lua, unit)).first().copied();
+    let free = assign_slot(lua, transport, unit);
     // A plane docks on an air staging pad only once it's down on it
     // (movement lands it there): the real game's interceptor touched down
     // on the deck (`Air -> Land` at h 1.35) and docked the next tick
@@ -1078,6 +1182,70 @@ pub(crate) fn join_pickup(lua: &Lua, command: crate::engine::sim::command::Comma
     c.join(command, transport);
 }
 
+/// A transport in place over its cargo sets down: it stays at its
+/// `TransportHoverHeight` but reads landed, `OnLayerChange(Land, Air)`
+/// (`Water` over water: inferred, as an aircraft landing there) and then
+/// `OnMotionVertEventChange(Hover, Down)`, at rest, until it lifts off
+/// ([`lift_off`]; movement holds it while `Hover`). The real game's T1
+/// transport did so on the tick it came to rest 3.87 over the ground, 12
+/// ticks before its cargo attached, and its T2 the same (dev/probes
+/// probe_mov_air TR1..TR3). Once only: a no-op while it's down.
+fn set_down(lua: &Lua, transport: EntityId) -> LuaResult<()> {
+    use crate::engine::sim::layer::Layer;
+    use crate::engine::sim::movement::VerticalMotion;
+    static DOWN: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| UnitStates::index("MovingDown").expect("state"));
+    let layer = {
+        let mut w = entity::world(lua);
+        let Some(e) = w.get_mut(transport).filter(|e| !e.destroyed && !e.cold.killed) else { return Ok(()) };
+        let p = e.position();
+        let Some(u) = e.unit.as_deref_mut().filter(|u| u.layer == Layer::Air && u.motion_state.vertical != VerticalMotion::Hover) else { return Ok(()) };
+        // At rest, no longer coming down.
+        (u.motion_state.speed, u.motion_state.climb, u.motion_state.spin) = (Fx::ZERO, Fx::ZERO, FxVec3::default());
+        u.states.set(*DOWN, false);
+        let wet = lua.app_data_ref::<crate::engine::sim::terrain::Terrain>().is_some_and(|t| t.surface_at(p.x, p.z) > t.height_at(p.x, p.z));
+        if wet { Layer::Water } else { Layer::Land }
+    };
+    crate::engine::api::movement::set_layer(lua, transport, layer)?;
+    vertical_event(lua, transport, VerticalMotion::Hover)
+}
+
+/// A transport set down to load ([`set_down`]) lifts off once its pick-up
+/// is over (loaded, or given something else to do): `Hover -> Up`, then
+/// `OnLayerChange(Air, Land)` for it and, on the same tick, for each unit
+/// aboard (id order). The real game's T1 transport lifted off the tick
+/// after its four tanks attached, all five changing layer on that tick
+/// (dev/probes probe_mov_air TR1; TR3 the same). Its movement climbs it
+/// back to its `Elevation` from here.
+fn lift_off(lua: &Lua, transport: EntityId) -> LuaResult<()> {
+    use crate::engine::sim::layer::Layer;
+    use crate::engine::sim::movement::VerticalMotion;
+    let down = entity::world(lua).get(transport).filter(|e| !e.destroyed && !e.cold.killed).and_then(|e| e.unit.as_deref()).is_some_and(|u| u.motion_state.vertical == VerticalMotion::Hover);
+    if !down {
+        return Ok(());
+    }
+    vertical_event(lua, transport, VerticalMotion::Up)?;
+    crate::engine::api::movement::set_layer(lua, transport, Layer::Air)?;
+    for unit in passengers(lua, transport) {
+        crate::engine::api::movement::set_layer(lua, unit, Layer::Air)?;
+    }
+    Ok(())
+}
+
+/// Sets `unit`'s vertical motion state to `new`, with
+/// `OnMotionVertEventChange(new, old)` if it changed.
+fn vertical_event(lua: &Lua, unit: EntityId, new: crate::engine::sim::movement::VerticalMotion) -> LuaResult<()> {
+    let old = {
+        let mut w = entity::world(lua);
+        let Some(u) = w.get_mut(unit).and_then(|e| e.unit.as_deref_mut()) else { return Ok(()) };
+        std::mem::replace(&mut u.motion_state.vertical, new)
+    };
+    if old != new
+        && let Some(u) = object(lua, unit)? {
+        UnitCallbacks::on_motion_vert_event_change(lua, &u, "unit", new.name(), old.name())?;
+    }
+    Ok(())
+}
+
 /// The mean position of the live ones of `units`.
 fn centre(lua: &Lua, units: &[EntityId]) -> Option<FxVec3> {
     let w = entity::world(lua);
@@ -1103,8 +1271,9 @@ fn centre(lua: &Lua, units: &[EntityId]) -> Option<FxVec3> {
 /// platoon's three units still closing up as their transport arrived
 /// attached over 10 ticks (probe_ai_transport `LoadUnits`).
 ///
-/// Ours starts the beam as soon as the transport is in place: the real one
-/// hovered 13 ticks more before it settled, and 3 more before the beam
+/// Ours sets down and starts the beam as soon as the transport is in
+/// place: the real one hovered 13 ticks more before it settled, and 3 more
+/// before the beam
 /// (shorter waits are wanted here). Inferred, for cargo that can't get
 /// there (a group split by water, a gather point it can't stand on): when
 /// what is left has stood out of reach for `STALL_TICKS`, the gather point
@@ -1139,9 +1308,9 @@ fn pick_up(lua: &Lua, transport: EntityId, id: crate::engine::sim::command::Comm
             .collect()
     };
     if pending.is_empty() {
-        if let Some(mut p) = lua.app_data_mut::<Pickups>() {
-            p.0.remove(&transport);
-        }
+        // (Its entry stays: next tick's pass sees the order gone and lifts
+        // it off.)
+        save(lua, state);
         pop(lua, transport);
         return Ok(());
     }
@@ -1152,6 +1321,8 @@ fn pick_up(lua: &Lua, transport: EntityId, id: crate::engine::sim::command::Comm
         save(lua, state);
         return Ok(());
     }
+    // In place: it sets down, at its hover height ([`set_down`]).
+    set_down(lua, transport)?;
     // In reach: under the transport, or settled in the clump the cargo
     // makes round the gather point.
     let count = pending.len() as u32;
@@ -1159,7 +1330,17 @@ fn pick_up(lua: &Lua, transport: EntityId, id: crate::engine::sim::command::Comm
         let reach = (radius + r + Fx::from_num(3)).max(crate::engine::sim::avoidance::crowd_radius(r, count) + Fx::ONE);
         xz_dist2(pos, tpos) <= reach.saturating_mul(reach)
     };
-    let ready: Vec<EntityId> = pending.iter().filter(|&&(_, pos, r, waiting, rising)| waiting && !rising && in_reach(pos, r)).map(|p| p.0).collect();
+    // Largest first, then nearest the transport (then id): the real
+    // game's T1 transport took a T3 listed last and two T1 rather than the
+    // T1 listed first, and of more units of a size than it had room for,
+    // those nearest it (dev/probes probe_transportslots).
+    let mut ready: Vec<(u8, Fx, EntityId)> = pending
+        .iter()
+        .filter(|&&(_, pos, r, waiting, rising)| waiting && !rising && in_reach(pos, r))
+        .map(|&(u, pos, ..)| (class_of(lua, u), xz_dist2(pos, tpos), u))
+        .collect();
+    ready.sort_by_key(|&(class, d, u)| (std::cmp::Reverse(class), d, u));
+    let ready: Vec<EntityId> = ready.into_iter().map(|(.., u)| u).collect();
     if ready.is_empty() {
         // Nothing to take, nothing on the beam, and all that is left
         // stands out of reach: after a while, go to the nearest.
@@ -1167,6 +1348,8 @@ fn pick_up(lua: &Lua, transport: EntityId, id: crate::engine::sim::command::Comm
         state.stalled = if stuck { state.stalled + 1 } else { 0 };
         if state.stalled >= STALL_TICKS {
             state.stalled = 0;
+            // (Set down: it lifts off to fly there.)
+            lift_off(lua, transport)?;
             let nearest = pending.iter().min_by_key(|p| (xz_dist2(p.1, tpos), p.0)).map(|p| p.1);
             if let (Some(at), Some(mut c)) = (nearest, lua.app_data_mut::<Commands>())
                 && let Some(cmd) = c.get_mut(id) {
@@ -1182,13 +1365,14 @@ fn pick_up(lua: &Lua, transport: EntityId, id: crate::engine::sim::command::Comm
             pop(lua, unit);
         }
     };
+    let mut full = false;
     for unit in ready {
         let (passenger, carrier) = carry_sides(lua, unit, transport);
         if !crate::engine::sim::carry::can_carry(&passenger, &carrier) {
             done(lua, unit);
             continue;
         }
-        match free_slots(lua, transport, class_of(lua, unit)).first().copied() {
+        match assign_slot(lua, transport, unit) {
             Some(bone) => {
                 start_beam(lua, transport, unit, bone, false)?;
                 // Refused (or died) on the beam: its order ends.
@@ -1198,10 +1382,15 @@ fn pick_up(lua: &Lua, transport: EntityId, id: crate::engine::sim::command::Comm
             }
             None => {
                 tracing::debug!(unit, transport, "transport full; load order dropped");
-                transport_full(lua, transport)?;
+                full = true;
                 done(lua, unit);
             }
         }
+    }
+    // The brain hears it once for the units left behind (the real game's
+    // once per transport, as the order was given).
+    if full {
+        transport_full(lua, transport)?;
     }
     save(lua, state);
     Ok(())
@@ -1212,19 +1401,40 @@ fn in_category(lua: &Lua, passenger: EntityId, filter: Option<&crate::engine::si
     filter.is_none_or(|f| entity::world(lua).get(passenger).and_then(|e| e.category_index).is_some_and(|i| f.contains(i)))
 }
 
-/// Puts ashore the passengers of `unit` that `filter` keeps (id order):
-/// stored ones released, the rest detached. `None` keeps all (a plain
-/// unload); unload-specific passes its command's category.
-fn unload_at(lua: &Lua, unit: EntityId, filter: Option<&crate::engine::sim::category::CategorySet>) -> LuaResult<()> {
+/// The passengers of `transport` an unload order (`id`, of `kind`) lets
+/// off, id order. A plain unload: all of them. Unload-specific: those in
+/// its category (all when it has none: the interface's sends none), and of
+/// those, the ones that hold the order themselves when any do. The
+/// interface gives the order to the units picked from the cargo too
+/// (FAF's construction panel, `AddToSessionExtraSelectList`), so the units
+/// sharing it are the ones to let off; none of them aboard (none picked,
+/// or all let off or ordered elsewhere since), it lets off everything, as
+/// the real game does (issue #251's probe).
+fn to_unload(lua: &Lua, transport: EntityId, kind: CommandKind, id: crate::engine::sim::command::CommandId) -> Vec<EntityId> {
+    let aboard = passengers(lua, transport);
+    if kind != CommandKind::TransportUnloadSpecificUnits {
+        return aboard;
+    }
+    let Some(c) = lua.app_data_ref::<Commands>() else { return aboard };
+    let Some(cmd) = c.get(id) else { return aboard };
+    let aboard: Vec<EntityId> = aboard.into_iter().filter(|&p| in_category(lua, p, cmd.category.as_ref())).collect();
+    let picked: Vec<EntityId> = aboard.iter().copied().filter(|p| cmd.units.binary_search(p).is_ok()).collect();
+    if picked.is_empty() { aboard } else { picked }
+}
+
+/// Puts ashore `who`, passengers of `unit` (id order): stored ones
+/// released, the rest detached. Each lets go of the unload order `id` if it
+/// holds it (a picked unit: [`to_unload`]).
+fn unload_at(lua: &Lua, unit: EntityId, id: crate::engine::sim::command::CommandId, who: &[EntityId]) -> LuaResult<()> {
     set_state(lua, unit, "TransportUnloading", true);
-    for passenger in passengers(lua, unit) {
-        if !in_category(lua, passenger, filter) {
-            continue;
-        }
+    for &passenger in who {
         if entity::world(lua).get(passenger).and_then(|e| e.unit.as_deref()).is_some_and(|u| u.stored_in == Some(unit)) {
             release(lua, unit, passenger)?;
         } else {
             detach(lua, unit, passenger)?;
+        }
+        if let Some(mut c) = lua.app_data_mut::<Commands>() {
+            c.remove_from_queue(passenger, id);
         }
     }
     set_state(lua, unit, "TransportUnloading", false);
@@ -1237,9 +1447,10 @@ const LAUNCH_INTERVAL: u64 = 2;
 
 /// One tick of a carrier's launch (moho's `CUnitCarrierLaunch`), from where
 /// the carrier is, as the real game does it (`dev/probes/maps/probe_launch`):
-/// - the first tick it reads `TransportUnloading` and the carried set (that
-///   `filter` keeps) is ordered to guard the unload point, queues cleared,
-///   under the water or not;
+/// - the first tick it reads `TransportUnloading` and the carried set (the
+///   order lets off: [`to_unload`]) is ordered to guard the unload point,
+///   queues cleared, under the water or not; only units on that guard
+///   order leave after (when the order picked some);
 /// - a submerged `SurfacingSub` waits until it is up (`surface_tasks`
 ///   surfaces it), then a tick more;
 /// - from two ticks after the start, one leaves every second tick, id
@@ -1247,23 +1458,30 @@ const LAUNCH_INTERVAL: u64 = 2;
 /// - empty, the order ends four ticks after the last one left.
 ///
 /// An order with nothing aboard at the start ends at once (the caller).
-fn carrier_launch(lua: &Lua, carrier: EntityId, id: crate::engine::sim::command::CommandId, at: FxVec3, filter: Option<&crate::engine::sim::category::CategorySet>) -> LuaResult<()> {
+fn carrier_launch(lua: &Lua, carrier: EntityId, kind: CommandKind, id: crate::engine::sim::command::CommandId, at: FxVec3) -> LuaResult<()> {
     let now = crate::engine::api::sim_time::current_tick(lua);
-    let aboard: Vec<EntityId> = passengers(lua, carrier).into_iter().filter(|&c| in_category(lua, c, filter)).collect();
     let launch = lua.app_data_ref::<CarrierLaunches>().and_then(|l| l.0.get(&carrier).copied()).filter(|l| l.command == id);
     let Some(mut launch) = launch else {
+        let aboard = to_unload(lua, carrier, kind, id);
+        // Picked units (not everything in the category): only they leave.
+        let picked = kind == CommandKind::TransportUnloadSpecificUnits && lua.app_data_ref::<Commands>().and_then(|c| c.get(id).map(|cmd| aboard.iter().any(|u| cmd.units.binary_search(u).is_ok()))).unwrap_or(false);
         set_state(lua, carrier, "TransportUnloading", true);
         if let Some(mut c) = lua.app_data_mut::<Commands>() {
             for &u in &aboard {
                 c.clear(u);
             }
         }
-        crate::engine::api::command::issue(lua, &aboard, CommandKind::Guard, CommandTarget::Ground(at), None, 0);
+        let guard = crate::engine::api::command::issue(lua, &aboard, CommandKind::Guard, CommandTarget::Ground(at), None, 0);
         if let Some(mut l) = lua.app_data_mut::<CarrierLaunches>() {
-            l.0.insert(carrier, Launch { command: id, ready_at: now + LAUNCH_INTERVAL, submerged: false, finishing: false });
+            l.0.insert(carrier, Launch { command: id, ready_at: now + LAUNCH_INTERVAL, submerged: false, finishing: false, only: picked.then_some(guard.0) });
         }
         return Ok(());
     };
+    let category = if kind == CommandKind::TransportUnloadSpecificUnits { lua.app_data_ref::<Commands>().and_then(|c| c.get(id).and_then(|cmd| cmd.category.clone())) } else { None };
+    let mut aboard: Vec<EntityId> = passengers(lua, carrier).into_iter().filter(|&c| in_category(lua, c, category.as_ref())).collect();
+    if let (Some(guard), Some(c)) = (launch.only, lua.app_data_ref::<Commands>()) {
+        aboard.retain(|&u| c.queue(u).any(|cmd| cmd.id == guard));
+    }
     if submerged(lua, carrier) {
         launch.submerged = true;
     } else if launch.submerged {
@@ -1310,8 +1528,18 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
     }
     // Pick-ups whose order is gone (done, or the transport was given
     // another) are over.
-    if let (Some(c), Some(mut p)) = (lua.app_data_ref::<Commands>(), lua.app_data_mut::<Pickups>()) {
-        p.0.retain(|&transport, pickup| c.current(transport).is_some_and(|cmd| cmd.id == pickup.command));
+    // One set down over its cargo lifts off now, the tick after its last
+    // attach ([`lift_off`]).
+    let ended: Vec<EntityId> = match (lua.app_data_ref::<Commands>(), lua.app_data_mut::<Pickups>()) {
+        (Some(c), Some(mut p)) => {
+            let ended = p.0.iter().filter(|&(&transport, pickup)| c.current(transport).is_none_or(|cmd| cmd.id != pickup.command)).map(|(&transport, _)| transport).collect();
+            p.0.retain(|&transport, pickup| c.current(transport).is_some_and(|cmd| cmd.id == pickup.command));
+            ended
+        }
+        _ => Vec::new(),
+    };
+    for transport in ended {
+        lift_off(lua, transport)?;
     }
     begin_loading(lua)?;
     ferry_tasks(lua)?;
@@ -1371,6 +1599,9 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                     pop(lua, unit);
                 }
             }
+            // A unit picked from a transport's cargo holds the
+            // unload-specific order with it until let off ([`to_unload`]).
+            (K::TransportUnloadSpecificUnits, CommandTarget::Ground(_)) if transported_by(&entity::world(lua), unit).is_some() => {}
             // Moho's unload task (`CUnitUnloadUnits`, MohoEngine.dll
             // 0x102100f0) ends at once with nothing aboard (none of the
             // category, unloading specific units); a submerged
@@ -1384,7 +1615,7 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                     continue;
                 }
                 if launches(lua, unit) {
-                    carrier_launch(lua, unit, id, p, filter)?;
+                    carrier_launch(lua, unit, kind, id, p)?;
                     continue;
                 }
                 if submerged(lua, unit) {
@@ -1393,7 +1624,8 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                 if xz_dist2(pos, p) > Fx::from_num(9) || !at_hover_height(lua, unit, pos) {
                     continue;
                 }
-                unload_at(lua, unit, filter)?;
+                let who = to_unload(lua, unit, kind, id);
+                unload_at(lua, unit, id, &who)?;
             }
             // Bails out of the transport mid-flight (ordered on the
             // passenger); on the ground it is already over.
@@ -1517,9 +1749,16 @@ fn ferry_tasks(lua: &Lua) -> LuaResult<()> {
             && let Some(cmd) = c.get_mut(id) {
             cmd.focus = Some(made);
         }
-        if let Some(obj) = entity::object(lua, unit)? {
-            UnitCallbacks::on_ferry_point_set(lua, &Obj::<moho::Unit>::new(obj), &bp_id)?;
-        }
+        ferry_point_set(lua, unit)?;
+    }
+    Ok(())
+}
+
+/// The transport hears `OnFerryPointSet()` (its ferry task starting).
+pub(crate) fn ferry_point_set(lua: &Lua, unit: EntityId) -> LuaResult<()> {
+    let Some(bp_id) = entity::world(lua).get(unit).filter(|e| !e.destroyed).map(|e| e.cold.blueprint_id.clone()) else { return Ok(()) };
+    if let Some(obj) = entity::object(lua, unit)? {
+        UnitCallbacks::on_ferry_point_set(lua, &Obj::<moho::Unit>::new(obj), &bp_id)?;
     }
     Ok(())
 }

@@ -404,7 +404,7 @@ pub fn contents(lua: &Lua) -> LuaResult<(Vec<(u32, u8)>, Vec<Vec<u8>>)> {
         for i in 0..lua_snapshot_stringcount(writer) {
             let mut len = 0;
             let p = lua_snapshot_string(writer, i, &mut len);
-            strings.push(std::slice::from_raw_parts(p as *const u8, len).to_vec());
+            strings.push(std::slice::from_raw_parts(p.cast::<u8>(), len).to_vec());
         }
         lua_snapshot_end(writer);
     }
@@ -480,6 +480,9 @@ mod tests {
         function startup_count() count = count + 1 return count end
         early = coroutine.create(function() local n = 0 while true do n = n + 1 coroutine.yield(n) end end)
         coroutine.resume(early)
+        -- Stopped inside a loop over a table (the VM keeps its place there).
+        early_walk = coroutine.create(function() while true do for k, v in pairs({ 5, 6, 7, a = 8, b = 9 }) do coroutine.yield(k) end end end)
+        coroutine.resume(early_walk)
         early_table = { 1, 2, 3, kept = 'yes' }
     "#;
 
@@ -517,7 +520,22 @@ mod tests {
         end
         wrapped = coroutine.wrap(function() for i = 1, math.huge do coroutine.yield(i * 7) end end)
         wrapped()
+        -- Stopped inside loops, over tables that change meanwhile.
+        walks = {}
+        for i, t in ipairs({ world.units, world.byObj, world.strings }) do
+            walks[i] = coroutine.create(function()
+                while true do
+                    for k, v in pairs(t) do coroutine.yield(type(v) == 'table' and v.id or v) end
+                    for k, v in next, t do coroutine.yield(type(v) == 'table' and v.id or v) end
+                end
+            end)
+            for _ = 1, 5 do coroutine.resume(walks[i]) end
+        end
         function step(n)
+            for i, w in ipairs(walks) do
+                for _ = 1, 7 do note('walk', i, coroutine.resume(w)) end
+            end
+            note('early walk', coroutine.resume(early_walk))
             for i, th in ipairs(threads) do coroutine.resume(th, n * i) end
             note('wrapped', wrapped(), 'inc', inc(), 'peek', peek(), 'native', native_add(n, 0.5))
             local keys = {}

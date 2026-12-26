@@ -195,6 +195,9 @@ struct VfsIndex {
 struct VfsLayer {
     /// Lowercase extension (no leading dot) -> transformer applied on first read.
     transforms: RwLock<HashMap<String, Transform>>,
+    /// Normalised path -> a change to that one file's own text, made before
+    /// its hooks are appended ([`Vfs::register_patch`]).
+    patches: RwLock<HashMap<String, Transform>>,
     /// Normalised path -> processed (transformed) bytes. Lives for the process
     /// lifetime; archives are immutable per run, so the path alone is a safe key.
     processed_cache: RwLock<HashMap<String, Arc<[u8]>>>,
@@ -243,7 +246,7 @@ impl VfsIndex {
                     .ok()
             })
             .collect();
-        let _ = index_span;
+        drop(index_span);
 
         // First mount wins: merge in mount order.
         let _s = crate::prof_span!("vfs merge mounts");
@@ -346,8 +349,9 @@ impl Vfs {
     }
 
     /// Mounts one more folder behind the others (files already mounted keep
-    /// their place): a map the lobby downloaded (`net::map_download`). Every
-    /// holder of this `Vfs` sees it; clones made before it don't.
+    /// their place): a map or mod the lobby downloaded (`net::map_download`,
+    /// `net::mod_download`). Every holder of this `Vfs` sees it; clones made
+    /// before it don't.
     pub fn mount_folder(&mut self, mount_point: MountPoint) -> io::Result<()> {
         let folder = get_folder_index(&mount_point)?;
         let index = Arc::make_mut(&mut self.index);
@@ -357,6 +361,38 @@ impl Vfs {
         index.folder_roots.push(folder_root(&mount_point));
         index.mounts.push(mount_point);
         Ok(())
+    }
+
+    /// Where each file under the folder `dir` comes from: its path on disk
+    /// for a loose file, `None` for one in an archive (or built in). Empty
+    /// when nothing is there.
+    pub fn disk_files_under(&self, dir: &str) -> Vec<Option<PathBuf>> {
+        let prefix = format!("{}/", normalise(dir).trim_end_matches('/'));
+        let start = self.index.sorted_paths.partition_point(|p| p.as_str() < prefix.as_str());
+        self.index.sorted_paths[start..]
+            .iter()
+            .take_while(|p| p.starts_with(prefix.as_str()))
+            .map(|p| match self.index.file_system.get(p) {
+                Some(FileLocation::Folder { real_path } | FileLocation::Zstd { real_path }) => Some(real_path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Drops every file under the folder `dir`, the folder mounts at it and
+    /// their translated sources: a mod the lobby replaced on disk with a
+    /// downloaded copy (`net::mod_download`), which is then mounted there
+    /// instead. Every holder of this `Vfs` sees it; clones made before it
+    /// don't.
+    pub fn remove_folder(&mut self, dir: &str) {
+        let root = normalise(dir).trim_end_matches('/').to_string();
+        let prefix = format!("{root}/");
+        let index = Arc::make_mut(&mut self.index);
+        index.file_system.retain(|p, _| !p.starts_with(prefix.as_str()));
+        index.sorted_paths.retain(|p| !p.starts_with(prefix.as_str()));
+        index.mounts.retain(|m| normalise(&m.mountpoint).trim_end_matches('/') != root);
+        index.folder_roots.retain(|(_, m)| normalise(m).trim_end_matches('/') != root);
+        self.layer.processed_cache.write().unwrap().retain(|p, _| !p.starts_with(prefix.as_str()));
     }
 
     /// Stops applying the hook folder `dir` (as given to [`Self::new`]).
@@ -619,6 +655,14 @@ impl Vfs {
         self.layer.transforms.write().unwrap().insert(ext.to_lowercase(), f);
     }
 
+    /// Registers a change to one file's text, made each time it is read
+    /// with its hooks ([`read_processed`](Self::read_processed) and kin),
+    /// before they are appended: for what a hook can't reach (a script's
+    /// function-local tables).
+    pub fn register_patch(&self, path: &str, f: Transform) {
+        self.layer.patches.write().unwrap().insert(normalise(path), f);
+    }
+
     /// Reads a file, applying any transformer registered for its extension, and
     /// caches the result keyed by normalised path. Repeated reads of the same path
     /// return the cached bytes without re-running the transform. Files with no
@@ -649,6 +693,9 @@ impl Vfs {
             io::Error::new(io::ErrorKind::NotFound, format!("not in VFS: {path}"))
         })?;
         let mut raw = loc.get_file(&self.index.archieves)?;
+        if let Some(patch) = self.layer.patches.read().unwrap().get(key) {
+            raw = patch(&raw);
+        }
         self.append_hooks(key, &mut raw, extra)?;
         let transforms = self.layer.transforms.read().unwrap();
         Ok(match extension(key).and_then(|e| transforms.get(e)) {
@@ -761,7 +808,14 @@ fn get_archive_index(path: &MountPoint) -> io::Result<ArchiveIndex> {
     // read each entry's local header, faulting in pages across the whole
     // archive (300 ms for units.scd with a cold file cache).
     for i in 0..count {
-        let Some(name) = zip.name_for_index(i) else { continue };
+        let name = match zip.name_for_index(i) {
+            Some(Ok(name)) => name,
+            Some(Err(e)) => {
+                tracing::warn!(source = %path.source.display(), index = i, error = %e, "vfs: can't decode a zip entry's name (skipped)");
+                continue;
+            }
+            None => continue,
+        };
         if name.ends_with('/') {
             continue;
         }

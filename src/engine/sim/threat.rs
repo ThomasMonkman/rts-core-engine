@@ -32,7 +32,7 @@
 //! which categories feed each type and that `restriction` doesn't change the
 //! intel rule (it's ignored).
 
-use crate::engine::sim::entity::{EntityKind, EntityWorld};
+use crate::engine::sim::entity::{Entity, EntityId, EntityKind, EntityWorld};
 use crate::engine::sim::math::{Fx, FxVec3};
 
 /// Moho `BrainThreatType`, in its declared order.
@@ -208,6 +208,128 @@ pub const UPDATE_TICKS: u64 = 30;
 pub const MEMORY_HOLD_TICKS: u64 = 300;
 pub const MEMORY_DECAY_STEPS: u64 = 50;
 
+/// One remembered unit in a brain's [`Memories`].
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    id: u32,
+    m: Memory,
+    /// This update only: counted live (a unit known now) / a fake believed
+    /// now, or forgotten (dropped at the end of the update).
+    counted: bool,
+    believed: bool,
+    dead: bool,
+}
+
+impl Entry {
+    fn new(id: u32, m: Memory) -> Self {
+        Self { id, m, counted: false, believed: false, dead: false }
+    }
+}
+
+/// A brain's memory, in unit id order: a sorted list walked alongside the
+/// (id-ordered) units, so an update touches each entry once in place and
+/// inserts only the units it hadn't remembered. Saved as the id -> memory
+/// map it stands for (the format a `BTreeMap` had).
+#[derive(Clone, Debug, Default)]
+struct Memories(Vec<Entry>);
+
+impl Memories {
+    fn find(&self, id: u32) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&id, |e| e.id)
+    }
+}
+
+impl serde::Serialize for Memories {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let live = || self.0.iter().filter(|e| !e.dead);
+        let mut map = s.serialize_map(Some(live().count()))?;
+        for e in live() {
+            map.serialize_entry(&e.id, &e.m)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Memories {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let map = <std::collections::BTreeMap<u32, Memory>>::deserialize(d)?;
+        Ok(Self(map.into_iter().map(|(id, m)| Entry::new(id, m)).collect()))
+    }
+}
+
+/// How a map update learns what each brain knows of a unit of another army:
+/// [`Intel::unit`] once per unit (whatever every brain's answer needs:
+/// which armies detect it, ...), then [`Intel::knows`] per brain from that.
+/// Any `Fn(brain, unit) -> Knowledge` is one (with nothing shared).
+pub trait Intel: Sync {
+    type Unit: Copy + Send + Sync;
+    fn unit(&self, e: &Entity) -> Self::Unit;
+    /// What `brain` knows of `e`, a unit of army `owner`.
+    fn knows(&self, brain: u32, owner: u32, e: &Entity, unit: Self::Unit) -> Knowledge;
+}
+
+impl<F: Fn(u32, &Entity) -> Knowledge + Sync + ?Sized> Intel for F {
+    type Unit = ();
+    fn unit(&self, _: &Entity) {}
+    fn knows(&self, brain: u32, _: u32, e: &Entity, _: ()) -> Knowledge {
+        self(brain, e)
+    }
+}
+
+/// A live unit at a map update, with what every brain shares about it.
+/// (Its own copy of what each brain reads, so the brains' walks don't
+/// chase every entity.)
+struct Row<'a, U> {
+    e: &'a Entity,
+    id: u32,
+    army: u32,
+    cell: u32,
+    threat: ThreatLevels,
+    /// Counts as a structure for memory (structure threat).
+    structure: bool,
+    intel: U,
+}
+
+/// A jammer fake as [`ThreatMap::update_with_fakes`] takes it: (brain,
+/// fake, jammer, at, believed).
+pub type FakeIntel = (u32, EntityId, EntityId, FxVec3, bool);
+
+const NO_THREAT: ThreatLevels = [Fx::ZERO; THREAT_TYPES];
+
+/// Units from which the per-unit pass runs in parallel.
+const PARALLEL_MIN: usize = 1024;
+
+/// [`add`] into `grids[army]`, noting the cell in `touched` (flat
+/// `army * n + cell`) when it was clear: every non-zero cell is listed, so
+/// the next update clears only those.
+fn add_noted(grids: &mut Vec<Vec<ThreatLevels>>, touched: &mut Vec<usize>, n: usize, army: u32, index: usize, threat: &ThreatLevels) {
+    let grid = grid_of(grids, army, n);
+    if grid[index] == NO_THREAT {
+        touched.push(army as usize * n + index);
+    }
+    add(grid, index, threat);
+}
+
+/// Clears what the last update wrote to `grids`: the listed cells, or
+/// (nothing listed: a new or loaded map) every cell.
+fn clear_noted(grids: &mut [Vec<ThreatLevels>], touched: &mut Option<Vec<usize>>, n: usize) {
+    match touched {
+        Some(list) => {
+            for &f in list.iter() {
+                grids[f / n][f % n] = NO_THREAT;
+            }
+            list.clear();
+        }
+        None => {
+            for grid in grids.iter_mut() {
+                grid.fill(NO_THREAT);
+            }
+            *touched = Some(Vec::new());
+        }
+    }
+}
+
 impl Memory {
     /// Fiftieths of its threat still remembered at update `now`; none once
     /// it has all decayed.
@@ -263,11 +385,18 @@ pub struct ThreatMap {
     /// Built at least once (queries before the first update build it).
     built: bool,
     /// Per brain: what it remembers of other armies' units, by unit id.
-    memory: Vec<std::collections::BTreeMap<u32, Memory>>,
+    memory: Vec<Memories>,
     /// Script-assigned threat per brain (army index), as of the last update.
     assigned: Vec<Vec<Assigned>>,
     /// Assignments made since the last update: they count from the next.
     pending: Vec<(u32, Assigned)>,
+    /// The cells the last update wrote to `cells` and to each brain's
+    /// `known` (flat `army * cells + cell`), cleared at the next instead of
+    /// every grid; none (new or loaded): clear them all.
+    #[serde(skip)]
+    cells_touched: Option<Vec<usize>>,
+    #[serde(skip)]
+    known_touched: Vec<Option<Vec<usize>>>,
 }
 
 impl ThreatMap {
@@ -313,12 +442,12 @@ impl ThreatMap {
     }
 
     /// The map update at tick `now`: rebuilds the per-army sums, then for each
-    /// of `brains` what it knows of other armies (`knows(brain, unit)`),
-    /// updating and ageing its memory; then ages assigned threat and adds
-    /// the assignments made since the last update. Units are visited in id
-    /// order and memories in id order, so the (exact, fixed-point) sums are
-    /// the same on every machine.
-    pub fn update(&mut self, world: &EntityWorld, now: u64, brains: &[u32], knows: &(dyn Fn(u32, &crate::engine::sim::entity::Entity) -> Knowledge + Sync)) {
+    /// of `brains` what it knows of other armies (`knows`), updating and
+    /// ageing its memory; then ages assigned threat and adds the assignments
+    /// made since the last update. Units are visited in id order and
+    /// memories in id order, so the (exact, fixed-point) sums are the same
+    /// on every machine.
+    pub fn update<K: Intel + ?Sized>(&mut self, world: &EntityWorld, now: u64, brains: &[u32], knows: &K) {
         self.update_with_fakes(world, now, brains, knows, &[]);
     }
 
@@ -329,21 +458,38 @@ impl ThreatMap {
     /// jammer's full threat at its own spot), and is remembered there once
     /// it goes; one it knows is fake (`believed` false) is forgotten. In
     /// the order given.
-    pub fn update_with_fakes(&mut self, world: &EntityWorld, now: u64, brains: &[u32], knows: &(dyn Fn(u32, &crate::engine::sim::entity::Entity) -> Knowledge + Sync), fakes: &[(u32, crate::engine::sim::entity::EntityId, crate::engine::sim::entity::EntityId, FxVec3, bool)]) {
+    ///
+    /// The live units are read once ([`Row`], with [`Intel::unit`]: what
+    /// every brain's answer shares), then each brain walks them and its
+    /// memory together. Brains run in parallel, each in unit id order, so
+    /// the sums are the same for any thread count. Only the cells the last
+    /// update wrote are cleared.
+    pub fn update_with_fakes<K: Intel + ?Sized>(&mut self, world: &EntityWorld, now: u64, brains: &[u32], knows: &K, fakes: &[FakeIntel]) {
+        use rayon::prelude::*;
         let n = (self.cols * self.rows) as usize;
         self.built = true;
-        for grid in self.cells.iter_mut() {
-            grid.iter_mut().for_each(|c| *c = [Fx::ZERO; THREAT_TYPES]);
+        fn row<'a, K: Intel + ?Sized>(map: &ThreatMap, knows: &K, e: &'a Entity) -> Option<Row<'a, K::Unit>> {
+            if e.kind != EntityKind::Unit || e.destroyed {
+                return None;
+            }
+            let (Some(army), Some(data)) = (e.army, e.unit.as_deref()) else { return None };
+            let structure = data.threat[ThreatType::Structures as usize] > Fx::ZERO;
+            Some(Row { e, id: e.id, army, cell: map.index_of(e.position()), threat: data.threat, structure, intel: knows.unit(e) })
         }
-        let live = |e: &&crate::engine::sim::entity::Entity| e.kind == EntityKind::Unit && !e.destroyed && e.army.is_some() && e.unit.is_some();
-        for e in world.units().filter(live) {
-            let (Some(army), Some(data)) = (e.army, e.unit.as_deref()) else { continue };
-            let index = self.index_of(e.position()) as usize;
-            add(grid_of(&mut self.cells, army, n), index, &data.threat);
+        let this = &*self;
+        let rows: Vec<Row<'_, K::Unit>> = {
+            let _s = crate::prof_span!("threat units");
+            if world.unit_indices().len() >= PARALLEL_MIN {
+                world.par_units().with_min_len(256).filter_map(|e| row(this, knows, e)).collect()
+            } else {
+                world.units().filter_map(|e| row(this, knows, e)).collect()
+            }
+        };
+        clear_noted(&mut self.cells, &mut self.cells_touched, n);
+        let touched = self.cells_touched.get_or_insert_with(Vec::new);
+        for r in &rows {
+            add_noted(&mut self.cells, touched, n, r.army, r.cell as usize, &r.threat);
         }
-        // Each brain's knowledge and memory are its own: brains run in
-        // parallel, each in unit id order, so the sums are the same for any
-        // thread count.
         for &brain in brains {
             let b = brain as usize;
             if self.known.len() <= b {
@@ -351,122 +497,39 @@ impl ThreatMap {
                 self.memory.resize_with(b + 1, Default::default);
             }
         }
-        let (mut known, mut memories) = (std::mem::take(&mut self.known), std::mem::take(&mut self.memory));
-        {
-            use rayon::prelude::*;
-            let this = &*self;
-            let mut work: Vec<(u32, &mut Vec<Vec<ThreatLevels>>, &mut std::collections::BTreeMap<u32, Memory>)> = known
-                .iter_mut()
-                .zip(memories.iter_mut())
-                .enumerate()
-                .filter(|(b, _)| brains.contains(&(*b as u32)))
-                .map(|(b, (k, m))| (b as u32, k, m))
-                .collect();
-            work.par_iter_mut().for_each(|(brain, known, memory)| this.update_brain(world, now, *brain, known, memory, knows, fakes));
+        if self.known_touched.len() < self.known.len() {
+            self.known_touched.resize_with(self.known.len(), || None);
         }
-        self.known = known;
-        self.memory = memories;
-        self.age_assigned();
-    }
-
-    /// One brain's part of [`ThreatMap::update_with_fakes`]: what `brain`
-    /// knows of other armies now, and its memory updated and aged.
-    #[allow(clippy::too_many_arguments)]
-    fn update_brain(&self, world: &EntityWorld, now: u64, brain: u32, known_b: &mut Vec<Vec<ThreatLevels>>, memory: &mut std::collections::BTreeMap<u32, Memory>, knows: &(dyn Fn(u32, &crate::engine::sim::entity::Entity) -> Knowledge + Sync), fakes: &[(u32, crate::engine::sim::entity::EntityId, crate::engine::sim::entity::EntityId, FxVec3, bool)]) {
-        let n = (self.cols * self.rows) as usize;
-        let live = |e: &&crate::engine::sim::entity::Entity| e.kind == EntityKind::Unit && !e.destroyed && e.army.is_some() && e.unit.is_some();
-        for grid in known_b.iter_mut() {
-            grid.iter_mut().for_each(|c| *c = [Fx::ZERO; THREAT_TYPES]);
-        }
-        // Ids counted live this update (ascending: the world is in id order).
-        let mut counted: Vec<u32> = Vec::new();
-        for e in world.units().filter(live) {
-            let (Some(army), Some(data)) = (e.army, e.unit.as_deref()) else { continue };
-            if army == brain {
-                continue;
+        let fake_cells: Vec<u32> = fakes.iter().map(|f| self.index_of(f.3)).collect();
+        let _s = crate::prof_span!("threat brains");
+        let mut work: Vec<_> = self
+            .known
+            .iter_mut()
+            .zip(self.memory.iter_mut())
+            .zip(self.known_touched.iter_mut())
+            .enumerate()
+            .filter(|(b, _)| brains.contains(&(*b as u32)))
+            .map(|(b, ((k, m), t))| (b as u32, k, m, t))
+            .collect();
+        // Longest first (its memory as the guess): each worker takes the
+        // next brain as it frees up, so the slowest isn't left to the end.
+        // Brains share nothing, so the order changes no result.
+        work.sort_by_key(|w| std::cmp::Reverse(w.2.0.len()));
+        let work: Vec<_> = work.into_iter().map(std::sync::Mutex::new).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = rayon::current_num_threads().min(work.len());
+        (0..workers).into_par_iter().with_max_len(1).for_each(|_| {
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(w) = work.get(i) else { break };
+                let mut w = w.lock().expect("one worker per brain");
+                let (brain, known, memory, touched) = &mut *w;
+                update_brain(n, world, now, *brain, &rows, known, memory, touched, knows, fakes, &fake_cells);
             }
-            let index = self.index_of(e.position());
-            let structure = data.threat[ThreatType::Structures as usize] > Fx::ZERO;
-            match knows(brain, e) {
-                Knowledge::Exact => {
-                    memory.remove(&e.id);
-                }
-                Knowledge::Detected => {
-                    memory.insert(e.id, Memory { army, cell: index, threat: data.threat, seen: Some(now), structure, jammer: None });
-                }
-                Knowledge::SeenStructure => {
-                    let seen = memory.get(&e.id).and_then(|m| m.seen);
-                    memory.insert(e.id, Memory { army, cell: index, threat: data.threat, seen, structure: true, jammer: None });
-                }
-                Knowledge::Unknown => continue,
-            }
-            counted.push(e.id);
-            add(grid_of(known_b, army, n), index as usize, &data.threat);
-        }
-        // The fakes it believes in now count at their spots and are
-        // remembered there.
-        let mut believed: Vec<u32> = Vec::new();
-        for &(_, fake, jammer, at, real) in fakes.iter().filter(|f| f.0 == brain) {
-            // Known to be a fake: forgotten.
-            if !real {
-                memory.remove(&fake);
-                continue;
-            }
-            let Some((army, data)) = world.get(jammer).and_then(|e| Some((e.army?, e.unit.as_deref()?))) else { continue };
-            let index = self.index_of(at);
-            memory.insert(fake, Memory { army, cell: index, threat: data.threat, seen: Some(now), structure: false, jammer: Some(jammer) });
-            believed.push(fake);
-            add(grid_of(known_b, army, n), index as usize, &data.threat);
-        }
-        believed.sort_unstable();
-        // Of a living jammer's fakes that went, only the last two sets
-        // are remembered (probe_re_jam: after the 4th reset the total stays
-        // at three sets, 96, and the cell at the frigate reads 36: the
-        // first set's two fakes there gone, the 4th's three added).
-        let mut gone: Vec<(crate::engine::sim::entity::EntityId, std::cmp::Reverse<u32>)> =
-            memory.iter().filter_map(|(&id, m)| m.jammer.filter(|_| believed.binary_search(&id).is_err()).map(|j| (j, std::cmp::Reverse(id)))).collect();
-        if !gone.is_empty() {
-            gone.sort_unstable();
-            let mut i = 0;
-            while i < gone.len() {
-                let j = gone[i].0;
-                let end = i + gone[i..].iter().take_while(|g| g.0 == j).count();
-                // While it lives: the set it had when it died stays too
-                // (probe_re_jam: still 96 after the frigate died).
-                let keep = world.get(j).filter(|e| !e.destroyed && !e.cold.killed).and_then(|e| e.unit.as_deref()?.jammer).map(|spec| 2 * spec.blips as usize);
-                if let Some(keep) = keep {
-                    for g in &gone[(i + keep).min(end)..end] {
-                        memory.remove(&g.1.0);
-                    }
-                }
-                i = end;
-            }
-        }
-        // Units out of intel, gone ones and fakes that went: remembered
-        // where they were last known, whole for a while, then fading.
-        // Dead and destroyed units too, whether they died in sight or
-        // not (probe_ai_threat: a tank and a point defence destroyed
-        // unseen at +165 still count; probe_re_jam2: radar-only K and
-        // seen V destroyed at 100 stay 2.40 to 380, then 2.35 at 390,
-        // 2.11 at 540). A fake that went is held whole while its
-        // jammer lives (probe_re_jam: each jammer reset adds its 5
-        // fakes' 30 on top, 36 -> 66 -> 96, still 96 at 440, 280 ticks
-        // after the second set went and 80 after the frigate died).
-        memory.retain(|&id, m| {
-            if counted.binary_search(&id).is_ok() || believed.binary_search(&id).is_ok() {
-                return true;
-            }
-            if let Some(j) = m.jammer
-                && world.get(j).is_some_and(|e| !e.destroyed && !e.cold.killed) {
-                m.seen = Some(now);
-            }
-            let Some(left) = m.left(now) else { return false };
-            let grid = grid_of(known_b, m.army, n);
-            for (acc, v) in grid[m.cell as usize].iter_mut().zip(m.threat.iter()) {
-                *acc = acc.saturating_add(v.saturating_mul(left) / Fx::from_num(MEMORY_DECAY_STEPS));
-            }
-            true
         });
+        drop(work);
+        drop(_s);
+        self.age_assigned();
     }
 
     /// Ages assigned threat by one update (a positive value loses its step
@@ -641,6 +704,175 @@ impl ThreatMap {
         }
         sum
     }
+}
+
+/// One brain's part of [`ThreatMap::update_with_fakes`]: what `brain` knows
+/// of other armies now, and its memory updated and aged. The units (`rows`)
+/// and the memory are both in id order, so one walk finds each unit's
+/// entry: a known unit's is updated in place, a new one's inserted after
+/// the walk, an allied unit's dropped; the rest are untouched.
+#[allow(clippy::too_many_arguments)]
+fn update_brain<K: Intel + ?Sized>(n: usize, world: &EntityWorld, now: u64, brain: u32, rows: &[Row<'_, K::Unit>], known_b: &mut Vec<Vec<ThreatLevels>>, memory: &mut Memories, touched: &mut Option<Vec<usize>>, knows: &K, fakes: &[FakeIntel], fake_cells: &[u32]) {
+    let _s = crate::prof_span!("threat brain");
+    clear_noted(known_b, touched, n);
+    let touched = touched.get_or_insert_with(Vec::new);
+    let mut inserts: Vec<Entry> = Vec::new();
+    let entries = &mut memory.0;
+    let mut j = 0;
+    for r in rows {
+        if r.army == brain {
+            continue;
+        }
+        let k = knows.knows(brain, r.army, r.e, r.intel);
+        if k == Knowledge::Unknown {
+            continue;
+        }
+        let id = r.id;
+        while j < entries.len() && entries[j].id < id {
+            j += 1;
+        }
+        let slot = (j < entries.len() && entries[j].id == id).then_some(j);
+        let seen = match k {
+            Knowledge::Exact => {
+                if let Some(j) = slot {
+                    entries[j].dead = true;
+                }
+                None
+            }
+            Knowledge::Detected => Some((Some(now), r.structure)),
+            Knowledge::SeenStructure => Some((slot.and_then(|j| entries[j].m.seen), true)),
+            Knowledge::Unknown => unreachable!(),
+        };
+        if let Some((seen, structure)) = seen {
+            match slot {
+                Some(j) => {
+                    let e = &mut entries[j];
+                    let m = &mut e.m;
+                    (m.army, m.cell, m.seen, m.structure, m.jammer) = (r.army, r.cell, seen, structure, None);
+                    if m.threat != r.threat {
+                        m.threat = r.threat;
+                    }
+                    e.counted = true;
+                }
+                None => {
+                    let mut e = Entry::new(id, Memory { army: r.army, cell: r.cell, threat: r.threat, seen, structure, jammer: None });
+                    e.counted = true;
+                    inserts.push(e);
+                }
+            }
+        }
+        add_noted(known_b, touched, n, r.army, r.cell as usize, &r.threat);
+    }
+    // The new entries (in id order, none already there) merged in from the
+    // back: only the entries after the first new one move.
+    if !inserts.is_empty() {
+        let (old, add) = (entries.len(), inserts.len());
+        entries.extend_from_slice(&inserts);
+        let (mut i, mut k, mut w) = (old, add, old + add);
+        while k > 0 {
+            w -= 1;
+            if i > 0 && entries[i - 1].id > inserts[k - 1].id {
+                entries[w] = entries[i - 1];
+                i -= 1;
+            } else {
+                entries[w] = inserts[k - 1];
+                k -= 1;
+            }
+        }
+    }
+    // The fakes it believes in now count at their spots and are
+    // remembered there.
+    for (f, &(_, fake, jammer, _, real)) in fakes.iter().enumerate().filter(|(_, f)| f.0 == brain) {
+        // Known to be a fake: forgotten.
+        if !real {
+            if let Ok(i) = memory.find(fake) {
+                memory.0[i].dead = true;
+            }
+            continue;
+        }
+        let Some((army, data)) = world.get(jammer).and_then(|e| Some((e.army?, e.unit.as_deref()?))) else { continue };
+        let index = fake_cells[f];
+        let m = Memory { army, cell: index, threat: data.threat, seen: Some(now), structure: false, jammer: Some(jammer) };
+        let i = match memory.find(fake) {
+            Ok(i) => {
+                memory.0[i] = Entry::new(fake, m);
+                i
+            }
+            Err(i) => {
+                memory.0.insert(i, Entry::new(fake, m));
+                i
+            }
+        };
+        memory.0[i].believed = true;
+        add_noted(known_b, touched, n, army, index as usize, &data.threat);
+    }
+    // Of a living jammer's fakes that went, only the last two sets
+    // are remembered (probe_re_jam: after the 4th reset the total stays
+    // at three sets, 96, and the cell at the frigate reads 36: the
+    // first set's two fakes there gone, the 4th's three added).
+    let mut gone: Vec<(EntityId, std::cmp::Reverse<u32>)> =
+        memory.0.iter().filter(|e| !e.dead && !e.believed).filter_map(|e| e.m.jammer.map(|j| (j, std::cmp::Reverse(e.id)))).collect();
+    if !gone.is_empty() {
+        gone.sort_unstable();
+        let mut i = 0;
+        while i < gone.len() {
+            let j = gone[i].0;
+            let end = i + gone[i..].iter().take_while(|g| g.0 == j).count();
+            // While it lives: the set it had when it died stays too
+            // (probe_re_jam: still 96 after the frigate died).
+            let keep = world.get(j).filter(|e| !e.destroyed && !e.cold.killed).and_then(|e| e.unit.as_deref()?.jammer).map(|spec| 2 * spec.blips as usize);
+            if let Some(keep) = keep {
+                for g in &gone[(i + keep).min(end)..end] {
+                    if let Ok(k) = memory.find(g.1.0) {
+                        memory.0[k].dead = true;
+                    }
+                }
+            }
+            i = end;
+        }
+    }
+    // Units out of intel, gone ones and fakes that went: remembered
+    // where they were last known, whole for a while, then fading.
+    // Dead and destroyed units too, whether they died in sight or
+    // not (probe_ai_threat: a tank and a point defence destroyed
+    // unseen at +165 still count; probe_re_jam2: radar-only K and
+    // seen V destroyed at 100 stay 2.40 to 380, then 2.35 at 390,
+    // 2.11 at 540). A fake that went is held whole while its
+    // jammer lives (probe_re_jam: each jammer reset adds its 5
+    // fakes' 30 on top, 36 -> 66 -> 96, still 96 at 440, 280 ticks
+    // after the second set went and 80 after the frigate died).
+    memory.0.retain_mut(|e| {
+        if e.dead {
+            return false;
+        }
+        if e.counted || e.believed {
+            (e.counted, e.believed) = (false, false);
+            return true;
+        }
+        let m = &mut e.m;
+        if let Some(j) = m.jammer
+            && world.get(j).is_some_and(|e| !e.destroyed && !e.cold.killed) {
+            m.seen = Some(now);
+        }
+        let Some(left) = m.left(now) else { return false };
+        let grid = grid_of(known_b, m.army, n);
+        let index = m.cell as usize;
+        if grid[index] == NO_THREAT {
+            touched.push(m.army as usize * n + index);
+        }
+        let whole = left == Fx::from_num(MEMORY_DECAY_STEPS);
+        for (acc, &v) in grid[index].iter_mut().zip(m.threat.iter()) {
+            // v x left / 50, skipping the division where it can't change
+            // anything: a zero adds nothing, and whole (left 50) gives v
+            // back unless v x 50 saturates.
+            if v == Fx::ZERO {
+                continue;
+            }
+            let part = if whole && v.checked_mul(left).is_some() { v } else { v.saturating_mul(left) / Fx::from_num(MEMORY_DECAY_STEPS) };
+            *acc = acc.saturating_add(part);
+        }
+        true
+    });
 }
 
 #[cfg(test)]
@@ -866,5 +1098,209 @@ mod tests {
         unit(&mut w, 2, 352.0, 880.0, 10, land); // cell (5, 13)
         map.update(&w, 30, &[], &exact);
         assert_eq!(map.highest(1, ThreatType::Overall, 1, &enemies, start), (FxVec3::from_f64(416.0, 0.0, 800.0), Fx::from_num(10)));
+    }
+
+    /// The update as it was before it walked units and memory together:
+    /// every brain re-reading every unit, its memory a map, its grids
+    /// cleared whole. The real one must match it bit for bit.
+    mod reference {
+        use super::super::*;
+        use std::collections::BTreeMap;
+
+        #[derive(Default)]
+        pub struct Reference {
+            pub cells: Vec<Vec<ThreatLevels>>,
+            pub known: Vec<Vec<Vec<ThreatLevels>>>,
+            pub memory: Vec<BTreeMap<u32, Memory>>,
+        }
+
+        impl Reference {
+            pub fn update(&mut self, map: &ThreatMap, world: &EntityWorld, now: u64, brains: &[u32], knows: &dyn Fn(u32, &Entity) -> Knowledge, fakes: &[FakeIntel]) {
+                let n = (map.cols * map.rows) as usize;
+                for grid in self.cells.iter_mut() {
+                    grid.iter_mut().for_each(|c| *c = [Fx::ZERO; THREAT_TYPES]);
+                }
+                let live = |e: &&Entity| e.kind == EntityKind::Unit && !e.destroyed && e.army.is_some() && e.unit.is_some();
+                for e in world.units().filter(live) {
+                    let (Some(army), Some(data)) = (e.army, e.unit.as_deref()) else { continue };
+                    add(grid_of(&mut self.cells, army, n), map.index_of(e.position()) as usize, &data.threat);
+                }
+                for &brain in brains {
+                    let b = brain as usize;
+                    if self.known.len() <= b {
+                        self.known.resize_with(b + 1, Vec::new);
+                        self.memory.resize_with(b + 1, Default::default);
+                    }
+                }
+                for b in 0..self.known.len() {
+                    if brains.contains(&(b as u32)) {
+                        brain(map, world, now, b as u32, &mut self.known[b], &mut self.memory[b], knows, fakes);
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn brain(map: &ThreatMap, world: &EntityWorld, now: u64, brain: u32, known_b: &mut Vec<Vec<ThreatLevels>>, memory: &mut BTreeMap<u32, Memory>, knows: &dyn Fn(u32, &Entity) -> Knowledge, fakes: &[FakeIntel]) {
+            let n = (map.cols * map.rows) as usize;
+            let live = |e: &&Entity| e.kind == EntityKind::Unit && !e.destroyed && e.army.is_some() && e.unit.is_some();
+            for grid in known_b.iter_mut() {
+                grid.iter_mut().for_each(|c| *c = [Fx::ZERO; THREAT_TYPES]);
+            }
+            let mut counted: Vec<u32> = Vec::new();
+            for e in world.units().filter(live) {
+                let (Some(army), Some(data)) = (e.army, e.unit.as_deref()) else { continue };
+                if army == brain {
+                    continue;
+                }
+                let index = map.index_of(e.position());
+                let structure = data.threat[ThreatType::Structures as usize] > Fx::ZERO;
+                match knows(brain, e) {
+                    Knowledge::Exact => {
+                        memory.remove(&e.id);
+                    }
+                    Knowledge::Detected => {
+                        memory.insert(e.id, Memory { army, cell: index, threat: data.threat, seen: Some(now), structure, jammer: None });
+                    }
+                    Knowledge::SeenStructure => {
+                        let seen = memory.get(&e.id).and_then(|m| m.seen);
+                        memory.insert(e.id, Memory { army, cell: index, threat: data.threat, seen, structure: true, jammer: None });
+                    }
+                    Knowledge::Unknown => continue,
+                }
+                counted.push(e.id);
+                add(grid_of(known_b, army, n), index as usize, &data.threat);
+            }
+            let mut believed: Vec<u32> = Vec::new();
+            for &(_, fake, jammer, at, real) in fakes.iter().filter(|f| f.0 == brain) {
+                if !real {
+                    memory.remove(&fake);
+                    continue;
+                }
+                let Some((army, data)) = world.get(jammer).and_then(|e| Some((e.army?, e.unit.as_deref()?))) else { continue };
+                let index = map.index_of(at);
+                memory.insert(fake, Memory { army, cell: index, threat: data.threat, seen: Some(now), structure: false, jammer: Some(jammer) });
+                believed.push(fake);
+                add(grid_of(known_b, army, n), index as usize, &data.threat);
+            }
+            believed.sort_unstable();
+            let mut gone: Vec<(EntityId, std::cmp::Reverse<u32>)> =
+                memory.iter().filter_map(|(&id, m)| m.jammer.filter(|_| believed.binary_search(&id).is_err()).map(|j| (j, std::cmp::Reverse(id)))).collect();
+            if !gone.is_empty() {
+                gone.sort_unstable();
+                let mut i = 0;
+                while i < gone.len() {
+                    let j = gone[i].0;
+                    let end = i + gone[i..].iter().take_while(|g| g.0 == j).count();
+                    let keep = world.get(j).filter(|e| !e.destroyed && !e.cold.killed).and_then(|e| e.unit.as_deref()?.jammer).map(|spec| 2 * spec.blips as usize);
+                    if let Some(keep) = keep {
+                        for g in &gone[(i + keep).min(end)..end] {
+                            memory.remove(&g.1.0);
+                        }
+                    }
+                    i = end;
+                }
+            }
+            memory.retain(|&id, m| {
+                if counted.binary_search(&id).is_ok() || believed.binary_search(&id).is_ok() {
+                    return true;
+                }
+                if let Some(j) = m.jammer
+                    && world.get(j).is_some_and(|e| !e.destroyed && !e.cold.killed) {
+                    m.seen = Some(now);
+                }
+                let Some(left) = m.left(now) else { return false };
+                let grid = grid_of(known_b, m.army, n);
+                for (acc, v) in grid[m.cell as usize].iter_mut().zip(m.threat.iter()) {
+                    *acc = acc.saturating_add(v.saturating_mul(left) / Fx::from_num(MEMORY_DECAY_STEPS));
+                }
+                true
+            });
+        }
+    }
+
+    /// Random games (units spawning, moving, dying, changing hands and
+    /// threat; intel and alliances changing; jammer fakes coming and going;
+    /// brains skipped; saves and loads) update exactly as the reference:
+    /// the same sums, grids and memories, and the same saved bytes.
+    #[test]
+    fn update_matches_the_reference() {
+        use crate::engine::sim::rng::SimRng;
+        use crate::engine::sim::vision::{FAKE_ID_BASE, JammerSpec};
+        for seed in 1..=12u64 {
+            let mut rng = SimRng::new(seed);
+            let mut r = |n: u64| rng.next_u64() % n;
+            let mut w = EntityWorld::default();
+            let mut map = ThreatMap::new(512, 384);
+            let mut reference = reference::Reference::default();
+            let mut ids: Vec<EntityId> = Vec::new();
+            let mut jammers: Vec<EntityId> = Vec::new();
+            for step in 0..140u64 {
+                // The world changes.
+                for _ in 0..r(12) {
+                    let kinds = ThreatKinds { structure: r(3) == 0, mass_extraction: r(4) == 0, land: r(2) == 0, air: r(5) == 0, ..Default::default() };
+                    let id = unit(&mut w, 1 + r(5) as u32, r(560) as f64 - 20.0, r(420) as f64 - 20.0, r(60) as i32, kinds);
+                    let t = &mut w.get_mut(id).unwrap().unit.as_mut().unwrap().threat;
+                    t[ThreatType::AntiAir as usize] = Fx::from_bits(r(1 << 40) as i64);
+                    if r(40) == 0 {
+                        // Big enough to saturate a sum: order matters.
+                        t[ThreatType::Overall as usize] = Fx::MAX / 3;
+                    }
+                    if r(6) == 0 {
+                        w.get_mut(id).unwrap().unit.as_mut().unwrap().jammer = Some(JammerSpec { blips: 1 + r(2) as u32, min: Fx::ZERO, max: Fx::ZERO });
+                        jammers.push(id);
+                    }
+                    ids.push(id);
+                }
+                for &id in &ids {
+                    match r(20) {
+                        0..=5 => w.set_position(id, FxVec3::from_f64(r(512) as f64, 0.0, r(384) as f64)),
+                        6 => {
+                            w.destroy(id);
+                        }
+                        7 if r(4) == 0 => w.get_mut(id).unwrap().cold.killed = true,
+                        8 if r(6) == 0 => w.get_mut(id).unwrap().army = Some(1 + r(5) as u32),
+                        9 if r(4) == 0 => w.get_mut(id).unwrap().unit.as_mut().unwrap().threat[ThreatType::Land as usize] = Fx::from_num(r(99)),
+                        _ => {}
+                    }
+                }
+                // What each brain knows changes every update; some units
+                // are known by most brains for a while.
+                let salt = r(u64::MAX);
+                let stable = step / 10;
+                let knows = move |brain: u32, e: &Entity| {
+                    let h = |x: u64| (x ^ (brain as u64) << 40 ^ (e.id as u64) << 8).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58;
+                    let v = if e.id % 3 == 0 { h(stable) } else { h(salt) };
+                    match v {
+                        0..=5 => Knowledge::Exact,
+                        6..=35 => Knowledge::Detected,
+                        36..=45 => Knowledge::SeenStructure,
+                        _ => Knowledge::Unknown,
+                    }
+                };
+                let mut fakes: Vec<FakeIntel> = Vec::new();
+                for _ in 0..r(8) {
+                    if jammers.is_empty() {
+                        break;
+                    }
+                    let j = jammers[r(jammers.len() as u64) as usize];
+                    fakes.push((1 + r(6) as u32, FAKE_ID_BASE + r(24) as u32, j, FxVec3::from_f64(r(512) as f64, 0.0, r(384) as f64), r(5) != 0));
+                }
+                let brains: Vec<u32> = (1..=6u32).filter(|_| r(8) != 0).collect();
+                let now = 30 * step;
+                // Now and then a save and load: nothing carried but the state.
+                if r(15) == 0 {
+                    let bytes = postcard::to_allocvec(&map).unwrap();
+                    map = postcard::from_bytes(&bytes).unwrap();
+                }
+                map.update_with_fakes(&w, now, &brains, &knows, &fakes);
+                reference.update(&map, &w, now, &brains, &knows, &fakes);
+                assert!(map.cells == reference.cells, "seed {seed} step {step}: cells");
+                assert!(map.known == reference.known, "seed {seed} step {step}: known");
+                let memory: Vec<std::collections::BTreeMap<u32, Memory>> = map.memory.iter().map(|m| m.0.iter().map(|e| (e.id, e.m)).collect()).collect();
+                assert_eq!(memory, reference.memory, "seed {seed} step {step}: memory");
+                assert_eq!(postcard::to_allocvec(&map.memory).unwrap(), postcard::to_allocvec(&reference.memory).unwrap(), "seed {seed} step {step}: saved memory");
+            }
+        }
     }
 }

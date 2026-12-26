@@ -123,6 +123,41 @@ fn find(lua: &Lua) -> LuaResult<Nodes> {
     Ok(Nodes { tables, last: vec![None; Stat::ALL.len()], cursor: None, sim_threads: 0 })
 }
 
+/// Makes the stats tree and `LaunchDir` (the globals moho fills in,
+/// `/engine/Library.lua`), unless something already has.
+pub(super) fn register(lua: &Lua) -> LuaResult<()> {
+    crate::lua_api::script::exec(
+        lua,
+        r#"
+        -- Engine-populated globals (/engine/Library.lua). `__EngineStats` is
+        -- moho's stats tree (`{Name, Type, Value, Children}` nodes), with
+        -- only the nodes FAF and mods read, kept up by the engine
+        -- (`ui::engine_stats`): `Frame` / `FPS` (AI-Uveso's interface hook,
+        -- FAF's debug FPS panel), `EntityCount` (FAF's performance
+        -- tracking samples `Unit`), `Camera` / `Cursor` (FAF's
+        -- `GetMouseTerrainElevation`: the water depth indicator, the
+        -- context-based build templates), `Heap` (FAF's session logger, AI-Uveso),
+        -- `Instance Counts` (AI-Uveso's hook; only the classes ours has).
+        -- The cursor's are 0 until the mouse is first over a world view.
+        local function stat(name, type) return { Name = name, Type = type, Value = 0 } end
+        rawset(_G, '__EngineStats', rawget(_G, '__EngineStats') or {
+            Name = 'Root', Children = {
+                { Name = 'Frame', Children = { stat('FPS', 'Float') } },
+                { Name = 'EntityCount', Children = { stat('Prop', 'Integer'), stat('Unit', 'Integer'), stat('Projectile', 'Integer'), stat('Shield', 'Integer'), stat('Other', 'Integer') } },
+                { Name = 'Instance Counts', Children = {
+                    stat('class Moho::Entity', 'Integer'), stat('class Moho::Prop', 'Integer'), stat('class Moho::Unit', 'Integer'),
+                    stat('class Moho::CPlatoon', 'Integer'), stat('class Moho::CDecalHandle', 'Integer'), stat('class Moho::CLuaTask', 'Integer'),
+                } },
+                { Name = 'Heap', Children = { { Name = 'Committed', Type = 'String', Value = '0.000M' }, { Name = 'Total', Type = 'String', Value = '0.000M' }, { Name = 'InUse', Type = 'String', Value = '0.000M' } } },
+                { Name = 'Camera', Children = { { Name = 'Cursor', Children = { { Name = 'Position', Type = 'String', Value = 'x=0.00,y=0.00,z=0.00' }, stat('Elevation', 'Float') } } } },
+            },
+        })
+        rawset(_G, 'LaunchDir', rawget(_G, 'LaunchDir') or '')
+        "#,
+        "=[engine stats]",
+    )
+}
+
 fn nodes(lua: &Lua) -> LuaResult<mlua::AppDataRefMut<'_, Nodes>> {
     if lua.app_data_ref::<Nodes>().is_none() {
         let nodes = find(lua)?;
@@ -180,6 +215,7 @@ fn megabytes(bytes: u64) -> String {
 /// `Reserved` (address space) is left out.
 /// Nothing is written while the OS doesn't report it.
 pub(super) fn update_heap(lua: &Lua) -> LuaResult<()> {
+    crate::diagnostics::UI_LUA_BYTES.store(lua.used_memory() as u64, std::sync::atomic::Ordering::Relaxed);
     let Some(bytes) = memory_stats::memory_stats().map(|m| m.physical_mem as u64) else { return Ok(()) };
     set_string(lua, Stat::HeapCommitted, bytes as f64, || megabytes(bytes))?;
     set_string(lua, Stat::HeapTotal, bytes as f64, || megabytes(bytes))?;
@@ -227,9 +263,10 @@ pub(super) fn update_cursor(lua: &Lua) -> LuaResult<()> {
     let mouse = (g.raw_get::<Option<f32>>("__engine_mouse_x")?.unwrap_or(0.0), g.raw_get::<Option<f32>>("__engine_mouse_y")?.unwrap_or(0.0));
     // (Found first: no other app data may be borrowed while it's set.)
     drop(nodes(lua)?);
+    let head = super::controls::mouse_head(lua);
     let (key, hit) = {
         let Some(views) = lua.app_data_ref::<super::world_pick::PickViews>() else { return Ok(()) };
-        let Some(view) = views.under(mouse.0, mouse.1) else { return Ok(()) };
+        let Some(view) = views.under(head, mouse.0, mouse.1) else { return Ok(()) };
         let key = CursorKey { mouse, view_proj: view.view_proj, terrain: view.terrain.as_ref().map_or(0, |t| std::sync::Arc::as_ptr(t) as usize) };
         if nodes(lua)?.cursor.as_ref().is_some_and(|(k, _)| *k == key) {
             return Ok(());

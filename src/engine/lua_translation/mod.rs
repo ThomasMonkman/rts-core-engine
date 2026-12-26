@@ -1,8 +1,10 @@
 mod bitwise;
 mod forin;
 mod hash_comment;
+mod ipairs50;
 mod lexscan;
 mod long_bracket;
+mod lua50;
 mod neq;
 mod numeral;
 mod prealloc;
@@ -22,8 +24,9 @@ mod actual_fa_files_tests;
 /// | `# comment`        | ✓      | shebang line 1   | ✗ (rewritten to `--`)         |
 /// | `continue`         | ✓      | ✗                | ✓ (native)                    |
 /// | `{&N &M}`          | ✓      | ✗                | ✗ (stripped to `{}`)          |
-/// | `&` `\|` `<<` `>>` | ✓      | ✓ (5.3+)         | ✗ (rewritten to `bit32.*`)    |
+/// | `&` `\|` `<<` `>>` | ✓      | ✓ (5.3+)         | ✗ (rewritten to `__bit_*`)    |
 /// | `for k,v in t` (table) | ✓ (5.0)| ✗           | ✗ (`__forin(t)` → `next, t`) |
+/// | `in ipairs, t` (stepping `ipairs`) | ✓ (5.0)| ✗ | ✗ (value uses → `__ipairs50`) |
 /// | implicit `arg`     | ✓ (5.0)| ✗                | ✗ (`local arg = table.pack(...)`) |
 /// | nested `[[ [[ ]] ]]` | ✓ (5.0)| ✗              | ✗ (levelled `[=[ ]=]`)        |
 /// | `1then` (numeral + name) | ✓ (5.0)| ✗          | ✗ (split to `1 then`)         |
@@ -44,7 +47,64 @@ pub fn translate(source: &str) -> String {
     let s = prealloc::strip(&s);
     let s = bitwise::rewrite(&s);
     let s = vararg::rewrite(&s);
+    let s = ipairs50::rewrite(&s);
     forin::rewrite(&s)
+}
+
+/// The VFS transform for `.lua` and `.bp` files: the file's bytes,
+/// translated to Luau by [`translate`].
+///
+/// A precompiled chunk (moho's Lua 5.0 bytecode, as some vault mods ship:
+/// ReUI's releases do) is decompiled to source first ([`lua50`]). A chunk
+/// that can't be read becomes a script that raises a Lua error naming the
+/// problem, so only the code that loads it fails (as a broken script would),
+/// not the game.
+pub fn translate_bytes(bytes: &[u8]) -> Vec<u8> {
+    if lua50::is_chunk(bytes) {
+        let result = crate::diagnostics::catch_panic(|| lua50::decompile(bytes)).unwrap_or_else(|panic| Err(format!("decompiler panicked: {panic}")));
+        return match result {
+            Ok(d) => {
+                for w in &d.warnings {
+                    tracing::warn!("lua_translation: precompiled chunk: {w}");
+                }
+                translate(&d.source).into_bytes()
+            }
+            Err(e) => {
+                tracing::warn!("lua_translation: precompiled Lua chunk can't be decompiled ({e}); the script will raise an error when run");
+                let mut script = String::from("error(");
+                lua50::quote_str(&format!("precompiled Lua chunk can't be decompiled: {e}"), &mut script);
+                script.push_str(", 0)");
+                script.into_bytes()
+            }
+        };
+    }
+    translate(&String::from_utf8_lossy(bytes)).into_bytes()
+}
+
+/// Parses `source` as Lua 5.3 + Luau for a rewrite pass named `pass`. On
+/// a parse error, or a panic inside `full_moon` (it unwraps some lexer
+/// errors: an `@` followed by a byte it can't lex), it logs a warning and
+/// returns `None`, and the pass leaves the source unchanged.
+fn parse(source: &str, pass: &str) -> Option<full_moon::ast::Ast> {
+    let version = full_moon::LuaVersion::lua53().with_luau();
+    match crate::diagnostics::catch_panic(|| full_moon::parse_fallible(source, version)) {
+        Ok(result) if result.errors().is_empty() => Some(result.into_ast()),
+        Ok(result) => {
+            // Byte positions are unreliable after an error, so the pass
+            // leaves the source untouched rather than risk corrupting it.
+            tracing::warn!(
+                "lua_translation: full_moon parse failed during {pass} rewrite \
+                 ({} error(s)); leaving source unchanged: {}",
+                result.errors().len(),
+                result.errors().first().map(|e| e.to_string()).unwrap_or_default(),
+            );
+            None
+        }
+        Err(panic) => {
+            tracing::warn!("lua_translation: full_moon panicked during {pass} rewrite; leaving source unchanged: {panic}");
+            None
+        }
+    }
 }
 
 /// Strips a leading UTF-8 BOM, which `full_moon` and the Luau loader both reject.
@@ -55,6 +115,37 @@ fn strip_bom(source: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `full_moon` 2.2 unwraps the lexer's error after an `@` (a Luau
+    /// attribute) followed by a byte it can't lex. A precompiled chunk read
+    /// as text has such bytes; it took the game down from the main thread.
+    #[test]
+    fn parse_survives_full_moon_panic() {
+        assert!(parse("local a = f() @ \\", "test").is_none());
+        assert!(parse("@ $", "test").is_none());
+        assert!(parse("local a = 1 | 2", "test").is_some());
+        // Through a pass that parses: the source comes back unchanged.
+        assert_eq!(bitwise::rewrite("x = a | b @ $"), "x = a | b @ $");
+    }
+
+    /// A precompiled chunk is decompiled; one that can't be read (here
+    /// cut short after the start of ReUI's shipped `loader.lua`) becomes a
+    /// script that raises an error saying why.
+    #[test]
+    fn precompiled_chunks_decompile_or_raise_an_error() {
+        let mut chunk = b"\x1bLua\x05\x01\x01\x04\x04\x04\x06\x08\x09\x09\x04\x3b\xaf\xef\x4b".to_vec();
+        chunk.extend_from_slice(b"\x36\0\0\0@D:/x/loader.lua\0\0\0\0\0\0\0 \xac\0\0");
+        let script = translate_bytes(&chunk);
+        let lua = mlua::Lua::new();
+        let err = lua.load(&script[..]).exec().unwrap_err().to_string();
+        assert!(err.contains("precompiled Lua chunk can't be decompiled"), "{err}");
+        // A whole chunk runs.
+        let script = translate_bytes(include_bytes!("lua50/testdata/values.luac"));
+        lua.load(&script[..]).exec().unwrap();
+        assert!(lua.globals().get::<mlua::Function>("run").is_ok());
+        // Source is still translated as before.
+        assert_eq!(translate_bytes(b"if a != b then end"), b"if a ~= b then end");
+    }
 
     #[test]
     fn strip_bom_removes_leading_bom_only() {
@@ -75,11 +166,13 @@ mod tests {
     }
 
     /// End-to-end: a translated bitwise expression must actually run under the
-    /// Luau VM (i.e. `bit32.*` exists and the rewrite is semantically correct).
+    /// Luau VM with the shims (the `__bit_*` helpers exist and the rewrite is
+    /// semantically correct).
     #[test]
     fn translated_bitwise_executes_under_luau() {
         let src = translate("function f(op, b) return (op & 0x1f) | (b << 5) end");
         let lua = mlua::Lua::new();
+        lua.load(include_str!("../lua/shims/lua50_aliases.lua")).exec().unwrap();
         lua.load(&src).exec().expect("translated chunk should load and run");
         let f: mlua::Function = lua.globals().get("f").unwrap();
         let result: i64 = f.call((5i64, 2i64)).unwrap();
@@ -100,6 +193,7 @@ mod tests {
              end",
         );
         let lua = mlua::Lua::new();
+        lua.load(include_str!("../lua/shims/lua50_aliases.lua")).exec().unwrap();
         lua.load(&src).exec().expect("translated chunk should load and run");
         let f: mlua::Function = lua.globals().get("sum_odd").unwrap();
         let result: i64 = f.call(6i64).unwrap();

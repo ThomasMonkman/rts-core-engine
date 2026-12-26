@@ -320,6 +320,10 @@ pub struct WeaponState {
     /// The current target came from the unit's attack order (dropped when
     /// the order stops forcing it).
     pub target_from_order: bool,
+    /// The attacker was stopped (`api::orders::attacker_stop`) while this
+    /// weapon had a target: its script hears `OnLostTarget` on the next
+    /// step, unless it takes a new target in it.
+    pub stopped: bool,
     /// The script set a ground point (`SetTargetGround`) since the last
     /// update: it survives that update's target scan.
     #[serde(default)]
@@ -405,6 +409,52 @@ impl WeaponState {
     /// layer caps often let it fire at land too).
     pub fn allows(&self, cat: Option<u32>) -> bool {
         restrictions_allow(&self.only_allow, &self.disallow, cat)
+    }
+
+    /// Whether it can attack `target` at all (moho's check, MohoEngine.dll
+    /// 0x102b15c0): for a unit, its layer in the weapon's fire layers and
+    /// its categories through `TargetRestrictOnlyAllow` /
+    /// `TargetRestrictDisallow` (0x102b1440); for a ground point, `Land`
+    /// above water or `Water` below. A disabled `IgnoreIfDisabled` weapon
+    /// can't (FA exe 0x6dc028); other disabled weapons can.
+    pub fn can_attack(&self, target: RangeTarget) -> bool {
+        (self.enabled || !self.ignore_if_disabled)
+            && match target {
+                RangeTarget::Unit { layer, category } => self.fire_target_layers.intersects(layer) && self.allows(category),
+                RangeTarget::Ground { layer } => self.fire_target_layers.intersects(layer),
+            }
+    }
+
+    /// The blueprint heading arc (`HeadingArcCenter` / `HeadingArcRange`)
+    /// as a test of bearings, for a body facing `body_heading`.
+    fn heading_arc_at(&self, body_heading: Fx) -> HeadingTest {
+        match self.heading_arc {
+            None => HeadingTest::All,
+            Some((centre, range)) => HeadingTest::new(body_heading + centre - range, body_heading + centre + range),
+        }
+    }
+
+    /// Where the heading arc's bearing is taken from: the weapon bone
+    /// (moho's +0xa8: the last aim's muzzle, else its pitch, else its yaw
+    /// bone; ours the fire control's), as posed when the weapon has a
+    /// target (MohoEngine.dll 0x102b1ac3, 0x102b1adc). Without an arc it
+    /// doesn't matter: the unit's position.
+    fn arc_origin(&self, unit: &crate::engine::sim::entity::Entity) -> FxVec3 {
+        match self.heading_arc {
+            Some(_) => self.muzzle_posed.unwrap_or_else(|| unit.bone_world_position(self.muzzle_bone.or(self.pitch_bone).or(self.aim_bone))),
+            None => unit.position(),
+        }
+    }
+
+    /// Moho's range test of point `p` for this weapon on `unit`
+    /// (`UnitWeapon` 0x102b1be0 -> 0x102b19a0, the one the fire task runs):
+    /// `MaxRadius` and `MinRadius` in XZ from the unit's position, the
+    /// height limit, the heading arc off the body's heading.
+    pub fn range_code(&self, unit: &crate::engine::sim::entity::Entity, p: FxVec3) -> Reach {
+        let at = unit.position();
+        let height = self.max_height_diff.map(|limit| (at.y, limit));
+        let (max2, min2) = (self.max_radius.saturating_mul(self.max_radius), self.min_radius.saturating_mul(self.min_radius));
+        range_test(max2, min2, height, self.heading_arc_at(unit.orientation.heading()), self.arc_origin(unit), p, dist2_xz(p, at))
     }
 
     pub fn new(unit: EntityId, index: u32) -> Self {
@@ -496,6 +546,7 @@ impl WeaponState {
             collide_friendly: false,
             firing_randomness: Fx::ZERO,
             target_from_order: false,
+            stopped: false,
             ground_set: false,
             order_seen: None,
             need_prep: false,
@@ -740,6 +791,130 @@ pub struct Weapons {
     /// The armies in each unit grid cell this step, reused.
     #[serde(skip)]
     cells: ArmyCells,
+    /// `projectiles` by XZ cell this step, reused.
+    #[serde(skip)]
+    projectile_grid: ProjectileGrid,
+}
+
+/// The projectile views in a coarse XZ grid, built once a step (when some
+/// weapon targets projectiles) from the id-ordered list: an anti-projectile
+/// weapon's search reads only the cells its range reaches instead of every
+/// projectile in flight. Each cell lists indices into the list, ascending;
+/// the search keeps the least (distance, id) of the candidates, so the
+/// order cells are read in can't change its answer. Projectiles off the
+/// grid's span are listed in its edge cells, and a query is clamped the
+/// same way, so it still sees them.
+#[derive(Default)]
+pub struct ProjectileGrid {
+    /// Cell (0, 0)'s corner, whole world units.
+    origin: (i64, i64),
+    /// Cells are `1 << shift` world units square.
+    shift: u32,
+    /// Cells across, down (0 when there's nothing to search).
+    dims: (usize, usize),
+    /// Per cell, its first index in `items` (one more entry at the end).
+    starts: Vec<u32>,
+    /// Indices into the projectile list, cell by cell.
+    items: Vec<u32>,
+    /// Each projectile's cell, reused.
+    cell_of: Vec<u32>,
+}
+
+impl ProjectileGrid {
+    /// Cells per side at most (a wider spread gets bigger cells).
+    const MAX_DIM: i64 = 256;
+    /// The smallest cell, as a shift: 32 world units.
+    const MIN_SHIFT: u32 = 5;
+
+    fn floor(v: Fx) -> i64 {
+        v.floor().to_num::<i64>()
+    }
+
+    /// Lists `projectiles` (empty when `wanted` is false: no searches).
+    pub fn build(&mut self, projectiles: &[ProjectileView], wanted: bool) {
+        self.dims = (0, 0);
+        self.starts.clear();
+        self.items.clear();
+        self.cell_of.clear();
+        if !wanted || projectiles.is_empty() {
+            return;
+        }
+        let (mut lo_x, mut lo_z, mut hi_x, mut hi_z) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        for v in projectiles {
+            let (x, z) = (Self::floor(v.position.x), Self::floor(v.position.z));
+            lo_x = lo_x.min(x);
+            lo_z = lo_z.min(z);
+            hi_x = hi_x.max(x);
+            hi_z = hi_z.max(z);
+        }
+        let mut shift = Self::MIN_SHIFT;
+        while ((hi_x - lo_x) >> shift) >= Self::MAX_DIM || ((hi_z - lo_z) >> shift) >= Self::MAX_DIM {
+            shift += 1;
+        }
+        self.shift = shift;
+        self.origin = (lo_x, lo_z);
+        let dims = ((((hi_x - lo_x) >> shift) + 1) as usize, (((hi_z - lo_z) >> shift) + 1) as usize);
+        self.dims = dims;
+        self.starts.resize(dims.0 * dims.1 + 1, 0);
+        for v in projectiles {
+            let c = self.cell(Self::floor(v.position.x), Self::floor(v.position.z));
+            self.cell_of.push(c as u32);
+            self.starts[c + 1] += 1;
+        }
+        for i in 1..self.starts.len() {
+            self.starts[i] += self.starts[i - 1];
+        }
+        self.items.resize(projectiles.len(), 0);
+        // (Each cell's next free slot; the list is in id order, so each
+        // cell's indices come out ascending.)
+        let mut next = self.starts.clone();
+        for (i, &c) in self.cell_of.iter().enumerate() {
+            let slot = &mut next[c as usize];
+            self.items[*slot as usize] = i as u32;
+            *slot += 1;
+        }
+    }
+
+    /// The cell holding whole-unit point (x, z), clamped onto the grid.
+    fn cell(&self, x: i64, z: i64) -> usize {
+        let cx = ((x - self.origin.0) >> self.shift).clamp(0, self.dims.0 as i64 - 1) as usize;
+        let cz = ((z - self.origin.1) >> self.shift).clamp(0, self.dims.1 as i64 - 1) as usize;
+        cz * self.dims.0 + cx
+    }
+
+    /// The nearest projectile (XZ, ties to the lowest id) within `radius` of
+    /// `at` that `ok` accepts. `ok` must only accept projectiles within
+    /// `radius` (XZ) of `at`: the cells read cover that square, a unit
+    /// wider (fixed-point rounding at the edge), and nothing more. With no
+    /// grid (not built) it reads the whole list.
+    pub fn nearest<'a>(&self, projectiles: &'a [ProjectileView], at: FxVec3, radius: Fx, mut ok: impl FnMut(&ProjectileView) -> bool) -> Option<&'a ProjectileView> {
+        let mut best: Option<(Fx, &ProjectileView)> = None;
+        let mut take = |v: &'a ProjectileView| {
+            if ok(v) {
+                let d = dist2_xz(v.position, at);
+                if best.is_none_or(|(bd, bv)| (d, v.id) < (bd, bv.id)) {
+                    best = Some((d, v));
+                }
+            }
+        };
+        if self.dims.0 == 0 {
+            projectiles.iter().for_each(take);
+            return best.map(|(_, v)| v);
+        }
+        let r = radius.max(Fx::ZERO).saturating_add(Fx::ONE);
+        let (x0, z0) = (Self::floor(at.x.saturating_sub(r)), Self::floor(at.z.saturating_sub(r)));
+        let (x1, z1) = (Self::floor(at.x.saturating_add(r)), Self::floor(at.z.saturating_add(r)));
+        let (c0, c1) = (self.cell(x0, z0), self.cell(x1, z1));
+        let (cx0, cz0, cx1, cz1) = (c0 % self.dims.0, c0 / self.dims.0, c1 % self.dims.0, c1 / self.dims.0);
+        for cz in cz0..=cz1 {
+            let row = cz * self.dims.0;
+            let (a, b) = (self.starts[row + cx0] as usize, self.starts[row + cx1 + 1] as usize);
+            for &i in &self.items[a..b] {
+                take(&projectiles[i as usize]);
+            }
+        }
+        best.map(|(_, v)| v)
+    }
 }
 
 /// Which armies have units in each unit grid cell, and which armies each
@@ -858,8 +1033,20 @@ impl SearchFilters {
     fn allow(&self, e: &crate::engine::sim::entity::Entity, layer: crate::engine::sim::layer::Layer) -> bool {
         let benign = self.benign.as_ref().is_some_and(|b| e.category_index.is_some_and(|c| b.contains(c)));
         let p = e.position();
-        let outside = layer != crate::engine::sim::layer::Layer::Air && self.playable.is_some_and(|(x0, z0, x1, z1)| p.x < x0 || p.z < z0 || p.x > x1 || p.z > z1);
-        !benign && !outside
+        let air = layer == crate::engine::sim::layer::Layer::Air;
+        let outside = !air && self.playable.is_some_and(|(x0, z0, x1, z1)| p.x < x0 || p.z < z0 || p.x > x1 || p.z > z1);
+        !benign && !outside && !Self::held(e, air)
+    }
+
+    /// A unit the search passes over while it's held: attached to a parent
+    /// and in the air or unfinished (a factory's buildee on its pad, an
+    /// aircraft docked), or an unfinished aircraft (0x101c4ee2..0x101c4f23:
+    /// the parent at `+0x18c`, `IsBeingBuilt` at vtable slot 0x2c). A
+    /// structure under construction isn't attached, so stays a target.
+    /// Search only: an attack order still takes it.
+    fn held(e: &crate::engine::sim::entity::Entity, air: bool) -> bool {
+        let unfinished = e.fraction_complete < Fx::ONE;
+        (e.attachment.is_some() && (air || unfinished)) || (air && unfinished)
     }
 }
 
@@ -870,6 +1057,27 @@ pub enum RangeTarget {
     Unit { layer: LayerMask, category: Option<u32> },
     /// A ground point: `LAND` above water, `WATER` below.
     Ground { layer: LayerMask },
+}
+
+impl RangeTarget {
+    /// A ground point: `LAND`, or `WATER` where the water is above the
+    /// terrain.
+    pub fn ground(terrain: Option<&Terrain>, p: FxVec3) -> Self {
+        let water = terrain.is_some_and(|t| t.surface_at(p.x, p.z) > t.height_at(p.x, p.z));
+        RangeTarget::Ground { layer: if water { LayerMask::WATER } else { LayerMask::LAND } }
+    }
+
+    /// What an entity target is to [`Weapons::range_for`]: a unit by its
+    /// layer and category; a prop (a tree, a rock: an attack order may name
+    /// one) as the ground it stands on, which only weapons that fire at the
+    /// ground can hit. Anything else, nothing.
+    pub fn of(e: &crate::engine::sim::entity::Entity, terrain: Option<&Terrain>) -> Option<Self> {
+        match e.kind {
+            EntityKind::Unit => Some(RangeTarget::Unit { layer: e.unit.as_deref()?.layer.mask(), category: e.category_index }),
+            EntityKind::Prop => Some(Self::ground(terrain, e.position())),
+            _ => None,
+        }
+    }
 }
 
 impl Weapons {
@@ -1015,6 +1223,24 @@ impl Weapons {
         count_ignored(m, world);
     }
 
+    /// An attack order a weapon started itself (`AutoInitiateAttackCommand`,
+    /// `api::weapon`) whose target is already in range: moho's attack task
+    /// runs as the order is given and sets the desired target in the same
+    /// tick ([`reset_to_desired`] on each of the unit's weapons), so the
+    /// weapon that found the target hears `OnGotTarget`, `OnLostTarget` (and
+    /// a `NeedPrep` weapon `OnGotTarget` again) in one tick and takes the
+    /// target back on the next. Real game (`probe_tgt_autoinit`,
+    /// `probe_tgt_bandidle`): a gunship and Novaxes, both events at T+1 of
+    /// the target appearing, the target again at T+2. Appends the events.
+    pub fn desire(&mut self, unit: EntityId, target: WeaponTarget, world: &EntityWorld, out: &mut Vec<WeaponEvent>) {
+        let start = self.list.partition_point(|w| w.unit < unit);
+        let end = start + self.list[start..].partition_point(|w| w.unit == unit);
+        for w in &mut self.list[start..end] {
+            let index = w.index;
+            reset_to_desired(w, target, world, |kind| out.push(WeaponEvent { unit, index, kind }));
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &WeaponState> {
         self.list.iter()
     }
@@ -1036,53 +1262,93 @@ impl Weapons {
     /// MohoEngine.dll 0x101c41f0), which sizes a hovering aircraft's circle
     /// (`CalcCirclingOrientation`) and here also the attack approach. The
     /// first weapon in blueprint order (FAF lists a unit's main weapon
-    /// first) whose check (0x102b15c0) passes: for a unit, its layer in the
-    /// weapon's fire layers and its categories through
-    /// `TargetRestrictOnlyAllow` / `TargetRestrictDisallow` (0x102b1440); for
-    /// a ground point, `Land` above water or `Water` below. Moho checks
+    /// first) whose check passes ([`WeaponState::can_attack`]). Moho checks
     /// nothing else (enabled, manual fire, range). A Soul Ripper's guns (30),
     /// not its anti-air missiles (60, layer caps `Air|Land` but only allowed
     /// `AIR`), against a land unit.
     pub fn range_for(&self, unit: EntityId, target: RangeTarget) -> Option<Fx> {
-        self.of(unit)
-            .iter()
-            .filter(|w| w.enabled || !w.ignore_if_disabled)
-            .find(|w| match target {
-                RangeTarget::Unit { layer, category } => w.fire_target_layers.intersects(layer) && w.allows(category),
-                RangeTarget::Ground { layer } => w.fire_target_layers.intersects(layer),
-            })
-            .map(|w| w.max_radius)
+        self.target_weapon(unit, target).map(|w| w.max_radius)
+    }
+
+    /// The weapon [`Weapons::range_for`] picks.
+    pub fn target_weapon(&self, unit: EntityId, target: RangeTarget) -> Option<&WeaponState> {
+        self.of(unit).iter().find(|w| w.can_attack(target))
+    }
+
+    /// Whether any of a unit's weapons fires at the ground on `layer`
+    /// (`LAND` / `WATER`): one whose fire layers include it and that isn't
+    /// `CannotAttackGround`. What decides whether an attack order on a prop
+    /// stands (`api::orders`).
+    pub fn fires_at_ground(&self, unit: EntityId, layer: LayerMask) -> bool {
+        self.of(unit).iter().any(|w| (w.enabled || !w.ignore_if_disabled) && !w.cannot_attack_ground && !w.targets_projectiles && w.fire_target_layers.intersects(layer))
     }
 
     /// Whether a unit with an attack order is in range of its target: when
     /// moho's attack task sets it as the attacker's desired target
-    /// (`CUnitAttackTargetTask` state 3, MohoEngine.dll 0x101dfba5: the
-    /// attacker's vtable +0x44, 0x101c4460, for the weapon
-    /// [`Weapons::range_for`] picks). That runs the weapon's own range test
-    /// (0x102b1be0, the fire task's) on the target's position, a structure's
-    /// centre like any unit's, from the attacker's position: ours tests
-    /// `MaxRadius` in XZ. (Moho's test also fails inside `MinRadius`, beyond
-    /// the height limit, outside the weapon's heading arc and for a disabled
-    /// weapon; the task then keeps moving. Not modelled.) A unit that can't
-    /// move is never out of range: the task sets the target as it starts
-    /// (state 1, 0x101df850..0x101df903).
+    /// ([`Weapons::attack_stand`] is [`AttackStand::InRange`]).
+    /// A unit that can't move is always in range: the task sets the target
+    /// as it starts (state 1, MohoEngine.dll 0x101df850..0x101df903).
     pub fn in_attack_range(&self, world: &EntityWorld, terrain: Option<&Terrain>, unit: EntityId, target: WeaponTarget) -> bool {
-        let Some(me) = world.get(unit) else { return false };
-        if me.unit.as_deref().is_some_and(|d| d.motion_params.kind == crate::engine::sim::movement::MotionKind::None) {
-            return true;
-        }
+        immobile(world, unit) || self.attack_stand(world, terrain, unit, target) == Some(AttackStand::InRange)
+    }
+
+    /// Where a unit with an attack order stands against its target, by the
+    /// tests of moho's attack task while it moves (`CUnitAttackTargetTask`
+    /// update MohoEngine.dll 0x101df700, state 3 from 0x101dfaf0), in its
+    /// order:
+    /// - in range (0x101dfba5): the attacker's vtable +0x44 (0x101c4460)
+    ///   for the weapon [`Weapons::range_for`] picks: enabled (+0xac), able
+    ///   to attack the target, and its range test 0
+    ///   ([`WeaponState::range_code`], on the target's own position, a
+    ///   structure's centre like any unit's). The task then sets the
+    ///   desired target and stops moving.
+    /// - too close (0x101dfc53): vtable +0x4c (0x101c45e0) over all the
+    ///   weapons that can attack the target: none of them enabled with
+    ///   range test 0, and one of them inside its `MinRadius` (test 1). The
+    ///   task then backs off (state 2, 0x101df927).
+    /// - otherwise it keeps moving toward the target: beyond the picked
+    ///   weapon's reach ([`AttackStand::Closing`]), or within it but outside
+    ///   its heading arc ([`AttackStand::OutsideArc`]; or disabled, or
+    ///   beyond its height limit: `Closing`).
+    ///
+    /// A unit that can't move is always in range. `None`: no weapon can
+    /// attack the target, or it's gone.
+    pub fn attack_stand(&self, world: &EntityWorld, terrain: Option<&Terrain>, unit: EntityId, target: WeaponTarget) -> Option<AttackStand> {
+        let me = world.get(unit)?;
         let (p, kind) = match target {
             WeaponTarget::Entity(t) => {
-                let Some(e) = world.get(t).filter(|e| !e.destroyed) else { return false };
-                let Some(d) = e.unit.as_deref() else { return false };
-                (e.position(), RangeTarget::Unit { layer: d.layer.mask(), category: e.category_index })
+                let e = world.get(t).filter(|e| !e.destroyed)?;
+                (e.position(), RangeTarget::of(e, terrain)?)
             }
-            WeaponTarget::Ground(p) => {
-                let water = terrain.is_some_and(|t| t.surface_at(p.x, p.z) > t.height_at(p.x, p.z));
-                (p, RangeTarget::Ground { layer: if water { LayerMask::WATER } else { LayerMask::LAND } })
-            }
+            WeaponTarget::Ground(p) => (p, RangeTarget::ground(terrain, p)),
         };
-        self.range_for(unit, kind).is_some_and(|r| dist2_xz(p, me.position()) <= r.saturating_mul(r))
+        if immobile(world, unit) {
+            return Some(AttackStand::InRange);
+        }
+        let w = self.target_weapon(unit, kind)?;
+        let code = w.range_code(me, p);
+        if w.enabled && code == Reach::InRange {
+            return Some(AttackStand::InRange);
+        }
+        // (vtable +0x4c: an enabled weapon in range ends the search.)
+        let mut too_close = None;
+        for o in self.of(unit).iter().filter(|o| o.can_attack(kind)) {
+            match if o.index == w.index { code } else { o.range_code(me, p) } {
+                Reach::InRange if o.enabled => {
+                    too_close = None;
+                    break;
+                }
+                Reach::TooClose => too_close = Some(too_close.unwrap_or(Fx::ZERO).max(o.min_radius)),
+                _ => {}
+            }
+        }
+        if let Some(min_radius) = too_close {
+            return Some(AttackStand::TooClose { min_radius, max_radius: w.max_radius });
+        }
+        Some(match (code, w.heading_arc) {
+            (Reach::OutsideArc, Some((centre, range))) => AttackStand::OutsideArc { centre, range },
+            _ => AttackStand::Closing,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -1102,8 +1368,8 @@ impl Weapons {
 }
 
 /// Advances every weapon one tick and appends its events to `out` in
-/// (unit, weapon) order. Lost-target comes before got-target for a weapon
-/// that switched; fire comes last.
+/// (unit, weapon) order. A weapon that switched targets reports neither a
+/// lost nor a got target; fire comes last.
 /// `intel`: when present, weapons only acquire and keep targets their army
 /// detects (seen, or on its radar / sonar / omni; `sim::vision`).
 pub fn step(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Armies>, intel: Option<&IntelGrids>, out: &mut Vec<WeaponEvent>) {
@@ -1115,8 +1381,10 @@ pub fn step(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Armies>,
 /// ([`Terrain::blocks_fire`]); none, no test.
 pub fn step_with(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Armies>, intel: Option<&IntelGrids>, terrain: Option<&Terrain>, out: &mut Vec<WeaponEvent>, parallel_min: usize) {
     use rayon::prelude::*;
-    let Weapons { list, scratch, ordered, projectiles, tick, water, filters, cells, .. } = weapons;
+    let Weapons { list, scratch, ordered, projectiles, tick, water, filters, cells, projectile_grid, .. } = weapons;
     let mut held = claims(list, projectiles, world);
+    projectile_grid.build(projectiles, list.iter().any(|w| w.targets_projectiles));
+    let pgrid = &*projectile_grid;
     let (ordered, projectiles, tick, water, filters) = (&*ordered, &projectiles[..], *tick, *water, &*filters);
     cells.build(world, armies);
     let cells = &*cells;
@@ -1130,11 +1398,11 @@ pub fn step_with(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Arm
             .zip(scratch.par_iter_mut())
             .with_min_len(64)
             .filter(|(w, _)| !follows(w))
-            .for_each_init(|| (Vec::new(), crate::prof_span!("weapons advance (worker)")), |(buf, _), (w, ev)| *ev = advance(w, world, armies, intel, ordered, projectiles, tick, water, filters, terrain, cells, buf));
+            .for_each_init(|| (Vec::new(), crate::prof_span!("weapons advance (worker)")), |(buf, _), (w, ev)| *ev = advance(w, world, armies, intel, ordered, projectiles, pgrid, tick, water, filters, terrain, cells, buf));
     } else {
         let mut buf = Vec::new();
         for (w, ev) in list.iter_mut().zip(scratch.iter_mut()).filter(|(w, _)| !follows(w)) {
-            *ev = advance(w, world, armies, intel, ordered, projectiles, tick, water, filters, terrain, cells, &mut buf);
+            *ev = advance(w, world, armies, intel, ordered, projectiles, pgrid, tick, water, filters, terrain, cells, &mut buf);
         }
     }
     // Followers. The list is sorted by unit, then index: a unit's first
@@ -1172,11 +1440,11 @@ pub fn step_with(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Arm
                 .zip(scratch.par_iter_mut())
                 .with_min_len(64)
                 .filter(|(w, _)| ready(w))
-                .for_each_init(|| (Vec::new(), crate::prof_span!("weapons follower (worker)")), |(buf, _), (w, ev)| *ev = advance(w, world, armies, intel, ordered, projectiles, tick, water, filters, terrain, cells, buf));
+                .for_each_init(|| (Vec::new(), crate::prof_span!("weapons follower (worker)")), |(buf, _), (w, ev)| *ev = advance(w, world, armies, intel, ordered, projectiles, pgrid, tick, water, filters, terrain, cells, buf));
         } else {
             let mut buf = Vec::new();
             for (w, ev) in list.iter_mut().zip(scratch.iter_mut()).filter(|(w, _)| ready(w)) {
-                *ev = advance(w, world, armies, intel, ordered, projectiles, tick, water, filters, terrain, cells, &mut buf);
+                *ev = advance(w, world, armies, intel, ordered, projectiles, pgrid, tick, water, filters, terrain, cells, &mut buf);
             }
         }
     }
@@ -1188,7 +1456,7 @@ pub fn step_with(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Arm
         for (i, (w, ev)) in list[start..end].iter_mut().zip(scratch[start..end].iter_mut()).enumerate() {
             if follows(w) {
                 w.primary_target = if i == 0 { None } else { primary };
-                *ev = advance(w, world, armies, intel, ordered, projectiles, tick, water, filters, terrain, cells, &mut buf);
+                *ev = advance(w, world, armies, intel, ordered, projectiles, pgrid, tick, water, filters, terrain, cells, &mut buf);
             }
             if i == 0 {
                 primary = entity_target(w);
@@ -1198,7 +1466,22 @@ pub fn step_with(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Arm
     drop(_followers);
     settle_claims(list, scratch, projectiles, &mut held);
     for (w, ev) in list.iter().zip(scratch.iter()) {
+        // A weapon that went from one target straight to another tells its
+        // script nothing: moho's target task ends in a single
+        // `UnitWeapon::SetTarget` (MohoEngine.dll 0x102b1d90), which runs
+        // `OnLostTarget` only when the weapon had a target and the new one is
+        // empty (0x102b1dc0..0x102b1dd4) and `OnGotTarget` only when it had
+        // none and the new one isn't (0x102b1fab..0x102b1fc1). Real game
+        // (`probe_retarget`): a point defence whose target is killed,
+        // destroyed or warped away with another in range holds the other two
+        // ticks later with neither callback; alone, it hears `OnLostTarget`.
+        // (Before, a script that turned its weapon off in `OnLostTarget`
+        // heard `OnGotTarget` in the same tick: LOUD's packing state.)
+        let switched = w.target.is_some() && ev.contains(&Some(WeaponEventKind::LostTarget));
         for kind in ev.iter().flatten() {
+            if switched && matches!(kind, WeaponEventKind::LostTarget | WeaponEventKind::GotTarget) {
+                continue;
+            }
             out.push(WeaponEvent { unit: w.unit, index: w.index, kind: *kind });
         }
     }
@@ -1350,9 +1633,34 @@ type SearchKey = (usize, Reach, bool, Fx, EntityId);
 /// angle score, times a distance one; MohoEngine.dll 0x1071c1f0).
 const SEARCH_PENALTY: Fx = Fx::const_from_int(4);
 
+/// Where a unit on an attack order stands against its target
+/// ([`Weapons::attack_stand`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttackStand {
+    /// Its weapon can fire on it: the order's target becomes the desired
+    /// target and the unit holds.
+    InRange,
+    /// Inside a weapon's `MinRadius` (the largest of those too close), and
+    /// no weapon in range: the unit backs off. `max_radius` is the picked
+    /// weapon's.
+    TooClose { min_radius: Fx, max_radius: Fx },
+    /// Within the picked weapon's reach but outside its heading arc
+    /// (`HeadingArcCenter` / `HeadingArcRange`, radians off the body's
+    /// heading).
+    OutsideArc { centre: Fx, range: Fx },
+    /// Anything else: beyond its reach, above or below its height limit, or
+    /// the weapon disabled. The unit closes on the target.
+    Closing,
+}
+
+/// Whether a unit can't move (`Physics.MotionType` `RULEUMT_None`).
+fn immobile(world: &EntityWorld, unit: EntityId) -> bool {
+    world.get(unit).and_then(|e| e.unit.as_deref()).is_some_and(|d| d.motion_params.kind == crate::engine::sim::movement::MotionKind::None)
+}
+
 /// Moho's range test of a point (MohoEngine.dll 0x102b19a0), in its order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Reach {
+pub enum Reach {
     InRange,
     /// Within `MinRadius` (moho: at or inside; a weapon without one has no
     /// such band).
@@ -1409,6 +1717,7 @@ fn advance(
     intel: Option<&IntelGrids>,
     ordered: &std::collections::BTreeMap<EntityId, OrderedTarget>,
     projectiles: &[ProjectileView],
+    pgrid: &ProjectileGrid,
     tick: u64,
     water: Option<Fx>,
     filters: &SearchFilters,
@@ -1417,7 +1726,7 @@ fn advance(
     buf: &mut Vec<EntityId>,
 ) -> [Option<WeaponEventKind>; MAX_EVENTS] {
     let before = w.target;
-    let events = advance_target(w, world, armies, intel, ordered, projectiles, tick, water, filters, terrain, cells, buf);
+    let events = advance_target(w, world, armies, intel, ordered, projectiles, pgrid, tick, water, filters, terrain, cells, buf);
     if let Some(m) = w.retarget.as_deref_mut().filter(|_| w.target != before) {
         m.misses = 0;
         if w.target.is_some() && !m.ignored.is_empty() {
@@ -1430,6 +1739,32 @@ fn advance(
 /// One weapon's tick (pure apart from `w`); returns up to two events in
 /// order: a target change, then fire.
 #[allow(clippy::too_many_arguments)]
+/// The unit's desired target was set (moho's `SetDesiredTarget`,
+/// MohoEngine.dll 0x101c4840): the weapon drops its target
+/// (`SetTarget(empty)`, so `OnLostTarget` when it had one) and a `NeedPrep`
+/// weapon hears `OnGotTarget` when the desired target is a point or a live
+/// entity. The target task takes the desired target on its next run.
+fn reset_to_desired(w: &mut WeaponState, desired: WeaponTarget, world: &EntityWorld, mut push: impl FnMut(WeaponEventKind)) {
+    // A target an earlier order forced halts fire first, as when an order
+    // re-points ([`advance_target`]).
+    if w.target_from_order && w.target.is_some() {
+        push(WeaponEventKind::HaltFire);
+    }
+    if w.target.take().is_some() {
+        w.target_from_order = false;
+        w.check_countdown = 0;
+        push(WeaponEventKind::LostTarget);
+    }
+    let valid = match desired {
+        WeaponTarget::Entity(id) => world.get(id).is_some_and(|e| !e.destroyed),
+        WeaponTarget::Ground(_) => true,
+    };
+    if w.need_prep && valid {
+        push(WeaponEventKind::Prep);
+    }
+    w.order_seen = Some(desired);
+}
+
 fn advance_target(
     w: &mut WeaponState,
     world: &EntityWorld,
@@ -1437,6 +1772,7 @@ fn advance_target(
     intel: Option<&IntelGrids>,
     ordered: &std::collections::BTreeMap<EntityId, OrderedTarget>,
     projectiles: &[ProjectileView],
+    pgrid: &ProjectileGrid,
     tick: u64,
     water: Option<Fx>,
     filters: &SearchFilters,
@@ -1478,6 +1814,11 @@ fn advance_target(
     // 0x101c5e40, 0x102afd20; FAF probe probe_aimtiming: a tank keeps its
     // target and turns after it as it moves).
     let enabled = w.enabled;
+    // A stop order emptied its target since the last step (moho's
+    // `SetTarget(empty)`, so `OnLostTarget`: a continuous beam goes off).
+    if std::mem::take(&mut w.stopped) && w.target.is_none() {
+        push(&mut events, WeaponEventKind::LostTarget);
+    }
     // The stun ended this tick: the weapon fires at once on the target the
     // stun took from it (`probe_re3_wpn_a` `stun.*`: real shots land on the
     // tick `IsStunned` turns false).
@@ -1503,8 +1844,17 @@ fn advance_target(
     // A target it may take, leaving intel aside. `ordered`: a target an attack
     // order names. `SetDoNotTarget` keeps a unit out of target searches only:
     // an attack order on it keeps firing (dev/probes probe_unit_orders O5).
+    // A prop (a tree, a rock) only as an attack order's target, by a weapon
+    // that fires at the ground there: the real game's tanks ordered onto a
+    // tree fire at it, their weapon's target the tree (FAF probe
+    // probe_rf_combat lane B: 94 shots in 100 s).
+    let takes_prop = |e: &crate::engine::sim::entity::Entity| {
+        let layer = if water.is_some_and(|l| l > e.position().y) { LayerMask::WATER } else { LayerMask::LAND };
+        e.kind == EntityKind::Prop && !e.destroyed && !w.targets_projectiles && !w.cannot_attack_ground && w.fire_target_layers.intersects(layer)
+    };
     let takes_as = |e: &crate::engine::sim::entity::Entity, ordered: bool| {
-        e.kind == EntityKind::Unit
+        (ordered && takes_prop(e))
+            || e.kind == EntityKind::Unit
             && !w.targets_projectiles
             && !e.destroyed
             // Killed (dying, crashing): no longer a target (FAF turns its
@@ -1559,14 +1909,15 @@ fn advance_target(
     // The blueprint's heading arc (`HeadingArcCenter` / `HeadingArcRange`):
     // the bearing from the weapon, off the body's heading (moho's range
     // test, 0x102b1b38).
+    // ([`WeaponState::range_code`]'s test, with the arc kept between ticks.)
     let heading_arc = match w.heading_arc {
         None => HeadingTest::All,
-        Some((centre, range)) => {
+        Some(_) => {
             let body_heading = unit.orientation.heading();
             match w.heading_arc_test {
                 Some((h, t)) if h == body_heading => t,
                 _ => {
-                    let t = HeadingTest::new(body_heading + centre - range, body_heading + centre + range);
+                    let t = w.heading_arc_at(body_heading);
                     w.heading_arc_test = Some((body_heading, t));
                     t
                 }
@@ -1575,13 +1926,7 @@ fn advance_target(
     };
     let (max2, min2) = (w.max_radius.saturating_mul(w.max_radius), w.min_radius.saturating_mul(w.min_radius));
     let height = w.max_height_diff.map(|limit| (unit.position().y, limit));
-    // The heading arc's bearing is from the weapon bone (moho's +0xa8: the
-    // last aim's muzzle, else its pitch, else its yaw bone; ours the fire
-    // control's), as posed when the weapon has a target (0x102b1adc).
-    let arc_origin = match w.heading_arc {
-        Some(_) => w.muzzle_posed.unwrap_or_else(|| unit.bone_world_position(w.muzzle_bone.or(w.pitch_bone).or(w.aim_bone))),
-        None => at,
-    };
+    let arc_origin = w.arc_origin(unit);
     let range_at = |p: FxVec3, d: Fx| range_test(max2, min2, height, heading_arc, arc_origin, p, d);
     let range_of = |p: FxVec3| range_at(p, dist2_xz(p, at));
     let turns_to = (w.slaved_to_body || w.auto_initiate) && data.motion_params.kind != crate::engine::sim::movement::MotionKind::None;
@@ -1624,8 +1969,9 @@ fn advance_target(
     let order_reset = desired.is_some() && seen.is_none();
     w.order_seen = desired;
     if order_reset {
-        // A target an earlier order forced halts fire first, as when an
-        // order re-points (below).
+        // The same reset as [`reset_to_desired`] (inline: the closures above
+        // borrow parts of `w`). A target an earlier order forced halts fire
+        // first, as when an order re-points (below).
         if w.target_from_order && w.target.is_some() {
             push(&mut events, WeaponEventKind::HaltFire);
         }
@@ -1802,14 +2148,12 @@ fn advance_target(
         // the lowest id). One with its `DesiredShooterCap` of units on it
         // already is passed over ([`claims`]).
         let _search = crate::prof_span!("weapons search projectiles");
-        let best = projectiles
-            .iter()
-            // The range test first: it passes over the many far off
-            // without an alliance lookup (both pure: the same result).
-            .filter(|v| v.shooters < v.shooter_cap && range_of(v.position) == Reach::InRange && projectile_ok(v))
-            .map(|v| (dist2_xz(v.position, at), v))
-            .min_by_key(|&(d, v)| (d, v.id));
-        if let Some((_, v)) = best {
+        // Only the cells the weapon's range reaches ([`ProjectileGrid`]).
+        // The range test first: it passes over the many far off without an
+        // alliance lookup (both pure: the same result).
+        let best = pgrid
+            .nearest(projectiles, at, w.max_radius, |v| v.shooters < v.shooter_cap && range_of(v.position) == Reach::InRange && projectile_ok(v));
+        if let Some(v) = best {
             w.target = Some(WeaponTarget::Entity(v.id));
             w.fired_at_target = false;
             took_target = true;
@@ -2376,6 +2720,59 @@ pub fn solve_pitch(trajectory: Trajectory, v: Fx, x: Fx, y: Fx) -> Option<Fx> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The projectile grid's nearest is the full scan's (the least
+    /// (distance, id) in range that the filter takes) on random layouts:
+    /// clustered and spread, off the grid's span, with huge, zero and
+    /// negative radii, and a filter that passes over some.
+    #[test]
+    fn projectile_grid_matches_scan() {
+        use crate::engine::sim::rng::SimRng;
+        let mut rng = SimRng::new(11);
+        let fx = |rng: &mut SimRng, lo: i64, span: u64| Fx::from_bits(((lo << 32) as i128 + (rng.next_u64() % (span << 32)) as i128) as i64);
+        for layout in 0..300 {
+            let n = (rng.next_u64() % 400) as usize;
+            let (lo, span) = match layout % 4 {
+                0 => (0, 64),
+                1 => (0, 1024),
+                2 => (-3000, 9000),
+                _ => (500, 3),
+            };
+            let mut views: Vec<ProjectileView> = (0..n)
+                .map(|i| ProjectileView {
+                    id: (i * 3 + (rng.next_u64() % 3) as usize) as EntityId,
+                    position: FxVec3 { x: fx(&mut rng, lo, span), y: fx(&mut rng, 0, 50), z: fx(&mut rng, lo, span) },
+                    velocity: FxVec3::default(),
+                    army: Some((rng.next_u64() % 3) as u32),
+                    category: None,
+                    shooter_cap: 1,
+                    shooters: (rng.next_u64() % 4 == 0) as u32,
+                })
+                .collect();
+            // (Exact ties: some share a position.)
+            for i in 1..views.len() {
+                if rng.next_u64() % 8 == 0 {
+                    views[i].position = views[i - 1].position;
+                }
+            }
+            let mut grid = ProjectileGrid::default();
+            grid.build(&views, true);
+            for _ in 0..40 {
+                let at = FxVec3 { x: fx(&mut rng, lo - 50, span + 100), y: Fx::ZERO, z: fx(&mut rng, lo - 50, span + 100) };
+                let radius = match rng.next_u64() % 6 {
+                    0 => Fx::ZERO,
+                    1 => -Fx::ONE,
+                    2 => Fx::MAX,
+                    _ => fx(&mut rng, 0, 200),
+                };
+                let max2 = radius.saturating_mul(radius);
+                let army = (rng.next_u64() % 3) as u32;
+                let ok = |v: &ProjectileView| v.shooters < v.shooter_cap && dist2_xz(v.position, at) <= max2 && radius >= Fx::ZERO && v.army != Some(army);
+                let want = views.iter().filter(|v| ok(v)).map(|v| (dist2_xz(v.position, at), v.id)).min().map(|(_, id)| id);
+                assert_eq!(grid.nearest(&views, at, radius, ok).map(|v| v.id), want, "layout {layout}");
+            }
+        }
+    }
     use crate::engine::api::blueprints::BlueprintKind;
     use crate::engine::sim::entity::CollisionShape;
     use crate::engine::sim::layer::Layer;
@@ -2662,6 +3059,35 @@ mod tests {
         assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(enemy)), "off hold fire: found on the next step");
     }
 
+    /// A stopped attacker's weapon hears `OnLostTarget` once, when nothing
+    /// else takes the target's place: a continuous beam is switched off by it.
+    #[test]
+    fn a_stop_order_tells_the_weapon_it_lost_its_target() {
+        let mut w = EntityWorld::default();
+        let me = unit(&mut w, 1, 0.0, 0.0);
+        let mut ws = Weapons::default();
+        gun(&mut ws, me);
+        let mut out = Vec::new();
+        ws.get_mut(me, 1).stopped = true;
+        for _ in 0..5 {
+            step(&mut ws, &w, None, None, &mut out);
+        }
+        assert_eq!(out.iter().filter(|e| e.kind == WeaponEventKind::LostTarget).count(), 1, "{out:?}");
+        // With an enemy in range it goes straight to that one and hears nothing of a loss.
+        let enemy = unit(&mut w, 2, 5.0, 0.0);
+        out.clear();
+        for _ in 0..5 {
+            step(&mut ws, &w, None, None, &mut out);
+        }
+        assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(enemy)));
+        out.clear();
+        let g = ws.get_mut(me, 1);
+        (g.target, g.stopped, g.check_countdown) = (None, true, 0);
+        step(&mut ws, &w, None, None, &mut out);
+        assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(enemy)));
+        assert!(!out.iter().any(|e| e.kind == WeaponEventKind::LostTarget), "{out:?}");
+    }
+
     /// Hold fire drops a searched target (moho's target task sets an empty
     /// target, MohoEngine.dll 0x101c6324, so `OnLostTarget` runs), except
     /// that a weapon without `AlwaysRecheckTarget` keeps one in range.
@@ -2759,6 +3185,45 @@ mod tests {
             step(&mut ws, &w, None, None, &mut out);
         }
         assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(outside)));
+    }
+
+    /// The search passes over a factory's unfinished buildee on its pad (and
+    /// a finished aircraft attached to a parent), but not a structure under
+    /// construction, which isn't attached (MohoEngine.dll 0x101c4ee2;
+    /// `probe_padtarget`).
+    #[test]
+    fn search_skips_a_factorys_buildee_but_not_an_unfinished_structure() {
+        use crate::engine::sim::entity::Attachment;
+        let mut w = EntityWorld::default();
+        let me = unit(&mut w, 1, 0.0, 0.0);
+        let factory = unit(&mut w, 2, 10.0, 0.0);
+        let pad = unit(&mut w, 2, 4.0, 0.0);
+        let site = unit(&mut w, 2, 8.0, 0.0);
+        w.get_mut(factory).unwrap().unit.as_deref_mut().unwrap().do_not_target = true;
+        w.attach(pad, Attachment { parent: factory, parent_bone: None, self_bone: None });
+        w.get_mut(pad).unwrap().fraction_complete = Fx::from_num(0.25);
+        w.get_mut(site).unwrap().fraction_complete = Fx::from_num(0.25);
+        let mut ws = Weapons::default();
+        gun(&mut ws, me);
+        ws.get_mut(me, 1).fire_target_layers = LayerMask::LAND | LayerMask::AIR;
+        let mut out = Vec::new();
+        step(&mut ws, &w, None, None, &mut out);
+        assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(site)), "the structure, not the nearer buildee");
+        // A finished unit attached on land is a target; in the air it isn't.
+        w.get_mut(site).unwrap().unit.as_deref_mut().unwrap().do_not_target = true;
+        w.get_mut(pad).unwrap().fraction_complete = Fx::ONE;
+        for _ in 0..12 {
+            step(&mut ws, &w, None, None, &mut out);
+        }
+        assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(pad)));
+        w.get_mut(pad).unwrap().unit.as_deref_mut().unwrap().layer = Layer::Air;
+        let mut ws = Weapons::default();
+        gun(&mut ws, me);
+        ws.get_mut(me, 1).fire_target_layers = LayerMask::LAND | LayerMask::AIR;
+        for _ in 0..12 {
+            step(&mut ws, &w, None, None, &mut out);
+        }
+        assert_eq!(ws.get(me, 1).unwrap().target, None);
     }
 
     /// An `AI.NeedUnpack` unit searches for nothing while it moves
@@ -2900,6 +3365,42 @@ mod tests {
         assert_eq!(fired, vec![20, 30], "first shot as the stun ends, then every reload");
     }
 
+    /// An attack order a weapon started itself, its target in range: the
+    /// reset comes in the tick the target was found ([`Weapons::desire`]),
+    /// and the next step takes the target back with `OnGotTarget` alone
+    /// (real game `probe_tgt_autoinit` / `probe_tgt_bandidle`: got, lost and
+    /// a Novax's prep at T+1, got at T+2; ours had the reset a tick later).
+    #[test]
+    fn a_self_started_attack_resets_the_weapon_at_once() {
+        for need_prep in [false, true] {
+            let mut w = EntityWorld::default();
+            let me = unit(&mut w, 1, 0.0, 0.0);
+            let near = unit(&mut w, 2, 5.0, 0.0);
+            let mut ws = Weapons::default();
+            gun(&mut ws, me);
+            ws.get_mut(me, 1).need_prep = need_prep;
+            let mut out = Vec::new();
+            step(&mut ws, &w, None, None, &mut out);
+            assert!(out.iter().any(|e| e.kind == WeaponEventKind::GotTarget), "{out:?}");
+            out.clear();
+            ws.desire(me, WeaponTarget::Entity(near), &w, &mut out);
+            let kinds: Vec<_> = out.iter().map(|e| e.kind).collect();
+            if need_prep {
+                assert_eq!(kinds, [WeaponEventKind::LostTarget, WeaponEventKind::Prep]);
+            } else {
+                assert_eq!(kinds, [WeaponEventKind::LostTarget]);
+            }
+            assert_eq!(ws.get(me, 1).unwrap().target, None);
+            // The order, in range, on the next step: no second reset.
+            ws.ordered.insert(me, OrderedTarget { target: WeaponTarget::Entity(near), silo: None, overcharge: None, in_range: true });
+            out.clear();
+            step(&mut ws, &w, None, None, &mut out);
+            let kinds: Vec<_> = out.iter().map(|e| e.kind).filter(|k| !matches!(k, WeaponEventKind::StartTracking | WeaponEventKind::StopTracking | WeaponEventKind::Fire)).collect();
+            assert_eq!(kinds, [WeaponEventKind::GotTarget]);
+            assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(near)));
+        }
+    }
+
     /// MohoEngine.dll 0x101c48f1: an attack order runs a `NeedPrep` weapon's
     /// `OnGotTarget` when the attacker is in range (moho's `SetDesiredTarget`,
     /// real game `probe_q_needprep2` / `3`), the weapon's own target empty.
@@ -2977,13 +3478,14 @@ mod tests {
         assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(ordered)));
         assert!(!out.iter().any(|e| e.kind == WeaponEventKind::LostTarget), "{out:?}");
         // An order onto another target, out of range: the forced one is
-        // dropped and the weapon looks for itself again.
+        // dropped and the weapon looks for itself again. It finds the near
+        // one in the same update, so its script hears nothing.
         let far = unit(&mut w, 2, 500.0, 0.0);
         ws.ordered.insert(me, OrderedTarget { target: WeaponTarget::Entity(far), silo: None, overcharge: None, in_range: false });
         out.clear();
         step(&mut ws, &w, None, None, &mut out);
-        assert!(out.iter().any(|e| e.kind == WeaponEventKind::LostTarget), "{out:?}");
-        assert_ne!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(ordered)));
+        assert!(!out.iter().any(|e| matches!(e.kind, WeaponEventKind::LostTarget | WeaponEventKind::GotTarget)), "{out:?}");
+        assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(_near)));
         assert_eq!(ws.get(me, 1).unwrap().order_seen, None);
     }
 
@@ -3022,6 +3524,72 @@ mod tests {
         assert!(at(&ws, &w, WeaponTarget::Entity(outside)));
     }
 
+    /// Moho's attack task is in range only when the picked weapon's whole
+    /// range test passes and it's enabled (MohoEngine.dll 0x101c4460), and
+    /// backs off when a weapon is inside its `MinRadius` and none is in
+    /// range (0x101c45e0).
+    #[test]
+    fn attack_stand_runs_the_weapons_whole_range_test() {
+        use crate::engine::sim::movement::MotionKind;
+        let mut w = EntityWorld::default();
+        let me = unit(&mut w, 1, 0.0, 0.0);
+        w.get_mut(me).unwrap().unit.as_mut().unwrap().motion_params.kind = MotionKind::Land;
+        let near = unit(&mut w, 2, 3.0, 0.0);
+        let ahead = unit(&mut w, 2, 0.0, 10.0);
+        let behind = unit(&mut w, 2, 0.0, -10.0);
+        let high = unit(&mut w, 2, 10.0, 0.0);
+        w.set_position(high, FxVec3::from_f64(10.0, 40.0, 0.0));
+        let mut ws = Weapons::default();
+        gun(&mut ws, me);
+        ws.get_mut(me, 1).min_radius = Fx::from_num(5);
+        let stand = |ws: &Weapons, t| ws.attack_stand(&w, None, me, WeaponTarget::Entity(t));
+        let (five, eighteen) = (Fx::from_num(5), Fx::from_num(18));
+        assert_eq!(stand(&ws, near), Some(AttackStand::TooClose { min_radius: five, max_radius: eighteen }));
+        assert!(!ws.in_attack_range(&w, None, me, WeaponTarget::Entity(near)));
+        assert_eq!(stand(&ws, ahead), Some(AttackStand::InRange));
+        assert_eq!(stand(&ws, behind), Some(AttackStand::InRange));
+        // The heading arc: 30 degrees either side of the nose.
+        let range = Fx::from_num(30) * Fx::PI / 180;
+        ws.get_mut(me, 1).heading_arc = Some((Fx::ZERO, range));
+        assert_eq!(stand(&ws, ahead), Some(AttackStand::InRange));
+        assert_eq!(stand(&ws, behind), Some(AttackStand::OutsideArc { centre: Fx::ZERO, range }));
+        assert!(!ws.in_attack_range(&w, None, me, WeaponTarget::Entity(behind)));
+        ws.get_mut(me, 1).heading_arc = None;
+        // The height limit.
+        assert_eq!(stand(&ws, high), Some(AttackStand::InRange));
+        ws.get_mut(me, 1).max_height_diff = Some(Fx::from_num(5));
+        assert_eq!(stand(&ws, high), Some(AttackStand::Closing));
+        ws.get_mut(me, 1).max_height_diff = None;
+        // Disabled: never in range (it still picks the weapon).
+        ws.get_mut(me, 1).enabled = false;
+        assert_eq!(stand(&ws, ahead), Some(AttackStand::Closing));
+        assert!(!ws.in_attack_range(&w, None, me, WeaponTarget::Entity(ahead)));
+        assert_eq!(stand(&ws, near), Some(AttackStand::TooClose { min_radius: five, max_radius: eighteen }), "too close counts disabled weapons");
+        ws.get_mut(me, 1).enabled = true;
+        // Another weapon in range of it: no backing off (nor in range: only
+        // the picked weapon's test counts for that).
+        let s = ws.get_mut(me, 2);
+        s.max_radius = Fx::from_num(10);
+        s.fire_target_layers = LayerMask::LAND;
+        assert_eq!(stand(&ws, near), Some(AttackStand::Closing));
+        // Backing off: straight away from the target to its scan radius
+        // when that's in the band, else the stop distance.
+        use crate::engine::sim::movement::backoff_point;
+        let (from, o) = (FxVec3::from_f64(3.0, 0.0, 0.0), FxVec3::default());
+        let p = backoff_point(from, o, Fx::ZERO, Fx::from_num(12), five, eighteen);
+        assert_eq!((p.x, p.z), (Fx::from_num(12), Fx::ZERO));
+        let p = backoff_point(from, o, Fx::ZERO, Fx::from_num(20), five, eighteen);
+        assert_eq!((p.x, p.z), (eighteen - Fx::from_num(1.8), Fx::ZERO));
+        // (Too narrow a band for that: halfway.)
+        let p = backoff_point(FxVec3::from_f64(0.0, 0.0, -1.0), o, Fx::ZERO, Fx::ZERO, Fx::from_num(17), eighteen);
+        assert_eq!((p.x, p.z), (Fx::ZERO, -Fx::from_num(17.5)));
+    }
+
+    /// Real game `probe_retarget`: a weapon whose target dies with another
+    /// in range takes the other and its script hears neither `OnLostTarget`
+    /// nor `OnGotTarget` (a script that turned the weapon off in
+    /// `OnLostTarget` would hear `OnGotTarget` for a weapon that's off);
+    /// with nothing else in range it hears `OnLostTarget`.
     #[test]
     fn drops_dead_target_and_switches() {
         let mut w = EntityWorld::default();
@@ -3033,12 +3601,18 @@ mod tests {
         let mut out = Vec::new();
         step(&mut ws, &w, None, None, &mut out);
         assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(a)));
+        assert_eq!(out.iter().filter(|e| e.kind == WeaponEventKind::GotTarget).count(), 1, "{out:?}");
         w.destroy(a);
         out.clear();
         step(&mut ws, &w, None, None, &mut out);
-        let kinds: Vec<_> = out.iter().map(|e| e.kind).collect();
-        assert_eq!(kinds[..2], [WeaponEventKind::LostTarget, WeaponEventKind::GotTarget]);
+        assert!(!out.iter().any(|e| matches!(e.kind, WeaponEventKind::LostTarget | WeaponEventKind::GotTarget)), "a switch is silent: {out:?}");
         assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(b)));
+        w.destroy(b);
+        out.clear();
+        step(&mut ws, &w, None, None, &mut out);
+        let kinds: Vec<_> = out.iter().map(|e| e.kind).filter(|k| matches!(k, WeaponEventKind::LostTarget | WeaponEventKind::GotTarget)).collect();
+        assert_eq!(kinds, [WeaponEventKind::LostTarget]);
+        assert_eq!(ws.get(me, 1).unwrap().target, None);
     }
 
     /// A second gun on `unit` (index 2), like `gun`'s.
@@ -3124,7 +3698,7 @@ mod tests {
             let kinds: Vec<_> = out.iter().map(|e| e.kind).filter(|&k| k != WeaponEventKind::Fire).collect();
             if recheck {
                 assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(high)), "rechecks on its interval");
-                assert_eq!(kinds, [WeaponEventKind::LostTarget, WeaponEventKind::GotTarget]);
+                assert!(!kinds.iter().any(|k| matches!(k, WeaponEventKind::LostTarget | WeaponEventKind::GotTarget)), "a switch is silent: {kinds:?}");
             } else {
                 assert_eq!(ws.get(me, 1).unwrap().target, Some(WeaponTarget::Entity(low)), "keeps a valid target");
                 assert!(kinds.is_empty(), "{kinds:?}");

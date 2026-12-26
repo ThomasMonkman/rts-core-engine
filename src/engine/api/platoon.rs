@@ -43,6 +43,13 @@ pub(crate) fn live_members(lua: &Lua, this: &LuaTable, squad: impl Fn(&str) -> b
     Ok(members.into_iter().filter(|u| world.get(*u).is_some_and(|e| !e.destroyed)).collect())
 }
 
+/// Whether platoon `this`'s squad `squad` has ever held a unit (an emptied
+/// one answers `{}` / the origin rather than nil: dev/probes probe_squadempty).
+fn squad_used(lua: &Lua, this: &LuaTable, squad: &str) -> LuaResult<bool> {
+    let id = live_id(lua, this)?;
+    Ok(platoons(lua).get(id).is_some_and(|p| p.used_squads.contains(&squad.to_ascii_lowercase())))
+}
+
 /// Like [`live_members`], without units that are dead but not yet
 /// destroyed (a bomber killed mid-air, still falling): the real game's
 /// `CalculatePlatoonThreat`, `PlatoonCategoryCount` and `CanAttackTarget`
@@ -296,14 +303,16 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             Ok(())
         })?;
     lua_method!(lua, moho::Platoon,
-        /// The live members of the named squad (case-insensitive), in insertion order; nil for an
-        /// empty squad, as in the real game (dev/probes probe_ai_platoon), which FAF's
-        /// `if squadUnits then` guards rely on.
+        /// The live members of the named squad (case-insensitive), in insertion order. Empty:
+        /// nil for a squad that never held a unit (dev/probes probe_ai_platoon; FAF's
+        /// `if squadUnits then` guards rely on it), an empty table for one that did and was
+        /// emptied by moves or deaths (probe_squadempty; LOUD's air AI counts it with
+        /// `table.getn` while every plane is out chasing a target).
         GetSquadUnits = |lua, (this, squad): (Obj<moho::Platoon>, String)| {
             let squad = squad_name(&squad)?;
             let ids = live_members(lua, &this, |s| s.eq_ignore_ascii_case(squad))?;
             if ids.is_empty() {
-                return Ok(None);
+                return if squad_used(lua, &this, squad)? { lua.create_table().map(|t| Some(crate::lua_api::shapes::List::new(t))) } else { Ok(None) };
             }
             crate::engine::api::entity::objects_table::<moho::Unit>(lua, &ids).map(Some)
         })?;
@@ -356,6 +365,15 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         DisbandPlatoon = |lua, (_brain, platoon): (Obj<moho::AIBrain>, Obj<moho::Platoon>)| {
             disband(lua, live_id(lua, &platoon)?)
         })?;
+    lua_method!(lua, moho::Platoon,
+        /// Disbands the platoon once none of its units has an order left: its units go back to the
+        /// army pool and `OnDestroy` runs on it. Checked once a beat, before the threads run, so a
+        /// platoon with no orders (or no units) lasts to the end of the beat it was called in.
+        DisbandOnIdle = |lua, this: Obj<moho::Platoon>| {
+            let id = live_id(lua, &this)?;
+            platoons(lua).set_disband_on_idle(id);
+            Ok(())
+        })?;
     lua_method!(lua, moho::AIBrain,
         /// Disbands the army's platoon holding that unique name, if any.
         DisbandPlatoonUniquelyNamed = |lua, (brain, name): (Obj<moho::AIBrain>, String)| {
@@ -385,7 +403,9 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             let squad = squad_name(&squad)?;
             let members = live_members(lua, &this, |s| s.eq_ignore_ascii_case(squad))?;
             if members.is_empty() {
-                return Ok(None);
+                // A squad emptied after holding units: the origin
+                // (probe_squadempty); one never used: nil.
+                return if squad_used(lua, &this, squad)? { crate::engine::api::entity::vector(lua, FxVec3::default()).map(Some) } else { Ok(None) };
             }
             let sum = {
                 let w = crate::engine::api::entity::world(lua);
@@ -424,7 +444,6 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// Ties to the lowest id.
         FindClosestUnit = |lua, (this, squad, alliance, can_attack_only, category): (Obj<moho::Platoon>, String, String, Option<bool>, LuaUserDataRef<crate::engine::api::categories::EntityCategory>)| {
             use crate::engine::sim::army::{Alliance, Armies};
-            use crate::engine::sim::math::Fx;
             let want = Alliance::parse(&alliance).ok_or_else(|| LuaError::runtime(format!("unknown alliance '{alliance}'")))?;
             let id = live_id(lua, &this)?;
             let Some(army) = platoons(lua).get(id).map(|p| p.army) else { return Ok(None) };
@@ -432,25 +451,24 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             if members.is_empty() {
                 members = live_members(lua, &this, |_| true)?;
             }
-            let mut found: Vec<(Fx, u32)> = {
+            // The squad's weapons' layers first (reads the weapons, not the world).
+            let layers = can_attack_only.unwrap_or(false).then(|| fire_layers(lua, &members));
+            let found = {
                 let w = crate::engine::api::entity::world(lua);
                 let Some(centre) = members.first().and_then(|&m| w.get(m)).map(|e| e.position()) else { return Ok(None) };
                 let armies = lua.app_data_ref::<Armies>().expect("Armies");
                 let known = known_to(lua, army);
-                w.units()
-                    .filter(|e| !e.destroyed)
-                    .filter(|e| e.category_index.is_some_and(|c| category.0.contains(c)))
-                    .filter(|e| e.army.is_some_and(|a| armies.alliance(army, a) == want && !(want == Alliance::Ally && a == army)))
-                    .filter(|e| known(e))
-                    .map(|e| {
-                        let (dx, dz) = (e.position().x - centre.x, e.position().z - centre.z);
-                        (dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)), e.id)
-                    })
-                    .collect()
+                w.nearest_unit_scan(
+                    centre.x,
+                    centre.z,
+                    |e| {
+                        e.category_index.is_some_and(|c| category.0.contains(c))
+                            && e.army.is_some_and(|a| armies.alliance(army, a) == want && !(want == Alliance::Ally && a == army))
+                    },
+                    |e| layers.is_none_or(|l| e.unit.as_deref().is_some_and(|u| l.intersects(u.layer.mask()))) && known(e),
+                )
             };
-            found.sort_unstable();
-            let can_attack_only = can_attack_only.unwrap_or(false);
-            match found.into_iter().map(|(_, u)| u).find(|&u| !can_attack_only || can_attack(lua, &members, u)) {
+            match found {
                 Some(id) => crate::engine::api::entity::object_as::<moho::Unit>(lua, id),
                 None => Ok(None),
             }
@@ -483,6 +501,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             };
             let members = if can_attack_only.unwrap_or(false) { live_members(lua, &this, |s| s.eq_ignore_ascii_case(&squad))? } else { Vec::new() };
             let (cx, cz) = (from_lua(position.raw_get::<Option<f64>>(1)?.unwrap_or(0.0)), from_lua(position.raw_get::<Option<f64>>(3)?.unwrap_or(0.0)));
+            let layers = fire_layers(lua, &members);
             let near = crate::engine::api::entity::world(lua).units_in_circle(cx, cz, from_lua(radius));
             for cat in &priorities {
                 // Candidates under the world borrow, the attack check after
@@ -503,7 +522,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
                         .collect()
                 };
                 found.sort_unstable();
-                let best = found.into_iter().map(|(_, u)| u).find(|&u| members.is_empty() || can_attack(lua, &members, u));
+                let best = found.into_iter().map(|(_, u)| u).find(|&u| members.is_empty() || can_attack_with(lua, layers, u));
                 if let Some(u) = best {
                     return crate::engine::api::entity::object_as::<moho::Unit>(lua, u);
                 }
@@ -763,6 +782,32 @@ pub fn destroy(lua: &Lua, id: PlatoonId) -> LuaResult<()> {
     result
 }
 
+/// Ends the platoons told to `DisbandOnIdle` whose units have all run out of
+/// orders, once a beat with the emptied ones (`entity::end_emptied_platoons`).
+/// Moho's army pass over its platoons (FA exe 0x700820) does both: a platoon
+/// with the flag (+0xe0, set by the binding 0x731690) none of whose squads
+/// has a live unit with a command in its queue (0x729fe0, 0x7247a0) gives
+/// its units to `ArmyPool` and is destroyed with `OnDestroy`. Real game
+/// (dev/probes probe_ai_misc): an idle platoon is gone after the call.
+pub fn end_idle_platoons(lua: &Lua) -> LuaResult<()> {
+    let idle: Vec<PlatoonId> = {
+        let ps = platoons(lua);
+        let mut flagged = ps.disbanding_on_idle().peekable();
+        if flagged.peek().is_none() {
+            return Ok(());
+        }
+        let world = crate::engine::api::entity::world(lua);
+        let Some(commands) = lua.app_data_ref::<crate::engine::sim::command::Commands>() else { return Ok(()) };
+        flagged
+            .filter(|p| p.units.iter().all(|(u, _)| commands.is_idle(*u) || world.get(*u).is_none_or(|e| e.cold.killed)))
+            .map(|p| p.id)
+            .collect()
+    };
+    for id in idle {
+        destroy(lua, id)?;
+    }
+    Ok(())
+}
 
 /// Which units `army`'s target searches can find (the `Find*Unit` family):
 /// its own and allied units, others it detects now (any intel), and
@@ -784,11 +829,22 @@ fn known_to(lua: &Lua, army: u32) -> impl Fn(&crate::engine::sim::entity::Entity
     }
 }
 
+/// The layers any of `units`' enabled weapons may fire at: each unit's own
+/// weapons (`Weapons::of`), not a scan of every weapon in the world, which a
+/// finder repeated per candidate (an AI commander's `FindClosestUnit` over
+/// thousands of unattackable aircraft took 50 ms a call).
+fn fire_layers(lua: &Lua, units: &[EntityId]) -> crate::engine::sim::layer::LayerMask {
+    use crate::engine::sim::layer::LayerMask;
+    let Some(weapons) = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>() else { return LayerMask::empty() };
+    units.iter().flat_map(|&u| weapons.of(u)).filter(|w| w.enabled).fold(LayerMask::empty(), |m, w| m | w.fire_target_layers)
+}
+
+/// `target`'s layer is one of `layers` (from [`fire_layers`]).
+fn can_attack_with(lua: &Lua, layers: crate::engine::sim::layer::LayerMask, target: EntityId) -> bool {
+    crate::engine::api::entity::world(lua).get(target).and_then(|e| e.unit.as_deref()).is_some_and(|u| layers.intersects(u.layer.mask()))
+}
+
 /// Any of `units` has an enabled weapon allowed to fire at `target`'s layer.
 fn can_attack(lua: &Lua, units: &[EntityId], target: EntityId) -> bool {
-    let Some(layer) = crate::engine::api::entity::world(lua).get(target).and_then(|e| e.unit.as_deref()).map(|u| u.layer.mask()) else {
-        return false;
-    };
-    let Some(weapons) = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>() else { return false };
-    weapons.iter().any(|w| w.enabled && units.contains(&w.unit) && w.fire_target_layers.intersects(layer))
+    can_attack_with(lua, fire_layers(lua, units), target)
 }

@@ -37,10 +37,11 @@ and units are in a frame, `start_hud()` (`src/ui/hud.lua`) starts the game inter
 `UserSync.lua`, `uimain.SetupUI()`, FAF's world UI provider, `CreateGameInterface(false)` (FAF's
 whole `gamemain.CreateUI`) and `StopLoadingDialog()`.
 
-Restarting or leaving a session: [replays.md](replays.md#recordings).
+Restarting or leaving a session: [replays.md](replays.md#recordings). Saving and loading games
+(`InternalSaveGame`, `LoadSavedGame`): [replays.md](replays.md#save-games).
 
 **Without a window** (`--headless-with-ui`), `render::headless_ui` boots it the same way and runs it in
-lockstep with the sim: one beat and one frame per tick
+lockstep with the sim, a tick behind it: one beat and one frame per tick
 ([running.md](../guides/running.md#headless)).
 
 ## Controls, layout and drawing
@@ -59,7 +60,10 @@ Height Depth`), then `OnInit`.
   their own pipeline ([rendering.md](rendering.md#movies-in-the-interface-renderuirs-shadersuiwesl-fs_movie)).
 - **Display density:** the interface works in logical pixels, as the base game at the window's size.
   The window's scale factor divides the screen size and mouse positions it sees and multiplies its
-  draw list, snapped to whole pixels. FAF's `ui_scale` option works on top.
+  draw list, snapped to whole pixels. FAF's `ui_scale` option works on top. While the engine's
+  stats bar shows, the interface's screen stops above it (`frame.rs` `interface_height`), so FAF's
+  bottom-row controls (the construction panel's pause button) aren't under it; `--screenshot`
+  runs keep the whole window.
 - **Heads:** one root frame per head (`GetFrame(n)`). Each head draws its own frame's controls and
   the mouse only reaches the head it's on ([rendering.md](rendering.md#the-second-head-statesecondhead-framesecond_frame)).
 
@@ -82,8 +86,11 @@ over any other control the world never sees it. Every press first goes to FAF's
    moho: a new taker replaces it, and when the holder abandons the focus nobody has it (the focus
    doesn't return to the previous holder);
 4. the key map: the player's bindings (FAF's preset, or their own from `Game.prefs`), looked up by
-   FAF's key names and run as console commands (`UserVm::console`). Most run in the interface's Lua;
-   a few (`UI_SelectByCategory`, `UI_TrackUnit`, ...) run in the engine (`render/console.rs`).
+   FAF's key names and run as console commands (`UserVm::console`). Most run in the interface's Lua
+   (`UI_SelectByCategory` too, so FAF's smart select reads the new selection on its next line); a few
+   (`UI_TrackUnit`, `UI_ExpandCurrentSelection`, ...) run in the engine (`render/console.rs`).
+   On Windows keys are named by the layout's virtual key, as moho does, so a FAF `Game.prefs`
+   binding works on any layout; elsewhere by their position on a US layout.
 
 While an edit has the focus, the renderer's own keys (game speed, camera) stand down.
 
@@ -91,15 +98,26 @@ While an edit has the focus, the renderer's own keys (game speed, camera) stand 
 
 **Units.** The interface sees units as `UserUnit`s (`src/ui/units.lua`), one Lua object per entity
 id. Their methods read the latest snapshot (blueprint, army, health, position, work progress) and the
-blueprints. Selected units also get their details (`snapshot::UnitDetail`: queue, economy, fire state,
-script bits, build restrictions, stats), so FAF's panels answer from the sim. A detail's tables are
+blueprints. Each beat the interface is handed the snapshots themselves (`ui::UiWorld`), not a list of
+units: a unit's data is made when Lua asks (`GetUnitById`, the selection queries, `GetArmyAvatars`),
+and a held unit's basics are written again the first time Lua reads them in a later beat (their
+`stamp`), so a beat costs what the interface touches, not the number of units. The beat only drops
+held units that are gone, and updates now the few with details (the construction panel's factory).
+Selected units also get their details (`snapshot::UnitDetail`: queue, economy, fire state, script bits, build restrictions, stats), so FAF's panels answer from the sim. A detail's tables are
 only rebuilt when that part changed, so a big selection doesn't make thousands of tables a beat.
 
 **Selection.** When the renderer's selection changes, `UserVm::set_selection` runs FAF's
 `gamemain.OnSelectionChanged`, so the unit view, orders and construction panels follow it. Details
-arrive a beat after the selection, so the interface re-runs it when they do. Selecting from the
+arrive a beat after the selection, so the interface re-runs it when they do. The re-runs the engine
+makes on its own (selected units lost, their command data changed) are paced by their cost
+(`render::frame::SelectionPacing`): FAF's callback takes ~80 ms for 10k units, and a battle kills
+selected units every beat. Lost units leave `GetSelectedUnits` at once. Selecting from the
 interface (`SelectUnits`, `UISelectionByCategory`) is synchronous as in moho: `GetSelectedUnits()`
-and selection orders see it on the next line, and the renderer adopts it at the end of the frame.
+and selection orders see it on the next line. The renderer keeps one selection in the order things
+happen: it adopts the interface's before each input event (a group key then a right click in one
+frame orders the group), after the events and after the interface's frame, and tells the interface
+of a click's selection at once (dropping any request older than it), so a hotkey later in the frame
+acts on it.
 
 **Sync.** At the end of each beat the sim copies its `Sync` table (`engine::sync`; engine objects
 become entity ids) into the next snapshot. The renderer gives each copy to the interface in order and
@@ -132,13 +150,27 @@ like any other input, and recorded in replays ([sim.md](sim.md)).
 - **Orders.** FAF's `Issue*` globals queue orders, which the renderer turns into player commands
   (`UserVm::take_orders`, `ui::command_kind`). Orders that need a target arm FAF's command mode, and
   the next left click on the world gives them (`PlayerControl::issue_mode`).
+- **Queues ahead of the sim** (`ui/predicted.rs`): moho's `UserUnit` queue has an order the moment it
+  is given; ours comes with a later snapshot, and with none while the game is paused. So builds,
+  upgrades, script orders, what replaces them and the panel's build count edits are replayed over the
+  sim's queue until a snapshot's `local_acked` covers each: `GetCommandQueue`, the build queue
+  (`SetCurrentFactoryForQueueDisplay`: a factory's builds and an engineer's structures) and
+  `OnQueueChanged` go by the result. Never sim state.
 - **Unit settings** (`SetFireState`, `SetPaused`, `ToggleScriptBit`) are commands carrying a
   `Toggle`, applied through each unit's own Lua methods, so FAF's callbacks run.
 - **`SimCallback({Func, Args})`** (pings, diplomacy, give units, the cheat menu, ...) converts `Args`
   to plain data when called and is sent in order with the orders.
 - **Questions the renderer can't answer** (can a structure go here?) go to the sim as a
   `DebugRequest` and come back in a later snapshot, e.g. the build ghost's green / red
-  ([rendering.md](rendering.md)).
+  ([rendering.md](rendering.md)). A click doesn't wait for that answer (until it comes, the spot's
+  last answer stands), so rules the interface can test itself from the snapshot are tested there at
+  once: a deposit-bound structure (extractor, hydrocarbon plant) off every deposit is red and isn't
+  ordered (`frame.rs` `off_deposit`).
+
+The player bot (`--player-bot`, `ui::player_bot`) is interface Lua too, and plays only through the
+above ([running.md](../guides/running.md#player-bot)). It looks at its build ghosts with
+`__engine_placement`: the renderer (`frame.rs` `GhostChecks`, windowed and headless) adds the spots it
+asks about to the placement query after the cursor's own, and hands the answers back a beat later.
 
 The engine also calls FAF's user-layer hooks, as moho does: `commandmode.OnCommandIssued` for every
 order, `gamemain.OnPause` / `OnResume`, `gamemain.OnQueueChanged`, `commandgraph.OnCommandGraphShow`,
@@ -154,8 +186,14 @@ window. Picks, box select, orders and rollover go through the view under the cur
 FAF's camera API (`GetCamera(name)`, `src/ui/camera.lua`) reads the renderer's cameras each frame and
 queues moves (`MoveTo`, `SnapTo`, `SetZoom`, `TrackEntities`, `UIZoomTo`, ...), which the renderer
 applies (`UserVm::take_camera_requests`). Timed moves ease from the current view; panning by hand
-ends a move or a track. The camera's own maths follows the retail exe
+ends a move or a track. A move's point is taken whole (its height too) and, after every camera
+update, the look-at point rests where the view line through it meets the terrain or the water
+(`Camera::rest_on`), so the asked point stays in the middle of the view. The camera's own maths follows the retail exe
 ([verifying-against-the-binary.md](../research/verifying-against-the-binary.md#confirmed)).
+
+The minimap (`isMiniMap`) has no camera of its own yet: it always shows the whole map, a left click
+or drag on it moves the main camera to that point of the map (inside its black bars), and
+`GetCamera('MiniMap')` reads the main camera. What it draws: [rendering.md](rendering.md#minimap).
 
 Picture-in-picture popups: [pip.md](pip.md). The replay timeline: [replays.md](replays.md#the-timeline).
 
@@ -172,6 +210,23 @@ At start it loads the first file that exists (`install::choose_prefs`):
 3. the engine's own `Game.prefs` beside `settings.ini` (`install::config_dir`);
 4. on Windows, Forged Alliance's own (`%LOCALAPPDATA%\Gas Powered Games\Supreme Commander Forged
    Alliance\Game.prefs`), so a FAF player keeps their options and hotkeys. It's only ever read.
+
+Once the engine has its own file, Forged Alliance's is still read at each windowed start
+(`install::Prefs::import`, `ui::prefs::import_faf_file`), so FAF hotkeys set up after the first
+run, or before an engine version that didn't import them, come over. Only what ours lacks is
+taken, and nothing in ours changes:
+
+- the current profile's key bindings (`UserKeyMap` with its `UserKeyActions`), when our current
+  profile has no key map of its own (none, or empty);
+- each option in that profile's `options` that ours doesn't have, except the display and
+  graphics ones (FAF's "video" group: adapters, fidelity, shadows, vsync, ...) and `ui_scale`
+  (the engine scales by the window's scale factor or `--ui-scale`);
+- `active_mods`, when ours has none: only the UI-only mods found in the `--vault` folder's `mods/`.
+  FAF's `SessionInit.lua` (`mods.lua` `GetUiMods`) then runs them in game. Sim mods are left out:
+  they change the game for every player, and may not run on the engine yet.
+
+The file is written back only when something came over, and the log says what
+(`imported Forged Alliance preferences`).
 
 `SavePreferences` and the game ending (however it ends: the window closed, the interface's Exit, a
 `--ticks` run done) write the store back in moho's format to the file it came from (or the
@@ -193,6 +248,11 @@ Run FAF's interface and look for what's missing:
 Implement the API in `ui::user_api` (globals) or on the control in `ui::controls`, with the typed
 macros ([lua-api-types.md](../guides/lua-api-types.md)). Take behaviour from the binary over FAF's
 annotations ([verifying-against-the-binary.md](../research/verifying-against-the-binary.md)).
+
+A `WorldMesh` lives as long as its script object: its id is in a `ui::gc_handle::GcHandle` on the
+object, and the ids its `Collected` queue returns are dropped before using the meshes. A `UserDecal`
+is the other way round: the engine keeps its script object until `Destroy`, because FAF holds its
+cursor rings only in weak-valued `TrashBag`s while they are shown.
 
 `tests/ui.rs` checks that userInit boots, FAF's layout places controls where it says, the
 economy bar shows the economy after a beat, and FAF's key bindings dialog lists, rebinds (kept

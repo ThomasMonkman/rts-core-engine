@@ -2,12 +2,16 @@
 //! moho does with the command stream from the user layer / the network.
 //!
 //! Each command is checked like any untrusted network input: only live units
-//! of the sending army take it, and entity targets must exist. Then it acts
-//! like the matching `Issue*` call: the units' orders are cleared unless it is
-//! queued. A hand-issued move is a plain `Move` to the target for every
-//! unit (FAF's UI only ever sends `RULEUCC_Move`): units beeline, they
-//! never form up. Formations come only from sim-side callers (platoons,
-//! `IssueFormMove` and friends).
+//! of the army it names take it, and only when its command source (the
+//! client it arrived from, never its own say) may command that army
+//! (`OkayToMessWithArmy`: the army's players, else cheats). Entity targets
+//! must exist. Then it acts like the matching `Issue*` call: the units' orders are cleared unless it is
+//! queued. A right click's move is a plain `Move` to the target for every
+//! unit: units beeline, they never form up. A move placed with the held
+//! right button is a `FormMove` (`FormAggressiveMove` with Alt) carrying
+//! its formation and facing, laid out as `IssueFormMove` lays it out
+//! (`api::formation`), as moho's interface sends it once its formation
+//! preview shows (MohoEngine.dll 0x103e92b6).
 
 use mlua::prelude::*;
 
@@ -59,6 +63,10 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
     let networked = take_networked_input(lua, now);
     let Some(due) = take_due(lua, now, networked) else { return Ok(()) };
     for s in due {
+        // Every command the sim runs, on the tick it runs (the replay line):
+        // when two runs' checksums differ, diffing these says whether input
+        // did it (`grep "command applied"`).
+        tracing::info!(tick = now, line = %crate::engine::sim::input::encode(&s), "command applied");
         if let Some(mut r) = lua.app_data_mut::<Recorder>() {
             use std::io::Write;
             let _ = writeln!(r.0, "{}", crate::engine::sim::input::encode(&s));
@@ -85,14 +93,20 @@ fn take_networked_input(lua: &Lua, now: u64) -> bool {
     if lua.app_data_ref::<crate::net::lockstep::Lockstep>().is_none() {
         return false;
     }
-    let mut local = lua.app_data_mut::<InputLink>().map(|mut l| l.drain()).unwrap_or_default();
+    let limit = crate::engine::snapshot::consumer_commands(lua);
+    let mut local = lua.app_data_mut::<InputLink>().map(|mut l| l.drain(limit)).unwrap_or_default();
     if let Some(mut bot) = lua.app_data_mut::<crate::net::bot::Bot>() {
         local.extend(bot.commands(lua, now));
     }
     if let Some(mut lockstep) = lua.remove_app_data::<crate::net::lockstep::Lockstep>() {
         // Out of app data while it runs: it takes the command stream.
-        lockstep.tick(lua, now, local);
+        let sent = lockstep.tick(lua, now, local);
         lua.set_app_data(lockstep);
+        // Sent as a turn: what it held runs on that turn's tick (for the
+        // renderer's drawn-ahead orders; not sim state).
+        if let (Some(sched), Some(mut link)) = (sent, lua.app_data_mut::<InputLink>()) {
+            link.mark_scheduled(sched);
+        }
     }
     true
 }
@@ -109,7 +123,8 @@ fn take_due(lua: &Lua, now: u64, networked: bool) -> Option<Vec<Scheduled>> {
         // game speed changes still apply (as moho's replay speed keys).
         let replay = lua.app_data_ref::<crate::engine::api::army::Replay>().is_some_and(|r| r.0);
         let keep = |c: &PlayerCommand| !replay || matches!(c.toggle, Some(crate::engine::sim::input::Toggle::GameSpeed(_)));
-        link.drain_into(&mut stream, now, crate::engine::api::command_source::local_source(lua), keep);
+        let limit = crate::engine::snapshot::consumer_commands(lua);
+        link.drain_into(&mut stream, now, crate::engine::api::command_source::local_source(lua), limit, keep);
     }
     (!stream.is_empty()).then(|| stream.take_due(now))
 }
@@ -120,29 +135,69 @@ fn allowed(kind: CommandKind) -> bool {
     use CommandKind as K;
     matches!(
         kind,
-        K::Stop | K::Move | K::Attack | K::AggressiveMove | K::Patrol | K::Guard | K::Reclaim | K::Repair | K::Capture | K::Dive
+        K::Stop | K::Move | K::FormMove | K::Attack | K::AggressiveMove | K::FormAggressiveMove | K::Patrol | K::Guard | K::Reclaim | K::Repair | K::Capture | K::Dive
             | K::BuildFactory | K::BuildMobile | K::Upgrade | K::Nuke | K::Tactical | K::Teleport | K::Ferry | K::OverCharge
             | K::TransportLoadUnits | K::TransportReverseLoadUnits | K::TransportUnloadUnits | K::TransportUnloadSpecificUnits | K::DetachFromTransport
             | K::BuildSiloTactical | K::BuildSiloNuke | K::Script | K::SpecialAction
     )
 }
 
+/// The `CreateUnit` console command (the spawn menu): a finished unit of
+/// `c.blueprint` for `army` at the `c.target` ground point. As moho's
+/// `Sim::CreateUnit` command (MohoEngine.dll 0x10317b90), in order: only
+/// with cheats on (`CheatsEnabled`, which notes the sender as a cheater
+/// otherwise), for an army that exists and is still in the game, of a
+/// blueprint that exists, then through the scripted spawn's path (the unit
+/// cap, `OnUnitCapLimitReached`), facing 0. The point is snapped to the
+/// footprint's grid (moho's interface does it, `COORDS_GridSnap`, before
+/// sending: the same result).
+fn spawn(lua: &Lua, army: u32, c: &PlayerCommand) {
+    use crate::engine::api::blueprints::BlueprintKind;
+    use crate::engine::sim::math::{Fx, FxQuat};
+    let (Some(bp), CommandTarget::Ground(site)) = (c.blueprint.as_deref(), c.target) else { return };
+    if !crate::engine::api::command_source::cheats_enabled(lua) {
+        return;
+    }
+    let in_game = lua.app_data_ref::<crate::engine::sim::army::Armies>().is_some_and(|a| a.get(army).is_some_and(|a| !a.out_of_game));
+    let bp = bp.to_lowercase();
+    if !in_game || entity::blueprint_table(lua, BlueprintKind::Unit, &bp).is_err() {
+        return;
+    }
+    let made = crate::engine::api::unit::script_spawn_cap(lua, &bp, army)
+        .and_then(|()| crate::engine::api::construction::snap_site(lua, &bp, site))
+        .and_then(|at| crate::engine::api::unit::spawn_unit(lua, &bp, army, at, FxQuat::from_hpr(Fx::ZERO, Fx::ZERO, Fx::ZERO)));
+    match made {
+        Ok(_) => tracing::debug!(target: "lua", army, bp, "CreateUnit: made"),
+        Err(e) => tracing::warn!(target: "lua", army, bp, "CreateUnit: {e}"),
+    }
+}
+
 /// The command's units that may take it: live units of its army, in id
-/// order.
+/// order; none when the sender may not command that army. The army is the
+/// sender's say; whether they may command it is the sim's, by the command
+/// source the command arrived from (moho's `Sim::IssueCommand`,
+/// `ProcessInfoPair` and the command-queue edits drop each unit
+/// `OkayToMessWith` refuses: MohoEngine.dll 0x1031842c, 0x10317e6b). So
+/// an observer, or a player naming an army not theirs, changes nothing
+/// unless cheats are on (#255).
 fn own_units(lua: &Lua, c: &PlayerCommand) -> Vec<EntityId> {
-    let w = entity::world(lua);
-    let mut units: Vec<EntityId> = c
-        .units
-        .iter()
-        .copied()
-        .filter(|&id| w.get(id).is_some_and(|e| e.kind == EntityKind::Unit && !e.destroyed && e.army == Some(c.army)))
-        .collect();
+    let mut units: Vec<EntityId> = {
+        let w = entity::world(lua);
+        c.units.iter().copied().filter(|&id| w.get(id).is_some_and(|e| e.kind == EntityKind::Unit && !e.destroyed && e.army == Some(c.army))).collect()
+    };
+    if units.is_empty() || !crate::engine::api::command_source::okay_to_mess_with_army(lua, c.army) {
+        return Vec::new();
+    }
     units.sort_unstable();
     units.dedup();
     units
 }
 
 pub fn apply(lua: &Lua, c: &PlayerCommand) -> LuaResult<()> {
+    if let Some(army) = c.spawn {
+        spawn(lua, army, c);
+        return Ok(());
+    }
     if let Some(callback) = &c.callback {
         return sim_callback(lua, callback, &c.units);
     }
@@ -244,14 +299,20 @@ pub fn apply(lua: &Lua, c: &PlayerCommand) -> LuaResult<()> {
     // Shift is held): it goes on the structure's factory command queue, for
     // the units it finishes, leaving its own queue (builds) alone.
     let units = match (c.kind, target) {
-        (CommandKind::Move | CommandKind::AggressiveMove | CommandKind::Patrol, CommandTarget::Ground(_)) => {
+        (CommandKind::Move | CommandKind::FormMove | CommandKind::AggressiveMove | CommandKind::FormAggressiveMove | CommandKind::Patrol, CommandTarget::Ground(_)) => {
             let (structures, movers): (Vec<EntityId>, Vec<EntityId>) = {
                 let w = entity::world(lua);
                 units.into_iter().partition(|&u| w.get(u).and_then(|e| e.unit.as_deref()).is_some_and(|d| d.motion_params.kind == crate::engine::sim::movement::MotionKind::None))
             };
             if !structures.is_empty() {
+                // (A factory's rally takes no formation.)
+                let kind = match c.kind {
+                    CommandKind::FormMove => CommandKind::Move,
+                    CommandKind::FormAggressiveMove => CommandKind::AggressiveMove,
+                    k => k,
+                };
                 let mut q = lua.app_data_mut::<Commands>().expect("Commands not in app_data");
-                let id = q.issue_factory(&structures, c.kind, target, !c.queue);
+                let id = q.issue_factory(&structures, kind, target, !c.queue);
                 if c.kind == CommandKind::Patrol
                     && let Some(cmd) = q.get_mut(id) {
                     cmd.patrol_home = true;
@@ -261,7 +322,28 @@ pub fn apply(lua: &Lua, c: &PlayerCommand) -> LuaResult<()> {
         }
         _ => units,
     };
-    let units: Vec<EntityId> = units.into_iter().filter(|&u| !refused(u)).collect();
+    // A factory build the unit can't build, or an upgrade that isn't the
+    // unit's (`build::can_upgrade`), is refused before its queue is
+    // cleared, as `IssueBuildFactory` / `IssueUpgrade` refuse one: queued,
+    // the construction panel listed it (a factory's "T1 Land Factory",
+    // #189) until it came up. A Shift-queued one is judged as what the unit
+    // will be once its queued upgrades are done (`build::queued_blueprint`).
+    let buildable = |u: EntityId| -> LuaResult<bool> {
+        match (c.kind, c.blueprint.as_deref().map(str::to_lowercase)) {
+            (CommandKind::BuildFactory, Some(bp)) if c.queue => crate::engine::api::build::can_build_queued(lua, u, &bp),
+            (CommandKind::BuildFactory, Some(bp)) => crate::engine::api::build::can_build(lua, u, &bp),
+            (CommandKind::Upgrade, Some(bp)) if c.queue => crate::engine::api::build::can_upgrade(lua, u, &bp),
+            (CommandKind::Upgrade, Some(bp)) => crate::engine::api::build::can_upgrade_now(lua, u, &bp),
+            _ => Ok(true),
+        }
+    };
+    let mut kept = Vec::with_capacity(units.len());
+    for u in units {
+        if !refused(u) && buildable(u)? {
+            kept.push(u);
+        }
+    }
+    let units = kept;
     if units.is_empty() {
         return Ok(());
     }
@@ -289,17 +371,18 @@ fn finish(lua: &Lua, c: &PlayerCommand, units: &[EntityId], target: CommandTarge
             let Some(bp) = c.blueprint.as_deref().map(str::to_lowercase) else { return Ok(()) };
             issue(lua, units, CommandKind::BuildMobile, target, Some(bp), 1);
         }
-        // Script tasks (enhancements): the order table from its fields, as
-        // `IssueScript` stores it.
+        // Script tasks (enhancements, abilities aimed at a spot): the order
+        // table from its fields, as `IssueScript` stores it. An aimed one
+        // keeps where it was clicked (the real game's `GetCommandQueue`
+        // gives it: FAF's attack move reads it from the dummy script order,
+        // `probe_script_click`); nothing walks there for it.
         CommandKind::Script => {
-            if c.script.is_empty() {
-                return Ok(());
-            }
-            let order = lua.create_table()?;
-            for (k, v) in &c.script {
-                order.raw_set(k.as_str(), v.as_str())?;
-            }
-            let handle = issue(lua, units, CommandKind::Script, CommandTarget::None, None, 0);
+            let Some(LuaValue::Table(order)) = c.script.as_ref().map(|d| d.to_lua(lua)).transpose()? else { return Ok(()) };
+            let target = match c.target {
+                CommandTarget::Ground(at) => CommandTarget::Ground(at),
+                _ => CommandTarget::None,
+            };
+            let handle = issue(lua, units, CommandKind::Script, target, None, 0);
             crate::engine::api::script_task::store_order(lua, handle.0, order)?;
         }
         CommandKind::BuildFactory | CommandKind::Upgrade => {
@@ -315,13 +398,15 @@ fn finish(lua: &Lua, c: &PlayerCommand, units: &[EntityId], target: CommandTarge
             };
             issue(lua, &units, c.kind, CommandTarget::None, Some(bp), c.count.max(1));
         }
-        // Unload-specific carries its cargo filter on the command (a raw
-        // expression here, parsed against the category domain: unparsable
-        // or absent means everything, like a plain unload).
+        // Unload-specific: one order shared by the transports and the cargo
+        // picked in the construction panel (the interface sends both), so
+        // the transport lets off the cargo holding it (`api::transport`).
+        // It may carry a cargo filter too (a raw expression here, parsed
+        // against the category domain: unparsable or absent means none).
         CommandKind::TransportUnloadSpecificUnits => {
             let handle = issue(lua, units, CommandKind::TransportUnloadSpecificUnits, target, None, 0);
             match c.category.as_deref() {
-                None => tracing::debug!("TransportUnloadSpecificUnits without a category: unloading everything"),
+                None => {}
                 Some(expr) => match crate::engine::api::categories::domain(lua).and_then(|d| d.parse(expr).map_err(LuaError::runtime)) {
                     Ok(set) => {
                         if let Some(cmd) = lua.app_data_mut::<Commands>().expect("Commands not in app_data").get_mut(handle.0) {
@@ -331,6 +416,13 @@ fn finish(lua: &Lua, c: &PlayerCommand, units: &[EntityId], target: CommandTarge
                     Err(e) => tracing::warn!(error = %e, "bad unload-specific category; unloading everything"),
                 },
             }
+        }
+        // A formation placed with the held right button (moho's
+        // `SSTICommandIssueData::SetFormation`: the formation, its facing
+        // and a scale the interface always leaves at 1): laid out by
+        // `formations.lua` as `IssueFormMove` lays it out.
+        CommandKind::FormMove | CommandKind::FormAggressiveMove if matches!(target, CommandTarget::Ground(_)) => {
+            crate::engine::api::command::issue_formation(lua, units, c.kind, target, c.formation.as_deref(), c.facing.map(f64::from))?;
         }
         kind => {
             let handle = issue(lua, units, kind, target, None, 0);
@@ -373,10 +465,28 @@ fn retarget(lua: &Lua, army: u32, id: crate::engine::sim::command::CommandId, ta
             return;
         }
     }
+    if !crate::engine::api::command_source::okay_to_mess_with_army(lua, army) {
+        return;
+    }
     if kind == CommandKind::BuildMobile && lua.app_data_ref::<crate::engine::api::construction::Builds>().is_some_and(|b| b.started_commands().contains(&id)) {
         return;
     }
-    lua.app_data_mut::<Commands>().expect("Commands not in app_data").set_target(id, target);
+    let focus = {
+        let mut c = lua.app_data_mut::<Commands>().expect("Commands not in app_data");
+        c.set_target(id, target);
+        c.get(id).and_then(|c| c.focus)
+    };
+    // A ferry order's beacon (its focus unit, made at the order's point,
+    // `transport::ferry_tasks`) goes with its waypoint; units ordered onto
+    // the beacon follow it there.
+    if kind == CommandKind::Ferry
+        && let (Some(beacon), CommandTarget::Ground(p)) = (focus, target)
+        && crate::engine::api::ferry::is_beacon(lua, beacon) {
+        // On the ground (or the water) there, as it was made: the drag's
+        // point carries the height the interface picked.
+        let y = lua.app_data_ref::<crate::engine::sim::terrain::Terrain>().map_or(p.y, |t| t.surface_at(p.x, p.z));
+        entity::world(lua).set_position(beacon, crate::engine::sim::math::FxVec3 { y, ..p });
+    }
 }
 
 /// Moho's `Sim::LuaSimCallback`: `DoCallback(Func, Args, units)` from FAF's
@@ -406,9 +516,8 @@ fn sim_callback(lua: &Lua, callback: &SimCallback, ids: &[EntityId]) -> LuaResul
     let args = callback.args.to_lua(lua)?;
     let result = (|| {
         let import: LuaFunction = lua.globals().get("import")?;
-        let module: LuaTable = import.call("/lua/SimCallbacks.lua")?;
-        let f: LuaFunction = module.get("DoCallback")?;
-        f.call::<()>((callback.func.as_str(), args, units))
+        let module: LuaTable = import.call(crate::engine::api::callbacks::SimCallbacks::PATH)?;
+        crate::engine::api::callbacks::SimCallbacks::do_callback(&module, callback.func.as_str(), args, crate::lua_api::shapes::Loose::new(units))
     })();
     if let Err(e) = result {
         tracing::warn!(target: "lua", "Error running sim lua callback function '{}': {e}", callback.func);
@@ -432,10 +541,11 @@ mod tests {
             blueprint: None,
             count: 0,
             toggle: Some(crate::engine::sim::input::Toggle::BuildCount(1, -1)),
-            script: Vec::new(),
+            script: None,
             callback: None,
             category: None,
             retarget: None,
+            spawn: None,
         }
     }
 

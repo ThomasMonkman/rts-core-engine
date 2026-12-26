@@ -193,6 +193,12 @@ typedef struct global_State
     // renderer's snapshot building, which some runs of a game do and others
     // don't; `lua_snapshot_freezegcids`).
     uint8_t rts_gcidfrozen;
+    // RTS-CORE-ENGINE FASTBUILTIN: by builtin id, whether its global is
+    // still the library's own function, so FASTCALL may run it directly in
+    // any environment; and, by entry of `kRtsBuiltins` (lapi.cpp), those
+    // functions.
+    uint8_t rts_fastbuiltin[256];
+    lua_CFunction rts_builtin[256];
 
 
     GCObject* gray;      // list of gray objects
@@ -334,4 +340,5 @@ union GCObject
 #define obj2gco(v) check_exp(iscollectable(v), cast_to(GCObject*, (v) + 0))
 
 LUAI_FUNC lua_State* luaE_newthread(lua_State* L);
+LUAI_FUNC void luaE_ownstack(lua_State* L); // RTS-CORE-ENGINE THREADDONE
 LUAI_FUNC void luaE_freethread(lua_State* L, lua_State* L1, struct lua_Page* page);

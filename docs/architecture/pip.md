@@ -25,8 +25,9 @@ module runs unchanged in FAF.
   (FAF's second head, `GetFrame(1)`); without that screen, the main window.
 - Each popup is FAF's `Window` with the minimap's textures: title bar,
   close button, drag to move; slot k (camera `PiPk`) keeps the place a
-  player gives it (`pip_window_<k>` in the prefs), else stacks up from
-  `Anchor`. Its middle is `UIRP_UnderWorld`, as the minimap's, so the
+  player gives it (`pip_place_<k>` in the prefs: its distance from the
+  nearest screen edges, so it stays by them when the screen changes
+  size), else stacks up from `Anchor`. Its middle is `UIRP_UnderWorld`, as the minimap's, so the
   picture draws over it.
 - Moho's under-world pass: world views and controls marked
   `UIRP_UnderWorld` draw together by depth, the rest of the interface over
@@ -40,6 +41,8 @@ module runs unchanged in FAF.
 - Missing: `NoseCam` for the ACU's death shot.
 
 ## PiP API
+Also on the API browser's Modules page (`#user/modules/pip.Show`), from the files' `---` docs.
+
 Sim, `/lua/sim/pip.lua`:
 - `Request(unit, reason, opts)`: a popup on `unit` for the unit's side, its
   allies and observers. `reason` names it (`'acu_death'`,

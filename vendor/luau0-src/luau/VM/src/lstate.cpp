@@ -2,6 +2,8 @@
 // This code is based on Lua 5.x implementation licensed under MIT License; see lua_LICENSE.txt for details
 #include "lstate.h"
 
+#include <string.h> // RTS-CORE-ENGINE FASTBUILTIN
+
 #include "ltable.h"
 #include "lstring.h"
 #include "lfunc.h"
@@ -41,8 +43,42 @@ static void stack_init(lua_State* L1, lua_State* L)
     L1->ci->top = L1->top + LUA_MINSTACK;
 }
 
+// RTS-CORE-ENGINE THREADDONE: the stack every finished thread shares once its
+// own is freed (`lua_rts_threaddone`). It looks like a reset thread's: one
+// nil slot, nothing on it, no calls. Nothing writes to it, so VMs on
+// different threads can share it: `stacksize` and `size_ci` are 0, so the
+// collector has nothing to clear or shrink, and `stack_last` is the top, so
+// whatever makes room to push gives the thread a stack of its own again
+// (`luaE_ownstack`).
+static TValue donestack[2] = {}; // zeroed: LUA_TNIL; the second only gives the top a place
+static CallInfo doneci = {donestack + 1, donestack, donestack + 1}; // base, func, top: no room, as `stack_last` says
+static_assert(LUA_TNIL == 0, "donestack must be nil");
+
+void luaE_ownstack(lua_State* L)
+{
+    if (L->stack == donestack)
+        stack_init(L, L);
+}
+
+void lua_rts_threaddone(lua_State* co)
+{
+    // Only one that returned, or was reset by `coroutine.close`.
+    if (co->stack == donestack || co == co->global->mainthread || co->isactive || co->status != LUA_OK || co->ci != co->base_ci ||
+        co->top != co->base || co->base != co->stack + 1 || co->openupval)
+        return;
+    luaM_freearray(co, co->base_ci, co->size_ci, CallInfo, co->memcat);
+    luaM_freearray(co, co->stack, co->stacksize, TValue, co->memcat);
+    co->stack = donestack;
+    co->stacksize = 0;
+    co->base = co->top = co->stack_last = donestack + 1;
+    co->ci = co->base_ci = co->end_ci = &doneci;
+    co->size_ci = 0;
+}
+
 static void freestack(lua_State* L, lua_State* L1)
 {
+    if (L1->stack == donestack) // RTS-CORE-ENGINE THREADDONE
+        return;
     luaM_freearray(L, L1->base_ci, L1->size_ci, CallInfo, L1->memcat);
     luaM_freearray(L, L1->stack, L1->stacksize, TValue, L1->memcat);
 }
@@ -132,6 +168,7 @@ void luaE_freethread(lua_State* L, lua_State* L1, lua_Page* page)
 
 void lua_resetthread(lua_State* L)
 {
+    luaE_ownstack(L); // RTS-CORE-ENGINE THREADDONE
     // close upvalues before clearing anything
     luaF_close(L, L->stack);
     // clear call frames
@@ -197,6 +234,8 @@ lua_State* lua_newstate(lua_Alloc f, void* ud)
     g->protoidnext = 0;
     g->rts_internaldtor = NULL;
     g->rts_gcidfrozen = 0;
+    memset(g->rts_fastbuiltin, 0, sizeof(g->rts_fastbuiltin));
+    memset(g->rts_builtin, 0, sizeof(g->rts_builtin));
     L->gcid = 0; // the main thread
     g->gray = NULL;
     g->grayagain = NULL;

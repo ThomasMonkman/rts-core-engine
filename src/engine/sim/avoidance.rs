@@ -153,34 +153,83 @@ pub struct Index {
 
 impl Index {
     fn build(&mut self, world: &EntityWorld, commands: &Commands, active: &[EntityId]) {
+        use rayon::prelude::*;
         self.cells.clear();
         self.bodies.clear();
         self.squads.clear();
         self.max_r = Fx::ZERO;
         let reach = max_radius() + max_radius() + Fx::ONE;
-        for &m in active {
+        // Big crowds gather in parallel: everything is sorted (or a max)
+        // afterwards, so the index is the same whatever order parts land in.
+        let parallel = active.len() >= PARALLEL_MIN;
+        let cells_near = |m: EntityId, out: &mut Vec<u32>| {
             if let Some(e) = world.get(m) {
                 let p = e.position();
-                world.unit_cells_in(p.x - reach, p.z - reach, p.x + reach, p.z + reach, &mut self.cells);
+                world.unit_cells_in(p.x - reach, p.z - reach, p.x + reach, p.z + reach, out);
             }
+        };
+        if parallel {
+            let parts: Vec<Vec<u32>> = active
+                .par_chunks(256)
+                .map(|chunk| {
+                    let mut v = Vec::new();
+                    for &m in chunk {
+                        cells_near(m, &mut v);
+                    }
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                })
+                .collect();
+            for v in parts {
+                self.cells.extend(v);
+            }
+            self.cells.par_sort_unstable();
+        } else {
+            for &m in active {
+                cells_near(m, &mut self.cells);
+            }
+            self.cells.sort_unstable();
         }
-        self.cells.sort_unstable();
         self.cells.dedup();
-        for &c in &self.cells {
+        // The bodies in a cell, and the travel orders among them.
+        let bodies_in = |c: u32, bodies: &mut Vec<Body>, squads: &mut Vec<CommandId>| {
             for &id in world.unit_cell(c) {
                 if let Some((p, r, fixed)) = body(world, id) {
-                    self.max_r = self.max_r.max(r);
                     let current = commands.current(id);
                     let cmd = current.map_or(NO_COMMAND, |c| c.id);
                     if current.is_some_and(|c| is_travel(c.kind)) {
-                        self.squads.push(cmd);
+                        squads.push(cmd);
                     }
                     let moving = world.get(id).and_then(|e| e.unit.as_deref()).is_some_and(|u| u.motion_state.speed != Fx::ZERO || u.motion_state.push != (Fx::ZERO, Fx::ZERO));
-                    self.bodies.push(Body { key: (fine(p.z) << 16) | fine(p.x), id, x: p.x, z: p.z, r, fixed, mass: mass_of(world, id), cmd, moving });
+                    bodies.push(Body { key: (fine(p.z) << 16) | fine(p.x), id, x: p.x, z: p.z, r, fixed, mass: mass_of(world, id), cmd, moving });
                 }
             }
+        };
+        if parallel {
+            let parts: Vec<(Vec<Body>, Vec<CommandId>)> = self
+                .cells
+                .par_chunks(64)
+                .map(|chunk| {
+                    let (mut b, mut q) = (Vec::new(), Vec::new());
+                    for &c in chunk {
+                        bodies_in(c, &mut b, &mut q);
+                    }
+                    (b, q)
+                })
+                .collect();
+            for (b, q) in parts {
+                self.bodies.extend(b);
+                self.squads.extend(q);
+            }
+            self.bodies.par_sort_unstable_by_key(|b| (b.key, b.id));
+        } else {
+            for &c in &self.cells {
+                bodies_in(c, &mut self.bodies, &mut self.squads);
+            }
+            self.bodies.sort_unstable_by_key(|b| (b.key, b.id));
         }
-        self.bodies.sort_unstable_by_key(|b| (b.key, b.id));
+        self.max_r = self.bodies.iter().fold(Fx::ZERO, |m, b| m.max(b.r));
         self.squads.sort_unstable();
         self.squads.dedup();
     }
@@ -225,10 +274,15 @@ fn look_ahead_time() -> Fx {
 /// overlapping it (of two lines merging on the way, the one behind drops
 /// back), except gathering inside the crowd round its goal
 /// ([`crowd_radius`]): the group closes up round the point rather than
-/// queueing for it. The real game's scouts sent with slower tanks sat at
-/// speed 0 behind them, then went round; its units on one move keep ~1-2
-/// apart on the way and gather in a blob round the point (dev/probes
-/// probe_land).
+/// queueing for it. A squad-mate going its way at under half its top speed
+/// (`Squad::top`: stopped to fight, turning, crawling behind another) is
+/// only waited for when there's no way round it; otherwise the unit goes
+/// round at its own speed (it used to keep to that one's crawl while
+/// steering beside it, so it never got past, and a whole column queued
+/// behind a head that had stopped to fight). The real game's scouts sent
+/// with slower tanks sat at speed 0 behind them, then went round; its units
+/// on one move keep ~1-2 apart on the way and gather in a blob round the
+/// point (dev/probes probe_land).
 #[allow(clippy::too_many_arguments)]
 pub fn sidestep(
     world: &EntityWorld,
@@ -258,7 +312,11 @@ pub fn sidestep(
         let (gx, gz) = (pos.x - g.x, pos.z - g.z);
         gx.saturating_mul(gx).saturating_add(gz.saturating_mul(gz)) <= crowd.saturating_mul(crowd)
     });
+    // Squad-mates ahead going its way at a fair pace (followed), and ones
+    // nearly stalled (gone round, if it can; else waited for).
     let mut slowest: Option<Fx> = None;
+    let mut stalled: Option<Fx> = None;
+    let fair = squad.map_or(Fx::ZERO, |sq| sq.top / 2);
     // Nearest body in the corridor: (along, id, lateral, radius, oncoming).
     let mut best: Option<(Fx, EntityId, Fx, Fx, bool, Fx, Fx)> = None;
     index.near(pos.x, pos.z, look + r + index.max_r, |b| {
@@ -275,7 +333,11 @@ pub fn sidestep(
                     if !gathering && along.saturating_mul(along).saturating_add(lateral.saturating_mul(lateral)) < reach.saturating_mul(reach) {
                         v /= 2;
                     }
-                    slowest = Some(slowest.map_or(v, |s| s.min(v)));
+                    if v >= fair {
+                        slowest = Some(slowest.map_or(v, |s| s.min(v)));
+                    } else {
+                        stalled = Some(stalled.map_or(v, |s| s.min(v)));
+                    }
                 }
             }
         }
@@ -317,7 +379,11 @@ pub fn sidestep(
         }
         best = Some((along, b.id, lateral, b.r, oncoming, b.x, b.z));
     });
-    let Some((_, _, lateral, br, oncoming, bx, bz)) = best else { return (None, slowest) };
+    let waited = |slowest: Option<Fx>| match (slowest, stalled) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let Some((_, _, lateral, br, oncoming, bx, bz)) = best else { return (None, waited(slowest)) };
     let clearance = r + br + Fx::from_num(0.25);
     // Right of the way: (uz, -ux).
     let right = (uz, -ux);
@@ -336,7 +402,10 @@ pub fn sidestep(
     } else {
         None
     };
-    (aim, slowest)
+    // Going round: a stalled squad-mate no longer holds it back (it had
+    // kept to that one's crawl while steering beside it, so never got
+    // past: a whole column queued behind its head while it fought).
+    (aim, if aim.is_some() { slowest } else { waited(slowest) })
 }
 
 /// A unit on a squad's travel order, for [`sidestep`]'s stop and go: its
@@ -345,6 +414,9 @@ pub fn sidestep(
 pub struct Squad {
     pub cmd: CommandId,
     pub goal: Option<(FxVec3, u32)>,
+    /// Its top speed: a squad-mate ahead going its way at under a quarter
+    /// of it is gone round rather than followed.
+    pub top: Fx,
 }
 
 /// Takes part in avoidance: a live, finished, unattached surface unit.
@@ -427,7 +499,12 @@ pub fn blocked_at_goal(world: &EntityWorld, index: &Index, unit: EntityId, goal:
 /// from each, times the other's mass share (all of it against an
 /// `Immobile` unit). A neighbour gets its share when it resolves its own
 /// side (every moving unit is in `active`).
-fn resolve(world: &EntityWorld, index: &Index, m: EntityId, fresh: bool, out: &mut Vec<Push>) {
+///
+/// A unit at rest sliding off a pile (`fresh`, or still pushed) is pushed by
+/// the overlap alone, unless it's `new`: with the half-radius floor, one
+/// boxed in by its neighbours was kicked off each in turn, `max_push` a tick
+/// back and forth for good. By the overlap it settles between them.
+fn resolve(world: &EntityWorld, index: &Index, m: EntityId, new: bool, fresh: bool, out: &mut Vec<Push>) {
     out.clear();
     let Some((p, r, m_fixed)) = body(world, m) else { return };
     if m_fixed {
@@ -436,12 +513,13 @@ fn resolve(world: &EntityWorld, index: &Index, m: EntityId, fresh: bool, out: &m
     let Some(u) = world.get(m).and_then(|e| e.unit.as_deref()) else { return };
     let m_mass = mass_of(world, m);
     let g = &u.motion_params.ground;
-    let half_radius = g.size_x.max(g.size_z) / 2;
+    let at_rest = u.motion_state.speed == Fx::ZERO;
+    let floor = if at_rest && !new { Fx::ZERO } else { g.size_x.max(g.size_z) / 2 };
     let kick = u.motion_state.speed.abs().min(u.motion_params.max_speed) / 10;
     // A unit sliding off a pile it stopped on (stopped, still pushed) keeps
     // checking the units at rest it slides into, so it ends clear of them
     // rather than on the next one.
-    let fresh = fresh || (u.motion_state.speed == Fx::ZERO && u.motion_state.push != (Fx::ZERO, Fx::ZERO));
+    let fresh = new || fresh || (at_rest && u.motion_state.push != (Fx::ZERO, Fx::ZERO));
     // Its own command (from the index: the bodies near active units include
     // the active units themselves), and whether it's a travel order (squads
     // on others, boarding or working, still push).
@@ -480,7 +558,7 @@ fn resolve(world: &EntityWorld, index: &Index, m: EntityId, fresh: bool, out: &m
         } else {
             (-Fx::ONE, Fx::ZERO)
         };
-        let push = overlap.max(half_radius).saturating_add(kick);
+        let push = overlap.max(floor).saturating_add(kick);
         let mine = if b.fixed { push } else { push.saturating_mul(share(m_mass, b.mass)) };
         sx += ux * mine;
         sz += uz * mine;
@@ -513,7 +591,9 @@ pub fn step(world: &EntityWorld, commands: &Commands, movers: &[EntityId], arriv
     active.sort_unstable();
     active.dedup();
     let movers: &[EntityId] = active;
+    let _s = crate::prof_span!("avoidance index");
     index.build(world, commands, movers);
+    drop(_s);
     let index: &Index = index;
     per_mover.resize_with(movers.len(), Vec::new);
     if movers.len() >= parallel_min {
@@ -521,12 +601,13 @@ pub fn step(world: &EntityWorld, commands: &Commands, movers: &[EntityId], arriv
             .par_iter_mut()
             .with_min_len(64)
             .zip(movers.par_iter())
-            .for_each_init(|| crate::prof_span!("avoidance resolve (worker)"), |_, (out, &m)| resolve(world, index, m, m >= fresh_from || arrived.binary_search(&m).is_ok(), out));
+            .for_each_init(|| crate::prof_span!("avoidance resolve (worker)"), |_, (out, &m)| resolve(world, index, m, m >= fresh_from, arrived.binary_search(&m).is_ok(), out));
     } else {
         for (out, &m) in per_mover.iter_mut().zip(movers) {
-            resolve(world, index, m, m >= fresh_from || arrived.binary_search(&m).is_ok(), out);
+            resolve(world, index, m, m >= fresh_from, arrived.binary_search(&m).is_ok(), out);
         }
     }
+    let _s = crate::prof_span!("avoidance merge");
     pushes.clear();
     for v in &per_mover[..movers.len()] {
         pushes.extend_from_slice(v);
@@ -556,6 +637,7 @@ pub fn step(world: &EntityWorld, commands: &Commands, movers: &[EntityId], arriv
 /// kept at its height over its surface) and keeps it faded for the next
 /// tick ([`fade`]).
 pub fn apply(world: &mut EntityWorld, scratch: &mut Scratch, terrain: Option<&Terrain>, nav: Option<&NavGrid>) {
+    let _s = crate::prof_span!("avoidance apply");
     let Scratch { pushes, settling, active, .. } = scratch;
     // Last tick's sliders (sorted) and this tick's impulses (sorted by id),
     // merged in id order; `active` is free again after the step.
@@ -565,11 +647,12 @@ pub fn apply(world: &mut EntityWorld, scratch: &mut Scratch, terrain: Option<&Te
     active.extend(pushes.iter().map(|p| p.0));
     active.sort_unstable();
     active.dedup();
-    let mut next = Vec::with_capacity(active.len());
-    for &id in active.iter() {
+    // Each unit's slide reads only itself (and the grid and terrain): worked
+    // out in parallel, then written back in id order.
+    let slide = |id: EntityId| -> Option<(EntityId, (Fx, Fx), Option<FxVec3>)> {
         let impulse = pushes.binary_search_by_key(&id, |p| p.0).ok().map(|i| (pushes[i].1, pushes[i].2));
-        let Some(e) = world.get(id) else { continue };
-        let Some(u) = e.unit.as_deref() else { continue };
+        let e = world.get(id)?;
+        let u = e.unit.as_deref()?;
         let kind = u.motion_params.kind;
         let class = nav.and_then(|nav| crate::engine::sim::movement::nav_class(u, nav));
         let p = e.position();
@@ -602,14 +685,8 @@ pub fn apply(world: &mut EntityWorld, scratch: &mut Scratch, terrain: Option<&Te
         let len = sqrt(dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)));
         let faded = fade(len);
         let push = if faded == Fx::ZERO || len == Fx::ZERO { (Fx::ZERO, Fx::ZERO) } else { (dx * faded / len, dz * faded / len) };
-        if let Some(u) = world.get_mut(id).and_then(|e| e.unit.as_deref_mut()) {
-            u.motion_state.push = push;
-        }
-        if push != (Fx::ZERO, Fx::ZERO) {
-            next.push(id);
-        }
         if x == p.x && z == p.z {
-            continue;
+            return Some((id, push, None));
         }
         // Keeps its height over what it rides on: a submerged sub stays
         // under, a hovercraft at its `Elevation` (snapping to the surface
@@ -624,7 +701,25 @@ pub fn apply(world: &mut EntityWorld, scratch: &mut Scratch, terrain: Option<&Te
             }
             None => p.y,
         };
-        world.set_position(id, FxVec3 { x, y, z });
+        Some((id, push, Some(FxVec3 { x, y, z })))
+    };
+    let slides: Vec<(EntityId, (Fx, Fx), Option<FxVec3>)> = if active.len() >= PARALLEL_MIN {
+        use rayon::prelude::*;
+        active.par_iter().with_min_len(64).filter_map(|&id| slide(id)).collect()
+    } else {
+        active.iter().filter_map(|&id| slide(id)).collect()
+    };
+    let mut next = Vec::with_capacity(slides.len());
+    for (id, push, at) in slides {
+        if let Some(u) = world.get_mut(id).and_then(|e| e.unit.as_deref_mut()) {
+            u.motion_state.push = push;
+        }
+        if push != (Fx::ZERO, Fx::ZERO) {
+            next.push(id);
+        }
+        if let Some(at) = at {
+            world.set_position(id, at);
+        }
     }
     *settling = next;
 }
@@ -681,6 +776,30 @@ mod tests {
         assert!(dist(&w, a, b) > 1.0, "slid on apart: {}", dist(&w, a, b));
         assert!((sum(&w) - before).abs() < Fx::from_num(1e-6), "symmetric");
         assert_eq!((push_of(&w, a), push_of(&w, b)), ((Fx::ZERO, Fx::ZERO), (Fx::ZERO, Fx::ZERO)), "at rest again");
+    }
+
+    /// Stopped in a gap a little too small for it, a unit settles there
+    /// rather than bouncing from one neighbour to the other.
+    #[test]
+    fn a_unit_boxed_in_by_units_at_rest_settles() {
+        let mut w = EntityWorld::default();
+        let (left, right) = (unit(&mut w, 9.1, 10.0), unit(&mut w, 11.0, 10.0));
+        let mid = unit(&mut w, 30.0, 10.0);
+        for id in [left, right, mid] {
+            let g = &mut w.get_mut(id).unwrap().unit.as_mut().unwrap().motion_params.ground;
+            (g.size_x, g.size_z) = (Fx::from_num(3), Fx::from_num(3));
+        }
+        let (c, mut s) = (Commands::default(), Scratch::default());
+        // Seen once apart, then it comes to rest between them.
+        step(&w, &c, &[], &[], usize::MAX, &mut s);
+        apply(&mut w, &mut s, None, None);
+        w.set_position(mid, FxVec3::from_f64(10.0, 0.0, 10.0));
+        step(&w, &c, &[], &[mid], usize::MAX, &mut s);
+        apply(&mut w, &mut s, None, None);
+        run_with(&mut w, &mut s, &[], 30);
+        assert!(s.is_settled(w.id_end()), "at rest");
+        assert_eq!(push_of(&w, mid), (Fx::ZERO, Fx::ZERO));
+        assert!(dist(&w, mid, left) > 0.85 && dist(&w, mid, right) > 0.85, "between them");
     }
 
     #[test]
@@ -874,6 +993,33 @@ mod tests {
             w.iter().map(|e| e.position()).collect::<Vec<_>>()
         };
         assert_eq!(finals(0), finals(usize::MAX));
+    }
+
+    #[test]
+    fn a_squad_mate_ahead_is_followed_at_pace_and_gone_round_when_stalled() {
+        use crate::engine::sim::command::{CommandKind, CommandTarget};
+        let mut w = EntityWorld::default();
+        // Both face +z (identity), the mate 1.5 ahead of the follower.
+        let (f, mate) = (unit(&mut w, 10.0, 10.0), unit(&mut w, 10.0, 11.5));
+        let mut c = Commands::default();
+        let cmd = c.issue(&[f, mate], CommandKind::Move, CommandTarget::Ground(FxVec3::from_f64(10.0, 0.0, 60.0)), None, 0);
+        let squad = Some(Squad { cmd, goal: None, top: Fx::from_num(3) });
+        let steer = FxVec3::from_f64(10.0, 0.0, 30.0);
+        let mut s = Scratch::default();
+        let mut ahead = |w: &mut EntityWorld, speed: f64| {
+            w.get_mut(f).unwrap().unit.as_mut().unwrap().motion_state.speed = Fx::from_num(2);
+            w.get_mut(mate).unwrap().unit.as_mut().unwrap().motion_state.speed = Fx::from_num(speed);
+            step(w, &c, &[f, mate], &[], usize::MAX, &mut s);
+            let pos = w.get(f).unwrap().position();
+            sidestep(w, Some(s.index()), f, pos, Fx::from_num(2), steer, None, None, squad)
+        };
+        // Going its way at a fair pace: followed at that pace.
+        let (_, pace) = ahead(&mut w, 2.0);
+        assert_eq!(pace, Some(Fx::from_num(2)));
+        // Nearly stalled (under half its top speed): gone round at its own
+        // speed, not crawled behind.
+        let (aim, pace) = ahead(&mut w, 0.5);
+        assert!(aim.is_some() && pace.is_none(), "{aim:?} {pace:?}");
     }
 
     #[test]

@@ -2,17 +2,12 @@
 //! hotkey action, draggers, panels) driven in the game interface with units
 //! selected, failing on any Lua warning it logs. Placeholders that warn
 //! ("not implemented yet") and script errors both count, so these find what
-//! a player hits that headless sim runs never reach. Needs the FAF checkout
-//! and game data.
+//! a player hits that headless sim runs never reach. Needs FAF's Lua and
+//! game data.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rts_core_engine::debug_ui::DebugUiState;
-use rts_core_engine::engine;
 use rts_core_engine::ui::{UnitInfo, UserVm};
-
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
 
 /// Warnings logged, with the thread that logged them (tests run in
 /// parallel; each reads its own).
@@ -66,10 +61,8 @@ fn hud() -> Option<UserVm> {
         let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Capture));
     });
     // Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
-    if !rts_core_engine::test_data::require_game("UI interaction tests") {
-        return None;
-    }
-    let engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let data = rts_core_engine::test_data::require_game("UI interaction tests")?;
+    let engine = data.engine();
     let vm = UserVm::with_cache(engine.vfs.clone(), engine.script_cache.clone()).expect("user vm");
     vm.init().expect("userInit.lua");
     // What the game hands the interface before it starts (render::frame):
@@ -104,6 +97,7 @@ fn hud() -> Option<UserVm> {
     let terrain = rts_core_engine::engine::snapshot::TerrainView { width: 1024, height: 1024, heights: vec![20.0; 1025 * 1025], water: None, map: None };
     vm.set_pick_views(vec![rts_core_engine::ui::world_pick::PickView {
         camera: "WorldCamera".into(),
+        head: 0,
         origin: [0.0, 0.0],
         view_proj: proj * view,
         inv_view_proj: (proj * view).inverse(),
@@ -113,7 +107,7 @@ fn hud() -> Option<UserVm> {
         distance: 80.0,
         terrain: Some(Arc::new(terrain)),
     }]);
-    let unit = |id: u32, blueprint: &str, x: f32| UnitInfo { id, blueprint: blueprint.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [x, 20.0, 600.0], work: 0.0, shield: 0.0, detail: None };
+    let unit = |id: u32, blueprint: &str, x: f32| UnitInfo { id, blueprint: blueprint.into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [x, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: None };
     vm.update_units(&[unit(1, "uel0001", 390.0), unit(2, "uel0105", 395.0), unit(3, "uel0201", 400.0), unit(4, "ueb0101", 410.0), unit(5, "uea0203", 405.0)]).unwrap();
     // The mouse over the middle of the screen (the world view).
     vm.lua().load("rawset(_G, '__engine_mouse_x', 512) rawset(_G, '__engine_mouse_y', 384)").exec().unwrap();
@@ -385,7 +379,7 @@ fn unit_toggles_read_details_and_set() {
     use rts_core_engine::engine::snapshot::UnitDetail;
     let Some(vm) = hud() else { return };
     let detail = UnitDetail { id: 4, auto_mode: true, submerged: false, cargo: vec![2], assisters: vec![3], ..Default::default() };
-    vm.update_units(&[UnitInfo { id: 4, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [410.0, 20.0, 600.0], work: 0.0, shield: 0.0, detail: Some(detail) }]).unwrap();
+    vm.update_units(&[UnitInfo { id: 4, blueprint: "ueb0101".into(), army: 1, health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, position: [410.0, 20.0, 600.0], work: 0.0, shield: 0.0, econ: [0.0; 6], detail: Some(detail) }]).unwrap();
     let (auto, sub, cargo, assist): (bool, i64, String, String) = vm
         .lua()
         .load(
@@ -480,6 +474,7 @@ fn user_decals() {
     let decals = vm.user_decals().unwrap().expect("changed");
     assert_eq!(decals.len(), 1);
     assert_eq!(decals[0].position, [395.0, 20.0, 595.0], "corner-placed about the centre");
+    assert_eq!(decals[0].kind, rts_core_engine::engine::assets::scmap::decal_kind::WATER_ALBEDO, "on the water, not the seabed");
     assert!(vm.user_decals().unwrap().is_none(), "unchanged");
     vm.lua().load("TestDecal:Destroy()").exec().unwrap();
     assert_eq!(vm.user_decals().unwrap().map(|d| d.len()), Some(0));
@@ -505,7 +500,7 @@ fn cheat_menu_spawns_on_a_unitless_build() {
         .load("import('/lua/ui/game/commandmode.lua').StartCommandMode('build', { name = 'uel0201', cheat = true, army = 1, count = 2, vet = 0, yaw = 0, rand = 0 })")
         .exec()
         .unwrap();
-    vm.command_issued(CommandKind::BuildMobile, CommandTarget::Ground(FxVec3::from_f64(100.0, 20.0, 100.0)), false, Some("uel0201"), &[], &[]).unwrap();
+    vm.command_issued(CommandKind::BuildMobile, CommandTarget::Ground(FxVec3::from_f64(100.0, 20.0, 100.0)), false, Some("uel0201"), 1, &[], None, 1).unwrap();
     let orders = vm.take_orders().unwrap();
     let spawn = orders.iter().filter_map(|o| o.callback.as_ref()).map(|c| format!("{c:?}")).find(|c| c.contains("CheatSpawnUnit"));
     assert!(spawn.is_some(), "no CheatSpawnUnit callback: {orders:?}");
@@ -598,4 +593,59 @@ fn world_view_input_locks_are_counted() {
         .eval()
         .unwrap();
     assert_eq!(got, (true, false, false));
+}
+
+/// Key maps (`IN_AddKeyMapTable`): the newest map is looked in first, a
+/// map changed after it was added is read as it now is, and a map is
+/// removed by the table that added it.
+#[test]
+fn key_maps_are_kept_by_table() {
+    let Some(vm) = hud() else { return };
+    let hits = || vm.lua().load("return rawget(_G, 'TestKeyHits') or ''").eval::<String>().unwrap();
+    vm.lua()
+        .load(
+            r#"
+            local function hit(s) return "UI_Lua rawset(_G, 'TestKeyHits', (rawget(_G, 'TestKeyHits') or '') .. '" .. s .. "')" end
+            TestOld = { ['Ctrl-Alt-F9'] = hit('a') }
+            TestNew = { ['Ctrl-Alt-F9'] = { action = hit('b') } }
+            TestHit = hit
+            IN_AddKeyMapTable(TestOld)
+            IN_AddKeyMapTable(TestNew)
+            "#,
+        )
+        .exec()
+        .unwrap();
+    assert!(vm.key("F9", true, true, false).unwrap());
+    assert_eq!(hits(), "b", "the newest map wins");
+    vm.lua().load("TestNew['Ctrl-Alt-F9'] = TestHit('c')").exec().unwrap();
+    assert!(vm.key("F9", true, true, false).unwrap());
+    assert_eq!(hits(), "bc", "a map changed after it was added");
+    vm.lua().load("IN_RemoveKeyMapTable(TestNew)").exec().unwrap();
+    assert!(vm.key("F9", true, true, false).unwrap());
+    assert_eq!(hits(), "bca", "the older map shows through");
+    vm.lua().load("IN_ClearKeyMap()").exec().unwrap();
+    assert!(!vm.key("F9", true, true, false).unwrap(), "nothing bound");
+}
+
+/// The active build template comes back as a copy of what was set: FAF
+/// rotates the table it gets and sets it again.
+#[test]
+fn build_template_is_copied_both_ways() {
+    let Some(vm) = hud() else { return };
+    let got: (bool, f64, f64, String, f64, f64, f64, bool, f64) = vm
+        .lua()
+        .load(
+            r#"
+            local given = { 4, 2, { 'ueb1101', 7, 1.5, -2 }, { 'UEB1102', 8, 3, 0 } }
+            SetActiveBuildTemplate(given)
+            given[3][3] = 99
+            local a, b = GetActiveBuildTemplate(), GetActiveBuildTemplate()
+            a[4][3] = 50
+            ClearBuildTemplates()
+            return a ~= b and a ~= given, a[1], a[2], a[3][1], a[3][2], a[3][3], a[3][4], next(GetActiveBuildTemplate()) == nil, b[4][3]
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(got, (true, 4.0, 2.0, "ueb1101".to_string(), 7.0, 1.5, -2.0, true, 3.0));
 }

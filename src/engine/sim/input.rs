@@ -42,14 +42,14 @@ pub struct PlayerCommand {
     /// Factory builds: how many.
     pub count: u32,
     /// `TransportUnloadSpecificUnits`: the category expression of the cargo
-    /// to let off (`None`: everything, like a plain unload — the interface
-    /// has no cargo picker yet, so that is all it sends).
+    /// to let off (`None`: no filter). The interface sends none: it picks
+    /// cargo by giving the order to the picked units too (`units`).
     pub category: Option<String>,
     /// A unit setting instead of an order (the order panel's toggles).
     pub toggle: Option<Toggle>,
     /// Script orders (`UNITCOMMAND_Script`, e.g. `TaskName = EnhanceTask`,
-    /// `Enhancement = ...`): the order table's string fields, in key order.
-    pub script: Vec<(String, String)>,
+    /// `Enhancement = ...`): the order table (the task's `commandData`).
+    pub script: Option<LuaData>,
     /// A `SimCallback` from the interface instead of an order: `units` is
     /// the sender's selection (when it asked for it), and nothing else is
     /// read.
@@ -59,6 +59,11 @@ pub struct PlayerCommand {
     /// a waypoint or build site dragged in the command graph); nothing else
     /// is read.
     pub retarget: Option<CommandId>,
+    /// The `CreateUnit` console command (the spawn menu): a unit of
+    /// `blueprint` for this army (1-based) at the `target` ground point,
+    /// instead of an order; nothing else is read. The sim makes it only with
+    /// cheats on (moho's `Sim::CreateUnit` command).
+    pub spawn: Option<u32>,
 }
 
 /// `SimCallback{Func = ..., Args = ...}`: runs `DoCallback(Func, Args,
@@ -77,19 +82,24 @@ impl SimCallback {
         let mut bytes = vec![self.with_selection as u8];
         LuaData::string(&self.func).encode(&mut bytes);
         self.args.encode(&mut bytes);
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        hex(&bytes)
     }
 
     fn decode(hex: &str) -> Result<Self, String> {
-        let bytes = (0..hex.len())
-            .step_by(2)
-            .map(|i| hex.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok()).ok_or_else(|| format!("bad callback hex `{hex}`")))
-            .collect::<Result<Vec<u8>, _>>()?;
+        let bytes = unhex(hex)?;
         let (&flag, mut rest) = bytes.split_first().ok_or("empty callback")?;
         let LuaData::String(func) = LuaData::decode(&mut rest)? else { return Err("callback without a function name".into()) };
         let args = LuaData::decode(&mut rest)?;
         Ok(SimCallback { func: String::from_utf8_lossy(&func).into_owned(), args, with_selection: flag != 0 })
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(hex: &str) -> Result<Vec<u8>, String> {
+    (0..hex.len()).step_by(2).map(|i| hex.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok()).ok_or_else(|| format!("bad hex `{hex}`"))).collect()
 }
 
 /// A setting a player changes on units.
@@ -162,44 +172,162 @@ impl CommandStream {
     }
 }
 
-/// The sim's end of the local client's input channel (app data).
+/// The sim's end of the local client's input channel (app data). Not sim
+/// state: never saved or checksummed.
+///
+/// It also counts what it has taken off the channel, and the tick each lot
+/// was scheduled for, so snapshots can tell the renderer how many of the
+/// commands it sent have had their tick run ([`Self::acked`]): applied, or
+/// refused, or dropped (a replay's viewer). The renderer counts its sends
+/// the same way ([`OrderSender::sent`]), so it knows exactly when a command
+/// it is drawing ahead of the sim is in a snapshot (or never will be).
 pub struct InputLink {
     rx: Receiver<PlayerCommand>,
+    moves: std::sync::Arc<std::sync::Mutex<Moves>>,
     next_seq: u32,
+    /// Commands taken off the channel so far.
+    received: u64,
+    /// (tick, commands taken by then): the first `count` commands run on
+    /// `tick` or before, oldest first.
+    scheduled: std::collections::VecDeque<(u64, u64)>,
+    /// Commands whose tick has run.
+    acked: u64,
 }
 
 impl InputLink {
-    /// Everything received since the last call (a networked game stamps
-    /// them itself: `net::lockstep`).
-    pub fn drain(&mut self) -> Vec<PlayerCommand> {
-        self.rx.try_iter().collect()
+    /// The next command received, unless `limit` commands have been taken
+    /// already (in lockstep with a headless interface: the rest answer a
+    /// snapshot the sim hasn't waited for, `snapshot::consumer_commands`).
+    fn next(&mut self, limit: Option<u64>) -> Option<PlayerCommand> {
+        if limit.is_some_and(|l| self.received >= l) {
+            return None;
+        }
+        let mut moves = self.moves.lock().unwrap_or_else(|e| e.into_inner());
+        let mut command = self.rx.try_recv().ok()?;
+        self.received += 1;
+        moves.taken = self.received;
+        if let Some(target) = moves.targets.remove(&self.received) {
+            command.target = target;
+        }
+        Some(command)
     }
 
-    /// Stamps everything received since the last tick for `now + delay`, as
-    /// sent by command source `client`, into `stream`: those `keep` passes
-    /// (the rest are dropped).
-    pub fn drain_into(&mut self, stream: &mut CommandStream, now: u64, client: u32, keep: impl Fn(&PlayerCommand) -> bool) {
-        while let Ok(command) = self.rx.try_recv() {
+    /// Everything received since the last call, up to `limit` taken in all
+    /// (a networked game stamps them itself: `net::lockstep`, then
+    /// [`Self::mark_scheduled`]).
+    pub fn drain(&mut self, limit: Option<u64>) -> Vec<PlayerCommand> {
+        std::iter::from_fn(|| self.next(limit)).collect()
+    }
+
+    /// Everything taken so far runs on `tick` (lockstep sent it as that
+    /// tick's turn).
+    pub fn mark_scheduled(&mut self, tick: u64) {
+        if self.scheduled.back().is_none_or(|&(_, n)| n < self.received) {
+            self.scheduled.push_back((tick, self.received));
+        }
+    }
+
+    /// How many commands have had their tick run once tick `done` has
+    /// (input numbering: `player_input::tick`'s `now`).
+    pub fn acked(&mut self, done: u64) -> u64 {
+        while let Some(&(tick, n)) = self.scheduled.front() {
+            if tick > done {
+                break;
+            }
+            self.acked = n;
+            self.scheduled.pop_front();
+        }
+        self.acked
+    }
+
+    /// Stamps everything received since the last tick (up to `limit` taken
+    /// in all) for `now + delay`, as sent by command source `client`, into
+    /// `stream`: those `keep` passes (the rest are dropped, and count as run
+    /// on that tick).
+    pub fn drain_into(&mut self, stream: &mut CommandStream, now: u64, client: u32, limit: Option<u64>, keep: impl Fn(&PlayerCommand) -> bool) {
+        while let Some(command) = self.next(limit) {
             if !keep(&command) {
                 continue;
             }
             stream.schedule(Scheduled { tick: now + INPUT_DELAY, client, seq: self.next_seq, command });
             self.next_seq = self.next_seq.wrapping_add(1);
         }
+        self.mark_scheduled(now + INPUT_DELAY);
     }
 }
 
-/// A connected (sender for the renderer, link for the sim) pair.
-pub fn channel() -> (Sender<PlayerCommand>, InputLink) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    (tx, InputLink { rx, next_seq: 0 })
+/// Orders still in the channel whose target the player has changed since
+/// ([`OrderSender::amend`]), by number: changed as the sim's end takes them,
+/// before they are stamped, sent to anyone or recorded.
+#[derive(Debug, Default)]
+struct Moves {
+    /// Commands the [`InputLink`] has taken: too late for those.
+    taken: u64,
+    targets: BTreeMap<u64, CommandTarget>,
 }
 
-/// Records applied commands as replay lines (`--record`).
-pub struct Recorder(pub std::io::BufWriter<std::fs::File>);
+/// The renderer's end of the local client's input channel: counts what it
+/// sends (the [`InputLink`] counts what it takes, in the same order).
+#[derive(Clone, Debug)]
+pub struct OrderSender {
+    tx: Sender<PlayerCommand>,
+    sent: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    moves: std::sync::Arc<std::sync::Mutex<Moves>>,
+}
+
+impl OrderSender {
+    /// Sends `command`; `Err` when the sim's end is gone (the command with
+    /// it, uncounted).
+    pub fn send(&self, command: PlayerCommand) -> Result<(), Disconnected> {
+        self.tx.send(command).map_err(|_| Disconnected)?;
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Commands sent so far: a command is acknowledged by a snapshot once
+    /// its `local_acked` reaches this count taken just after sending it.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Commands `numbers` (the first sent is 1) go to `target` instead: an
+    /// order dragged elsewhere before the sim has taken it, as any given
+    /// while the game is paused is. False, and nothing changed, once the sim
+    /// has: it is one of its orders then, moved by a command of its own
+    /// ([`PlayerCommand::retarget`]).
+    pub fn amend(&self, numbers: std::ops::RangeInclusive<u64>, target: CommandTarget) -> bool {
+        let mut moves = self.moves.lock().unwrap_or_else(|e| e.into_inner());
+        if *numbers.start() <= moves.taken {
+            return false;
+        }
+        moves.targets.extend(numbers.map(|n| (n, target)));
+        true
+    }
+}
+
+impl From<Sender<PlayerCommand>> for OrderSender {
+    fn from(tx: Sender<PlayerCommand>) -> Self {
+        Self { tx, sent: Default::default(), moves: Default::default() }
+    }
+}
+
+/// The sim's end of the input channel is gone.
+#[derive(Debug)]
+pub struct Disconnected;
+
+/// A connected (sender for the renderer, link for the sim) pair.
+pub fn channel() -> (OrderSender, InputLink) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let moves = std::sync::Arc::<std::sync::Mutex<Moves>>::default();
+    (OrderSender { tx, sent: Default::default(), moves: moves.clone() }, InputLink { rx, moves, next_seq: 0, received: 0, scheduled: Default::default(), acked: 0 })
+}
+
+/// Records applied commands as replay lines (`--record`, the default
+/// recording, the FAF client's live stream).
+pub struct Recorder(pub std::io::BufWriter<crate::engine::replay::ReplayOut>);
 
 /// One replay line: `tick client seq army kind queue formation facing target
-/// units blueprint count toggle script callback category retarget` (`-` for none;
+/// units blueprint count toggle script callback category retarget spawn` (`-` for none;
 /// positions as raw fixed-point bits, so they replay exactly; a callback as
 /// hex bytes; a category expression percent-encoded, as it may hold spaces).
 /// Lines without the trailing fields (older recordings) still read.
@@ -212,7 +340,7 @@ pub fn encode(s: &Scheduled) -> String {
     };
     let units: Vec<String> = c.units.iter().map(|u| u.to_string()).collect();
     format!(
-        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
         s.tick,
         s.client,
         s.seq,
@@ -237,10 +365,15 @@ pub fn encode(s: &Scheduled) -> String {
             Some(Toggle::AutoSurfaceMode(on)) => format!("u{}", on as u8),
             Some(Toggle::GameSpeed(step)) => format!("w{step}"),
         },
-        if c.script.is_empty() { "-".to_string() } else { c.script.iter().map(|(k, v)| format!("{}={}", escape(k), escape(v))).collect::<Vec<_>>().join(";") },
+        c.script.as_ref().map_or("-".to_string(), |d| {
+            let mut bytes = Vec::new();
+            d.encode(&mut bytes);
+            hex(&bytes)
+        }),
         c.callback.as_ref().map_or("-".to_string(), SimCallback::encode),
         encode_text(c.category.as_deref()),
         c.retarget.map_or("-".to_string(), |id| id.to_string()),
+        c.spawn.map_or("-".to_string(), |army| army.to_string()),
     )
 }
 
@@ -303,17 +436,27 @@ pub fn decode(line: &str) -> Result<Scheduled, String> {
     let f: Vec<&str> = line.split_whitespace().collect();
     let (fields, extra) = match f.len() {
         10 => (&f[..10], None),
-        12..=17 => (&f[..10], Some((f[10], f[11]))),
-        n => return Err(format!("expected 10 or 12 to 17 fields, got {n}: `{line}`")),
+        12..=18 => (&f[..10], Some((f[10], f[11]))),
+        n => return Err(format!("expected 10 or 12 to 18 fields, got {n}: `{line}`")),
     };
-    let [toggle, script, callback, category, retarget] = std::array::from_fn(|i| f.get(12 + i).copied());
+    let [toggle, script, callback, category, retarget, spawn] = std::array::from_fn(|i| f.get(12 + i).copied());
     let callback = match callback {
         None | Some("-") => None,
         Some(hex) => Some(SimCallback::decode(hex)?),
     };
     let script = match script {
-        None | Some("-") => Vec::new(),
-        Some(s) => s.split(';').filter_map(|kv| kv.split_once('=')).map(|(k, v)| Ok((unescape(k)?, unescape(v)?))).collect::<Result<_, String>>()?,
+        None | Some("-") => None,
+        // Older recordings: `key=value;...` pairs of text (hex has no `=`).
+        Some(s) if s.contains('=') => {
+            let mut fields = s
+                .split(';')
+                .filter_map(|kv| kv.split_once('='))
+                .map(|(k, v)| Ok((LuaData::string(&unescape(k)?), LuaData::string(&unescape(v)?))))
+                .collect::<Result<Vec<_>, String>>()?;
+            fields.sort_by(|a, b| crate::engine::sim::lua_data::key_order(&a.0, &b.0));
+            Some(LuaData::Table(fields))
+        }
+        Some(s) => Some(LuaData::decode(&mut unhex(s)?.as_slice())?),
     };
     let toggle = match toggle {
         None | Some("-") => None,
@@ -378,6 +521,10 @@ pub fn decode(line: &str) -> Result<Scheduled, String> {
                 None | Some("-") => None,
                 Some(id) => Some(num(id)? as CommandId),
             },
+            spawn: match spawn {
+                None | Some("-") => None,
+                Some(army) => Some(num(army)? as u32),
+            },
         },
     })
 }
@@ -385,6 +532,73 @@ pub fn decode(line: &str) -> Result<Scheduled, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A script order's table of text fields (given in key order).
+    fn strings(fields: &[(&str, &str)]) -> LuaData {
+        LuaData::Table(fields.iter().map(|(k, v)| (LuaData::string(k), LuaData::string(v))).collect())
+    }
+
+    /// The renderer's sends and the link's takes count alike: a command
+    /// sent before tick `now` is drained into `now + INPUT_DELAY`, and only
+    /// once that tick has run is it acknowledged, kept or (a replay's
+    /// viewer's) dropped. Nothing ticks while paused: nothing is acked.
+    #[test]
+    fn local_commands_are_acked_once_their_tick_runs() {
+        let (tx, mut link) = channel();
+        let mut stream = CommandStream::default();
+        tx.send(cmd(1)).unwrap();
+        tx.send(cmd(1)).unwrap();
+        assert_eq!(tx.sent(), 2);
+        assert_eq!(link.acked(100), 0, "not taken yet (a paused game)");
+        link.drain_into(&mut stream, 5, 0, None, |_| true);
+        assert_eq!(link.acked(5), 0, "runs on 6");
+        assert_eq!(link.acked(6), 2);
+        // A replay drops the viewer's: acked on the tick they'd have run.
+        tx.send(cmd(1)).unwrap();
+        link.drain_into(&mut stream, 6, 0, None, |_| false);
+        assert_eq!((link.acked(6), link.acked(7)), (2, 3));
+        // Networked: held, then sent as tick 12's turn.
+        tx.send(cmd(1)).unwrap();
+        assert_eq!(link.drain(None).len(), 1);
+        assert_eq!(link.acked(11), 3, "held back: not scheduled yet");
+        link.mark_scheduled(12);
+        assert_eq!((link.acked(11), link.acked(12)), (3, 4));
+    }
+
+    /// An order still in the channel (a paused game's) goes where it was
+    /// dragged to since; one the sim has taken doesn't.
+    #[test]
+    fn an_order_not_yet_taken_can_be_moved() {
+        let (tx, mut link) = channel();
+        tx.send(cmd(1)).unwrap();
+        assert_eq!(link.drain(None).len(), 1);
+        for _ in 0..3 {
+            tx.send(cmd(1)).unwrap();
+        }
+        let to = |x: i32| CommandTarget::Ground(FxVec3 { x: Fx::from_num(x), ..FxVec3::default() });
+        assert!(!tx.amend(1..=2, to(1)), "the first is taken");
+        assert!(tx.amend(2..=3, to(2)) && tx.amend(3..=3, to(3)));
+        let taken: Vec<CommandTarget> = link.drain(None).into_iter().map(|c| c.target).collect();
+        assert_eq!(taken, [to(2), to(3), cmd(1).target]);
+        assert!(!tx.amend(4..=4, to(4)));
+    }
+
+    /// In lockstep with a headless interface the sim takes only the
+    /// commands it was told of; later ones wait for a later tick.
+    #[test]
+    fn a_limit_holds_back_commands_past_it() {
+        let (tx, mut link) = channel();
+        let mut stream = CommandStream::default();
+        for _ in 0..3 {
+            tx.send(cmd(1)).unwrap();
+        }
+        link.drain_into(&mut stream, 5, 0, Some(2), |_| true);
+        assert_eq!(stream.take_due(6).len(), 2);
+        link.drain_into(&mut stream, 6, 0, Some(2), |_| true);
+        assert!(stream.is_empty(), "the third is past the limit");
+        link.drain_into(&mut stream, 7, 0, Some(3), |_| true);
+        assert_eq!(stream.take_due(8).len(), 1);
+    }
 
     fn cmd(army: u32) -> PlayerCommand {
         PlayerCommand {
@@ -398,10 +612,11 @@ mod tests {
             blueprint: None,
             count: 0,
             toggle: None,
-            script: Vec::new(),
+            script: None,
             callback: None,
             category: None,
             retarget: None,
+            spawn: None,
         }
     }
 
@@ -410,6 +625,9 @@ mod tests {
         for c in [
             cmd(1),
             PlayerCommand { kind: CommandKind::Attack, target: CommandTarget::Entity(77), formation: None, facing: None, queue: false, ..cmd(2) },
+            // A held right button's formation placements.
+            PlayerCommand { kind: CommandKind::FormMove, formation: Some("GrowthFormation".into()), facing: Some(-179), ..cmd(1) },
+            PlayerCommand { kind: CommandKind::FormAggressiveMove, formation: Some("AttackFormation".into()), facing: Some(180), queue: false, ..cmd(1) },
             PlayerCommand { kind: CommandKind::Stop, target: CommandTarget::None, units: vec![], ..cmd(3) },
             PlayerCommand { kind: CommandKind::BuildFactory, target: CommandTarget::None, blueprint: Some("uel0101".into()), count: 5, ..cmd(1) },
             PlayerCommand { kind: CommandKind::Stop, toggle: Some(Toggle::ScriptBit(3, true)), ..cmd(1) },
@@ -421,7 +639,17 @@ mod tests {
             PlayerCommand { kind: CommandKind::Stop, units: vec![], toggle: Some(Toggle::GameSpeed(-3)), ..cmd(1) },
             PlayerCommand { kind: CommandKind::Stop, units: vec![], toggle: Some(Toggle::GameSpeed(4)), ..cmd(1) },
             PlayerCommand { kind: CommandKind::Stop, units: vec![], target: CommandTarget::Ground(FxVec3 { x: Fx::from_num(3), y: Fx::ZERO, z: Fx::from_num(-7) }), retarget: Some(41), ..cmd(1) },
-            PlayerCommand { kind: CommandKind::Script, script: vec![("Enhancement".into(), "AdvancedEngineering".into()), ("TaskName".into(), "EnhanceTask".into())], ..cmd(1) },
+            PlayerCommand { kind: CommandKind::Script, script: Some(strings(&[("Enhancement", "AdvancedEngineering"), ("TaskName", "EnhanceTask")])), ..cmd(1) },
+            // A targeted script order (`VerifyScriptCommand`'s table).
+            PlayerCommand {
+                kind: CommandKind::Script,
+                script: Some(LuaData::Table(vec![
+                    (LuaData::string("Location"), LuaData::Table(vec![(LuaData::number(1.0), LuaData::number(12.5)), (LuaData::number(2.0), LuaData::number(0.1))])),
+                    (LuaData::string("TaskName"), LuaData::string("TargetLocation")),
+                    (LuaData::string("UserValidated"), LuaData::Bool(true)),
+                ])),
+                ..cmd(1)
+            },
             PlayerCommand {
                 kind: CommandKind::Stop,
                 callback: Some(SimCallback {
@@ -434,15 +662,16 @@ mod tests {
             // Text a peer must read back exactly (a mod's names).
             PlayerCommand {
                 kind: CommandKind::Script,
-                script: vec![("Enhancement".into(), "Shield Upgrade;x=1 50%".into()), ("".into(), "-".into()), ("Name".into(), "tab\there é".into())],
+                script: Some(strings(&[("", "-"), ("Enhancement", "Shield Upgrade;x=1 50%"), ("Name", "tab\there é")])),
                 ..cmd(1)
             },
             PlayerCommand { kind: CommandKind::FormMove, formation: Some("Attack Formation".into()), blueprint: Some("".into()), ..cmd(1) },
             PlayerCommand { kind: CommandKind::FormMove, formation: Some("-".into()), blueprint: Some("%".into()), ..cmd(1) },
+            PlayerCommand { kind: CommandKind::Stop, units: vec![], blueprint: Some("uel0201".into()), spawn: Some(3), ..cmd(1) },
         ] {
             let s = Scheduled { tick: 12, client: 1, seq: 3, command: c };
             let line = encode(&s);
-            assert_eq!(line.split_whitespace().count(), 17, "{line}");
+            assert_eq!(line.split_whitespace().count(), 18, "{line}");
             assert_eq!(decode(&line).unwrap(), s);
         }
         assert!(decode("1 2 3").is_err());
@@ -454,12 +683,18 @@ mod tests {
         let cat = PlayerCommand { kind: CommandKind::TransportUnloadSpecificUnits, category: Some("TECH1 * LAND 100%".into()), ..cmd(1) };
         let s = Scheduled { tick: 12, client: 1, seq: 3, command: cat };
         let line = encode(&s);
-        assert_eq!(line.split_whitespace().count(), 17, "{line}");
+        assert_eq!(line.split_whitespace().count(), 18, "{line}");
         assert_eq!(decode(&line).unwrap(), s);
         assert!(decode("12 1 3 1 25 0 - - e5 4,9 - 0 - - - TECH1%20*%20LAND").unwrap().command.category == Some("TECH1 * LAND".into()));
         assert!(decode("12 1 3 1 2 1 - - e5 4,9").unwrap().command.category.is_none(), "older lines have no category");
+        assert_eq!(
+            decode("12 1 3 1 23 0 - - - 4 - 0 - TaskName=EnhanceTask;Enhancement=Shield%20Upgrade").unwrap().command.script,
+            Some(strings(&[("Enhancement", "Shield Upgrade"), ("TaskName", "EnhanceTask")])),
+            "older lines hold a script order as text pairs"
+        );
         assert!(decode("12 1 3 1 2 1 - - e5 4,9 - 0 - - - %zz").is_err(), "a bad escape fails");
         assert!(decode("12 1 3 1 2 1 - - e5 4,9 - 0 - - - -").unwrap().command.retarget.is_none(), "older lines move no command");
+        assert!(decode("12 1 3 1 2 1 - - e5 4,9 - 0 - - - - -").unwrap().command.spawn.is_none(), "older lines spawn nothing");
     }
 
     #[test]
@@ -481,7 +716,7 @@ mod tests {
         tx.send(cmd(1)).unwrap();
         tx.send(cmd(2)).unwrap();
         let mut s = CommandStream::default();
-        link.drain_into(&mut s, 10, 2, |_| true);
+        link.drain_into(&mut s, 10, 2, None, |_| true);
         assert!(s.take_due(10).is_empty(), "not before the delay");
         let due = s.take_due(10 + INPUT_DELAY);
         assert_eq!(due.iter().map(|d| (d.client, d.seq, d.command.army)).collect::<Vec<_>>(), vec![(2, 0, 1), (2, 1, 2)]);

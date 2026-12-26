@@ -168,13 +168,14 @@ fn workers() -> u32 {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8) as u32)
 }
 
-fn compress(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+/// zstd on its own (a full keyframe; save games).
+pub fn compress(raw: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut c = zstd::bulk::Compressor::new(LEVEL)?;
     c.set_parameter(zstd::zstd_safe::CParameter::NbWorkers(workers()))?;
     c.compress(raw)
 }
 
-fn decompress(body: &[u8]) -> std::io::Result<Vec<u8>> {
+pub fn decompress(body: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut d = zstd::stream::Decoder::new(body)?;
     let mut out = Vec::new();
     std::io::Read::read_to_end(&mut d, &mut out)?;

@@ -20,7 +20,8 @@ says "Different versions" and what differs.
 
 Windows
 -------
-Unzip anywhere and run rts-core-engine.exe.
+Unzip anywhere and run rts-core-engine.exe. Keep dxcompiler.dll beside it:
+DirectX 12 compiles its shaders with it (without it, DirectX 12 starts slowly).
 
 If you have the FAF client and Forged Alliance on Steam, it finds both by
 itself. Otherwise it asks for the folders the first time and remembers them.
@@ -65,6 +66,25 @@ client doesn't run on Linux: use a FAF release zip from GitHub (the same
 one as the people you play with).
 
 
+FAF, LOUD or the base game
+--------------------------
+The program runs FAF's game code unless told otherwise. The "Play" files
+beside it start it on one of four:
+
+    Play FAF          FAF's game code (the same as starting the program)
+    Play Base Game    Forged Alliance's own game code. The campaign only
+                      works on this one: FAF turns it off.
+    Play FAF Co-op    FAF's co-op: the campaign missions, alone or with
+                      friends, from the skirmish lobby (needs the FAF
+                      client to have started a Co-op game once)
+    Play LOUD         LOUD, installed into the Forged Alliance folder as
+                      LOUD's installer puts it (Forged Alliance/LOUD)
+
+They're .bat files on Windows, .command on macOS (the first time, right-click
+and choose Open, as for the app) and .sh on Linux. From a terminal it's
+--game-type faf, faf-coop-campaigns, base or loud.
+
+
 Where things are
 ----------------
 The log, game.log, is written beside rts-core-engine.exe (macOS: beside
@@ -79,6 +99,9 @@ terminal, --game-dir <folder> and --fa <folder> set them for one run, and
 --help lists every option. --fa is FAF's game code only: a folder of your
 own maps and mods (with maps and / or mods folders inside) goes to
 --vault <folder>.
+
+The stress-tests folder holds big battles for seeing how fast the engine
+runs on your machine: its README.txt has the commands.
 
 
 Licence

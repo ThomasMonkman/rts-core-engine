@@ -11,13 +11,18 @@
 //!   cursor and what the selection can do together (moho's, see
 //!   `selection_order`): attack an enemy, capture, reclaim, load, repair a
 //!   unit being built, guard a friendly unit, else move. Every unit
-//!   beelines for the target (FAF's UI only ever sends `RULEUCC_Move`):
-//!   hand-issued orders never form up. Shift queues.
+//!   beelines for the target: a click's orders never form up. Shift queues.
+//! - Holding the right button places a formation (moho's formation drag,
+//!   [`FORMATION_PREVIEW_DELAY`]): its preview shows round the press point
+//!   facing away from the selection; moving the mouse turns it to face the
+//!   cursor, a left click while held switches formation (Attack <->
+//!   Growth, kept for the next one), and letting go moves the selection
+//!   there in that formation (`FormMove`; Alt: `FormAggressiveMove`).
 //! - Ctrl+0-9 sets a control group, 0-9 recalls it, pressed twice it centres the camera.
 //! - H stops; T and P arm attack-move and patrol for the next click (Alt+right
 //!   click is attack-move too); Esc cancels or clears.
 
-use std::sync::mpsc::Sender;
+use crate::engine::sim::input::OrderSender;
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
@@ -25,16 +30,18 @@ use winit::keyboard::KeyCode;
 
 use crate::engine::sim::command::{CommandKind, CommandTarget};
 use crate::engine::sim::input::PlayerCommand;
+use crate::engine::sim::lua_data::LuaData;
 use crate::engine::sim::math::FxVec3;
 use crate::engine::snapshot::{caps, EntityView, ViewKind};
 use crate::render::world::World;
 
-/// Formations F cycles through (`formations.lua` names; `None` = none).
-/// Unused for now: hand-issued orders always go out plain (FAF's UI only
-/// ever sends `RULEUCC_Move`), so this is reserved for a future formation
-/// control. Kept (with the `PlayerCommand` fields) so the replay format is
-/// stable.
-pub const FORMATIONS: [Option<&str>; 3] = [Some("AttackFormation"), Some("GrowthFormation"), None];
+/// The formations a held right button's left click cycles through:
+/// FAF's `SurfaceFormations` (`AirFormations` and `ComboFormations` are the
+/// same two). Moho counts them with `FORMATION_GetNumScripts`, cycles with
+/// `(index + 1) % count` (MohoEngine.dll 0x10400940) and keeps the index
+/// for the next drag (`PickBestFinalFormationIndex`, -1 in FAF: the last
+/// used), starting at the first.
+pub const FORMATIONS: [&str; 2] = ["AttackFormation", "GrowthFormation"];
 
 /// Pixels a press must move to count as a drag.
 const DRAG_PIXELS: f64 = 8.0;
@@ -42,8 +49,10 @@ const DRAG_PIXELS: f64 = 8.0;
 /// starts (its countdown at the session's formation-drag object +0x5c,
 /// reset to 0.5 at 0x10400040 and run down by the system timer at
 /// 0x104007c0); from then the right-click order offers no guard
-/// (0x103e816c).
-const FORMATION_PREVIEW_DELAY: Duration = Duration::from_millis(500);
+/// (0x103e816c), and a move let go is a formation move (0x103e92b6). A
+/// left click while held shows it at once (0x10400940 zeroes the
+/// countdown).
+pub const FORMATION_PREVIEW_DELAY: Duration = Duration::from_millis(500);
 const DOUBLE: Duration = Duration::from_millis(350);
 /// Units of a blueprint with no caps (unknown): what most units can do.
 const DEFAULT_CAPS: u16 = caps::MOVE | caps::ATTACK | caps::STOP | caps::GUARD | caps::PATROL;
@@ -141,11 +150,11 @@ pub struct PlayerControl {
     pub selection: Vec<u32>,
     groups: [Vec<u32>; 10],
     pub mode: Mode,
-    /// Index into [`FORMATIONS`]. Reserved: the sim ignores it for
-    /// hand-issued orders (they always go out plain).
+    /// Index into [`FORMATIONS`]: the formation the next held right button
+    /// places (kept between drags, as moho's).
     pub formation: usize,
-    /// When F last changed `formation` (the cursor hint shows it a moment).
-    pub formation_changed: Option<std::time::Instant>,
+    /// The held right button's formation drag (from its press).
+    drag: Option<FormationDrag>,
     /// Left press (box selection start), screen px.
     pub left_press: Option<(f64, f64)>,
     /// Right press: screen px and the ground under it (order target).
@@ -159,7 +168,7 @@ pub struct PlayerControl {
     pub switch_right_click: bool,
     last_click: Option<(Instant, u32)>,
     last_group: Option<(Instant, usize)>,
-    orders: Option<Sender<PlayerCommand>>,
+    orders: Option<OrderSender>,
     pub markers: Vec<Marker>,
     /// Camera centre requested by a double-tapped group (x, z).
     pub focus: Option<(f32, f32)>,
@@ -176,9 +185,86 @@ pub struct Issued {
     /// Shift-queued (FAF's `Clear` is the opposite).
     pub queue: bool,
     pub blueprint: Option<String>,
+    /// How many of it (a factory's build).
+    pub count: u32,
     pub units: Vec<u32>,
+    /// Not an order: a setting that edits its units' build queues
+    /// (`Toggle::BuildCount`), in its place among the orders.
+    pub toggle: Option<crate::engine::sim::input::Toggle>,
     /// A script order's `LuaParams` (`TaskName`, `Enhancement`, ...).
-    pub script: Vec<(String, String)>,
+    pub script: Option<LuaData>,
+    /// Commands sent by then, this one's included (`OrderSender::sent`): a
+    /// snapshot whose `local_acked` reaches it has had its tick run.
+    pub sent: u64,
+    /// How many of those are this order (one per army of its units).
+    pub commands: u64,
+}
+
+/// The held right button's formation placement (moho's session formation
+/// info, MohoEngine.dll 0x10400420): set up on the press, shown once held
+/// [`FORMATION_PREVIEW_DELAY`] (or at once after a left click), committed
+/// on the release as one order. Nothing here reaches the sim before then.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormationDrag {
+    /// The selection's units that move, id order, where they were on the
+    /// press and the way they faced (radians, 0 = +z): the preview's layout
+    /// is made once from these.
+    pub units: Vec<(u32, [f32; 3], f32)>,
+    /// The press point: the formation's centre.
+    pub anchor: Vec3,
+    /// Whole degrees the formation faces (0 = south / +z, 90 = east): from
+    /// the units' centre to the anchor until the mouse turns it.
+    pub facing: i32,
+    /// Shown at once (a left click while held), else after the delay.
+    shown_now: bool,
+}
+
+/// What a formation drag shows: `formation` laid out for `units` round
+/// `anchor` facing `facing` (see [`FormationDrag`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormationPreviewRequest {
+    pub units: Vec<(u32, [f32; 3], f32)>,
+    pub formation: &'static str,
+    pub anchor: Vec3,
+    pub facing: i32,
+}
+
+/// Tells the interface of each order given (moho's `OnCommandIssued`; FAF
+/// ends command mode there unless it was shift-queued) and each build queue
+/// edit, in the order given, then of the shown build queue once. True when
+/// what a selected unit may build changed (`UserVm::update_units`).
+pub fn tell_issued(vm: &rts_core_engine::ui::UserVm, issued: &[Issued]) -> bool {
+    let mut changed = false;
+    for o in issued {
+        if let Some(crate::engine::sim::input::Toggle::BuildCount(index, delta)) = o.toggle {
+            match vm.build_count_changed(&o.units, index, delta, o.sent) {
+                Ok(c) => changed |= c,
+                Err(e) => tracing::warn!("UI build count: {e}"),
+            }
+            continue;
+        }
+        match vm.command_issued(o.kind, o.target, o.queue, o.blueprint.as_deref(), o.count, &o.units, o.script.as_ref(), o.sent) {
+            Ok(c) => changed |= c,
+            Err(e) => {
+                tracing::warn!("UI OnCommandIssued: {e}");
+                if !o.queue {
+                    let _ = vm.end_command_mode(true);
+                }
+            }
+        }
+    }
+    if !issued.is_empty()
+        && let Err(e) = vm.check_queue()
+    {
+        tracing::warn!("UI build queue: {e}");
+    }
+    changed
+}
+
+/// The heading (radians, 0 = +z) of rotation `[x, y, z, w]`: where its +z
+/// points on the ground, as the sim's `FxQuat::heading`.
+fn heading_of([x, y, z, w]: [f32; 4]) -> f32 {
+    (2.0 * (x * z + w * y)).atan2(1.0 - 2.0 * (x * x + y * y))
 }
 
 fn sorted(mut v: Vec<u32>) -> Vec<u32> {
@@ -273,7 +359,7 @@ pub enum SessionEnd {
 }
 
 impl PlayerControl {
-    pub fn new(player: Option<u32>, select: Vec<u32>, orders: Option<Sender<PlayerCommand>>) -> Self {
+    pub fn new(player: Option<u32>, select: Vec<u32>, orders: Option<OrderSender>) -> Self {
         Self {
             player,
             view_only: false,
@@ -281,7 +367,7 @@ impl PlayerControl {
             groups: Default::default(),
             mode: Mode::Normal,
             formation: 0,
-            formation_changed: None,
+            drag: None,
             left_press: None,
             right_press: None,
             right_pressed_at: None,
@@ -316,19 +402,76 @@ impl PlayerControl {
         }
     }
 
-    /// The hint by the cursor: the click a mode waits for, or the
-    /// formation just picked (for a moment).
+    /// The hint by the cursor: the click a mode waits for. (A formation
+    /// being placed shows as its preview alone, as in the base game.)
     pub fn cursor_hint(&self) -> Option<String> {
         match self.mode {
-            Mode::AttackMove => return Some("attack-move: click a target".into()),
-            Mode::Patrol => return Some("patrol: click a point".into()),
-            Mode::Normal => {}
+            Mode::AttackMove => Some("attack-move: click a target".into()),
+            Mode::Patrol => Some("patrol: click a point".into()),
+            Mode::Normal => None,
         }
-        self.formation_changed.filter(|t| t.elapsed().as_secs_f32() < 1.5).map(|_| format!("formation: {}", self.formation_name()))
     }
 
     pub fn formation_name(&self) -> &'static str {
-        FORMATIONS[self.formation].unwrap_or("NoFormation")
+        FORMATIONS[self.formation % FORMATIONS.len()]
+    }
+
+    /// The right button is held (a formation drag is set up).
+    pub fn right_held(&self) -> bool {
+        self.right_press.is_some()
+    }
+
+    /// The held right button's formation preview shows: held
+    /// [`FORMATION_PREVIEW_DELAY`], or a left click since the press. Moho
+    /// lays out a formation only for two or more units.
+    pub fn formation_shown(&self) -> bool {
+        self.right_press.is_some()
+            && self.drag.as_ref().is_some_and(|d| d.units.len() >= 2 && (d.shown_now || self.right_pressed_at.is_some_and(|t| t.elapsed() >= FORMATION_PREVIEW_DELAY)))
+    }
+
+    /// What the formation preview shows now, while it shows.
+    pub fn formation_preview(&self) -> Option<FormationPreviewRequest> {
+        let d = self.drag.as_ref().filter(|_| self.formation_shown())?;
+        Some(FormationPreviewRequest { units: d.units.clone(), formation: self.formation_name(), anchor: d.anchor, facing: d.facing })
+    }
+
+    /// Tests: the right button has been held `by` longer.
+    #[cfg(test)]
+    pub(crate) fn age_right_press(&mut self, by: Duration) {
+        self.right_pressed_at = self.right_pressed_at.and_then(|t| t.checked_sub(by));
+    }
+
+    /// A formation drag from `anchor` for the selection's units that move
+    /// (as the order will be given: those the player commands).
+    fn start_drag(&self, scene: &World, anchor: Vec3) -> FormationDrag {
+        let units: Vec<(u32, [f32; 3], f32)> = self
+            .selection
+            .iter()
+            .filter_map(|&id| Self::view(scene, id))
+            .filter(|e| e.kind == ViewKind::Unit && self.commandable(scene, e) && Self::caps_of(scene, e) & caps::MOVE != 0)
+            .map(|e| (e.id, e.position, heading_of(e.rotation)))
+            .collect();
+        // Facing away from the units' centre (moho's `COORDS_Orient` of
+        // anchor - centre, 0x10400675).
+        let n = units.len().max(1) as f32;
+        let centre = units.iter().fold(Vec3::ZERO, |c, (_, p, _)| c + Vec3::from_array(*p) / n);
+        let facing = if units.is_empty() || (anchor - centre).truncate().length_squared() == 0.0 { 0 } else { facing_degrees(centre, anchor) };
+        FormationDrag { units, anchor, facing, shown_now: false }
+    }
+
+    /// The mouse at `at` while the preview shows turns the formation to
+    /// face it from the anchor (moho re-aims on every move, 0x104008c9;
+    /// ours not within [`DRAG_PIXELS`] of the press, where a hand's tremor
+    /// would spin it).
+    pub fn aim_drag(&mut self, scene: &World, at: (f64, f64)) {
+        let shown = self.formation_shown();
+        let (Some((press, _)), Some(d)) = (self.right_press, self.drag.as_mut()) else { return };
+        if !shown || (at.0 - press.0).hypot(at.1 - press.1) <= DRAG_PIXELS {
+            return;
+        }
+        if let Some(to) = scene.ground_at(at.0 as f32, at.1 as f32).filter(|to| (*to - d.anchor).truncate().length_squared() > 0.0) {
+            d.facing = facing_degrees(d.anchor, to);
+        }
     }
 
     fn caps_of(scene: &World, e: &EntityView) -> u16 {
@@ -339,7 +482,7 @@ impl PlayerControl {
     }
 
     /// Cargo-slot classes of `e`'s model (bit `class - 1`): where the sim's
-    /// `free_slots` finds a bone to board into.
+    /// `transport::assign_slot` finds a bone to board into.
     fn slot_mask(scene: &World, e: &EntityView) -> u8 {
         scene.blueprint_transport.as_ref().and_then(|t| t.get(e.blueprint as usize)).map_or(0, |&(s, _, _)| s)
     }
@@ -363,19 +506,30 @@ impl PlayerControl {
         if v & 0x80 != 0 && e.build < 1.0 { 6 } else { (v & 0x7f).max(1) }
     }
 
-    fn view(scene: &World, id: u32) -> Option<&EntityView> {
-        scene.entities().binary_search_by_key(&id, |e| e.id).ok().map(|i| &scene.entities()[i])
+    /// Entity `id` as this frame draws it.
+    fn view(scene: &World, id: u32) -> Option<EntityView> {
+        scene.entity(id)
     }
 
-    /// Can the player give orders to `e`?
-    fn commandable(&self, e: &EntityView) -> bool {
+    /// A unit or structure of the player's army (an observer's: any army's)
+    /// that isn't inside its factory, while not viewing as one army: what a
+    /// box selects.
+    fn in_reach(&self, e: &EntityView) -> bool {
         !self.view_only && matches!(e.kind, ViewKind::Unit | ViewKind::Structure) && !e.in_builder && e.army != 0 && self.player.is_none_or(|p| p == e.army)
+    }
+
+    /// Can the player order `e`? An observer only with cheats on: without,
+    /// the sim refuses every command of theirs (moho's `OkayToMessWith`),
+    /// so none is sent and the interface's queue edits, pauses and builds
+    /// on a selected AI factory do nothing (#255).
+    fn commandable(&self, scene: &World, e: &EntityView) -> bool {
+        self.in_reach(e) && (self.player.is_some() || scene.cheats)
     }
 
     /// Can the player give orders to unit `id` (an ally's waypoints show,
     /// but aren't the player's to drag)?
     pub fn commands(&self, scene: &World, id: u32) -> bool {
-        Self::view(scene, id).is_some_and(|e| self.commandable(e))
+        Self::view(scene, id).is_some_and(|e| self.commandable(scene, &e))
     }
 
     /// Structure `from` finished upgrading into `to`: selected or grouped,
@@ -393,7 +547,7 @@ impl PlayerControl {
     /// units still being built in a factory (however they got there: the
     /// interface's `SelectUnits`, a hotkey, a control group).
     pub fn prune(&mut self, scene: &World) {
-        if scene.entities().is_empty() {
+        if scene.latest_entities().is_empty() {
             return;
         }
         // (A killed unit still falling or sinking is gone too.)
@@ -408,6 +562,16 @@ impl PlayerControl {
 
     pub fn handle(&mut self, scene: &mut World, ev: Event, mods: Mods, cursor: Option<(f64, f64)>) {
         match ev {
+            // A left click while the right button is held switches the
+            // formation and shows it at once (moho's world view on a left
+            // press or double click while its formation drag is set up,
+            // 0x104354b0 / 0x10435597 -> 0x10400940).
+            Event::LeftDown(..) if self.right_press.is_some() && self.drag.is_some() => {
+                self.formation = (self.formation + 1) % FORMATIONS.len();
+                if let Some(d) = self.drag.as_mut() {
+                    d.shown_now = true;
+                }
+            }
             Event::LeftDown(x, y) => {
                 if self.mode != Mode::Normal && !self.selection.is_empty() {
                     let kind = if self.mode == Mode::AttackMove { CommandKind::AggressiveMove } else { CommandKind::Patrol };
@@ -439,20 +603,23 @@ impl PlayerControl {
                 if let Some(g) = scene.ground_at(x as f32, y as f32) {
                     self.right_press = Some(((x, y), g));
                     self.right_pressed_at = Some(Instant::now());
+                    self.drag = Some(self.start_drag(scene, g));
                 }
             }
             Event::RightUp(x, y) => {
-                let Some((start, ground)) = self.right_press.take() else { return };
-                let facing = ((x - start.0).hypot(y - start.1) > DRAG_PIXELS * 2.0)
-                    .then(|| scene.ground_at(x as f32, y as f32))
-                    .flatten()
-                    .map(|to| facing_degrees(ground, to));
+                self.aim_drag(scene, (x, y));
+                // The formation shown is the order's (its facing as shown);
+                // without it, a plain order.
+                let formation = self.formation_shown().then(|| self.drag.as_ref().map(|d| d.facing)).flatten();
+                let Some((start, _)) = self.right_press.take() else { return };
+                self.drag = None;
                 let forced = mods.alt.then_some(CommandKind::AggressiveMove);
-                let held = self.right_pressed_at.take().is_some_and(|t| t.elapsed() >= FORMATION_PREVIEW_DELAY);
-                self.order_at(scene, start, facing, forced, mods.shift, held);
+                let held = self.right_pressed_at.take().is_some_and(|t| t.elapsed() >= FORMATION_PREVIEW_DELAY) || formation.is_some();
+                self.order_at(scene, start, formation, forced, mods.shift, held);
             }
+            Event::Move(x, y) => self.aim_drag(scene, (x, y)),
             Event::Key(k) => self.key(scene, k, mods, cursor),
-            Event::Move(..) | Event::KeyRepeat(_) | Event::Char(_) | Event::Wheel(..) => {}
+            Event::KeyRepeat(_) | Event::Char(_) | Event::Wheel(..) => {}
         }
     }
 
@@ -500,10 +667,6 @@ impl PlayerControl {
             }
             KeyCode::KeyT if !self.selection.is_empty() => self.mode = Mode::AttackMove,
             KeyCode::KeyP if !self.selection.is_empty() => self.mode = Mode::Patrol,
-            KeyCode::KeyF => {
-                self.formation = (self.formation + 1) % FORMATIONS.len();
-                self.formation_changed = Some(std::time::Instant::now());
-            }
             _ => {}
         }
     }
@@ -519,7 +682,7 @@ impl PlayerControl {
 
     fn click_select(&mut self, scene: &World, at: (f64, f64), add: bool) {
         let picked = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id)).filter(|e| matches!(e.kind, ViewKind::Unit | ViewKind::Structure));
-        let Some(e) = picked.copied() else {
+        let Some(e) = picked else {
             if !add {
                 self.selection.clear();
             }
@@ -546,9 +709,9 @@ impl PlayerControl {
 
     /// Entities whose position projects inside the world view at window
     /// point `at`.
-    fn on_screen<'a>(&'a self, scene: &'a World, at: (f64, f64)) -> impl Iterator<Item = &'a EntityView> + 'a {
+    fn on_screen<'a>(&'a self, scene: &'a World, at: (f64, f64)) -> impl Iterator<Item = EntityView> + 'a {
         let view = scene.view_at(at.0 as f32, at.1 as f32);
-        scene.entities().iter().filter(move |e| {
+        scene.drawn().filter(move |e| {
             view.and_then(|(v, c)| Some((v, v.project(c, Vec3::from_array(e.position))?))).is_some_and(|(v, [x, y])| x >= v.rect[0] && y >= v.rect[1] && x <= v.rect[2] && y <= v.rect[3])
         })
     }
@@ -575,10 +738,9 @@ impl PlayerControl {
         let ((nx0, ny0), (nx1, ny1)) = (ndc(lx0, ly0), ndc(lx1, ly1));
         let volume = rect_volume(cam.view_proj().inverse(), [nx0, ny0, nx1, ny1]);
         let picks = scene.blueprint_pick.as_deref();
-        let inside: Vec<&EntityView> = scene
-            .entities()
-            .iter()
-            .filter(|e| self.commandable(e) && !scene.unselectable(e))
+        let inside: Vec<EntityView> = scene
+            .drawn()
+            .filter(|e| self.in_reach(e) && !scene.unselectable(e))
             .filter(|e| {
                 let bounds = scene.mesh_bounds.get(e.mesh as usize).copied().flatten();
                 let pick = picks.and_then(|p| p.get(e.blueprint as usize).copied()).unwrap_or([0.0, 0.5, 1.0, 1.0, 1.0]);
@@ -609,9 +771,9 @@ impl PlayerControl {
     /// the entity there if any selected unit would give one, else the first
     /// unit's order to the ground.
     pub fn right_click_order(&self, scene: &World, at: (f64, f64)) -> Option<CommandKind> {
-        let target = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id)).copied();
-        let units: Vec<EntityView> = self.selection.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(e)).copied().collect();
-        let held = self.right_pressed_at.is_some_and(|t| t.elapsed() >= FORMATION_PREVIEW_DELAY);
+        let target = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id));
+        let units: Vec<EntityView> = self.selection.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(scene, e)).collect();
+        let held = self.right_pressed_at.is_some_and(|t| t.elapsed() >= FORMATION_PREVIEW_DELAY) || self.formation_shown();
         self.selection_order(scene, &units, target.as_ref(), held).map(|o| o.0)
     }
 
@@ -723,7 +885,8 @@ impl PlayerControl {
             }
             // Factories (all of the selection) onto a ferry beacon: the units
             // they build wait there (0x103e6970; sent as a factory command).
-            if beacon && units.iter().all(|u| Self::order_categories(scene, u) & oc::FACTORY != 0) {
+            // (Not with nothing selected: no cursor over a beacon then.)
+            if beacon && !units.is_empty() && units.iter().all(|u| Self::order_categories(scene, u) & oc::FACTORY != 0) {
                 return on(CommandKind::TransportLoadUnits);
             }
             // The transport picks it up: moho's 0x103e6580, a selected
@@ -770,15 +933,21 @@ impl PlayerControl {
         move_order
     }
 
-    fn order_at(&mut self, scene: &World, at: (f64, f64), facing: Option<i32>, forced: Option<CommandKind>, queue: bool, held: bool) {
+    /// The order of a click at `at` (`forced`: an armed mode's, else the
+    /// selection's right-click order). `formation`: the facing of the
+    /// formation the held right button showed; a move to the ground then
+    /// goes out as a formation move in the current formation (moho's,
+    /// 0x103e92b6: two or more units and the preview shown), the order
+    /// whose final layout the preview drew. Anything else is a plain order.
+    fn order_at(&mut self, scene: &World, at: (f64, f64), formation: Option<i32>, forced: Option<CommandKind>, queue: bool, held: bool) {
         let Some(ground) = scene.ground_at(at.0 as f32, at.1 as f32) else { return };
-        let target_view = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id)).copied();
-        let units: Vec<EntityView> = self.selection.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(e)).copied().collect();
+        let target_view = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id));
+        let units: Vec<EntityView> = self.selection.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(scene, e)).collect();
         if units.is_empty() {
             return;
         }
         let ground_target = CommandTarget::Ground(FxVec3::from_f64(ground.x as f64, ground.y as f64, ground.z as f64));
-        let formation = FORMATIONS[self.formation].map(String::from);
+        let placed = formation.map(|f| (self.formation_name().to_string(), f));
         // A plain right click: one order for the whole selection, as moho
         // (`selection_order`); the sim refuses it to those that can't take
         // it (the unit under the cursor among them).
@@ -789,7 +958,10 @@ impl PlayerControl {
                 _ => ground_target,
             };
             let ids: Vec<u32> = units.iter().map(|u| u.id).collect();
-            self.send_split(scene, &ids, kind, target, queue, formation, facing, None, 0);
+            match placed {
+                Some((name, facing)) if kind == CommandKind::Move && !on_entity => self.send_split(scene, &ids, CommandKind::FormMove, target, queue, Some(name), Some(facing), None, 0),
+                _ => self.send_split(scene, &ids, kind, target, queue, None, None, None, 0),
+            }
             let at = match target_view {
                 Some(t) if on_entity => Vec3::from_array(t.position),
                 _ => ground,
@@ -801,10 +973,10 @@ impl PlayerControl {
         // order is the mode's, 0x103e8420), the whole selection's.
         if forced == Some(CommandKind::Patrol) {
             let ids: Vec<u32> = units.iter().map(|u| u.id).collect();
-            self.send_split(scene, &ids, CommandKind::Patrol, ground_target, queue, formation, facing, None, 0);
+            self.send_split(scene, &ids, CommandKind::Patrol, ground_target, queue, None, None, None, 0);
             self.markers.push(Marker { at: ground, kind: CommandKind::Patrol, when: Instant::now() });
         } else {
-            self.attack_mode(scene, &units, target_view, ground, queue, formation, facing);
+            self.attack_mode(scene, &units, target_view, ground, queue, placed);
         }
     }
 
@@ -814,21 +986,38 @@ impl PlayerControl {
     /// those that can't, an ally's units among them); on the ground the
     /// selection splits (0x103e7960): units that can move and aren't on
     /// ground fire (fire state 2, UserUnit +0x1b8) attack-move there, the
-    /// rest attack the ground.
+    /// rest attack the ground. With `formation` (a held right button's,
+    /// name and facing) the movers form up there (`FormAggressiveMove`).
+    ///
+    /// Ours, not measured (the real game's clicks couldn't be probed):
+    /// - a click whose pick finds only a prop (a tree, a rock) counts as a
+    ///   click on the ground there. The real game's aircraft drop an attack
+    ///   on a prop at once and its tanks shoot the tree (FAF probe
+    ///   probe_rf_combat), neither of which a player clicking at a bomber
+    ///   over a forest means;
+    /// - factories take the attack-move as their rally (a factory command,
+    ///   `api::player_input`), as a right click's move does, rather than an
+    ///   attack on the ground they can't carry out: their units roll off
+    ///   attack-moving.
     #[allow(clippy::too_many_arguments)]
-    fn attack_mode(&mut self, scene: &World, units: &[EntityView], target: Option<EntityView>, ground: Vec3, queue: bool, formation: Option<String>, facing: Option<i32>) {
+    fn attack_mode(&mut self, scene: &World, units: &[EntityView], target: Option<EntityView>, ground: Vec3, queue: bool, formation: Option<(String, i32)>) {
+        use crate::engine::snapshot::order_categories as oc;
         use crate::engine::snapshot::order_flags as of;
-        if let Some(t) = target {
+        if let Some(t) = target.filter(|t| t.kind != ViewKind::Prop) {
             let ids: Vec<u32> = units.iter().map(|u| u.id).collect();
             self.send_split(scene, &ids, CommandKind::Attack, CommandTarget::Entity(t.id), queue, None, None, None, 0);
             self.markers.push(Marker { at: Vec3::from_array(t.position), kind: CommandKind::Attack, when: Instant::now() });
             return;
         }
         let at = CommandTarget::Ground(FxVec3::from_f64(ground.x as f64, ground.y as f64, ground.z as f64));
-        let (movers, firers): (Vec<&EntityView>, Vec<&EntityView>) = units.iter().partition(|u| u.kind == ViewKind::Unit && u.order_flags & of::GROUND_FIRE == 0);
+        let factory = |u: &EntityView| u.kind == ViewKind::Structure && Self::order_categories(scene, u) & oc::FACTORY != 0;
+        let (movers, firers): (Vec<&EntityView>, Vec<&EntityView>) = units.iter().partition(|u| (u.kind == ViewKind::Unit && u.order_flags & of::GROUND_FIRE == 0) || factory(u));
         let ids = |v: &[&EntityView]| v.iter().map(|u| u.id).collect::<Vec<u32>>();
         if !movers.is_empty() {
-            self.send_split(scene, &ids(&movers), CommandKind::AggressiveMove, at, queue, formation, facing, None, 0);
+            match formation {
+                Some((name, facing)) => self.send_split(scene, &ids(&movers), CommandKind::FormAggressiveMove, at, queue, Some(name), Some(facing), None, 0),
+                None => self.send_split(scene, &ids(&movers), CommandKind::AggressiveMove, at, queue, None, None, None, 0),
+            }
         }
         if !firers.is_empty() {
             self.send_split(scene, &ids(&firers), CommandKind::Attack, at, queue, None, None, None, 0);
@@ -837,10 +1026,13 @@ impl PlayerControl {
     }
 
     /// An order from the interface's panels (stop, factory builds, upgrades,
-    /// ...) for `units` (else the selection).
-    pub fn issue_ui(&mut self, scene: &World, units: Option<&[u32]>, kind: CommandKind, blueprint: Option<&str>, count: u32, queue: bool) {
+    /// ...) for `units` (else the selection); `at`: its ground target (a
+    /// script-issued ground order's point), else none.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_ui(&mut self, scene: &World, units: Option<&[u32]>, kind: CommandKind, blueprint: Option<&str>, count: u32, queue: bool, at: Option<[f32; 3]>) {
         let ids: Vec<u32> = units.map_or_else(|| self.selection.clone(), <[u32]>::to_vec);
-        self.send_split(scene, &ids, kind, CommandTarget::None, queue, None, None, blueprint, count);
+        let target = at.map_or(CommandTarget::None, |[x, y, z]| CommandTarget::Ground(FxVec3::from_f64(x as f64, y as f64, z as f64)));
+        self.send_split(scene, &ids, kind, target, queue, None, None, blueprint, count);
     }
 
     /// `IssueDockCommand(clear)` (moho's user-side function, MohoEngine.dll
@@ -856,11 +1048,11 @@ impl PlayerControl {
     pub fn issue_dock(&mut self, scene: &World, units: Option<&[u32]>, queue: bool) {
         use crate::engine::snapshot::order_categories as oc;
         let Some(player) = self.player else { return };
-        let units: Vec<&EntityView> = units
+        let units: Vec<EntityView> = units
             .unwrap_or(&self.selection)
             .iter()
             .filter_map(|&id| Self::view(scene, id))
-            .filter(|e| self.commandable(e) && e.build >= 1.0 && Self::caps_of(scene, e) & caps::DOCK != 0)
+            .filter(|e| self.commandable(scene, e) && e.build >= 1.0 && Self::caps_of(scene, e) & caps::DOCK != 0)
             .collect();
         if units.is_empty() {
             return;
@@ -868,8 +1060,7 @@ impl PlayerControl {
         let n = units.len() as f32;
         let (cx, cz) = units.iter().fold((0.0, 0.0), |(x, z), e| (x + e.position[0] / n, z + e.position[2] / n));
         let platform = scene
-            .entities()
-            .iter()
+            .drawn()
             .filter(|p| p.army == player && matches!(p.kind, ViewKind::Unit | ViewKind::Structure) && p.build >= 1.0 && p.health > 0.0 && Self::order_categories(scene, p) & oc::AIRSTAGINGPLATFORM != 0)
             .map(|p| ((p.position[0] - cx).powi(2) + (p.position[2] - cz).powi(2), p.id))
             .fold(None, |best: Option<(f32, u32)>, c| if best.is_none_or(|b| c.0 < b.0) { Some(c) } else { best });
@@ -878,27 +1069,36 @@ impl PlayerControl {
         self.send_split(scene, &ids, CommandKind::TransportLoadUnits, CommandTarget::Entity(platform), queue, None, None, None, 0);
     }
 
-    /// A script order from the interface (an enhancement) for the selection.
-    pub fn script_ui(&mut self, scene: &World, units: Option<&[u32]>, script: Vec<(String, String)>, queue: bool) {
+    /// A script order from the interface for `units` (the selection when
+    /// none): an enhancement, or one aimed at `target` by a click in the
+    /// script command mode.
+    pub fn script_ui(&mut self, scene: &World, units: Option<&[u32]>, script: LuaData, target: CommandTarget, queue: bool) {
         let Some(tx) = &self.orders else { return };
         let ids: Vec<u32> = units.map_or_else(|| self.selection.clone(), <[u32]>::to_vec);
         let mut by_army: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
         for id in ids {
-            if let Some(e) = Self::view(scene, id).filter(|e| self.commandable(e)) {
+            if let Some(e) = Self::view(scene, id).filter(|e| self.commandable(scene, e)) {
                 by_army.entry(e.army).or_default().push(id);
             }
         }
+        let commands = by_army.len() as u64;
         let mut sent = Vec::new();
         for (army, units) in by_army {
             sent.extend_from_slice(&units);
-            let _ = tx.send(PlayerCommand { army, kind: CommandKind::Script, units, target: CommandTarget::None, queue, formation: None, facing: None, blueprint: None, count: 0, toggle: None, script: script.clone(), callback: None, category: None, retarget: None });
+            let _ = tx.send(PlayerCommand { army, kind: CommandKind::Script, units, target, queue, formation: None, facing: None, blueprint: None, count: 0, toggle: None, script: Some(script.clone()), callback: None, category: None, retarget: None, spawn: None });
         }
         // The interface hears it too: FAF queues an enhancement for the
         // construction panel's progress there (`OnScriptIssued`).
         if !sent.is_empty() {
             sent.sort_unstable();
-            self.issued.push(Issued { kind: CommandKind::Script, target: CommandTarget::None, queue, blueprint: None, units: sent, script });
+            let count = self.orders.as_ref().map_or(0, OrderSender::sent);
+            self.issued.push(Issued { kind: CommandKind::Script, target, queue, blueprint: None, count: 0, units: sent, toggle: None, script: Some(script), sent: count, commands });
         }
+    }
+
+    /// Commands sent so far (none without an order channel).
+    pub fn orders_sent(&self) -> u64 {
+        self.orders.as_ref().map_or(0, OrderSender::sent)
     }
 
     /// A unit setting from the interface (fire state, pause, toggle bit).
@@ -907,12 +1107,19 @@ impl PlayerControl {
         let ids: Vec<u32> = units.map_or_else(|| self.selection.clone(), <[u32]>::to_vec);
         let mut by_army: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
         for id in ids {
-            if let Some(e) = Self::view(scene, id).filter(|e| self.commandable(e)) {
+            if let Some(e) = Self::view(scene, id).filter(|e| self.commandable(scene, e)) {
                 by_army.entry(e.army).or_default().push(id);
             }
         }
+        let commands = by_army.len() as u64;
+        let mut sent = Vec::new();
         for (army, units) in by_army {
-            let _ = tx.send(PlayerCommand { army, kind: CommandKind::Stop, units, target: CommandTarget::None, queue: true, formation: None, facing: None, blueprint: None, count: 0, toggle: Some(toggle), script: Vec::new(), callback: None, category: None, retarget: None });
+            sent.extend_from_slice(&units);
+            let _ = tx.send(PlayerCommand { army, kind: CommandKind::Stop, units, target: CommandTarget::None, queue: true, formation: None, facing: None, blueprint: None, count: 0, toggle: Some(toggle), script: None, callback: None, category: None, retarget: None, spawn: None });
+        }
+        if matches!(toggle, crate::engine::sim::input::Toggle::BuildCount(..)) && !sent.is_empty() {
+            let number = tx.sent();
+            self.issued.push(Issued { kind: CommandKind::Stop, target: CommandTarget::None, queue: true, blueprint: None, count: 0, units: sent, toggle: Some(toggle), script: None, sent: number, commands });
         }
     }
 
@@ -922,7 +1129,18 @@ impl PlayerControl {
     pub fn sim_callback_ui(&mut self, units: Vec<u32>, callback: crate::engine::sim::input::SimCallback) {
         let Some(tx) = &self.orders else { return };
         let army = self.player.unwrap_or(0);
-        let _ = tx.send(PlayerCommand { army, kind: CommandKind::Stop, units, target: CommandTarget::None, queue: true, formation: None, facing: None, blueprint: None, count: 0, toggle: None, script: Vec::new(), callback: Some(callback), category: None, retarget: None });
+        let _ = tx.send(PlayerCommand { army, kind: CommandKind::Stop, units, target: CommandTarget::None, queue: true, formation: None, facing: None, blueprint: None, count: 0, toggle: None, script: None, callback: Some(callback), category: None, retarget: None, spawn: None });
+    }
+
+    /// The `CreateUnit` console command's unit (the spawn menu), sent as the
+    /// player's army (an observer's as none); the sim makes it only with
+    /// cheats on.
+    pub fn spawn_ui(&mut self, spawn: rts_core_engine::ui::UiSpawn) {
+        let Some(tx) = &self.orders else { return };
+        let army = self.player.unwrap_or(0);
+        let [x, y, z] = spawn.position.map(f64::from);
+        let target = CommandTarget::Ground(rts_core_engine::engine::sim::math::FxVec3::from_f64(x, y, z));
+        let _ = tx.send(PlayerCommand { army, kind: CommandKind::Stop, units: Vec::new(), target, queue: true, formation: None, facing: None, blueprint: Some(spawn.blueprint), count: 0, toggle: None, script: None, callback: None, category: None, retarget: None, spawn: Some(spawn.army) });
     }
 
     /// An order the interface armed (FAF's command mode) given by a click on
@@ -936,37 +1154,50 @@ impl PlayerControl {
             Some(fp) => snap_to_footprint(scene, ground, fp),
             None => ground,
         };
-        let under = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id)).copied();
+        let under = scene.pick(at.0 as f32, at.1 as f32).and_then(|id| Self::view(scene, id));
         let takes_entity = matches!(
             kind,
             CommandKind::Attack | CommandKind::Guard | CommandKind::Repair | CommandKind::Reclaim | CommandKind::Capture | CommandKind::TransportLoadUnits | CommandKind::TransportReverseLoadUnits
         );
+        // (An attack onto a prop is the ground there: `attack_mode`.)
         let target = match under {
-            Some(t) if takes_entity => CommandTarget::Entity(t.id),
+            Some(t) if takes_entity && !(kind == CommandKind::Attack && t.kind == ViewKind::Prop) => CommandTarget::Entity(t.id),
             _ => CommandTarget::Ground(FxVec3::from_f64(ground.x as f64, ground.y as f64, ground.z as f64)),
         };
         let ids = self.selection.clone();
-        let formation = (kind == CommandKind::Move || kind == CommandKind::Patrol || kind == CommandKind::AggressiveMove).then(|| FORMATIONS[self.formation].map(String::from)).flatten();
         // The attack mode on the ground splits the selection (moho's
         // attack command mode: [`Self::attack_mode`]).
         if kind == CommandKind::Attack && matches!(target, CommandTarget::Ground(_)) {
-            let units: Vec<EntityView> = ids.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(e)).copied().collect();
-            let formation = FORMATIONS[self.formation].map(String::from);
-            self.attack_mode(scene, &units, None, ground, queue, formation, None);
+            let units: Vec<EntityView> = ids.iter().filter_map(|&id| Self::view(scene, id)).filter(|e| self.commandable(scene, e)).collect();
+            self.attack_mode(scene, &units, None, ground, queue, None);
             return;
         }
-        self.send_split(scene, &ids, kind, target, queue, formation, None, blueprint, 1);
+        self.send_split(scene, &ids, kind, target, queue, None, None, blueprint, 1);
         self.markers.push(Marker { at: ground, kind, when: Instant::now() });
+    }
+
+    /// The Unload mode's click while FAF's construction panel has picked
+    /// cargo (`listed`, the session extra select list), as the real game
+    /// gives it (issue #251's probe): one `TransportUnloadSpecificUnits` at
+    /// the ground there, shared by the selection and the picked units. The
+    /// transport lets off just the picked units still aboard that hold it
+    /// (`api::transport`); the cargo keeps the order until it is let off.
+    /// Nothing selected: it still goes to the picked units alone.
+    pub fn issue_unload_specific(&mut self, scene: &World, at: (f64, f64), listed: &[u32], queue: bool) {
+        let Some(ground) = scene.ground_at(at.0 as f32, at.1 as f32) else { return };
+        let target = CommandTarget::Ground(FxVec3::from_f64(ground.x as f64, ground.y as f64, ground.z as f64));
+        let ids = sorted([self.selection.clone(), listed.to_vec()].concat());
+        self.send_split(scene, &ids, CommandKind::TransportUnloadSpecificUnits, target, queue, None, None, None, 0);
+        self.markers.push(Marker { at: ground, kind: CommandKind::TransportUnloadSpecificUnits, when: Instant::now() });
     }
 
     /// Moves turned into patrols: each group's route reissued as patrol
     /// waypoints, replacing its queue.
     pub fn convert_to_patrol(&mut self, scene: &World, routes: &[(Vec<u32>, Vec<Vec3>)]) {
-        let formation = FORMATIONS[self.formation].map(String::from);
         for (units, points) in routes {
             for (i, p) in points.iter().enumerate() {
                 let target = CommandTarget::Ground(FxVec3::from_f64(p.x as f64, p.y as f64, p.z as f64));
-                self.send_split(scene, units, CommandKind::Patrol, target, i > 0, formation.clone(), None, None, 0);
+                self.send_split(scene, units, CommandKind::Patrol, target, i > 0, None, None, None, 0);
             }
         }
     }
@@ -975,20 +1206,34 @@ impl PlayerControl {
     /// snapped), the first queued as `queue` says, the rest after it.
     pub fn issue_builds(&mut self, scene: &World, builds: &[(String, glam::Vec3)], queue: bool) {
         let ids = self.selection.clone();
+        self.issue_builds_for(scene, &ids, builds, queue);
+    }
+
+    /// [`Self::issue_builds`] by `ids` rather than the selection (the player
+    /// bot's build clicks, `__engine_build_click`).
+    pub fn issue_builds_for(&mut self, scene: &World, ids: &[u32], builds: &[(String, glam::Vec3)], queue: bool) {
         for (i, (bp, at)) in builds.iter().enumerate() {
             let target = CommandTarget::Ground(FxVec3::from_f64(at.x as f64, at.y as f64, at.z as f64));
-            self.send_split(scene, &ids, CommandKind::BuildMobile, target, queue || i > 0, None, None, Some(bp), 1);
+            self.send_split(scene, ids, CommandKind::BuildMobile, target, queue || i > 0, None, None, Some(bp), 1);
             self.markers.push(Marker { at: *at, kind: CommandKind::BuildMobile, when: Instant::now() });
         }
     }
 
     /// Moves queued command `command` (an order of `owner`'s) to `target`:
     /// its waypoint or build site dragged in the command graph (moho's
-    /// `SetCommandTarget` / `SetCommandCells`).
-    pub fn retarget(&mut self, scene: &World, owner: u32, command: u32, target: CommandTarget) {
-        let Some(tx) = &self.orders else { return };
-        let Some(army) = Self::view(scene, owner).filter(|e| self.commandable(e)).map(|e| e.army) else { return };
-        let _ = tx.send(PlayerCommand { army, kind: CommandKind::Stop, units: Vec::new(), target, queue: true, formation: None, facing: None, blueprint: None, count: 0, toggle: None, script: Vec::new(), callback: None, category: None, retarget: Some(command) });
+    /// `SetCommandTarget` / `SetCommandCells`). `OrderSender::sent` with it,
+    /// if it was sent.
+    pub fn retarget(&mut self, scene: &World, owner: u32, command: u32, target: CommandTarget) -> Option<u64> {
+        let tx = self.orders.as_ref()?;
+        let army = Self::view(scene, owner).filter(|e| self.commandable(scene, e)).map(|e| e.army)?;
+        tx.send(PlayerCommand { army, kind: CommandKind::Stop, units: Vec::new(), target, queue: true, formation: None, facing: None, blueprint: None, count: 0, toggle: None, script: None, callback: None, category: None, retarget: Some(command), spawn: None }).ok()?;
+        Some(tx.sent())
+    }
+
+    /// Commands `numbers` go to `target` instead, if the sim hasn't taken
+    /// them yet ([`OrderSender::amend`]).
+    pub fn amend(&self, numbers: std::ops::RangeInclusive<u64>, target: CommandTarget) -> bool {
+        self.orders.as_ref().is_some_and(|tx| tx.amend(numbers, target))
     }
 
     /// Sends one command per army among `ids` (an observer may hold several).
@@ -998,20 +1243,22 @@ impl PlayerControl {
         let mut sent = Vec::new();
         let mut by_army: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
         for &id in ids {
-            if let Some(e) = Self::view(scene, id).filter(|e| self.commandable(e)) {
+            if let Some(e) = Self::view(scene, id).filter(|e| self.commandable(scene, e)) {
                 by_army.entry(e.army).or_default().push(id);
             }
         }
+        let commands = by_army.len() as u64;
         for (army, units) in by_army {
             sent.extend_from_slice(&units);
-            let _ = tx.send(PlayerCommand { army, kind, units, target, queue, formation: formation.clone(), facing, blueprint: blueprint.map(String::from), count, toggle: None, script: Vec::new(), callback: None, category: None, retarget: None });
+            let _ = tx.send(PlayerCommand { army, kind, units, target, queue, formation: formation.clone(), facing, blueprint: blueprint.map(String::from), count, toggle: None, script: None, callback: None, category: None, retarget: None, spawn: None });
         }
         // A build with no units still reaches the interface (moho issues it
         // with an empty unit list): FAF's cheat menu spawns the structure
         // there (`OnCommandIssued` -> `SimCallback CheatSpawnUnit`).
         if !sent.is_empty() || kind == CommandKind::BuildMobile {
             sent.sort_unstable();
-            self.issued.push(Issued { kind, target, queue, blueprint: blueprint.map(String::from), units: sent, script: Vec::new() });
+            let number = self.orders.as_ref().map_or(0, OrderSender::sent);
+            self.issued.push(Issued { kind, target, queue, blueprint: blueprint.map(String::from), count, units: sent, toggle: None, script: None, sent: number, commands });
         }
     }
 }
@@ -1044,18 +1291,41 @@ mod tests {
         assert_eq!(p.player, Some(3));
     }
 
+    /// An observer in a game without cheats sends nothing for an AI's
+    /// factory it has selected (#255): no pause, build count, build or
+    /// stop; with cheats on (a session without a lobby) it may.
+    #[test]
+    fn an_observer_commands_nothing_without_cheats() {
+        use crate::engine::sim::input::Toggle;
+        use crate::engine::snapshot::Sighting;
+        let fac = EntityView { id: 1, kind: ViewKind::Structure, army: 2, position: [10.0, 0.0, 10.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let mut w = World::new(64, 64);
+        w.set_entities(vec![fac]);
+        for cheats in [false, true] {
+            w.cheats = cheats;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut p = PlayerControl::new(None, vec![1], Some(tx.into()));
+            p.toggle_ui(&w, None, Toggle::Paused(true));
+            p.toggle_ui(&w, None, Toggle::BuildCount(1, -1));
+            p.issue_ui(&w, None, CommandKind::BuildFactory, Some("uel0105"), 1, true, None);
+            p.issue_ui(&w, None, CommandKind::Stop, None, 0, false, None);
+            assert_eq!(rx.try_iter().count(), if cheats { 4 } else { 0 }, "cheats {cheats}");
+            assert!(p.commands(&w, 1) == cheats);
+        }
+    }
+
     /// `IssueDockCommand`: the selection's dockers (finished, with
     /// `RULEUCC_Dock`) load onto the player's nearest finished platform
     /// from their mean position; the rest of the selection stays out of it.
     #[test]
     fn dock_goes_to_the_nearest_platform() {
         use crate::engine::snapshot::{order_categories as oc, Sighting};
-        let view = |id, army, x: f32, bp, build| EntityView { id, kind: ViewKind::Unit, army, position: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build, work: 0.0, shield: -1.0, blueprint: bp, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let view = |id, army, x: f32, bp, build| EntityView { id, kind: ViewKind::Unit, army, position: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: bp, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
         // Blueprints: 0 a plane, 1 a tank, 2 a platform.
         let mut w = World::new(64, 64);
         w.blueprint_caps = Some(std::sync::Arc::new(vec![caps::MOVE | caps::DOCK, caps::MOVE, caps::STOP]));
         w.blueprint_order_categories = Some(std::sync::Arc::new(vec![oc::AIR, 0, oc::AIRSTAGINGPLATFORM]));
-        w.frame.entities = std::sync::Arc::new(vec![
+        w.set_entities(vec![
             view(1, 1, 0.0, 0, 1.0),
             view(2, 1, 20.0, 0, 1.0),
             view(3, 1, 10.0, 1, 1.0),
@@ -1065,11 +1335,85 @@ mod tests {
             view(7, 1, -30.0, 2, 1.0),
         ]);
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut p = PlayerControl::new(Some(1), vec![1, 2, 3], Some(tx));
+        let mut p = PlayerControl::new(Some(1), vec![1, 2, 3], Some(tx.into()));
         p.issue_dock(&w, None, false);
         let sent: Vec<PlayerCommand> = rx.try_iter().collect();
         assert_eq!(sent.len(), 1);
         assert_eq!((sent[0].kind, sent[0].target, sent[0].units.clone(), sent[0].queue), (CommandKind::TransportLoadUnits, CommandTarget::Entity(7), vec![1, 2], false), "from x 10: 7 is 40 away, 4 is 50");
+    }
+
+    /// The attack command mode clicked on a prop: a click on the ground
+    /// there, so the tank and the factory get an attack-move (the factory's
+    /// as its rally), not an attack on the tree; on a unit, an attack.
+    #[test]
+    fn attack_mode_on_a_prop_attack_moves_factories_too() {
+        use crate::engine::snapshot::{order_categories as oc, Sighting};
+        let view = |id, kind, x: f32, bp| EntityView { id, kind, army: 1, position: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: bp, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        // Blueprints: 0 a tank, 1 a factory, 2 a tree.
+        let mut w = World::new(64, 64);
+        w.blueprint_caps = Some(std::sync::Arc::new(vec![caps::MOVE | caps::ATTACK, caps::STOP, 0]));
+        w.blueprint_order_categories = Some(std::sync::Arc::new(vec![0, oc::FACTORY, 0]));
+        let (tank, fac, tree) = (view(1, ViewKind::Unit, 0.0, 0), view(2, ViewKind::Structure, 10.0, 1), EntityView { army: 0, ..view(3, ViewKind::Prop, 20.0, 2) });
+        w.set_entities(vec![tank, fac, tree]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut p = PlayerControl::new(Some(1), vec![1, 2], Some(tx.into()));
+        let ground = Vec3::new(20.0, 0.0, 0.0);
+        p.attack_mode(&w, &[tank, fac], Some(tree), ground, false, None);
+        let sent: Vec<(CommandKind, CommandTarget, Vec<u32>)> = rx.try_iter().map(|c| (c.kind, c.target, c.units)).collect();
+        assert_eq!(sent, vec![(CommandKind::AggressiveMove, CommandTarget::Ground(FxVec3::from_f64(20.0, 0.0, 0.0)), vec![1, 2])]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut p = PlayerControl::new(Some(1), vec![1], Some(tx.into()));
+        let enemy = EntityView { army: 2, ..view(4, ViewKind::Unit, 30.0, 0) };
+        p.attack_mode(&w, &[tank], Some(enemy), ground, false, None);
+        assert_eq!(rx.try_iter().map(|c| (c.kind, c.target)).collect::<Vec<_>>(), vec![(CommandKind::Attack, CommandTarget::Entity(4))]);
+    }
+
+    /// A script-issued ground order (`IssueCommand` with a position: an
+    /// unload, a move, an attack, a patrol) goes to that point; without
+    /// one, no target, as before.
+    #[test]
+    fn a_script_order_goes_to_its_point() {
+        use crate::engine::snapshot::Sighting;
+        let tr = EntityView { id: 1, kind: ViewKind::Unit, army: 1, position: [10.0, 0.0, 10.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let mut w = World::new(64, 64);
+        w.set_entities(vec![tr]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut p = PlayerControl::new(Some(1), vec![1], Some(tx.into()));
+        let at = CommandTarget::Ground(FxVec3::from_f64(100.0, 20.0, 200.0));
+        for kind in [CommandKind::TransportUnloadUnits, CommandKind::Move, CommandKind::Attack, CommandKind::Patrol] {
+            p.issue_ui(&w, None, kind, None, 1, false, Some([100.0, 20.0, 200.0]));
+            p.issue_ui(&w, None, kind, None, 1, false, None);
+            let sent: Vec<(CommandKind, CommandTarget, Vec<u32>)> = rx.try_iter().map(|c| (c.kind, c.target, c.units)).collect();
+            assert_eq!(sent, vec![(kind, at, vec![1]), (kind, CommandTarget::None, vec![1])], "{kind:?}");
+        }
+    }
+
+    /// A right click on the minimap orders at the ground it shows there
+    /// (FAF probe `probe_gfx_minimapinput`: a move to the clicked spot).
+    #[test]
+    fn a_right_click_on_the_minimap_orders_at_the_ground_it_shows() {
+        use crate::engine::snapshot::Sighting;
+        let tank = EntityView { id: 1, kind: ViewKind::Unit, army: 1, position: [10.0, 0.0, 10.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 100.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 };
+        let mut w = World::new(640, 480);
+        let map = (1024.0, 1024.0);
+        w.map_size = Some(map);
+        w.blueprint_caps = Some(std::sync::Arc::new(vec![caps::MOVE]));
+        w.blueprint_order_categories = Some(std::sync::Arc::new(vec![0]));
+        w.set_entities(vec![tank]);
+        let mut camera = crate::render::minimap::MinimapCamera::default();
+        camera.fit([200.0, 200.0], map);
+        w.minimap = Some(crate::render::minimap::MinimapPointer { rect: [400.0, 0.0, 600.0, 200.0], camera, map });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut p = PlayerControl::new(Some(1), vec![1], Some(tx.into()));
+        p.handle(&mut w, Event::RightDown(450.0, 150.0), Mods::default(), None);
+        p.handle(&mut w, Event::RightUp(450.0, 150.0), Mods::default(), None);
+        let sent: Vec<PlayerCommand> = rx.try_iter().collect();
+        assert_eq!(sent.len(), 1);
+        let CommandTarget::Ground(g) = sent[0].target else { panic!("{:?}", sent[0].target) };
+        // The minimap's middle is the map's; 1029 world units across 200 px.
+        let (x, z) = (g.x.to_num::<f64>(), g.z.to_num::<f64>());
+        assert_eq!(sent[0].kind, CommandKind::Move);
+        assert!((x - (512.0 - 50.0 * 1029.0 / 200.0)).abs() < 0.01 && (z - (512.0 + 50.0 * 1029.0 / 200.0)).abs() < 0.01, "{x} {z}");
     }
 
     #[test]

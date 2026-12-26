@@ -76,8 +76,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             };
             if first && !human
                 && let LuaValue::Table(brain) = brain(lua, index)?
-                && let Some(f) = brain.get::<Option<LuaFunction>>("OnCreateAI")? {
-                f.call::<()>((brain, plans))?;
+                && let Some(f) = brain.get::<Option<LuaFunction>>(crate::engine::api::callbacks::AIBrainCallbacks::ON_CREATE_AI)? {
+                crate::engine::api::callbacks::AIBrainCallbacks::call_on_create_ai(&f, &brain, plans)?;
             }
             Ok(())
         })?;
@@ -236,6 +236,18 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             Ok(())
         })?;
     lua_fn!(lua, global,
+        /// `SetAlliedVictory(army, state)`: sets the army's brain's
+        /// `RequestingAlliedVictory`, the field FAF's victory rules read
+        /// (FA exe 0x709920: `SetBoolean("RequestingAlliedVictory", state)`
+        /// on the brain's script object). The engine keeps no flag itself.
+        SetAlliedVictory = |lua, (army, state): (shapes::Army, bool)| {
+            let army = resolve_army(lua, &army)?;
+            if let Some(brain) = brain_obj(lua, army)? {
+                brain.raw_set("RequestingAlliedVictory", state)?;
+            }
+            Ok(())
+        })?;
+    lua_fn!(lua, global,
         /// The army this client views the game as (1-based; -1 = observer).
         GetFocusArmy = |lua, ()| Ok(lua.app_data_ref::<FocusArmy>().map_or(-1, |f| f.0)))?;
     lua_fn!(lua, global,
@@ -254,8 +266,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             // An engine callback: its errors are logged, not the caller's
             // (FAF's raises once a unit has died: `Unit.OnDestroy` leaves
             // `false` in the `UnitData` it walks).
-            if let Some(note) = lua.globals().get::<Option<LuaFunction>>("NoteFocusArmyChanged")?
-                && let Err(e) = note.call::<()>((new, old)) {
+            if let Some(note) = lua.globals().get::<Option<LuaFunction>>(crate::engine::api::callbacks::SimGlobals::NOTE_FOCUS_ARMY_CHANGED)?
+                && let Err(e) = crate::engine::api::callbacks::SimGlobals::call_note_focus_army_changed(&note, new, old) {
                 tracing::warn!("NoteFocusArmyChanged: {e}");
             }
             Ok(())
@@ -263,6 +275,12 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     lua_fn!(lua, global,
         /// Whether the session plays back a recorded replay.
         SessionIsReplay = |lua, ()| Ok(lua.app_data_ref::<Replay>().is_some_and(|r| r.0)))?;
+    lua_fn!(lua, global,
+        /// Asks moho to send the armies' stats to GPGnet (FA exe 0x75DA80),
+        /// which nothing here has: no effect on the game. LOUD's victory
+        /// check calls it each time an army is defeated (`CallEndGame`), so
+        /// raising stopped that check, and the game could never end.
+        SubmitXMLArmyStats = |_, ()| Ok(()))?;
     register_brain_methods(lua)?;
     Ok(())
 }
@@ -1037,9 +1055,14 @@ pub fn create_armies(lua: &Lua) -> LuaResult<()> {
     // swap the metatable to an AI-specific class).
     let import: LuaFunction = lua.globals().get("import")?;
     let brain_class: LuaTable = import.call::<LuaTable>("/lua/aibrain.lua")?.get("AIBrain")?;
-    let on_create: LuaFunction = lua.globals().get("OnCreateArmyBrain")?;
+    let on_create: LuaFunction = lua.globals().get(crate::engine::api::callbacks::SimGlobals::ON_CREATE_ARMY_BRAIN)?;
     // Moho reads the colours from `/lua/gameColors.lua` (with its hooks).
     let game_colors: LuaTable = import.call::<LuaTable>("/lua/gamecolors.lua")?.get("GameColors")?;
+    let palette = match game_colors.get::<Option<LuaTable>>("ArmyColors")? {
+        Some(t) => t.sequence_values::<String>().filter_map(|c| c.ok().as_deref().and_then(crate::engine::api::colors::decode)).collect(),
+        None => Vec::new(),
+    };
+    lua.app_data_mut::<Armies>().expect("Armies not in app_data").set_palette(palette);
     // Each human army's player is a command source, in army order
     // (observers come after them).
     let mut human_sources = 0;
@@ -1083,7 +1106,7 @@ pub fn create_armies(lua: &Lua) -> LuaResult<()> {
         brains(lua)?.raw_set(index, brain.clone())?;
         crate::engine::api::platoon::create_army_pool(lua, index)?;
         tracing::info!(index, name, color = %format_args!("{color:08x}"), "creating army brain");
-        on_create.call::<()>((index, brain.clone(), name, nickname))?;
+        crate::engine::api::callbacks::SimGlobals::call_on_create_army_brain(&on_create, index, Obj::new(brain.clone()), name, nickname)?;
 
         // "Called after SetupSession but before BeginSession" (aibrain.lua).
         // AI brains normally got `OnCreateAI` from `InitializeArmyAI` inside
@@ -1093,17 +1116,18 @@ pub fn create_armies(lua: &Lua) -> LuaResult<()> {
             .and_then(|a| a.get(index).map(|a| (a.plans.clone(), a.ai_initialized)))
             .unwrap_or((None, false));
         let hook = match (human, ai_done) {
-            (true, _) => Some("OnCreateHuman"),
+            (true, _) => Some(crate::engine::api::callbacks::AIBrainCallbacks::ON_CREATE_HUMAN),
             (false, false) => {
                 if let Some(a) = lua.app_data_mut::<Armies>().expect("Armies").get_mut(index) {
                     a.ai_initialized = true;
                 }
-                Some("OnCreateAI")
+                Some(crate::engine::api::callbacks::AIBrainCallbacks::ON_CREATE_AI)
             }
             (false, true) => None,
         };
         if let Some(f) = hook.map(|h| brain.get::<Option<LuaFunction>>(h)).transpose()?.flatten() {
-            f.call::<()>((brain, plans))?;
+            // `OnCreateHuman` and `OnCreateAI` take the same.
+            crate::engine::api::callbacks::AIBrainCallbacks::call_on_create_ai(&f, &brain, plans)?;
         }
     }
     Ok(())
@@ -1200,5 +1224,21 @@ mod tests {
         let armies = lua.app_data_ref::<Armies>().unwrap();
         assert!(!armies.get(1).unwrap().show_score);
         assert_ne!(armies.display_version(), before);
+    }
+
+    #[test]
+    fn set_allied_victory() {
+        use crate::engine::sim::army::{Armies, Army};
+        let lua = mlua::Lua::new();
+        crate::engine::api::moho::register(&lua).unwrap();
+        super::register(&lua).unwrap();
+        lua.app_data_mut::<Armies>().unwrap().list.push(Army { index: 1, name: "UEF".into(), ..Default::default() });
+        let brain = lua.create_table().unwrap();
+        super::brains(&lua).unwrap().raw_set(1, &brain).unwrap();
+        lua.load("SetAlliedVictory(1, true)").exec().unwrap();
+        assert_eq!(brain.raw_get::<Option<bool>>("RequestingAlliedVictory").unwrap(), Some(true));
+        lua.load("SetAlliedVictory('UEF', false)").exec().unwrap();
+        assert_eq!(brain.raw_get::<Option<bool>>("RequestingAlliedVictory").unwrap(), Some(false));
+        assert!(lua.load("SetAlliedVictory(9, true)").exec().is_err());
     }
 }

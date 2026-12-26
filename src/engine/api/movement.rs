@@ -79,8 +79,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
 }
 
 /// A unit was just killed: a finished aircraft in the air (moho: in the
-/// `Air` layer, or a transport hovering with cargo, which ours always do
-/// in the air) starts to fall with the velocity it was flying at and a
+/// `Air` layer, or a transport set down to load, `ShouldHoverInsteadOfLand`,
+/// which takes the `Air` layer again) starts to fall with the velocity it was flying at and a
 /// random tumble (`CUnitMotion::CalcMoveAir` 0x1029d9d9 puts a dead
 /// aircraft in the `Ballistic` motion state). One killed on the ground
 /// doesn't move and gets no `OnImpact` from the engine (FAF's
@@ -90,7 +90,8 @@ pub fn start_falling(lua: &Lua, unit: u32) {
     let (velocity, orientation, blueprint) = {
         let w = crate::engine::api::entity::world(lua);
         let Some(e) = w.get(unit).filter(|e| !e.destroyed && e.attachment.is_none() && e.fraction_complete >= Fx::ONE) else { return };
-        if e.unit.as_deref().is_none_or(|u| u.layer != crate::engine::sim::layer::Layer::Air) {
+        let set_down = e.unit.as_deref().is_some_and(|u| u.motion_state.vertical == movement::VerticalMotion::Hover);
+        if e.unit.as_deref().is_none_or(|u| u.layer != crate::engine::sim::layer::Layer::Air) && !set_down {
             return;
         }
         let terrain = lua.app_data_ref::<crate::engine::sim::terrain::Terrain>();
@@ -105,6 +106,10 @@ pub fn start_falling(lua: &Lua, unit: u32) {
         (Some(size), Some(mut rng)) => movement::crash_spin(orientation, movement::box_inertia(size), || Fx::from_bits((rng.next_u64() >> 32) as i64)),
         _ => crate::engine::sim::math::FxQuat::IDENTITY,
     };
+    if let Some(u) = crate::engine::api::entity::world(lua).get_mut(unit).and_then(|e| e.unit.as_deref_mut())
+        && u.motion_state.vertical == movement::VerticalMotion::Hover {
+        (u.layer, u.motion_state.vertical) = (crate::engine::sim::layer::Layer::Air, movement::VerticalMotion::Down);
+    }
     if let Some(mut f) = lua.app_data_mut::<Falling>() {
         f.0.insert(unit, movement::Fall { velocity, spin });
     }
@@ -338,7 +343,17 @@ fn dive_tick(world: &mut EntityWorld, candidates: &[u32], terrain: Option<&crate
     let Some(t) = terrain else { return };
     let (diving_state, surfacing_state) = dive_states();
     let mut moved = Vec::new();
-    for &id in candidates {
+    // The few units diving or levelling off, found read-only (in parallel
+    // on big games, in id order).
+    let w: &EntityWorld = world;
+    let diving = |id: &u32| w.get(*id).is_some_and(|e| !e.destroyed && e.attachment.is_none() && e.unit.as_deref().is_some_and(|u| u.dive.is_some() || movement::dive_tilting(u.dive_tilt)));
+    let divers: Vec<u32> = if candidates.len() >= movement::PARALLEL_MIN {
+        use rayon::prelude::*;
+        candidates.par_iter().with_min_len(1024).copied().filter(diving).collect()
+    } else {
+        candidates.iter().copied().filter(diving).collect()
+    };
+    for id in divers {
         let Some(e) = world.get_mut(id).filter(|e| !e.destroyed && e.attachment.is_none()) else { continue };
         if e.unit.as_deref().is_none_or(|u| u.dive.is_none() && !movement::dive_tilting(u.dive_tilt)) {
             continue;
@@ -376,8 +391,103 @@ fn dive_tick(world: &mut EntityWorld, candidates: &[u32], terrain: Option<&crate
     }
 }
 
+/// Attached units take their parent's layer
+/// ([`EntityWorld::parent_layers_into`]), with `OnLayerChange`.
+fn parent_layer_tick(lua: &Lua) -> LuaResult<()> {
+    // (Empty, the usual case: no allocation.)
+    let mut changes = Vec::new();
+    crate::engine::api::entity::world(lua).parent_layers_into(&mut changes);
+    for (unit, layer) in changes {
+        set_layer(lua, unit, layer)?;
+    }
+    Ok(())
+}
+
+/// What an attack order's unit does about where it stands against its
+/// target ([`crate::engine::sim::weapon::Weapons::attack_stand`]; `kind`
+/// the target as [`crate::engine::sim::weapon::Weapons::range_for`] takes
+/// it). Moho's attack task keeps moving toward the target until its weapon
+/// can fire, and backs off when it's too close (`CUnitAttackTargetTask`,
+/// MohoEngine.dll 0x101df700):
+/// - too close: the point it backs off to (`movement::backoff_point`),
+///   until its range test passes, when it brakes (as the real game's,
+///   `probe_attackstand`);
+/// - within reach but outside the picked weapon's heading arc: moho drives
+///   on toward the target (state 3 keeps its move going), which turns a
+///   unit whose arc is ahead of it but takes one whose arc is to its side
+///   or rear right up to the target, never able to fire (issue #310).
+///   (`probe_attackstand`: an MML with the target behind it creeps 2
+///   while it turns, a Fatboy 1.) Ours stops at its reach like any attack and turns on the spot until
+///   the arc's centre is on the target (a turn as `movement::Env::face`'s:
+///   started, it runs on, once the target is in the arc, to within half
+///   the arc of its centre).
+///
+/// A unit with an `AttackAngle` (the Fatboy, battleships) turns to hold
+/// the target at that angle instead, as it does once its weapons have it.
+/// Aircraft (they circle or make runs) and units that can't move are left
+/// alone. `faces` gets (unit, facing, whether it beats a body-slaved
+/// weapon's turn).
+#[allow(clippy::too_many_arguments)]
+fn attack_stand(
+    world: &EntityWorld,
+    w: &crate::engine::sim::weapon::Weapons,
+    terrain: Option<&crate::engine::sim::terrain::Terrain>,
+    unit: u32,
+    target: crate::engine::sim::command::CommandTarget,
+    kind: crate::engine::sim::weapon::RangeTarget,
+    backoff: &mut movement::UnitMap<FxVec3>,
+    faces: &mut Vec<(u32, (FxVec3, Fx, Fx), bool)>,
+) {
+    use crate::engine::sim::command::CommandTarget as T;
+    use crate::engine::sim::weapon::{AttackStand, WeaponTarget};
+    let (target, at) = match target {
+        T::Entity(t) => match world.get(t).filter(|e| !e.destroyed) {
+            Some(e) => (WeaponTarget::Entity(t), e.position()),
+            None => return,
+        },
+        T::Ground(p) => (WeaponTarget::Ground(p), p),
+        T::None => return,
+    };
+    let Some(e) = world.get(unit) else { return };
+    let Some(d) = e.unit.as_deref() else { return };
+    if matches!(d.motion_params.kind, movement::MotionKind::Air | movement::MotionKind::None) {
+        return;
+    }
+    let pos = e.position();
+    // The point whose bearing the body faces to bring the arc's centre onto
+    // the target: the target turned about the unit by -centre.
+    let arc_point = |centre: Fx| {
+        let (s, c) = crate::engine::sim::math::sin_cos(centre);
+        let (x, z) = (at.x - pos.x, at.z - pos.z);
+        FxVec3 { x: pos.x + x * c - z * s, y: at.y, z: pos.z + z * c + x * s }
+    };
+    let angled = d.motion_params.attack_angle > Fx::ZERO;
+    let stand = w.attack_stand(world, terrain, unit, target);
+    if let Some(AttackStand::TooClose { min_radius, max_radius }) = stand {
+        backoff.push_first(unit, movement::backoff_point(pos, at, movement::facing(e), d.guard_scan_radius, min_radius, max_radius));
+        return;
+    }
+    let Some(picked) = w.target_weapon(unit, kind) else { return };
+    // Out of `MinRadius`, the back-off ends there: the real game's unit
+    // brakes as soon as its range test passes (`probe_attackstand`: a Lobo
+    // ordered 3 from its target stops at 7.3, not its `GuardScanRadius`).
+    match stand {
+        // (A unit with an `AttackAngle` turns to hold the target at it.)
+        Some(AttackStand::OutsideArc { .. }) if angled => faces.push((unit, (at, Fx::PI / 180, Fx::PI / 180), true)),
+        Some(AttackStand::OutsideArc { centre, range }) => faces.push((unit, (arc_point(centre), Fx::ZERO, range / 2), true)),
+        // In the arc now: a turn under way runs on.
+        Some(AttackStand::InRange) if !angled && d.motion_state.facing => {
+            if let Some((centre, range)) = picked.heading_arc {
+                faces.push((unit, (arc_point(centre), range, range / 2), false));
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn tick(lua: &Lua) -> LuaResult<()> {
     crash_tick(lua)?;
+    parent_layer_tick(lua)?;
     // Submarines diving and surfacing: (unit, new, old) vertical events.
     let mut dive_events: Vec<(u32, movement::VerticalMotion, movement::VerticalMotion)> = Vec::new();
     let mut layer_events: Vec<(u32, crate::engine::sim::layer::Layer, crate::engine::sim::layer::Layer)> = Vec::new();
@@ -396,10 +506,14 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
         // structure placed or destroyed, terrain flattened, a footprint class
         // seen for the first time), every tick, so the cost lands when the
         // change happens rather than on the next tick with orders.
+        let _section = crate::prof_span!("movement nav refresh");
         if let Some(mut n) = lua.app_data_mut::<crate::engine::sim::nav::NavGrid>() {
             n.refresh();
         }
+        drop(_section);
+        let _section = crate::prof_span!("movement candidates");
         movement::candidates(&world, &commands, candidates);
+        drop(_section);
         let _section = crate::prof_span!("movement targets");
         // From one pass over the weapons (id order, by weapon index): each
         // unit's first target, as sorted lists (`UnitMap`):
@@ -460,6 +574,10 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
         // what a hovering aircraft circles at and how close an attack closes.
         let mut aim_ranges: movement::UnitMap<Fx> = movement::UnitMap::default();
         let mut order_ranges: movement::UnitMap<Fx> = movement::UnitMap::default();
+        // Attack orders too close to fire (where to back off to), and those
+        // whose weapon's heading arc is off the target (turning to it).
+        let mut order_backoff: movement::UnitMap<FxVec3> = movement::UnitMap::default();
+        let mut arc_faces: Vec<(u32, (FxVec3, Fx, Fx), bool)> = Vec::new();
         // Submerged units that surface to attack (`AutoSurfaceToAttack`).
         let mut auto_surface: Vec<u32> = Vec::new();
         if let Some(w) = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>() {
@@ -489,12 +607,17 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
             use crate::engine::sim::command::{CommandKind as K, CommandTarget as T};
             for u in commands.units_doing(&[K::Attack, K::FormAttack, K::OverCharge]) {
                 let target = match commands.current(u).map(|c| c.target) {
-                    Some(T::Entity(t)) => unit_target(t),
+                    Some(T::Entity(t)) => world.get(t).and_then(|e| RangeTarget::of(e, terrain.as_deref())),
                     Some(T::Ground(p)) => Some(ground(p)),
                     _ => None,
                 };
                 match target.map(|t| w.range_for(u, t)) {
-                    Some(Some(r)) => order_ranges.push_first(u, r),
+                    Some(Some(r)) => {
+                        order_ranges.push_first(u, r);
+                        if let (Some(kind), Some(c)) = (target, commands.current(u)) {
+                            attack_stand(&world, &w, terrain.as_deref(), u, c.target, kind, &mut order_backoff, &mut arc_faces);
+                        }
+                    }
                     // No weapon can hit it from under the water: a
                     // `SurfacingSub` with `AI.AutoSurfaceToAttack` surfaces
                     // (`CUnitAttackTargetTask`, MohoEngine.dll 0x101df772..
@@ -506,12 +629,25 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                 }
             }
         }
+        // A turn to bring a weapon's heading arc onto an attack order's
+        // target beats a body-slaved weapon's (or keeps going, where none).
+        for (u, f, beats) in arc_faces {
+            match face.0.binary_search_by_key(&u, |e| e.0) {
+                Ok(i) if beats => face.0[i].1 = f,
+                Ok(_) => {}
+                Err(i) => face.0.insert(i, (u, f)),
+            }
+        }
         // Patrols and aggressive moves act on their weapons' targets a step
         // or two late (`movement::patrol_steps`).
+        drop(_section);
+        let _section = crate::prof_span!("movement patrols");
         let held = movement::patrol_steps(&world, &commands, &air_targets, crate::engine::api::sim_time::current_tick(lua), patrol_steps);
         // Patrols, aggressive moves and guards chase their weapons' targets
         // into range, leashed (`movement::chases`); a chase closes to the
         // weapon's range of the target.
+        drop(_section);
+        let _section = crate::prof_span!("movement chases");
         let (chases, broke_off) = movement::chases(&mut world, &commands, &held, leashed);
         if !chases.is_empty()
             && let Some(w) = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>() {
@@ -523,6 +659,8 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                 }
             }
         }
+        drop(_section);
+        let _section = crate::prof_span!("movement extra candidates");
         // (Facing units are movement candidates too.)
         if !face.is_empty() {
             candidates.extend(face.keys().copied());
@@ -545,19 +683,28 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
         // 0x1029b210).
         let terrain = lua.app_data_ref::<crate::engine::sim::terrain::Terrain>();
         let before = candidates.len();
-        candidates.extend(world.units().filter(|e| {
+        let (w, cmds, ter): (&EntityWorld, &Commands, Option<&crate::engine::sim::terrain::Terrain>) = (&world, &commands, terrain.as_deref());
+        let hovering_transport = |e: &&crate::engine::sim::entity::Entity| {
             !e.destroyed
                 && e.attachment.is_none()
                 && e.unit.as_deref().is_some_and(|u| {
                     u.layer == crate::engine::sim::layer::Layer::Air
                         && u.motion_params.air.transport_hover_height > Fx::ZERO
-                        && (commands.current(e.id).is_some_and(|c| c.kind.is_transport_load_unload())
-                            || terrain.as_deref().is_some_and(|t| {
+                        && (cmds.current(e.id).is_some_and(|c| c.kind.is_transport_load_unload())
+                            || ter.is_some_and(|t| {
                                 let p = e.position();
                                 (p.y - t.surface_at(p.x, p.z) - u.motion_params.elevation).abs() > Fx::from_num(0.05)
                             }))
                 })
-        }).map(|e| e.id));
+        };
+        // (One pass over every unit: in parallel on big games, in id order.)
+        if w.unit_count() >= movement::PARALLEL_MIN * 4 {
+            use rayon::prelude::*;
+            let ids: Vec<u32> = w.par_units().with_min_len(1024).filter(hovering_transport).map(|e| e.id).collect();
+            candidates.extend(ids);
+        } else {
+            candidates.extend(w.units().filter(hovering_transport).map(|e| e.id));
+        }
         if candidates.len() != before {
             candidates.sort_unstable();
             candidates.dedup();
@@ -577,7 +724,7 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
             engaged.extend(r.reclaiming());
         }
         let engaged = movement::UnitSet::new(engaged);
-        let _ = _section;
+        drop(_section);
         let _section = crate::prof_span!("movement formations");
         // Travelling formations move their centres first (members then
         // steer for the new slots).
@@ -587,21 +734,26 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
             t.path_searches += searches;
             t.path_work += work;
         }
-        let _ = _section;
+        drop(_section);
         let _section = crate::prof_span!("movement flows");
         // Flow fields for this tick's followers of big plain orders.
         if let Some(nav) = nav.as_deref() {
-            let wants: Vec<_> = candidates
-                .iter()
-                .filter_map(|&u| {
-                    // (The unit first: aircraft and the like have no class,
-                    // and that's cheaper to see than the order.)
-                    let e = world.get(u)?;
-                    let class = movement::nav_class(e.unit.as_deref()?, nav)?;
-                    let goal = movement::flow_goal(commands.current(u)?)?;
-                    Some((class, nav.cell_for(class, goal), nav.cell_for(class, e.position())))
-                })
-                .collect();
+            let (w, c): (&EntityWorld, &Commands) = (&world, &commands);
+            let want = |&u: &u32| {
+                // (The unit first: aircraft and the like have no class,
+                // and that's cheaper to see than the order.)
+                let e = w.get(u)?;
+                let class = movement::nav_class(e.unit.as_deref()?, nav)?;
+                let goal = movement::flow_goal(c.current(u)?)?;
+                Some((class, nav.cell_for(class, goal), nav.cell_for(class, e.position())))
+            };
+            // (In parallel on big games, gathered in id order.)
+            let wants: Vec<_> = if candidates.len() >= movement::PARALLEL_MIN {
+                use rayon::prelude::*;
+                candidates.par_iter().with_min_len(256).filter_map(want).collect()
+            } else {
+                candidates.iter().filter_map(want).collect()
+            };
             let (built, work) = flows.prepare(nav, &wants);
             if (built > 0 || work > 0)
                 && let Some(mut t) = lua.app_data_mut::<crate::engine::watchdog::StageTimes>() {
@@ -609,7 +761,8 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                 t.path_work += work;
             }
         }
-        let _ = _section;
+        drop(_section);
+        let _section = crate::prof_span!("movement sites");
         // Builders walking to a site: where the planned structure stands
         // (snapped to the grid, as construction starts it) and its skirt
         // size, which their build range adds (`movement::goal`). Skirts read
@@ -690,19 +843,20 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
         if let Some(falling) = lua.app_data_ref::<Falling>().filter(|f| !f.0.is_empty()) {
             candidates.retain(|u| !falling.0.contains_key(u));
         }
+        drop(_section);
         let _section = crate::prof_span!("movement step");
-        let env = movement::Env { terrain: terrain.as_deref(), nav: nav.as_deref(), engaged: Some(&engaged), air_targets: Some(&air_targets), ground_targets: Some(&ground_targets), aim_ranges: Some(&aim_ranges), order_ranges: Some(&order_ranges), build_sites: Some(&build_sites), chases: Some(&chases), face: Some(&face), crowd: Some(avoidance.index()), flows: Some(flows), granted: None, tick: Some(crate::engine::api::sim_time::current_tick(lua)) };
+        let env = movement::Env { terrain: terrain.as_deref(), nav: nav.as_deref(), engaged: Some(&engaged), air_targets: Some(&air_targets), ground_targets: Some(&ground_targets), aim_ranges: Some(&aim_ranges), order_ranges: Some(&order_ranges), order_backoff: Some(&order_backoff), build_sites: Some(&build_sites), chases: Some(&chases), face: Some(&face), crowd: Some(avoidance.index()), flows: Some(flows), granted: None, tick: Some(crate::engine::api::sim_time::current_tick(lua)) };
         let (searches, work) = movement::step_queued(&world, &commands, env, candidates, movement::PARALLEL_MIN, paths, moved);
         if let Some(mut t) = lua.app_data_mut::<crate::engine::watchdog::StageTimes>() {
             t.path_searches += searches;
             t.path_work += work;
         }
         events.clear();
-        let _ = _section;
+        drop(_section);
         let _section = crate::prof_span!("movement apply");
         movement::apply(&mut world, &mut commands, moved, events);
         land(&mut world, nav.as_deref(), terrain.as_deref(), lua, moved, landing_spots, &mut layer_events);
-        let _ = _section;
+        drop(_section);
         let _section = crate::prof_span!("movement avoidance");
         // Then moving units push apart from their neighbours (`moved` is in
         // id order).
@@ -715,7 +869,7 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
         arrived.extend(moved.iter().filter(|m| m.state.speed == crate::engine::sim::math::Fx::ZERO && commands.current(m.unit).is_none_or(|c| movement::is_work(c.kind))).map(|m| m.unit));
         crate::engine::sim::avoidance::step(&world, &commands, movers, arrived, crate::engine::sim::avoidance::PARALLEL_MIN, avoidance);
         crate::engine::sim::avoidance::apply(&mut world, avoidance, terrain.as_deref(), nav.as_deref());
-        let _ = _section;
+        drop(_section);
         let _section = crate::prof_span!("movement bounds");
         // Units stay inside the playable area (`SetPlayableRect`, else the
         // map), as moho keeps them: aircraft turning wide would otherwise
@@ -740,55 +894,101 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                 }
             }
         }
-        let _ = _section;
+        drop(_section);
         let _section = crate::prof_span!("movement terrain");
         // Units that moved may have crossed a shore (hover, amphibious) or
         // onto another terrain type.
         if let Some(t) = terrain.as_deref() {
-            for m in moved.iter() {
-                let Some(e) = world.get_mut(m.unit) else { continue };
+            // (Each unit's terrain type and layer read only itself: worked out
+            // in parallel, set in `moved` order.)
+            let w: &EntityWorld = &world;
+            let look = |m: &movement::Moved| -> Option<(u32, u8, crate::engine::sim::layer::Layer)> {
+                let e = w.get(m.unit)?;
                 if e.attachment.is_some() {
-                    continue;
+                    return None;
                 }
                 let p = e.position();
                 let code = t.type_at(p.x, p.z);
-                let Some(u) = e.unit.as_deref_mut() else { continue };
+                let u = e.unit.as_deref()?;
                 let wet = t.water_surface.is_some_and(|w| crate::engine::sim::layer::wet(u.motion_params.kind, t.height_at(p.x, p.z), w, u.motion_params.layer_change_offset));
-                match u.terrain_type.replace(code) {
-                    Some(old) if old != code => terrain_events.push((m.unit, code, old)),
-                    _ => {}
-                }
                 // (A submerged submarine stays under: it changes layer
                 // diving and surfacing, `dive_tick`.)
+                // (A ground unit let go in flight with `skipBallistic` stays
+                // `Air`, moving or not: moho's `UpdateCurrentLayer`
+                // (MohoEngine.dll 0x102a1c00) only moves a unit between
+                // land, seabed and water; `probe_cargodrop`. Aircraft change
+                // layer landing and taking off, below.)
+                let parked_in_air = u.layer == crate::engine::sim::layer::Layer::Air;
                 let layer = match crate::engine::sim::layer::Layer::for_motion(u.motion_params.kind, wet) {
+                    _ if parked_in_air => u.layer,
                     crate::engine::sim::layer::Layer::Water if u.layer == crate::engine::sim::layer::Layer::Sub => crate::engine::sim::layer::Layer::Sub,
                     l => l,
                 };
+                Some((m.unit, code, layer))
+            };
+            let looks: Vec<(u32, u8, crate::engine::sim::layer::Layer)> = if moved.len() >= movement::PARALLEL_MIN {
+                use rayon::prelude::*;
+                moved.par_iter().with_min_len(256).filter_map(look).collect()
+            } else {
+                moved.iter().filter_map(look).collect()
+            };
+            for (unit, code, layer) in looks {
+                let Some(u) = world.get_mut(unit).and_then(|e| e.unit.as_deref_mut()) else { continue };
+                match u.terrain_type.replace(code) {
+                    Some(old) if old != code => terrain_events.push((unit, code, old)),
+                    _ => {}
+                }
                 // (Aircraft change layer landing and taking off: `land`.)
                 if layer != u.layer && u.motion_params.kind != MotionKind::Air {
                     let old = std::mem::replace(&mut u.layer, layer);
-                    layer_events.push((m.unit, layer, old));
+                    layer_events.push((unit, layer, old));
                 }
             }
         }
-        let _ = _section;
+        drop(_section);
         let _section = crate::prof_span!("movement trees");
         // Ground units moving into trees knock them over (each tree once).
-        let mut near = Vec::new();
-        for m in moved.iter() {
-            let Some(e) = world.get(m.unit).filter(|e| e.attachment.is_none()) else { continue };
-            let Some(u) = e.unit.as_deref() else { continue };
+        // (Every unit reads only the world as it stands, so the units' queries
+        // run in parallel and are gathered in `moved` order.)
+        let w: &EntityWorld = &world;
+        let hits_of = |m: &movement::Moved, near: &mut Vec<u32>, out: &mut Vec<(u32, u32, Tree, FxVec3, Fx)>| {
+            let world = w;
+            let Some(e) = world.get(m.unit).filter(|e| e.attachment.is_none()) else { return };
+            let Some(u) = e.unit.as_deref() else { return };
             if matches!(u.motion_params.kind, MotionKind::Air | MotionKind::None) {
-                continue;
+                return;
             }
             let (p, r) = (e.position(), u.radius);
-            world.props_in_circle_into(p.x, p.z, r, &mut near);
-            for &tree in &near {
+            world.props_in_circle_into(p.x, p.z, r, near);
+            for &tree in near.iter() {
                 let Some(t) = world.get(tree) else { continue };
                 let Some(kind) = t.cold.tree.filter(|k| *k != Tree::Hit) else { continue };
                 let d = FxVec3 { x: t.position().x - p.x, y: Fx::ZERO, z: t.position().z - p.z };
                 let dir = d.normalized().unwrap_or(FxVec3 { x: Fx::ONE, y: Fx::ZERO, z: Fx::ZERO });
-                tree_hits.push((tree, m.unit, kind, dir, (r - d.length()).max(Fx::ZERO)));
+                out.push((tree, m.unit, kind, dir, (r - d.length()).max(Fx::ZERO)));
+            }
+        };
+        if moved.len() >= movement::PARALLEL_MIN {
+            use rayon::prelude::*;
+            let per_unit: Vec<Vec<(u32, u32, Tree, FxVec3, Fx)>> = moved
+                .par_iter()
+                .with_min_len(256)
+                .map_init(
+                    || (crate::prof_span!("movement trees (worker)"), Vec::new()),
+                    |(_, near), m| {
+                        let mut out = Vec::new();
+                        hits_of(m, near, &mut out);
+                        out
+                    },
+                )
+                .collect();
+            for v in per_unit {
+                tree_hits.extend(v);
+            }
+        } else {
+            let mut near = Vec::new();
+            for m in moved.iter() {
+                hits_of(m, &mut near, &mut tree_hits);
             }
         }
         for &(tree, ..) in &tree_hits {
@@ -796,7 +996,8 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                 t.cold.tree = Some(Tree::Hit);
             }
         }
-        let _ = _section;
+        drop(_section);
+        let _section = crate::prof_span!("movement dives");
         dive_tick(&mut world, candidates, terrain.as_deref(), &mut layer_events, &mut dive_events);
         // (After the dives: one ordered now first moves next tick, as the
         // real game's do, dev/probes probe_water.)

@@ -197,6 +197,9 @@ pub struct NavGrid {
     /// Bumped whenever passability changes (paths planned on an older grid
     /// are re-planned).
     pub version: u32,
+    /// Per class: bumped whenever that class's open cells change (a flow
+    /// field on it is rebuilt; fields on other classes are untouched).
+    class_versions: Vec<u32>,
     /// Per class (once in `ready`), its sector graph: long searches and
     /// connectivity (`hpa`). Rebuilt where the grid changed by
     /// [`NavGrid::refresh`].
@@ -234,7 +237,9 @@ impl NavGrid {
             stride: (w as usize).div_ceil(64),
             ready: 0,
             version: 0,
+            class_versions: Vec::new(),
         };
+        grid.class_versions = vec![0; grid.classes.len()];
         grid.open = vec![Vec::new(); grid.classes.len()];
         grid.recompute(t, blocking, 0, 0, w, h);
         for c in 0..grid.classes.len() {
@@ -422,6 +427,10 @@ impl NavGrid {
                 *word = if open { *word | b } else { *word & !b };
             }
         }
+        if changed.x0 < changed.x1 {
+            let v = &mut self.class_versions[class.0 as usize];
+            *v = v.wrapping_add(1);
+        }
         if let Some(h) = self.hier[class.0 as usize].as_mut() {
             // Stale until the next refresh either way (queries until then
             // see no graph, as they always have), but nothing to rebuild
@@ -435,15 +444,27 @@ impl NavGrid {
     /// (only sectors that changed are rebuilt; a new class builds all of
     /// its own). Call before searching; the search itself only reads.
     pub fn refresh(&mut self) {
-        for c in 0..self.classes.len() {
-            let class = NavClass(c as u8);
-            if self.ready & class.bit() == 0 {
-                continue;
-            }
-            let mut h = self.hier[c].take().unwrap_or_else(|| crate::engine::sim::hpa::Hier::new(self.width, self.height));
+        use rayon::prelude::*;
+        // Each class's graph is refreshed from its own open cells only, so
+        // stale classes refresh in parallel (each gives the same graph
+        // whichever thread runs it).
+        let mut graphs: Vec<(usize, crate::engine::sim::hpa::Hier)> = (0..self.classes.len())
+            .filter(|&c| self.ready & NavClass(c as u8).bit() != 0)
+            .map(|c| (c, self.hier[c].take().unwrap_or_else(|| crate::engine::sim::hpa::Hier::new(self.width, self.height))))
+            .collect();
+        let stale = graphs.iter().filter(|(_, h)| !h.is_fresh()).count();
+        let this = &*self;
+        let run = |(c, h): &mut (usize, crate::engine::sim::hpa::Hier)| {
             // Spanned only when there is work (this runs every tick).
-            let _s = (!h.is_fresh()).then(|| crate::prof_span!("nav refresh class", class = %self.classes[c].name));
-            h.refresh(&self.open_at(class));
+            let _s = (!h.is_fresh()).then(|| crate::prof_span!("nav refresh class", class = %this.classes[*c].name));
+            h.refresh(&this.open_at(NavClass(*c as u8)));
+        };
+        if stale > 1 {
+            graphs.par_iter_mut().for_each(run);
+        } else {
+            graphs.iter_mut().for_each(run);
+        }
+        for (c, h) in graphs {
             self.hier[c] = Some(h);
         }
     }
@@ -477,6 +498,12 @@ impl NavGrid {
     /// `class`'s sector graph, if it's up to date (flow fields).
     pub(crate) fn hier_of(&self, class: NavClass) -> Option<&crate::engine::sim::hpa::Hier> {
         self.hier(class)
+    }
+
+    /// Version of `class`'s open cells: changes whenever any of them flips
+    /// (so its sector graph, and anything built on it, may differ).
+    pub(crate) fn class_version(&self, class: NavClass) -> u32 {
+        self.class_versions.get(class.0 as usize).copied().unwrap_or(0)
     }
 
     /// Passability test for `class` (flow fields).

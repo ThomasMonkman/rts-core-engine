@@ -2,7 +2,7 @@
 
 A from-scratch reimplementation of the Supreme Commander: Forged Alliance engine.
 
-With a strong focus on perforance and cross platform (ARM, x86, windows, mac, and linux) determinism.
+With a strong focus on performance and cross platform (ARM, x86, windows, mac, and linux) determinism.
 
 It runs [FAF](https://www.faforever.com)'s Lua unchanged.
 
@@ -40,14 +40,13 @@ _at the bottom in the ip address box input the code, and in the port input 1_
 - **Forged Alliance**: the game install, found automatically from Steam, GOG or the FAF client,
   or given with `--game-dir <DIR>`.
 - **FAF's Lua**: the FAF client's data folder, or a checkout of
-  [FAForever/fa](https://github.com/FAForever/fa), found automatically or given with `--fa <DIR>`.
-  For development, put `fa` and `Supreme Commander Forged Alliance` beside this repo.
+  [FAForever/fa](https://github.com/FAForever/fa), found automatically or given with `--fa <DIR>`
+  (the tests and benches [fetch their own copy](docs/guides/testing.md#game-data)).
 - **Linux**: `libasound2-dev` and `pkg-config`; Vulkan drivers.
 
 
 ## Running this repo
 
-_For development, put `fa` and `Supreme Commander Forged Alliance` beside this repo._
 ```sh
 cargo run --release                             # main menu
 cargo run --release -- --session                # straight into a skirmish against the AI

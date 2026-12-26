@@ -41,7 +41,7 @@ use crate::engine::sim::intel::IntelMap;
 
 use crate::engine::api::blueprints::BlueprintKind;
 use crate::engine::sim::math::{Fx, FxQuat, FxVec3};
-use crate::engine::sim::spatial::{CellRect, SpatialGrid};
+use crate::engine::sim::spatial::{CellRect, ReachIndex, SpatialGrid};
 
 pub type EntityId = u32;
 
@@ -94,31 +94,91 @@ const QUERY_CELL: i32 = 4;
 /// How far past a query's cells a box centre may lie and still reach them.
 const CELL_QUERY_MARGIN: Fx = Fx::const_from_int(16);
 
+/// XZ distance squared from (cx, cz), saturating.
+fn xz_dist2(p: FxVec3, cx: Fx, cz: Fx) -> Fx {
+    let (dx, dz) = (p.x - cx, p.z - cz);
+    dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz))
+}
+
 fn query_cell(v: Fx) -> i32 {
     (v / Fx::from_num(QUERY_CELL)).floor().to_num::<i32>()
 }
 
-/// The world bounds of the query cells under a rectangle.
-fn cell_bounds(min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx) -> (Fx, Fx, Fx, Fx) {
-    let c = |v: Fx| Fx::from_num(query_cell(v) * QUERY_CELL);
-    (c(min_x), c(min_z), c(max_x) + Fx::from_num(QUERY_CELL), c(max_z) + Fx::from_num(QUERY_CELL))
+/// The last cell moho's rect lookup can address on an axis.
+const LAST_QUERY_CELL: i32 = 0xffff;
+
+/// The cells a query rectangle covers on one axis, first and last: moho
+/// truncates both ends to whole units, starts at the cell holding `lo` and
+/// ends before the cell `hi` rounds up into, at least one cell
+/// (MohoEngine.dll 0x100e8c80). So a rect ending on a cell's first unit
+/// (x 420 or 420.5) leaves that cell out: `Rect(360, 590, 420, 620)` lists
+/// nothing whose box starts at x 424 or z 620 (dev/probes probe_reclaimrect).
+fn query_span(lo: Fx, hi: Fx) -> (i32, i32) {
+    let whole = |v: Fx| v.round_to_zero().to_num::<i32>();
+    let first = whole(lo).div_euclid(QUERY_CELL).clamp(0, LAST_QUERY_CELL);
+    let end = (whole(hi) + QUERY_CELL - 1).div_euclid(QUERY_CELL);
+    let width = (end - first).clamp(1, LAST_QUERY_CELL - first);
+    (first, first + width - 1)
 }
 
-/// Whether `e`'s box (its collision box or sphere, unrotated; a point
-/// without one) touches a query cell the rectangle overlaps, edges
-/// inclusive. The real game lists an object in every 4x4 cell its box
-/// touches and a rect returns everything in the cells it overlaps, with no
-/// exact test after: a tank half a unit long at z 336.5 shows in rects
+/// The world bounds of the query cells under a rectangle.
+fn cell_bounds(min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx) -> (Fx, Fx, Fx, Fx) {
+    let ((x0, x1), (z0, z1)) = (query_span(min_x, max_x), query_span(min_z, max_z));
+    let c = |cell: i32| Fx::from_num(cell * QUERY_CELL);
+    (c(x0), c(z0), c(x1 + 1), c(z1 + 1))
+}
+
+/// `e`'s footprint on the ground as centre and half extents: the world
+/// bounds of its collision box turned by its orientation (or of its
+/// sphere; a point without one). Seton's Clutch's tree groups, 10.7 long
+/// and turned every way, are listed by where they reach once turned
+/// (dev/probes probe_reclaimrect).
+fn ground_bounds(e: &Entity) -> (Fx, Fx, Fx, Fx) {
+    let (p, q) = (e.position, e.orientation);
+    match e.collision_shape() {
+        CollisionShape::Box { center, half } => {
+            let c = p + q.rotate(center);
+            let axes = [FxVec3 { x: half.x, y: Fx::ZERO, z: Fx::ZERO }, FxVec3 { x: Fx::ZERO, y: half.y, z: Fx::ZERO }, FxVec3 { x: Fx::ZERO, y: Fx::ZERO, z: half.z }];
+            let (mut hx, mut hz) = (Fx::ZERO, Fx::ZERO);
+            for a in axes {
+                let r = q.rotate(a);
+                hx += r.x.abs();
+                hz += r.z.abs();
+            }
+            (c.x, c.z, hx, hz)
+        }
+        CollisionShape::Sphere { center, radius } => {
+            let c = p + q.rotate(center);
+            (c.x, c.z, radius, radius)
+        }
+        CollisionShape::None => (p.x, p.z, Fx::ZERO, Fx::ZERO),
+    }
+}
+
+/// Whether `e`'s box ([`ground_bounds`]) touches a query cell the
+/// rectangle covers ([`query_span`]), box edges inclusive. The real game
+/// lists an object in every 4x4 cell its box touches and a rect returns
+/// everything in the cells it overlaps, with no exact test after: a tank half a unit long at z 336.5 shows in rects
 /// over z 332..340, a wall at 880 in 876..884 (dev/probes probe_re2_build
 /// RECT).
 fn touches_cells(e: &Entity, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx) -> bool {
-    let p = e.position;
-    let (cx, cz, hx, hz) = match e.collision_shape() {
-        CollisionShape::Box { center, half } => (p.x + center.x, p.z + center.z, half.x, half.z),
-        CollisionShape::Sphere { center, radius } => (p.x + center.x, p.z + center.z, radius, radius),
-        CollisionShape::None => (p.x, p.z, Fx::ZERO, Fx::ZERO),
+    touches_cells_with(e, min_x, min_z, max_x, max_z, false)
+}
+
+/// [`touches_cells`] with a prop's box: its top edges (max x, max z) are
+/// open, so a 3-wide rock at x 18.5 (17..20) isn't in the cell past x 20,
+/// while one at 18.6 is (dev/probes probe_entsinrect `edge`).
+fn prop_touches_cells(e: &Entity, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx) -> bool {
+    touches_cells_with(e, min_x, min_z, max_x, max_z, true)
+}
+
+fn touches_cells_with(e: &Entity, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx, open_top: bool) -> bool {
+    let (cx, cz, hx, hz) = ground_bounds(e);
+    let top = |hi: Fx, lo: Fx| if open_top && hi > lo { query_cell(hi - Fx::from_bits(1)) } else { query_cell(hi) };
+    let overlaps = |lo: Fx, hi: Fx, qlo: Fx, qhi: Fx| {
+        let (first, last) = query_span(qlo, qhi);
+        query_cell(lo) <= last && first <= top(hi, lo)
     };
-    let overlaps = |lo: Fx, hi: Fx, qlo: Fx, qhi: Fx| query_cell(lo) <= query_cell(qhi) && query_cell(qlo) <= query_cell(hi);
     overlaps(cx - hx, cx + hx, min_x, max_x) && overlaps(cz - hz, cz + hz, min_z, max_z)
 }
 
@@ -247,6 +307,10 @@ pub struct EntityCold {
     pub draw_scale: FxVec3,
     /// Offset from the attach point in the parent's frame (`SetParentOffset`).
     pub parent_offset: FxVec3,
+    /// Attached, it faces as its parent bone does (transport cargo), not as
+    /// the parent does ([`EntityWorld::set_bone_facing`]).
+    #[serde(default)]
+    pub bone_facing: bool,
     /// Mesh blueprint replacing the blueprint's own (`SetMesh`), e.g. wrecks.
     pub mesh_override: Option<String>,
     /// What the renderer draws (`api::mesh::MeshRegistry` index of the
@@ -288,6 +352,10 @@ impl Default for MotionMults {
         Self { speed: Fx::ONE, accel: Fx::ONE, turn: Fx::ONE }
     }
 }
+
+/// One quad of `Physics.RaisedPlatforms`: its four corners as (x, z,
+/// height), top left, top right, bottom left, bottom right.
+pub type RaisedQuad = [[Fx; 3]; 4];
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UnitData {
@@ -408,6 +476,15 @@ pub struct UnitData {
     pub fuel_recharge: Fx,
     /// Avoidance circle (`sim::avoidance`): half the larger footprint side.
     pub radius: Fx,
+    /// A structure's `Physics.RaisedPlatforms`: quads of (x, z, height)
+    /// corners (top left, top right, bottom left, bottom right; offsets
+    /// from its centre), the raised build pad and the ramps down from it.
+    /// Empty: none.
+    pub raised_platforms: Vec<RaisedQuad>,
+    /// The structure whose raised platform this unit may be standing on:
+    /// set when it's detached from it, cleared once it has moved off
+    /// (`sim::movement`'s `platform_height`).
+    pub platform: Option<EntityId>,
     /// Push mass: `SizeX x SizeY x SizeZ x AverageDensity` (`sim::avoidance`).
     pub mass: Fx,
     /// Air combat tuning (`SetBreakOffTriggerMult` / `SetBreakOffDistanceMult`);
@@ -437,6 +514,16 @@ pub struct UnitData {
     /// `Economy.NeedToFaceTargetToBuild` (the Mantis): turns to face what
     /// it repairs before it starts (`api::construction`).
     pub face_to_build: bool,
+    /// Category `REPAIR` or `REBUILDER`: what moho's guard task asks of the
+    /// guarding unit before it looks for repair / assist work
+    /// (`CUnitGuardTask`'s repair scan, MohoEngine.dll 0x101fda10: the two
+    /// `IsInCategory` tests at 0x101fda33..0x101fdaac, else no work). Not
+    /// its build rate, a command cap or a builder object: the base game's
+    /// Cybran build bot (`ura0001`, `BuildRate = 0`, `REPAIR`) helps the
+    /// engineer it guards, at no speed (the work step divides `BuildTime`
+    /// by the rate, 0x101e1ad6: zero progress); a tank doesn't (dev/probes
+    /// probe_re2_orders ST).
+    pub repairs: bool,
     pub guard_scan_radius: Fx,
     pub guard_return_radius: Fx,
     pub leash: Option<crate::engine::sim::math::FxVec3>,
@@ -504,11 +591,24 @@ pub struct UnitData {
     pub speed_through_goal: bool,
 }
 
+impl UnitData {
+    /// Whether the unit, guarding, works on what its guarded unit is
+    /// building or repairs it ([`Self::repairs`]).
+    pub fn helps_build(&self) -> bool {
+        self.repairs
+    }
+}
+
 /// `slot` value of an id whose entity has been removed.
 const REMOVED: u32 = u32::MAX;
 
 /// `grid_cell` of an entity the spatial grid doesn't index.
 const NOT_INDEXED: u32 = u32::MAX;
+
+/// Attached entities above which the follow pass computes their poses in
+/// parallel ([`EntityWorld::follow_attachments_posed_with`]); ~0.5 µs each
+/// serially, and waking rayon costs ~100 µs.
+pub const FOLLOW_PARALLEL_MIN: usize = 1024;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct EntityWorld {
@@ -568,6 +668,11 @@ pub struct EntityWorld {
     /// The follow pass's list of attached entities, reused.
     #[serde(skip)]
     follow_scratch: Vec<u32>,
+    /// The follow pass's wave per child and computed poses, reused.
+    #[serde(skip)]
+    follow_waves: Vec<u32>,
+    #[serde(skip)]
+    follow_poses: Vec<Option<(FxQuat, FxVec3)>>,
     /// Bumped by anything that may change a unit (any mutable access to
     /// one, a unit spawned, the grids rebuilt): a unit query cached earlier
     /// in a tick is still right while this is unchanged
@@ -575,7 +680,17 @@ pub struct EntityWorld {
     /// sim's results.
     #[serde(skip)]
     unit_epoch: u64,
+    /// The live units by fine cell with their positions and reaches, built
+    /// at fixed points of the tick ([`EntityWorld::index_unit_reaches`]) for
+    /// area damage and beam / projectile hit tests in a crowd. Bookkeeping
+    /// only: a query finds the same with it or without.
+    #[serde(skip)]
+    reach_index: ReachIndex,
 }
+
+/// Units above which [`EntityWorld::index_unit_reaches`] reads them in
+/// parallel (~waking rayon's ~100 µs against a few ns each).
+const REACH_INDEX_PARALLEL_MIN: usize = 8192;
 
 /// Which spatial index a query reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -647,6 +762,7 @@ impl EntityWorld {
                 base_collision: CollisionShape::None,
                 draw_scale: FxVec3 { x: Fx::ONE, y: Fx::ONE, z: Fx::ONE },
                 parent_offset: FxVec3::default(),
+                bone_facing: false,
                 mesh_override: None,
                 render_mesh: None,
                 strategic_icon: None,
@@ -662,7 +778,10 @@ impl EntityWorld {
                 Indexed::Props => &mut self.prop_grid,
             };
             e.grid_cell = grid.cell_of(e.position);
-            grid.insert(id, e.grid_cell);
+            grid.insert_reaching(id, e.grid_cell, crate::engine::sim::collision::reach(&e.collision_shape()));
+        }
+        if kind == EntityKind::Unit {
+            self.reach_index.changed(id);
         }
         if kind == EntityKind::Prop {
             self.note_prop(id);
@@ -728,10 +847,22 @@ impl EntityWorld {
     fn note_reach(&mut self, id: EntityId) {
         let Some(e) = self.get(id) else { return };
         let r = crate::engine::sim::collision::reach(&e.collision_shape());
-        match e.kind {
-            EntityKind::Unit => self.unit_reach = self.unit_reach.max(r),
+        let (cell, kind) = (e.grid_cell, e.kind);
+        match kind {
+            EntityKind::Unit => {
+                self.unit_reach = self.unit_reach.max(r);
+                self.reach_index.changed(id);
+            }
             EntityKind::Prop => self.prop_reach = self.prop_reach.max(r),
             _ => {}
+        }
+        // The grids list each entity with its reach (`touching_shell`).
+        if cell != NOT_INDEXED {
+            match Indexed::of(kind) {
+                Some(Indexed::Units) => self.grid.set_reach(id, cell, r),
+                Some(Indexed::Props) => self.prop_grid.set_reach(id, cell, r),
+                None => {}
+            }
         }
     }
 
@@ -766,6 +897,7 @@ impl EntityWorld {
         self.prop_grid = SpatialGrid::new(width, height);
         self.volume_grid = SpatialGrid::new(width, height);
         self.volume_cells.clear();
+        self.reach_index.off();
         for i in 0..self.dense.len() {
             self.index_volume(i);
         }
@@ -777,7 +909,7 @@ impl EntityWorld {
                 Indexed::Props => &mut self.prop_grid,
             };
             e.grid_cell = grid.cell_of(e.position);
-            grid.insert(e.id, e.grid_cell);
+            grid.insert_reaching(e.id, e.grid_cell, crate::engine::sim::collision::reach(&e.collision_shape()));
         }
     }
 
@@ -785,7 +917,10 @@ impl EntityWorld {
     fn move_to(&mut self, i: usize, p: FxVec3) {
         match self.dense[i].kind {
             EntityKind::Prop => self.note_prop(self.dense[i].id),
-            EntityKind::Unit => self.unit_epoch += 1,
+            EntityKind::Unit => {
+                self.unit_epoch += 1;
+                self.reach_index.changed(self.dense[i].id);
+            }
             _ => {}
         }
         let e = &mut self.dense[i];
@@ -798,7 +933,7 @@ impl EntityWorld {
             let cell = grid.cell_of(p);
             if cell != e.grid_cell {
                 grid.remove(e.id, e.grid_cell);
-                grid.insert(e.id, cell);
+                grid.insert_reaching(e.id, cell, crate::engine::sim::collision::reach(&e.collision_shape()));
                 e.grid_cell = cell;
             }
         }
@@ -856,11 +991,21 @@ impl EntityWorld {
             Indexed::Props => self.prop_reach,
         };
         let mut ids = Vec::new();
-        self.grid(which).candidates(center.x - reach, center.z - reach, center.x + reach, center.z + reach, &mut ids);
+        if which == Indexed::Units && self.reach_index.is_on() {
+            // Only units whose own reach gets to the sphere's box (the test
+            // below would drop the rest).
+            self.units_reaching(center.x - r, center.z - r, center.x + r, center.z + r, &mut ids);
+        } else {
+            // Only cells something in which can reach the sphere's box (the
+            // test below drops the rest anyway).
+            self.grid(which).for_each_reaching(center.x - r, center.z - r, center.x + r, center.z + r, reach - r, |id| ids.push(id));
+        }
         let (r2, min2) = (r.saturating_mul(r), min_r.saturating_mul(min_r));
         let inner = min_r > Fx::ZERO;
         ids.retain(|&id| {
-            let Some(e) = self.get(id) else { return false };
+            // (The reach index still lists units destroyed since it was
+            // built; the grid doesn't.)
+            let Some(e) = self.get(id).filter(|e| e.in_grid()) else { return false };
             // Cheap reject first: further than any shape reaches.
             let (dx, dz) = (e.position.x - center.x, e.position.z - center.z);
             if dx.abs() > reach || dz.abs() > reach {
@@ -873,7 +1018,15 @@ impl EntityWorld {
                     d2 <= r2 && (!inner || d2 > min2)
                 }
                 shape => {
-                    use crate::engine::sim::collision::sphere_touches;
+                    use crate::engine::sim::collision::{reach as shape_reach, sphere_touches};
+                    // Then by its own shape's reach (the box above is the
+                    // largest one's, so in a crowd most candidates get here):
+                    // a shape that can't reach the sphere on some axis can't
+                    // touch it, without the full shape test.
+                    let own = r.saturating_add(shape_reach(&shape));
+                    if dx.abs() > own || dz.abs() > own || (e.position.y - center.y).abs() > own {
+                        return false;
+                    }
                     !(inner && sphere_touches(center, min_r, e.position, e.orientation, &shape))
                         && sphere_touches(center, r, e.position, e.orientation, &shape)
                 }
@@ -898,6 +1051,63 @@ impl EntityWorld {
     /// ascending id (what the volume index lists).
     pub fn volumes(&self) -> impl Iterator<Item = &Entity> {
         self.volume_cells.keys().filter_map(|&id| self.get(id))
+    }
+
+    /// The live units whose collision shape may reach into the XZ box:
+    /// those in a grid cell within [`EntityWorld::unit_reach`] of it,
+    /// less the cells none of whose units' own reach gets to the box
+    /// ([`SpatialGrid::for_each_reaching`]). Unsorted, no exact test: every
+    /// unit left out is further from the box, on X or Z, than its reach.
+    ///
+    /// From the reach index while it's on ([`EntityWorld::index_unit_reaches`]):
+    /// then only units within their own reach of the box on X and Z, though
+    /// some destroyed since the index was built (callers test
+    /// `destroyed`).
+    pub fn units_reaching(&self, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx, out: &mut Vec<EntityId>) {
+        if self.reach_index.is_on() {
+            self.reach_index.for_each_reaching(min_x, min_z, max_x, max_z, |id| out.push(id));
+            // Units moved, reshaped or spawned since: as they are now.
+            out.extend(self.reach_index.changed_ids().iter().copied().filter(|&id| self.get(id).is_some_and(|e| e.in_grid())));
+        } else {
+            self.grid.for_each_reaching(min_x, min_z, max_x, max_z, self.unit_reach, |id| out.push(id));
+        }
+    }
+
+    /// The live units whose collision shape may touch the segment `from`..
+    /// `to`: [`EntityWorld::units_reaching`] its box, or, from the reach
+    /// index, only those within their own reach of it on every axis
+    /// somewhere along it (`ReachIndex::for_each_on_segment`). Unsorted, no
+    /// exact test; may hold units destroyed since the index was built.
+    /// From the index, units of an army `skip_army` answers true for are
+    /// left out (callers still test them: the grid doesn't leave them out).
+    pub fn units_on_segment(&self, from: FxVec3, to: FxVec3, skip_army: impl Fn(u32) -> bool, out: &mut Vec<EntityId>) {
+        if self.reach_index.is_on() {
+            self.reach_index.for_each_on_segment(from, to, &skip_army, |id| out.push(id));
+            out.extend(self.reach_index.changed_ids().iter().copied().filter(|&id| self.get(id).is_some_and(|e| e.in_grid() && !e.army.is_some_and(&skip_army))));
+        } else {
+            self.units_reaching(from.x.min(to.x), from.z.min(to.z), from.x.max(to.x), from.z.max(to.z), out);
+        }
+    }
+
+    /// Rebuilds the reach index ([`EntityWorld::units_reaching`]) from every
+    /// live unit as it is now, and turns it on until too many units change
+    /// (the motion stage). Call it where queries follow and few units move.
+    pub fn index_unit_reaches(&mut self) {
+        let entry = |e: &Entity| (e.id, e.position, crate::engine::sim::collision::reach(&e.collision_shape()), e.army.unwrap_or(ReachIndex::NO_ARMY));
+        let units: Vec<(EntityId, FxVec3, Fx, u32)> = if self.unit_slots.len() >= REACH_INDEX_PARALLEL_MIN {
+            use rayon::prelude::*;
+            self.par_units().filter(|e| e.in_grid()).map(entry).collect()
+        } else {
+            self.units().filter(|e| e.in_grid()).map(entry).collect()
+        };
+        let (width, height) = self.grid.extent();
+        self.reach_index.build(width, height, &units);
+    }
+
+    /// Turns the reach index off (queries read the unit grid) until the
+    /// next [`EntityWorld::index_unit_reaches`].
+    pub fn unindex_unit_reaches(&mut self) {
+        self.reach_index.off();
     }
 
     /// Every live unit in a grid cell overlapping the XZ box (unsorted, no
@@ -950,6 +1160,24 @@ impl EntityWorld {
         ids.sort_unstable();
     }
 
+    /// The live unit nearest (cx, cz) on XZ (distance squared, saturating)
+    /// that both `filter` and `accept` take, ties to the lowest id: one pass
+    /// over every unit. `filter` (cheap) is asked of every unit before its
+    /// distance, `accept` (costly) only of one that would beat the best so far.
+    pub fn nearest_unit_scan(&self, cx: Fx, cz: Fx, filter: impl Fn(&Entity) -> bool, mut accept: impl FnMut(&Entity) -> bool) -> Option<EntityId> {
+        let mut best: Option<(Fx, EntityId)> = None;
+        for e in self.units() {
+            if e.destroyed || !filter(e) {
+                continue;
+            }
+            let key = (xz_dist2(e.position, cx, cz), e.id);
+            if best.is_none_or(|b| key < b) && accept(e) {
+                best = Some(key);
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
     /// Whether the XZ box [min, max] overlaps every unit grid cell: a grid
     /// query for it visits exactly the units [`Entity::in_grid`] (any
     /// order), so a pass over [`EntityWorld::units`] can stand in for it.
@@ -992,15 +1220,30 @@ impl EntityWorld {
         ids
     }
 
-    /// Live props listed by moho's rect query ([`EntityWorld::units_in_cells`]).
+    /// Live props listed by moho's rect query ([`EntityWorld::units_in_cells`],
+    /// a prop's top edges open: [`prop_touches_cells`]).
     pub fn props_in_cells(&self, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx) -> Vec<EntityId> {
         let mut ids = Vec::new();
         let (x0, z0, x1, z1) = cell_bounds(min_x, min_z, max_x, max_z);
         self.prop_grid.candidates(x0 - CELL_QUERY_MARGIN, z0 - CELL_QUERY_MARGIN, x1 + CELL_QUERY_MARGIN, z1 + CELL_QUERY_MARGIN, &mut ids);
-        ids.retain(|&id| self.get(id).is_some_and(|e| !e.destroyed && touches_cells(e, min_x, min_z, max_x, max_z)));
+        ids.retain(|&id| self.get(id).is_some_and(|e| !e.destroyed && prop_touches_cells(e, min_x, min_z, max_x, max_z)));
         ids.sort_unstable();
         ids.dedup();
         ids
+    }
+
+    /// What moho's rect query lists with all its kinds (`GetEntitiesInRect`,
+    /// mask 0xf00; [`EntityWorld::units_in_cells`] is 0x100): the units, then
+    /// the props, each newest first; projectiles never (the real game,
+    /// dev/probes probe_entsinrect: `t3 t2 t1 r3 r2 r1`, no shells or
+    /// debris).
+    pub fn entities_in_cells(&self, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx) -> Vec<EntityId> {
+        let mut units = self.units_in_cells(min_x, min_z, max_x, max_z);
+        units.reverse();
+        let mut props = self.props_in_cells(min_x, min_z, max_x, max_z);
+        props.reverse();
+        units.extend(props);
+        units
     }
 
     /// Live units inside the XZ rectangle (inclusive), in id order.
@@ -1080,6 +1323,18 @@ impl EntityWorld {
     /// `iter().filter(kind == Unit)` gives without reading every prop.
     pub fn units(&self) -> impl Iterator<Item = &Entity> {
         self.unit_slots.iter().map(|&i| &self.dense[i as usize])
+    }
+
+    /// [`units`](Self::units) as a parallel iterator (collected, still in
+    /// id order).
+    pub fn par_units(&self) -> impl rayon::iter::IndexedParallelIterator<Item = &Entity> {
+        use rayon::prelude::*;
+        self.unit_slots.par_iter().map(|&i| &self.dense[i as usize])
+    }
+
+    /// How many units (destroyed ones too until compaction).
+    pub fn unit_count(&self) -> usize {
+        self.unit_slots.len()
     }
 
     /// Army `army`'s units (destroyed ones too until compaction), in id
@@ -1281,14 +1536,40 @@ impl EntityWorld {
             .any(|&(_, c)| self.get(c).is_some_and(|e| e.unit.is_some() && e.attachment.is_some_and(|a| a.parent == parent)))
     }
 
+    /// Attached units whose layer isn't their parent unit's, with the
+    /// parent's layer, ascending id, into `out` (cleared first). An attached
+    /// unit takes its parent's layer every motion tick (moho's
+    /// `CUnitMotion::MotionTick`, MohoEngine.dll 0x102989c2..0x10298adc, in
+    /// the `Attached` motion state `NotifyAttached` sets), except while
+    /// it's being built (the tick returns early, 0x102986e5) or while the
+    /// parent's focus entity is the unit (a factory's buildee, 0x10298aba).
+    /// So a finished aircraft on a factory's pad or a landed air staging
+    /// platform is on `Land`, and cargo changes layer with its transport.
+    /// Units without motion (`RULEUMT_None`) have no motion tick; a parent
+    /// that isn't a unit is left out (ours keeps no layer for those).
+    pub fn parent_layers_into(&self, out: &mut Vec<(EntityId, crate::engine::sim::layer::Layer)>) {
+        out.clear();
+        for &(p, c) in &self.children {
+            let Some(child) = self.get(c).filter(|e| !e.destroyed && e.fraction_complete >= Fx::ONE && e.attachment.is_some_and(|a| a.parent == p)) else { continue };
+            let Some(u) = child.unit.as_deref().filter(|u| u.motion_params.kind != crate::engine::sim::movement::MotionKind::None) else { continue };
+            let Some(parent) = self.get(p).and_then(|e| e.unit.as_deref()) else { continue };
+            if parent.focus != Some(c) && parent.layer != u.layer {
+                out.push((c, parent.layer));
+            }
+        }
+        out.sort_unstable_by_key(|&(c, _)| c);
+        out.dedup_by_key(|&mut (c, _)| c);
+    }
+
     /// [`EntityWorld::attach`] onto the parent bone as `posed` places it
     /// (manipulators applied: sliders, aims, clips), else its rest pose.
-    pub fn attach_posed(&mut self, child: EntityId, attachment: Attachment, posed: impl Fn(&Entity, u32) -> Option<FxVec3>) {
+    pub fn attach_posed(&mut self, child: EntityId, attachment: Attachment, posed: impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) {
         let Some(i) = self.index(child) else { return };
         if self.dense[i].kind == EntityKind::Unit {
             self.unit_epoch += 1;
         }
         self.dense[i].attachment = Some(attachment);
+        self.dense[i].cold.bone_facing = false;
         if let Some(u) = self.dense[i].unit.as_deref_mut() {
             u.on_ground = false;
         }
@@ -1298,29 +1579,76 @@ impl EntityWorld {
 
     /// Puts attached entity `i` where `a` says, if its parent still exists:
     /// on the parent bone as `posed` places it (else its rest pose).
-    fn snap(&mut self, i: usize, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<FxVec3>) {
-        let Some(p) = self.get(a.parent) else { return };
-        let orientation = p.orientation;
-        let offset = self.dense[i].cold.parent_offset;
-        let bone_at = match a.parent_bone {
-            Some(CENTRE_BONE) => p.collision_centre(),
-            bone => bone.and_then(|b| posed(p, b)).unwrap_or_else(|| p.bone_world_position(bone)),
+    fn snap(&mut self, i: usize, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) {
+        let Some(bone_at) = self.parent_bone_at(a, posed) else { return };
+        let pose = self.snapped(i, a, bone_at, posed);
+        self.place_snapped(i, pose);
+    }
+
+    /// Where attachment `a`'s parent bone is (as `posed` places it, else
+    /// its rest pose), and the parent's facing; `None` if the parent is gone.
+    fn parent_bone_at(&self, a: Attachment, posed: &impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) -> Option<(FxVec3, FxQuat, FxQuat)> {
+        let p = self.get(a.parent)?;
+        let (bone_at, bone_facing) = match a.parent_bone {
+            Some(CENTRE_BONE) => (p.collision_centre(), p.orientation),
+            bone => bone.and_then(|b| posed(p, b)).unwrap_or_else(|| (p.bone_world_position(bone), p.bone_world_rotation(bone))),
         };
-        let target = bone_at + orientation.rotate(offset);
-        if self.dense[i].kind == EntityKind::Unit {
-            self.unit_epoch += 1;
-        }
-        let c = &mut self.dense[i];
-        c.orientation = orientation;
-        let bone = c.bone_world_position(a.self_bone);
+        Some((bone_at, p.orientation, bone_facing))
+    }
+
+    /// The facing and position attached entity `i` takes with its parent
+    /// bone at `bone_at` ([`EntityWorld::parent_bone_at`]). Reads only `i`.
+    fn snapped(&self, i: usize, a: Attachment, (bone_at, orientation, bone_facing): (FxVec3, FxQuat, FxQuat), posed: &impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) -> (FxQuat, FxVec3) {
+        let c = &self.dense[i];
+        // Cargo hangs by its bone as posed, bone frame to bone frame: the
+        // unit turns so its bone faces as the parent's does. A T3 bot's fold
+        // clip (`TransportAnimation`) lifts its root 0.2 and pitches it 12.6
+        // degrees, so the real game's bot hangs that much nose-down
+        // (dev/probes probe_transportslots).
+        let frame = if c.cold.bone_facing { bone_facing } else { orientation };
+        let target = bone_at + frame.rotate(c.cold.parent_offset);
+        let self_frame = a.self_bone.filter(|_| c.cold.bone_facing).map(|b| posed(c, b).unwrap_or_else(|| (c.bone_world_position(Some(b)), c.bone_world_rotation(Some(b)))));
+        let (orientation, bone) = match self_frame {
+            Some((wp, wq)) => {
+                let unturn = c.orientation.conjugate();
+                // (A clip-posed rotation needn't be unit length.)
+                let facing = frame.mul(unturn.mul(wq).normalized().conjugate()).normalized();
+                (facing, c.position + facing.rotate(unturn.rotate(wp - c.position)))
+            }
+            None => (frame, c.bone_world_position_facing(a.self_bone, frame)),
+        };
         let p = FxVec3 {
             x: target.x - (bone.x - c.position.x),
             y: target.y - (bone.y - c.position.y),
             z: target.z - (bone.z - c.position.z),
         };
-        if p != c.position {
+        (orientation, p)
+    }
+
+    /// Puts attached entity `i` at a pose from [`EntityWorld::snapped`].
+    fn place_snapped(&mut self, i: usize, (orientation, p): (FxQuat, FxVec3)) {
+        if self.dense[i].kind == EntityKind::Unit {
+            self.unit_epoch += 1;
+        }
+        self.dense[i].orientation = orientation;
+        if p != self.dense[i].position {
             self.move_to(i, p);
         }
+    }
+
+    /// Makes an attached entity face as its parent bone does (`on`) or as
+    /// its parent does, and moves it there.
+    pub fn set_bone_facing(&mut self, child: EntityId, on: bool) {
+        self.set_bone_facing_posed(child, on, |_, _| None);
+    }
+
+    /// [`EntityWorld::set_bone_facing`] with the bones as `posed` places
+    /// them (else their rest poses).
+    pub fn set_bone_facing_posed(&mut self, child: EntityId, on: bool, posed: impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)>) {
+        let Some(i) = self.index(child) else { return };
+        let Some(a) = self.dense[i].attachment else { return };
+        self.dense[i].cold.bone_facing = on;
+        self.snap(i, a, &posed);
     }
 
     /// Sets an attached entity's offset from its parent (`SetParentOffset`)
@@ -1340,13 +1668,28 @@ impl EntityWorld {
         self.follow_attachments_posed(|_, _| None);
     }
 
+    /// [`EntityWorld::follow_attachments_posed`] with its parallel threshold.
+    pub fn follow_attachments_posed(&mut self, posed: impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)> + Sync) {
+        self.follow_attachments_posed_with(posed, FOLLOW_PARALLEL_MIN);
+    }
+
     /// [`EntityWorld::follow_attachments`] onto parent bones as `posed`
     /// places them (FA's tractor claw reels its victim in on a slid bone).
     ///
     /// Walks the attach index, not every entity, and drops its stale pairs
     /// (a child detached by script, or since removed), so it stays the size
     /// of the live attachments.
-    pub fn follow_attachments_posed(&mut self, posed: impl Fn(&Entity, u32) -> Option<FxVec3>) {
+    ///
+    /// The result is that of snapping each in id order (a child of an
+    /// earlier-id attached parent sees the parent's new pose; of a later-id
+    /// one, its pose before the pass). Computed in waves: wave 0 is every
+    /// child whose parent isn't moved earlier in the pass, so it reads only
+    /// the pass's starting state; wave d+1 the children of wave d. Each
+    /// wave's poses are computed (in parallel from `parallel_min` children)
+    /// and then applied serially in id order, so the result is the same for
+    /// any thread count. Nearly always a single wave.
+    pub fn follow_attachments_posed_with(&mut self, posed: impl Fn(&Entity, u32) -> Option<(FxVec3, FxQuat)> + Sync, parallel_min: usize) {
+        use rayon::prelude::*;
         if self.children.is_empty() {
             return;
         }
@@ -1366,15 +1709,61 @@ impl EntityWorld {
             self.children.retain(|&(p, c)| matches!(slot.get(c as usize), Some(&i) if i != REMOVED && dense[i as usize].attachment.is_some_and(|a| a.parent == p)));
         }
         kids.sort_unstable();
-        for &i in &kids {
-            let e = &self.dense[i as usize];
-            if e.destroyed {
-                continue;
+        // Destroyed children don't move.
+        kids.retain(|&i| !self.dense[i as usize].destroyed);
+        // Each child's wave: one past its parent's if the parent is a child
+        // earlier in id order (moved before it), else 0.
+        let mut waves = std::mem::take(&mut self.follow_waves);
+        waves.clear();
+        let mut deepest = 0;
+        for k in 0..kids.len() {
+            let i = kids[k] as usize;
+            let a = self.dense[i].attachment.expect("kids are attached");
+            let wave = match self.index(a.parent) {
+                Some(pi) if pi < i => kids[..k].binary_search(&(pi as u32)).map_or(0, |pk| waves[pk] + 1),
+                _ => 0,
+            };
+            deepest = deepest.max(wave);
+            waves.push(wave);
+        }
+        let mut poses = std::mem::take(&mut self.follow_poses);
+        for wave in 0..=deepest {
+            // (A single wave, nearly always: the list itself, no copy.)
+            let ids: Vec<u32> = if deepest == 0 { std::mem::take(&mut kids) } else { kids.iter().zip(&waves).filter(|&(_, &w)| w == wave).map(|(&i, _)| i).collect() };
+            // Children of one parent bone are usually neighbours in id
+            // order: each worker keeps the last parent bone it posed.
+            let world = &*self;
+            let pose = |last: &mut Option<(Attachment, Option<(FxVec3, FxQuat, FxQuat)>)>, i: u32| {
+                let i = i as usize;
+                let a = world.dense[i].attachment.expect("kids are attached");
+                let at = match *last {
+                    Some((la, at)) if la.parent == a.parent && la.parent_bone == a.parent_bone => at,
+                    _ => {
+                        let at = world.parent_bone_at(a, &posed);
+                        *last = Some((a, at));
+                        at
+                    }
+                };
+                at.map(|at| world.snapped(i, a, at, &posed))
+            };
+            poses.clear();
+            if ids.len() >= parallel_min {
+                ids.par_iter().with_min_len(256).map_init(|| None, |last, &i| pose(last, i)).collect_into_vec(&mut poses);
+            } else {
+                let mut last = None;
+                poses.extend(ids.iter().map(|&i| pose(&mut last, i)));
             }
-            if let Some(a) = e.attachment {
-                self.snap(i as usize, a, &posed);
+            for (&i, pose) in ids.iter().zip(&poses) {
+                if let Some(pose) = *pose {
+                    self.place_snapped(i as usize, pose);
+                }
+            }
+            if deepest == 0 {
+                kids = ids;
             }
         }
+        self.follow_poses = poses;
+        self.follow_waves = waves;
         self.follow_scratch = kids;
     }
 }
@@ -1432,9 +1821,14 @@ impl Entity {
     /// applied): the bone's precomputed mesh-space position, scaled, then
     /// rotated and translated by the entity transform. `None` -> origin.
     pub fn bone_world_position(&self, bone: Option<u32>) -> FxVec3 {
+        self.bone_world_position_facing(bone, self.orientation)
+    }
+
+    /// [`Entity::bone_world_position`] were the entity facing `orientation`.
+    pub fn bone_world_position_facing(&self, bone: Option<u32>, orientation: FxQuat) -> FxVec3 {
         let (Some(bone), Some(sk)) = (bone, &self.cold.skeleton) else { return self.position };
         let Some(&(pos, _)) = self.copied_bone(bone).or_else(|| sk.model.get(bone as usize)) else { return self.position };
-        self.position + self.orientation.rotate(pos * self.cold.scale)
+        self.position + orientation.rotate(pos * self.cold.scale)
     }
 
     /// `bone`'s mesh-space frame in a copied pose (`TryCopyPose`), if held.
@@ -1507,6 +1901,84 @@ mod tests {
         id
     }
 
+    /// `FindClosestUnit`'s former finder, the reference for the nearest
+    /// queries: every match, sorted by (distance squared, id), the first.
+    fn nearest_sorted(w: &EntityWorld, cx: Fx, cz: Fx, accept: impl Fn(&Entity) -> bool) -> Option<EntityId> {
+        let mut found: Vec<(Fx, EntityId)> = w.units().filter(|e| !e.destroyed && accept(e)).map(|e| (xz_dist2(e.position, cx, cz), e.id)).collect();
+        found.sort_unstable();
+        found.first().map(|&(_, id)| id)
+    }
+
+    /// Random layouts: mixed armies, categories, layers, a "known" bit,
+    /// destroyed units, units off the map, on cell edges and stacked on one
+    /// point (ties). The nearest queries match the sorted reference.
+    #[test]
+    fn nearest_unit_matches_sorted_reference() {
+        use crate::engine::sim::layer::{Layer, LayerMask};
+        use crate::engine::sim::rng::SimRng;
+        let mut rng = SimRng::new(7);
+        for layout in 0..60 {
+            let mut w = EntityWorld::default();
+            let size = [256, 512, 1024][layout % 3];
+            w.set_bounds(size, size);
+            let n = [0, 1, 5, 50, 400, 2000][layout % 6];
+            // In [lo, hi).
+            let r = |rng: &mut SimRng, lo: i64, hi: i64| rng.range_i64(lo, hi - 1);
+            for _ in 0..n {
+                let pos = match r(&mut rng, 0, 9) {
+                    // Off the map, clamped into a border cell.
+                    0 => FxVec3::from_f64(r(&mut rng, -300, size as i64 + 300) as f64, 0.0, r(&mut rng, -300, 0) as f64),
+                    // On a cell edge.
+                    1 => FxVec3::from_f64((r(&mut rng, 0, size as i64 / 32) * 32) as f64, 0.0, (r(&mut rng, 0, size as i64 / 32) * 32) as f64),
+                    // Stacked: ties at equal distance.
+                    2 => FxVec3::from_f64(100.0, 0.0, 100.0),
+                    _ => FxVec3 { x: Fx::from_bits(r(&mut rng, 0, (size as i64) << 32)), y: Fx::ZERO, z: Fx::from_bits(r(&mut rng, 0, (size as i64) << 32)) },
+                };
+                let army = r(&mut rng, 0, 4) as u32;
+                let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(army), pos, FxQuat::IDENTITY);
+                let e = w.get_mut(id).unwrap();
+                e.category_index = (r(&mut rng, 0, 4) > 0).then(|| r(&mut rng, 0, 5) as u32);
+                e.unit.as_mut().unwrap().layer = [Layer::Land, Layer::Air, Layer::Water][r(&mut rng, 0, 3) as usize];
+                if r(&mut rng, 0, 10) == 0 {
+                    w.destroy(id);
+                }
+            }
+            // Some move after spawning (re-celled).
+            for id in 0..(n as EntityId / 10) {
+                let p = FxVec3::from_f64(r(&mut rng, 0, size as i64) as f64, 0.0, r(&mut rng, 0, size as i64) as f64);
+                w.set_position(id, p);
+            }
+            for _ in 0..40 {
+                let (cx, cz) = match r(&mut rng, 0, 5) {
+                    0 => (Fx::from_num(r(&mut rng, -500, size as i64 + 500)), Fx::from_num(r(&mut rng, -500, size as i64 + 500))),
+                    1 => (Fx::from_num(100), Fx::from_num(100)),
+                    _ => (Fx::from_bits(r(&mut rng, 0, (size as i64) << 32)), Fx::from_bits(r(&mut rng, 0, (size as i64) << 32))),
+                };
+                let (armies, cats) = (r(&mut rng, 1, 16) as u32, r(&mut rng, 1, 32) as u32);
+                let layers = [None, Some(LayerMask::LAND), Some(LayerMask::AIR), Some(LayerMask::empty())][r(&mut rng, 0, 4) as usize];
+                let salt = rng.next_u64();
+                let filter = |e: &Entity| e.army.is_some_and(|a| armies & (1 << a) != 0) && e.category_index.is_some_and(|c| cats & (1 << c) != 0);
+                let accept = |e: &Entity| layers.is_none_or(|l| e.unit.as_deref().is_some_and(|u| l.intersects(u.layer.mask()))) && (e.id as u64 ^ salt) % 3 != 0;
+                let want = nearest_sorted(&w, cx, cz, |e| filter(e) && accept(e));
+                assert_eq!(w.nearest_unit_scan(cx, cz, filter, accept), want, "scan, layout {layout} at ({cx}, {cz})");
+            }
+        }
+    }
+
+    /// No units, or none that matches: nothing.
+    #[test]
+    fn nearest_unit_without_a_match() {
+        let mut w = EntityWorld::default();
+        w.set_bounds(512, 512);
+        assert_eq!(w.nearest_unit_scan(Fx::ZERO, Fx::ZERO, |_| true, |_| true), None);
+        for i in 0..20 {
+            w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3::from_f64(i as f64 * 20.0, 0.0, 30.0), FxQuat::IDENTITY);
+        }
+        assert_eq!(w.nearest_unit_scan(Fx::from_num(9), Fx::ZERO, |e| e.army == Some(2), |_| true), None);
+        assert_eq!(w.nearest_unit_scan(Fx::from_num(9), Fx::ZERO, |_| true, |e| e.army == Some(2)), None);
+        assert_eq!(w.nearest_unit_scan(Fx::from_num(10), Fx::ZERO, |_| true, |_| true), Some(0), "a tie goes to the lower id");
+    }
+
     /// probe_re2_build RECT: a tank 0.55 long each way at z 336.5 shows in
     /// thin rects anywhere over z 332..340, nowhere else.
     #[test]
@@ -1518,6 +1990,65 @@ mod tests {
         assert!(!hits(331.5) && hits(332.0) && hits(339.5) && !hits(340.0));
         let hx = |x: f64| !w.units_in_cells(Fx::from_num(x), Fx::from_num(336), Fx::from_num(x + 0.1), Fx::from_num(337)).is_empty();
         assert!(!hx(799.5) && hx(800.0) && hx(803.5) && !hx(804.0));
+    }
+
+    /// `GetEntitiesInRect` (dev/probes probe_entsinrect): units then props,
+    /// each newest first; no projectiles; not the far, not the destroyed.
+    #[test]
+    fn entity_rect_query_lists_units_then_props_newest_first() {
+        let mut w = EntityWorld::default();
+        let at = |w: &mut EntityWorld, kind, x: f64| w.spawn(kind, BlueprintKind::Unit, String::new(), None, FxVec3::from_f64(x, 0.0, 10.5), FxQuat::IDENTITY);
+        let t1 = at(&mut w, EntityKind::Unit, 10.5);
+        let r1 = at(&mut w, EntityKind::Prop, 11.0);
+        let _shot = at(&mut w, EntityKind::Projectile, 9.5);
+        let t2 = at(&mut w, EntityKind::Unit, 10.0);
+        let r2 = at(&mut w, EntityKind::Prop, 9.2);
+        let _far = at(&mut w, EntityKind::Unit, 40.5);
+        let gone = at(&mut w, EntityKind::Unit, 10.2);
+        w.destroy(gone);
+        w.finish_destroys();
+        let q = w.entities_in_cells(Fx::from_num(9), Fx::from_num(10), Fx::from_num(11), Fx::from_num(11));
+        assert_eq!(q, vec![t2, t1, r2, r1]);
+    }
+
+    /// A prop's top edges are open; its bottom edges and a unit's aren't
+    /// (dev/probes probe_entsinrect `edge`).
+    #[test]
+    fn a_prop_edge_on_a_cell_line_stays_out_of_the_next_cell() {
+        let mut w = EntityWorld::default();
+        let rock = |w: &mut EntityWorld, x: f64| {
+            let id = w.spawn(EntityKind::Prop, BlueprintKind::Prop, String::new(), None, FxVec3::from_f64(x, 0.0, 10.0), FxQuat::IDENTITY);
+            w.get_mut(id).unwrap().cold.base_collision = CollisionShape::Box { center: FxVec3::default(), half: FxVec3::from_f64(1.5, 0.25, 0.5) };
+            id
+        };
+        let (short, on, past) = (rock(&mut w, 18.4), rock(&mut w, 18.5), rock(&mut w, 18.6));
+        let next = w.props_in_cells(Fx::from_num(20.2), Fx::from_num(9.9), Fx::from_num(20.3), Fx::from_num(10.1));
+        assert!(!next.contains(&short) && !next.contains(&on) && next.contains(&past), "{next:?}");
+    }
+
+    /// dev/probes probe_reclaimrect (`GetReclaimablesInRect(Rect(360, 590,
+    /// 420, 620))` on Seton's Clutch): a long box counts where it reaches once
+    /// turned, and a rect whose end truncates onto a cell's first unit leaves
+    /// that cell out.
+    #[test]
+    fn rect_queries_use_turned_boxes_and_truncated_rect_ends() {
+        let mut w = EntityWorld::default();
+        let fx = Fx::from_num;
+        let prop = |w: &mut EntityWorld, x: f64, yaw: Fx, half: FxVec3| {
+            let id = w.spawn(EntityKind::Prop, BlueprintKind::Prop, String::new(), None, FxVec3::from_f64(x, 0.0, 600.0), FxQuat::from_hpr(yaw, Fx::ZERO, Fx::ZERO));
+            w.get_mut(id).unwrap().cold.base_collision = CollisionShape::Box { center: FxVec3::default(), half };
+            id
+        };
+        // A tree group 10 long, 1 wide, 4.5 left of the rect: in only when turned across.
+        let long = FxVec3::from_f64(0.5, 1.0, 5.0);
+        let along = prop(&mut w, 355.5, Fx::ZERO, long);
+        let across = prop(&mut w, 355.5, Fx::PI / fx(2), long);
+        let q = w.props_in_cells(fx(360), fx(590), fx(370), fx(620));
+        assert!(!q.contains(&along) && q.contains(&across), "{q:?}");
+        // A thin prop in the cell 420..424: out until the rect's end reaches 421.
+        let edge = prop(&mut w, 420.5, Fx::ZERO, FxVec3::from_f64(0.1, 0.1, 0.1));
+        let has = |max_x: f64| w.props_in_cells(fx(410), fx(590), Fx::from_num(max_x), fx(620)).contains(&edge);
+        assert!(!has(420.0) && !has(420.9) && has(421.0));
     }
 
     #[test]
@@ -1548,6 +2079,75 @@ mod tests {
         assert!(!e.in_build_range(FxVec3::from_f64(15.0, 0.0, 0.0), Fx::from_num(4)));
     }
 
+    /// The follow pass in parallel waves gives what snapping each child in
+    /// id order gives: chains through earlier- and later-id parents (a
+    /// later-id parent's child lags it a tick), shared parents, a destroyed
+    /// child and a gone parent, over several ticks of moving parents.
+    #[test]
+    fn follow_pass_waves_match_snapping_in_id_order() {
+        use crate::engine::sim::rng::SimRng;
+        let build = || {
+            let mut rng = SimRng::new(5);
+            let mut w = EntityWorld::default();
+            let mut ids = Vec::new();
+            for k in 0..3000 {
+                let pos = FxVec3::from_f64((rng.next_u64() % 500) as f64, 0.0, (rng.next_u64() % 500) as f64);
+                let yaw = Fx::from_num((rng.next_u64() % 628) as i64) / Fx::from_num(100);
+                let kind = if k % 3 == 0 { EntityKind::Script } else { EntityKind::Unit };
+                let id = w.spawn(kind, BlueprintKind::Unit, String::new(), None, pos, FxQuat::from_hpr(yaw, Fx::ZERO, Fx::ZERO));
+                ids.push(id);
+            }
+            // Children: any parent, earlier or later in id order (chains form).
+            for (k, &c) in ids.iter().enumerate() {
+                if k % 4 == 0 {
+                    continue;
+                }
+                let p = ids[(rng.next_u64() % ids.len() as u64) as usize];
+                if p == c || w.get(p).unwrap().attachment.is_some_and(|a| a.parent == c) {
+                    continue;
+                }
+                w.get_mut(c).unwrap().cold.parent_offset = FxVec3::from_f64((rng.next_u64() % 7) as f64 - 3.0, 1.0, (rng.next_u64() % 5) as f64);
+                let parent_bone = (rng.next_u64() % 3 == 0).then_some(CENTRE_BONE);
+                w.attach(c, Attachment { parent: p, parent_bone, self_bone: None });
+            }
+            w.destroy(ids[7]);
+            let gone = ids[11];
+            w.destroy(gone);
+            w.finish_destroys();
+            (w, ids)
+        };
+        let (mut serial, ids) = build();
+        let (mut waves, _) = build();
+        let (mut parallel, _) = build();
+        for tick in 0..4 {
+            // Every parent-less entity moves.
+            for w in [&mut serial, &mut waves, &mut parallel] {
+                for &id in &ids {
+                    if w.get(id).is_some_and(|e| e.attachment.is_none() && !e.destroyed) {
+                        let p = w.get(id).unwrap().position + FxVec3::from_f64(0.5 + tick as f64, 0.0, -0.25);
+                        w.set_position(id, p);
+                    }
+                }
+            }
+            // The reference: each child snapped in turn, in id order.
+            let mut kids: Vec<usize> = serial.children.iter().filter_map(|&(p, c)| serial.index(c).filter(|&i| serial.dense[i].attachment.is_some_and(|a| a.parent == p))).collect();
+            kids.sort_unstable();
+            for i in kids {
+                if let Some(a) = serial.dense[i].attachment.filter(|_| !serial.dense[i].destroyed) {
+                    serial.snap(i, a, &|_, _| None);
+                }
+            }
+            waves.follow_attachments_posed_with(|_, _| None, usize::MAX);
+            parallel.follow_attachments_posed_with(|_, _| None, 0);
+            for &id in &ids {
+                let pose = |w: &EntityWorld| w.get(id).map(|e| (e.position, e.orientation));
+                assert_eq!(pose(&serial), pose(&waves), "tick {tick} entity {id}");
+                assert_eq!(pose(&serial), pose(&parallel), "tick {tick} entity {id}");
+            }
+        }
+        assert!(waves.follow_waves.iter().any(|&w| w >= 2), "no chains formed");
+    }
+
     /// A ring hits a shape that reaches into it, even with its origin
     /// outside, and skips one its inner sphere touches (moho 0x102f5d30).
     #[test]
@@ -1571,6 +2171,206 @@ mod tests {
         // No inner radius: the area gather.
         let area = w.touching_sphere(Indexed::Units, FxVec3::default(), Fx::from_num(10));
         assert_eq!(area, vec![straddles_inner, straddles_outer, inside, bare_inside]);
+    }
+
+    /// With one big unit about, the gather box is wide; each candidate's
+    /// own reach then passes over the small shapes out of reach. The result
+    /// is every shape the sphere touches, as the full test over all.
+    #[test]
+    fn crowd_gather_matches_the_full_shape_test() {
+        use crate::engine::sim::collision::sphere_touches;
+        let mut w = EntityWorld::default();
+        let big = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), None, FxVec3::from_f64(60.0, 0.0, 60.0), FxQuat::IDENTITY);
+        w.set_base_collision(big, CollisionShape::Box { center: FxVec3::from_f64(0.0, 8.0, 0.0), half: FxVec3::from_f64(10.0, 8.0, 10.0) });
+        let mut ids = vec![big];
+        for i in 0..400 {
+            let (x, z) = ((i % 20) as f64 * 1.3 - 12.0, (i / 20) as f64 * 1.3 - 12.0);
+            let turn = FxQuat::from_hpr(Fx::from_num(i as f64 * 0.37), Fx::from_num((i % 5) as f64 * 0.2), Fx::from_num((i % 7) as f64 * 0.15));
+            let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), None, FxVec3::from_f64(x, (i % 3) as f64 * 0.5, z), turn);
+            let shape = if i % 2 == 0 {
+                CollisionShape::Box { center: FxVec3::from_f64(0.2, 0.4, -0.3), half: FxVec3::from_f64(0.5, 0.4, 0.9) }
+            } else {
+                CollisionShape::Sphere { center: FxVec3::from_f64(0.0, 0.5, 0.4), radius: Fx::from_num(0.6) }
+            };
+            w.set_base_collision(id, shape);
+            ids.push(id);
+        }
+        for (c, r) in [((0.0, 0.0, 0.0), 0.5), ((2.1, 0.3, -1.7), 1.0), ((-5.0, 1.0, 4.0), 4.0), ((50.0, 0.0, 50.0), 1.0)] {
+            let center = FxVec3::from_f64(c.0, c.1, c.2);
+            let r = Fx::from_num(r);
+            let mut want: Vec<EntityId> = ids
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let e = w.get(id).unwrap();
+                    sphere_touches(center, r, e.position, e.orientation, &e.collision_shape())
+                })
+                .collect();
+            want.sort_unstable();
+            assert_eq!(w.touching_sphere(Indexed::Units, center, r), want);
+        }
+    }
+
+    /// The reach index gives the same area-damage gathers and the same
+    /// unit candidates (after the per-unit reach test callers apply) as
+    /// the unit grid, on random crowds: units big and small, on and off the
+    /// map, then some moved, reshaped, destroyed or spawned after the build,
+    /// and past `ReachIndex::MAX_CHANGED` changes (index off).
+    #[test]
+    fn reach_index_matches_the_grid() {
+        use crate::engine::sim::rng::SimRng;
+        let mut rng = SimRng::new(23);
+        let fx = |rng: &mut SimRng, lo: i64, span: u64| Fx::from_bits(((lo << 32) as i128 + (rng.next_u64() % (span << 32)) as i128) as i64);
+        let shape = |rng: &mut SimRng| {
+            let big = rng.next_u64() % 15 == 0;
+            let h = |rng: &mut SimRng| if big { fx(rng, 2, 25) } else { fx(rng, 0, 2) + Fx::from_num(0.1) };
+            match rng.next_u64() % 3 {
+                0 => CollisionShape::None,
+                1 => CollisionShape::Sphere { center: FxVec3 { x: fx(rng, -1, 2), y: fx(rng, 0, 1), z: fx(rng, -1, 2) }, radius: h(rng) },
+                _ => CollisionShape::Box { center: FxVec3 { x: fx(rng, -1, 2), y: fx(rng, 0, 1), z: fx(rng, -1, 2) }, half: FxVec3 { x: h(rng), y: h(rng), z: h(rng) } },
+            }
+        };
+        let turn = |rng: &mut SimRng| FxQuat::from_hpr(fx(rng, -3, 6), fx(rng, -1, 2), fx(rng, -1, 2));
+        let place = |rng: &mut SimRng| FxVec3 { x: fx(rng, -30, 320), y: fx(rng, 0, 4), z: fx(rng, -30, 320) };
+        let reach_of = |w: &EntityWorld, id: EntityId| crate::engine::sim::collision::reach(&w.get(id).unwrap().collision_shape());
+        let mut segment_hits = 0;
+        for layout in 0..40 {
+            let mut w = EntityWorld::default();
+            w.set_bounds(256, 256);
+            let mut ids = Vec::new();
+            let n = 100 + rng.next_u64() % 600;
+            // Packed into a corner in some layouts (a crowd), spread in others.
+            for _ in 0..n {
+                let mut p = place(&mut rng);
+                if layout % 2 == 0 {
+                    p.x /= Fx::from_num(8);
+                    p.z /= Fx::from_num(8);
+                }
+                let q = turn(&mut rng);
+                let army = [None, Some(0), Some(1), Some(2)][(rng.next_u64() % 4) as usize];
+                let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), army, p, q);
+                let s = shape(&mut rng);
+                w.set_base_collision(id, s);
+                ids.push(id);
+            }
+            w.index_unit_reaches();
+            assert!(w.reach_index.is_on());
+            // Changes after the build: a few, or (some layouts) too many.
+            if layout % 5 == 4 {
+                for &id in &ids[..=ReachIndex::MAX_CHANGED] {
+                    let p = place(&mut rng);
+                    w.set_position(id, p);
+                }
+            }
+            for _ in 0..rng.next_u64() % 20 {
+                let id = ids[(rng.next_u64() % ids.len() as u64) as usize];
+                match rng.next_u64() % 4 {
+                    0 => {
+                        let p = place(&mut rng);
+                        w.set_position(id, p);
+                    }
+                    1 => {
+                        let s = shape(&mut rng);
+                        w.set_base_collision(id, s);
+                    }
+                    2 => {
+                        w.destroy(id);
+                    }
+                    _ => {
+                        let p = place(&mut rng);
+                        let q = turn(&mut rng);
+                        let army = [None, Some(0), Some(1), Some(2)][(rng.next_u64() % 4) as usize];
+                        let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), army, p, q);
+                        let s = shape(&mut rng);
+                        w.set_base_collision(id, s);
+                        ids.push(id);
+                    }
+                }
+            }
+            assert_eq!(w.reach_index.is_on(), layout % 5 != 4, "layout {layout}");
+            for _ in 0..60 {
+                let c = place(&mut rng);
+                let (r, min_r) = (fx(&mut rng, 0, 12), if rng.next_u64() % 3 == 0 { fx(&mut rng, 0, 3) } else { Fx::ZERO });
+                let indexed = w.touching_shell(Indexed::Units, c, min_r, r);
+                // A box query, through the index and through the grid, after
+                // the per-unit test the callers make.
+                let (x0, z0) = (c.x, c.z);
+                let (x1, z1) = (x0 + fx(&mut rng, 0, 40), z0 + fx(&mut rng, 0, 40));
+                let near = |w: &EntityWorld, out: &mut Vec<EntityId>| {
+                    out.retain(|&id| {
+                        let e = w.get(id).unwrap();
+                        let r = reach_of(w, id);
+                        !e.destroyed && e.position.x >= x0 - r && e.position.x <= x1 + r && e.position.z >= z0 - r && e.position.z <= z1 + r
+                    });
+                    out.sort_unstable();
+                    let len = out.len();
+                    out.dedup();
+                    assert_eq!(out.len(), len, "a unit listed twice");
+                };
+                let mut from_index = Vec::new();
+                w.units_reaching(x0, z0, x1, z1, &mut from_index);
+                near(&w, &mut from_index);
+                let mut from_grid = Vec::new();
+                w.grid.for_each_reaching(x0, z0, x1, z1, w.unit_reach, |id| from_grid.push(id));
+                near(&w, &mut from_grid);
+                assert_eq!(from_index, from_grid, "layout {layout}");
+                // Every live unit's full shape test.
+                let want: Vec<EntityId> = ids
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        let e = w.get(id).unwrap();
+                        if !e.in_grid() {
+                            return false;
+                        }
+                        match e.collision_shape() {
+                            CollisionShape::None => {
+                                let d = e.position - c;
+                                let d2 = d.x.saturating_mul(d.x).saturating_add(d.y.saturating_mul(d.y)).saturating_add(d.z.saturating_mul(d.z));
+                                d2 <= r.saturating_mul(r) && (min_r == Fx::ZERO || d2 > min_r.saturating_mul(min_r))
+                            }
+                            shape => {
+                                use crate::engine::sim::collision::sphere_touches;
+                                !(min_r > Fx::ZERO && sphere_touches(c, min_r, e.position, e.orientation, &shape)) && sphere_touches(c, r, e.position, e.orientation, &shape)
+                            }
+                        }
+                    })
+                    .collect();
+                assert_eq!(indexed, want, "layout {layout}");
+                // A segment (a beam, a projectile's step): the units it
+                // hits, from the candidates and from every live unit.
+                // Short (beams, projectile steps), degenerate, or long
+                // enough that `segment_hit` saturates.
+                let to = match rng.next_u64() % 4 {
+                    0 => c,
+                    1 => place(&mut rng),
+                    _ => c + FxVec3 { x: fx(&mut rng, -40, 80), y: fx(&mut rng, -3, 6), z: fx(&mut rng, -40, 80) },
+                };
+                // As the beam and projectile tests do: the segment's box,
+                // padded by the unit's reach, holds it, then the shape test
+                // (which on a long segment can report a hit off the line).
+                let (lo, hi) = (FxVec3 { x: c.x.min(to.x), y: c.y.min(to.y), z: c.z.min(to.z) }, FxVec3 { x: c.x.max(to.x), y: c.y.max(to.y), z: c.z.max(to.z) });
+                let hit = |w: &EntityWorld, id: EntityId| {
+                    let e = w.get(id).unwrap();
+                    let (p, r) = (e.position, reach_of(w, id));
+                    e.in_grid()
+                        && p.x >= lo.x - r && p.x <= hi.x + r && p.y >= lo.y - r && p.y <= hi.y + r && p.z >= lo.z - r && p.z <= hi.z + r
+                        && crate::engine::sim::collision::segment_hit(c, to, p, e.orientation, &e.collision_shape()).is_some()
+                };
+                let mut got = Vec::new();
+                // Leaving out one army's units, as a beam leaves out its
+                // allies.
+                let skip = (rng.next_u64() % 3) as u32;
+                w.units_on_segment(c, to, |a| a == skip, &mut got);
+                got.retain(|&id| w.get(id).unwrap().army != Some(skip));
+                got.retain(|&id| hit(&w, id));
+                got.sort_unstable();
+                let want: Vec<EntityId> = ids.iter().copied().filter(|&id| hit(&w, id) && w.get(id).unwrap().army != Some(skip)).collect();
+                assert_eq!(got, want, "layout {layout}");
+                segment_hits += want.len();
+            }
+        }
+        assert!(segment_hits > 100, "{segment_hits} segment hits");
     }
 
     /// Destroying a parent detaches its current children only: one detached
@@ -1905,6 +2705,42 @@ mod tests {
         let loaded: EntityWorld = postcard::from_bytes(&postcard::to_allocvec(&w).unwrap()).unwrap();
         check(&loaded);
         assert_eq!(loaded.units_of(12).count(), 1);
+    }
+
+    /// An attached unit takes its parent unit's layer (moho's
+    /// `MotionTick` 0x10298ac3; `probe_padtarget` air-att: a finished
+    /// `uea0101` attached to an air factory reads `Land`), except a
+    /// buildee: unfinished, or the parent's focus entity.
+    #[test]
+    fn attached_units_take_their_parents_layer() {
+        use crate::engine::sim::layer::Layer;
+        use crate::engine::sim::movement::MotionKind;
+        let mut w = EntityWorld::default();
+        let unit = |w: &mut EntityWorld, layer, kind| {
+            let id = w.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3::default(), FxQuat::IDENTITY);
+            let u = w.get_mut(id).unwrap().unit.as_deref_mut().unwrap();
+            u.layer = layer;
+            u.motion_params.kind = kind;
+            id
+        };
+        let factory = unit(&mut w, Layer::Land, MotionKind::None);
+        let (plane, built, focused) = (unit(&mut w, Layer::Air, MotionKind::Air), unit(&mut w, Layer::Air, MotionKind::Air), unit(&mut w, Layer::Air, MotionKind::Air));
+        let fixed = unit(&mut w, Layer::Air, MotionKind::None);
+        let on = |parent| Attachment { parent, parent_bone: None, self_bone: None };
+        let other = unit(&mut w, Layer::Land, MotionKind::None);
+        for c in [plane, built, fixed] {
+            w.attach(c, on(factory));
+        }
+        w.attach(focused, on(other));
+        w.get_mut(built).unwrap().fraction_complete = Fx::from_num(0.5);
+        w.get_mut(other).unwrap().unit.as_deref_mut().unwrap().focus = Some(focused);
+        let mut out = Vec::new();
+        w.parent_layers_into(&mut out);
+        assert_eq!(out, vec![(plane, Layer::Land)]);
+        // The focus moves on (the build is done): the parent's layer.
+        w.get_mut(other).unwrap().unit.as_deref_mut().unwrap().focus = None;
+        w.parent_layers_into(&mut out);
+        assert_eq!(out, vec![(plane, Layer::Land), (focused, Layer::Land)]);
     }
 
     /// The attach index lists what's attached now, in id order, and the

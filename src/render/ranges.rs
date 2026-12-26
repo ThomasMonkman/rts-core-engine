@@ -33,8 +33,8 @@ use super::globals::{FRAME_FORMAT, GLOW_FORMAT};
 const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/ranges.wgsl"));
 const BIN_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/ranges_bin.wgsl"));
 /// Group uniforms are this far apart (the dynamic offset alignment).
-const GROUP_STRIDE: u64 = 256;
-const MAX_GROUPS: usize = 64;
+pub(super) const GROUP_STRIDE: u64 = 256;
+pub(super) const MAX_GROUPS: usize = 64;
 /// The cells of all a view's grids, at most.
 const MAX_CELLS: usize = 1 << 20;
 /// Words per cell (`ranges_grid.wesl` `CELL_WORDS`), after the list
@@ -79,9 +79,9 @@ pub struct Group {
 /// A group's colour and the index of its grid.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GroupUniform {
-    color: [f32; 4],
-    index: [u32; 4],
+pub(super) struct GroupUniform {
+    pub color: [f32; 4],
+    pub index: [u32; 4],
 }
 
 /// A group's grid (`ranges_grid.wesl` `Grid`): origin (world xz), cell size;
@@ -141,14 +141,14 @@ impl Binner {
         let compute = wgpu::ShaderStages::COMPUTE;
         let buffer = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: compute, ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None };
         let storage = |read_only| wgpu::BufferBindingType::Storage { read_only };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some(label),
             entries: &[buffer(0, wgpu::BufferBindingType::Uniform), buffer(1, storage(true)), buffer(2, storage(true)), buffer(3, storage(false)), buffer(4, storage(false))],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(BIN_SHADER.into()) });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let shader = crate::render::shader_module(device, label, BIN_SHADER);
+        let pipeline_layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let pipelines = ["cs_cover", "cs_count", "cs_alloc", "cs_fill"].map(|entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            crate::render::compute_pipeline(device, &wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 module: &shader,
@@ -277,7 +277,7 @@ impl Ranges {
             count: None,
         };
         let fragment = wgpu::ShaderStages::FRAGMENT;
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("ranges: layout"),
             entries: &[
                 uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT, false),
@@ -288,11 +288,11 @@ impl Ranges {
                 buffer(5, fragment, true),
             ],
         });
-        let group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ranges: filter group layout"), entries: &[uniform(0, fragment, true)] });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ranges: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ranges: pipeline layout"), bind_group_layouts: &[Some(&layout), Some(&group_layout)], immediate_size: 0 });
+        let group_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor { label: Some("ranges: filter group layout"), entries: &[uniform(0, fragment, true)] });
+        let shader = crate::render::shader_module(device, "ranges: shader", SHADER);
+        let pipeline_layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some("ranges: pipeline layout"), bind_group_layouts: &[Some(&layout), Some(&group_layout)], immediate_size: 0 });
         let over = Some(wgpu::BlendState::ALPHA_BLENDING);
-        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let composite_pipeline = crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
             label: Some("ranges: composite"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_screen"), buffers: &[], compilation_options: Default::default() },

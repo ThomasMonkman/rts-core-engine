@@ -2,8 +2,10 @@
 //! that execute orders (movement, construction, weapons) run.
 //!
 //! - Attack / OverCharge / Guard / Repair / Reclaim / Capture on an entity
-//!   that no longer exists (or was destroyed) complete.
-//! - Attack orders on an entity no longer hostile complete.
+//!   that no longer exists (or was destroyed) complete; Attack ones on a
+//!   dead (killed) unit too.
+//! - Attack orders on an entity no longer hostile complete, and on a prop
+//!   none of the unit's weapons can fire at.
 //! - Pause / KillSelf / DestroySelf act at once and pop ([`instant`]).
 //!
 //! The dispatch hold ([`held`]): moho's dispatcher won't start a unit's
@@ -21,7 +23,8 @@ use mlua::prelude::*;
 use crate::engine::api::entity;
 use crate::engine::sim::army::{Alliance, Armies};
 use crate::engine::sim::command::{CommandId, CommandKind as K, CommandTarget, Commands};
-use crate::engine::sim::entity::{EntityId, EntityWorld};
+use crate::engine::sim::entity::{EntityId, EntityKind, EntityWorld};
+use crate::engine::sim::weapon::{RangeTarget, Weapons};
 use crate::engine::sim::math::Fx;
 use crate::engine::sim::unit_state::UnitStates;
 
@@ -70,9 +73,17 @@ fn dispatch(lua: &Lua) {
 /// movement, without starting any: an order a Lua thread gives this tick
 /// (the script stage runs after dispatch) mustn't move a blocked unit for
 /// a tick before the next dispatch holds it. Unheld ones still act at once.
+///
+/// A new attack on a prop the unit can't fire at ends here, before
+/// movement steers for it ([`unhittable_prop`]).
 pub fn hold_new(lua: &Lua) {
     let (Some(world), Some(mut commands)) = (lua.app_data_ref::<EntityWorld>(), lua.app_data_mut::<Commands>()) else { return };
+    let weapons = lua.app_data_ref::<Weapons>();
     for u in commands.undispatched() {
+        if commands.current(u).is_some_and(|c| matches!(c.target, CommandTarget::Entity(t) if unhittable_prop(lua, &world, weapons.as_deref(), u, c.kind, t))) {
+            commands.pop_front(u);
+            continue;
+        }
         if held(&world, u) {
             commands.hold(u);
         }
@@ -89,7 +100,7 @@ pub(crate) fn attacker_stop(lua: &Lua, unit: EntityId) {
     let indices: Vec<u32> = weapons.of(unit).iter().map(|w| w.index).collect();
     for i in indices {
         let w = weapons.get_mut(unit, i);
-        w.target = None;
+        w.stopped |= w.target.take().is_some();
         w.target_from_order = false;
         w.check_countdown = 0;
     }
@@ -110,12 +121,60 @@ pub(crate) fn weapon_fired(lua: &Lua, unit: EntityId) {
     c.note_ground_fire(unit, id, now + GROUND_ATTACK_LINGER);
 }
 
+/// An attack on a prop (a tree, a rock) that none of the unit's weapons can
+/// fire at, as on the ground there: it ends at once. The real game's
+/// interceptors given `IssueAttack` on a tree have it in their queue that
+/// tick and not the next, and never move for it; gunships, bombers,
+/// artillery and tanks keep it and fire at the tree (FAF probes
+/// probe_rf_combat lane B, probe_rf_attack2). Inferred: the rule is the
+/// weapons' ground fire (`CannotAttackGround`, fire layers), as the
+/// interceptor is the only one of them that can't fire at the ground.
+fn unhittable_prop(lua: &Lua, world: &EntityWorld, weapons: Option<&Weapons>, unit: EntityId, kind: K, target: EntityId) -> bool {
+    let Some(target) = world.get(target).filter(|e| e.kind == EntityKind::Prop && matches!(kind, K::Attack | K::FormAttack)) else { return false };
+    let terrain = lua.app_data_ref::<crate::engine::sim::terrain::Terrain>();
+    let Some(RangeTarget::Ground { layer }) = RangeTarget::of(target, terrain.as_deref()) else { return true };
+    weapons.is_none_or(|w| !w.fires_at_ground(unit, layer))
+}
+
+/// An attack order on a unit none of the attacker's weapons can attack
+/// where it is now (its layer, its categories), as when a submarine dives
+/// under a tank's attack: the order ends. Moho's
+/// attack task (`CUnitAttackTargetTask` update, MohoEngine.dll 0x101df700)
+/// begins every tick with the attacker's `GetTargetWeapon(target)`
+/// ([`Weapons::range_for`]; 0x101df74d) and ends (returns -1, 0x101e0053)
+/// when it finds none (0x101df7e1), unless the task's byte +0x8d is set or
+/// a submerged `SurfacingSub` with `AI.AutoSurfaceToAttack` is to surface
+/// for it (0x101df772..0x101df79d). Dispatch (0x101f4690, table
+/// 0x101f5378) builds a formation attack's task with +0x8d set (0x101dea90
+/// -> constructor 0x101dec40, 0x101ded2c), but the real game ends it the
+/// same way: FAF probe `probe_attackend`, a tank's `IssueAttack` and
+/// `IssueFormAttack` on a surfaced sub both end on the tick the sub reaches
+/// the `Sub` layer (the task clears +0x8d at 0x101dfb2c / 0x101dfbed before
+/// that). Before, ours followed such a target for good, parked at its
+/// weapons' range and never firing (issue #310).
+fn unattackable_unit(world: &EntityWorld, weapons: Option<&Weapons>, unit: EntityId, target: &crate::engine::sim::entity::Entity) -> bool {
+    if target.kind != EntityKind::Unit {
+        return false;
+    }
+    let Some(kind) = RangeTarget::of(target, None) else { return false };
+    // (Only an armed attacker here. In the real game an unarmed engineer's
+    // attack is gone at once and it doesn't move, `probe_attackend`.)
+    let Some(weapons) = weapons.filter(|w| !w.of(unit).is_empty()) else { return false };
+    if weapons.range_for(unit, kind).is_some() {
+        return false;
+    }
+    !world.get(unit).and_then(|e| e.unit.as_deref()).is_some_and(|d| {
+        d.motion_params.auto_surface_to_attack && d.motion_params.surfacing_sub && d.layer == crate::engine::sim::layer::Layer::Sub
+    })
+}
+
 /// Ends orders whose purpose is gone.
 fn resolve(lua: &Lua) {
     let (Some(world), Some(mut commands)) = (lua.app_data_ref::<EntityWorld>(), lua.app_data_mut::<Commands>()) else {
         return;
     };
     let armies = lua.app_data_ref::<Armies>();
+    let weapons = lua.app_data_ref::<Weapons>();
     let done: Vec<EntityId> = commands
         .units_doing(&[K::Attack, K::FormAttack, K::OverCharge, K::Guard, K::Repair, K::Reclaim, K::Capture])
         .into_iter()
@@ -127,6 +186,20 @@ fn resolve(lua: &Lua) {
                 return false;
             }
             let Some(target) = world.get(t).filter(|e| !e.destroyed) else { return true };
+            // An attack order ends when its target dies, not when it is
+            // destroyed after its death animation: the real game's Novax and
+            // UEF gunship were idle the tick after their target's `Kill`
+            // (ours 10-13 ticks later, circling the wreck meanwhile;
+            // dev/probes probe_hover_stop).
+            if matches!(cmd.kind, K::Attack | K::FormAttack) && target.cold.killed {
+                return true;
+            }
+            if unhittable_prop(lua, &world, weapons.as_deref(), u, cmd.kind, t) {
+                return true;
+            }
+            if matches!(cmd.kind, K::Attack | K::FormAttack) && unattackable_unit(&world, weapons.as_deref(), u, target) {
+                return true;
+            }
             // An attack target that became friendly is no longer a target.
             matches!(cmd.kind, K::Attack | K::FormAttack)
                 && match (world.get(u).and_then(|e| e.army), target.army, &armies) {

@@ -252,5 +252,6 @@ pub fn stage_span(phase: crate::engine::watchdog::Phase) -> tracing::Span {
         P::Input => tracing::trace_span!("Input"),
         P::LuaGc => tracing::trace_span!("LuaGc"),
         P::Destroy => tracing::trace_span!("Destroy"),
+        P::Interface => tracing::trace_span!("Interface"),
     }
 }

@@ -6,26 +6,23 @@
 //! smoke test: a normal AI game for a while must log no Lua errors.
 //!
 //! Scenarios run with the two armies as human slots nobody plays (no AI)
-//! and no starting commanders, so only the scenario moves their units. Needs the FAF checkout (`../fa`) and game
-//! data; fails without them (`RTS_SKIP_DATA_TESTS=1` skips). Run one: `cargo test --test scenarios
-//! transport`.
+//! and no starting commanders, so only the scenario moves their units. Needs
+//! FAF's Lua and game data; fails without them (`RTS_SKIP_DATA_TESTS=1`
+//! skips). Run one: `cargo test --test scenarios transport`.
 
 use std::sync::{Arc, Mutex};
 
 use mlua::prelude::*;
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
-
-const INIT_LUA_PATH: &str = "../fa/setup/bin/init_local_development.lua";
-const FA_PATH: &str = "../Supreme Commander Forged Alliance";
+use rts_core_engine::test_data::GameData;
 
 /// Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips instead).
-fn have_data() -> bool {
+fn game_data() -> Option<GameData> {
     rts_core_engine::test_data::require_game("scenario tests")
 }
 
-fn start(script: Option<&str>, ai: bool) -> engine::Engine {
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+fn start(data: &GameData, script: Option<&str>, ai: bool) -> engine::Engine {
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig {
         script: script.map(String::from),
         ticks: Some(0),
@@ -40,10 +37,10 @@ fn start(script: Option<&str>, ai: bool) -> engine::Engine {
 /// Runs `tests/scenarios/<name>.lua` for at most `max_ticks`; panics with the
 /// scenario's failed checks (or if it never finished).
 fn scenario(name: &str, max_ticks: u32) {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let mut engine = start(Some(&format!("tests/scenarios/{name}.lua")), false);
+    };
+    let mut engine = start(&data, Some(&format!("tests/scenarios/{name}.lua")), false);
     let result = |engine: &engine::Engine| -> Option<LuaTable> { engine.sim_lua().globals().raw_get("ScenarioResult").ok().flatten() };
     let mut ticks = 0;
     while ticks < max_ticks && !result(&engine).is_some_and(|r| r.get::<bool>("done").unwrap_or(false)) {
@@ -65,6 +62,20 @@ fn bounded_props() {
     scenario("bounded_props", 30);
 }
 
+/// A crowd that has arrived stays still (ships boxed in by their neighbours,
+/// idle gunships firing at a passing plane).
+#[test]
+fn crowd_settles() {
+    scenario("crowd_settles", 1800);
+}
+
+/// Units and projectiles whose script is broken get the base class
+/// instead of an entity nothing can kill.
+#[test]
+fn broken_script() {
+    scenario("broken_script", 400);
+}
+
 #[test]
 fn tree_push() {
     scenario("tree_push", 120);
@@ -83,6 +94,11 @@ fn platoon_destroy_brain() {
 #[test]
 fn platoon_named_pool_survives() {
     scenario("platoon_named_pool_survives", 40);
+}
+
+#[test]
+fn platoon_disband_on_idle() {
+    scenario("platoon_disband_on_idle", 400);
 }
 
 #[test]
@@ -406,6 +422,11 @@ fn auto_land() {
 }
 
 #[test]
+fn auto_initiate_events() {
+    scenario("auto_initiate_events", 200);
+}
+
+#[test]
 fn land_bodies() {
     scenario("land_bodies", 800);
 }
@@ -414,10 +435,10 @@ fn land_bodies() {
 /// tracks scroll forward together on a straight run.
 #[test]
 fn treads() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let mut engine = start(Some("tests/scenarios/treads.lua"), false);
+    };
+    let mut engine = start(&data, Some("tests/scenarios/treads.lua"), false);
     for _ in 0..200 {
         engine.tick().expect("tick");
         if engine.sim_lua().globals().raw_get::<Option<String>>("TreadTank").unwrap().is_some() {
@@ -476,11 +497,26 @@ fn beam_refire() {
     scenario("beam_refire", 400);
 }
 
+/// A beam that hits a unit is as long as the unit's centre point is far, so
+/// it ends inside the hull, not at its near face.
+#[test]
+fn beam_end() {
+    scenario("beam_end", 400);
+}
+
 /// The Novax satellite's beam reaches the ground from its elevation, and the
 /// satellite holds its height on station.
 #[test]
 fn novax() {
     scenario("novax", 1500);
+}
+
+/// A Novax fires on an ordered target (a cruiser too) about 8 s after the
+/// order when its army has the energy, and holds fire until its store reaches
+/// the shot's 72000 when it hasn't, as in the real game.
+#[test]
+fn novax_energy() {
+    scenario("novax_energy", 1000);
 }
 
 /// Every Fatboy weapon (artillery, riot guns, AA) engages dummy targets.
@@ -505,11 +541,11 @@ fn flow() {
 fn formation_edges() {
     use rts_core_engine::engine::sim::command::{CommandTarget, Commands};
     use rts_core_engine::engine::sim::entity::EntityWorld;
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     for (x, z) in [(690, 470), (600, 330)] {
-        let mut engine = start(None, false);
+        let mut engine = start(&data, None, false);
         let lua = engine.sim_lua();
         lua.globals().set("FormationEdgesTarget", lua.create_sequence_from([x as f64, 0.0, z as f64]).unwrap()).unwrap();
         lua.load(engine::lua_translation::translate(&std::fs::read_to_string("tests/scenarios/formation_edges.lua").unwrap())).exec().expect("script");
@@ -593,6 +629,14 @@ fn build_structure_blocked() {
 #[test]
 fn attack_stop_distance() {
     scenario("attack_stop_distance", 200);
+}
+
+/// Issue #310: an attack order is in range only when its weapon's whole range
+/// test passes; inside `MinRadius` the unit backs off, outside the heading arc
+/// it turns.
+#[test]
+fn attack_min_radius_and_arc() {
+    scenario("attack_min_radius_and_arc", 420);
 }
 
 #[test]
@@ -787,6 +831,11 @@ fn footfall() {
 }
 
 #[test]
+fn no_army_marks() {
+    scenario("no_army_marks", 10);
+}
+
+#[test]
 fn adjacency() {
     scenario("adjacency", 100);
 }
@@ -866,13 +915,13 @@ fn expected_noise(message: &str) -> bool {
 #[test]
 fn ai_game_runs_clean() {
     use tracing_subscriber::prelude::*;
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     let errors = LuaErrors::default();
     let subscriber = tracing_subscriber::registry().with(errors.clone());
     tracing::subscriber::with_default(subscriber, || {
-        let mut engine = start(None, true);
+        let mut engine = start(&data, None, true);
         for _ in 0..2000 {
             engine.tick().expect("tick");
         }
@@ -887,6 +936,62 @@ fn ai_game_runs_clean() {
     });
     let errors: Vec<String> = errors.0.lock().unwrap().iter().filter(|m| !expected_noise(m)).cloned().collect();
     assert!(errors.is_empty(), "{} Lua errors in the AI game, first ones:\n  {}", errors.len(), errors.iter().take(5).cloned().collect::<Vec<_>>().join("\n  "));
+}
+
+/// A Forged Alliance campaign operation on the retail game's own Lua (its
+/// `bin/SupComDataPath.lua`; FAF turns the campaign off): set up as the
+/// retail front end's `SetupCampaignSession` does, with the player in the
+/// first army and the operation scripting the rest, and the opening runs
+/// with no Lua errors.
+#[test]
+fn campaign_operation_starts() {
+    use tracing_subscriber::prelude::*;
+    let Some(data) = rts_core_engine::test_data::require_retail("campaign test") else {
+        return;
+    };
+    let errors = LuaErrors::default();
+    let subscriber = tracing_subscriber::registry().with(errors.clone());
+    let report = tracing::subscriber::with_default(subscriber, || {
+        let mut engine = data.engine();
+        let session = engine::session::SessionConfig {
+            scenario: "/maps/X1CA_001/X1CA_001_scenario.lua".into(),
+            ticks: Some(0),
+            create_initial_units: true,
+            ai: true,
+            difficulty: Some(3),
+            factions: engine::session::AiChoice::parse_flag("--faction", "faction", &["aeon".into()]).unwrap(),
+            ..Default::default()
+        };
+        engine.start(&session).expect("session");
+        for _ in 0..100 {
+            engine.tick().expect("tick");
+        }
+        engine
+            .sim_lua()
+            .load(
+                r#"
+                local bad = {}
+                local function want(what, got, expected)
+                    if got ~= expected then table.insert(bad, what .. ' = ' .. tostring(got) .. ', want ' .. tostring(expected)) end
+                end
+                local o, setup = ScenarioInfo.Options, ScenarioInfo.ArmySetup
+                want('Difficulty', o.Difficulty, 3)
+                want('FACampaignFaction', o.FACampaignFaction, 'aeon')
+                want('Player human', setup.Player.Human, true)
+                want('Player faction', setup.Player.Faction, 2)
+                want('Seraphim human', setup.Seraphim.Human, false)
+                want('Seraphim AI', setup.Seraphim.AIPersonality, '')
+                want('focus army', GetFocusArmy(), 1)
+                want('armies', table.getn(ArmyBrains), 5)
+                return table.concat(bad, '; ')
+                "#,
+            )
+            .eval::<String>()
+            .expect("report")
+    });
+    assert!(report.is_empty(), "{report}");
+    let errors: Vec<String> = errors.0.lock().unwrap().iter().filter(|m| !expected_noise(m)).cloned().collect();
+    assert!(errors.is_empty(), "{} Lua errors in the operation, first ones:\n  {}", errors.len(), errors.iter().take(5).cloned().collect::<Vec<_>>().join("\n  "));
 }
 
 /// The AIs of [`ai_game_runs_clean`] get their economy going, without
@@ -935,10 +1040,10 @@ fn ai_economy_grows(engine: &engine::Engine) {
 #[test]
 #[ignore]
 fn formation_cost() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let engine = start(None, false);
+    };
+    let engine = start(&data, None, false);
     let lua = engine.sim_lua();
     let run: LuaFunction = lua
         .load(
@@ -977,6 +1082,11 @@ fn factory_rolloff() {
 }
 
 #[test]
+fn factory_rolloff_plain_move() {
+    scenario("factory_rolloff_plain_move", 700);
+}
+
+#[test]
 fn experimental_build() {
     scenario("experimental_build", 400);
 }
@@ -994,6 +1104,11 @@ fn czar_beam() {
 #[test]
 fn factory_upgrade() {
     scenario("factory_upgrade", 200);
+}
+
+#[test]
+fn upgrade_checked() {
+    scenario("upgrade_checked", 2000);
 }
 
 #[test]
@@ -1019,6 +1134,16 @@ fn transport_death() {
 #[test]
 fn transport_pickup() {
     scenario("transport_pickup", 800);
+}
+
+#[test]
+fn transport_capacity() {
+    scenario("transport_capacity", 600);
+}
+
+#[test]
+fn transport_land_to_load() {
+    scenario("transport_land_to_load", 600);
 }
 
 #[test]
@@ -1063,6 +1188,14 @@ fn site_clearing() {
     scenario("site_clearing", 1000);
 }
 
+/// `GetReclaimablesInRect(Rect(360, 590, 420, 620))` on Seton's Clutch lists
+/// the 20 tree groups the real game does (dev/probes probe_reclaimrect):
+/// boxes turned by their props' orientation, the rect's ends truncated.
+#[test]
+fn reclaimables_in_rect() {
+    scenario("reclaimables_in_rect", 10);
+}
+
 /// A unit standing where a structure is ordered is moved clear first, and
 /// the build waits until the site is free.
 #[test]
@@ -1083,10 +1216,10 @@ fn unit_stats() {
 /// income, spending, storage, a unit count and a score.
 #[test]
 fn scoreboard_eco_from_army_stats() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let mut engine = start(None, true);
+    };
+    let mut engine = start(&data, None, true);
     for _ in 0..600 {
         engine.tick().expect("tick");
     }
@@ -1120,11 +1253,11 @@ fn scoreboard_eco_from_army_stats() {
 /// no resources (FAF's score.lua keys this on the sim's `GetFocusArmy`).
 #[test]
 fn scoreboard_hides_enemy_eco() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     // Played as army 1 (`--player 1`), against the AI.
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: true, ai: true, human_army: Some(1), ..Default::default() };
     engine.start(&session).expect("session");
     // Keep the last Sync.Score before the beat's reset clears it.
@@ -1334,6 +1467,11 @@ fn guard_inside_structure() {
 }
 
 #[test]
+fn guard_zero_rate_builder() {
+    scenario("guard_zero_rate_builder", 400);
+}
+
+#[test]
 fn form_platoon_unfinished() {
     scenario("form_platoon_unfinished", 300);
 }
@@ -1351,6 +1489,16 @@ fn slaved_rack_fires_in_arc() {
 #[test]
 fn attack_order_waits_for_range() {
     scenario("attack_order_waits_for_range", 400);
+}
+
+#[test]
+fn hover_circling() {
+    scenario("hover_circling", 500);
+}
+
+#[test]
+fn hover_stop() {
+    scenario("hover_stop", 400);
 }
 
 #[test]
@@ -1394,12 +1542,22 @@ fn assist_enhancement() {
 }
 
 #[test]
+fn assist_enhancement_range() {
+    scenario("assist_enhancement_range", 400);
+}
+
+#[test]
 fn build_restriction_check() {
     scenario("build_restriction_check", 100);
 }
 
 /// A structure destroyed while being built stops its builders with
 /// `OnStopBuild`, which takes their build beams down.
+#[test]
+fn weapon_retarget_silent() {
+    scenario("weapon_retarget_silent", 200);
+}
+
 #[test]
 fn build_target_destroyed() {
     scenario("build_target_destroyed", 600);
@@ -1456,10 +1614,10 @@ fn cruiser_missiles() {
 /// (lobby option `ShareUnitCap`, FAF's default `allies`).
 #[test]
 fn defeated_players_share_their_unit_cap() {
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
-    let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+    };
+    let mut engine = data.engine();
     let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: true, ai: true, ai_armies: 4, teams: 2, victory: Some("demoralization".into()), ..Default::default() };
     engine.start(&session).expect("session");
     for _ in 0..20 {
@@ -1527,13 +1685,13 @@ fn defeated_players_share_their_unit_cap() {
 #[test]
 fn killing_a_commander_ends_the_game() {
     use tracing_subscriber::prelude::*;
-    if !have_data() {
+    let Some(data) = game_data() else {
         return;
-    }
+    };
     let errors = LuaErrors::default();
     let subscriber = tracing_subscriber::registry().with(errors.clone());
     tracing::subscriber::with_default(subscriber, || {
-        let mut engine = engine::Engine::new(INIT_LUA_PATH, FA_PATH, Arc::new(Mutex::new(DebugUiState::new()))).expect("engine");
+        let mut engine = data.engine();
         let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: true, ai: false, ai_armies: 2, teams: 2, victory: Some("demoralization".into()), ..Default::default() };
         engine.start(&session).expect("session");
         for _ in 0..20 {
@@ -1593,6 +1751,16 @@ fn ferry_beacon() {
 }
 
 #[test]
+fn ferry_queue() {
+    scenario("ferry_queue", 3200);
+}
+
+#[test]
+fn ferry_transport_dies() {
+    scenario("ferry_transport_dies", 900);
+}
+
+#[test]
 fn ferry_service() {
     scenario("ferry_service", 3000);
 }
@@ -1625,6 +1793,16 @@ fn retarget_on_miss() {
 #[test]
 fn build_site_snap() {
     scenario("build_site_snap", 200);
+}
+
+#[test]
+fn build_site_ground() {
+    scenario("build_site_ground", 20);
+}
+
+#[test]
+fn build_order_checks() {
+    scenario("build_order_checks", 260);
 }
 
 #[test]
@@ -1761,4 +1939,27 @@ fn fatboy_seabed_build() {
 #[test]
 fn fatboy_shore_cliff() {
     scenario("fatboy_shore_cliff", 400);
+}
+
+#[test]
+fn attack_layer_change() {
+    scenario("attack_layer_change", 600);
+}
+
+#[test]
+fn attack_chase() {
+    scenario("attack_chase", 600);
+}
+
+/// An Atlantis an engineer builds is on the water throughout, not on the
+/// seabed until its first order.
+#[test]
+fn built_on_water() {
+    scenario("built_on_water", 3000);
+}
+
+/// Units assisting a structure assist what its upgrade turns it into.
+#[test]
+fn assist_after_upgrade() {
+    scenario("assist_after_upgrade", 12000);
 }

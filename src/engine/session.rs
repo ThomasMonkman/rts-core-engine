@@ -32,6 +32,9 @@ pub struct SessionConfig {
     /// FAF's `PrebuiltUnits` lobby option: each army starts with a basic
     /// base (factory, generators, extractors).
     pub prebuilt: bool,
+    /// The model viewer's session (`--model-viewer`): its sim half
+    /// (`/lua/sim/modelviewer.lua`) starts after `BeginSession`.
+    pub model_viewer: bool,
     /// A lobby's launch (`CLobby:LaunchGame`): `{Config = gameConfig, LocalID
     /// = peer id}`. The scenario, options and armies are then the lobby's
     /// (`scenario`, `ai_armies`, `ai`, `teams` and `prebuilt` are unused) and
@@ -51,12 +54,24 @@ pub struct SessionConfig {
     /// The game's `Victory` option, replacing the launch's (`'sandbox'`
     /// without a lobby). `None` keeps the launch's.
     pub victory: Option<String>,
+    /// The game's `Difficulty` option (1..3), replacing the launch's (2
+    /// without a lobby). `None` keeps the launch's.
+    pub difficulty: Option<u32>,
     /// Mods (uids) to run besides a launch's `GameMods` (`--mod`): sim mods
     /// in the sim, UI-only ones in the interface (`engine::mods`).
     pub mods: Vec<String>,
     /// The AI the armies get (`--ai`), instead of the game code's default.
     /// Unused with a lobby launch (its slots name their own AI).
     pub ai_choice: AiChoice,
+    /// The faction the armies play (`--faction`), by the key in the game's
+    /// `/lua/factions.lua` (so a mod's faction too), instead of one of each
+    /// in turn. Unused with a lobby launch (its slots name their faction).
+    pub factions: AiChoice,
+    /// The AI armies' cheat multiplier (`--ai-cheat`): LOUD's slot `Mult`
+    /// (`'1.0'`, its lobby's default, is no cheating). `None` keeps the
+    /// default. Other game code has no such slot field (FAF's cheating AIs
+    /// are their own AI keys). Unused with a lobby launch.
+    pub ai_cheat: Option<String>,
 }
 
 /// Which AI (a lobby AI key, e.g. `adaptive`, `RNGStandard`) the armies
@@ -73,22 +88,27 @@ pub struct AiChoice {
 impl AiChoice {
     /// The `--ai` values: `KEY` for every army, `N=KEY` for army N.
     pub fn parse(values: &[String]) -> Result<Self, String> {
+        Self::parse_flag("--ai", "AI", values)
+    }
+
+    /// The same form for another flag (`--faction`): `what` names a key.
+    pub fn parse_flag(flag: &str, what: &str, values: &[String]) -> Result<Self, String> {
         let mut choice = AiChoice::default();
         for v in values {
             match v.split_once('=') {
                 Some((army, key)) => {
-                    let army: u32 = army.trim().parse().ok().filter(|&a| a > 0).ok_or_else(|| format!("--ai {v}: expected ARMY=KEY with an army number from 1"))?;
+                    let army: u32 = army.trim().parse().ok().filter(|&a| a > 0).ok_or_else(|| format!("{flag} {v}: expected ARMY=KEY with an army number from 1"))?;
                     let key = key.trim();
                     if key.is_empty() {
-                        return Err(format!("--ai {v}: no AI key"));
+                        return Err(format!("{flag} {v}: no {what} key"));
                     }
                     if choice.armies.iter().any(|(a, _)| *a == army) {
-                        return Err(format!("--ai: army {army} given twice"));
+                        return Err(format!("{flag}: army {army} given twice"));
                     }
                     choice.armies.push((army, key.to_string()));
                 }
-                None if v.trim().is_empty() => return Err("--ai: no AI key".into()),
-                None if choice.default.is_some() => return Err(format!("--ai {v}: a default AI is already given (use ARMY=KEY for one army)")),
+                None if v.trim().is_empty() => return Err(format!("{flag}: no {what} key")),
+                None if choice.default.is_some() => return Err(format!("{flag} {v}: a default {what} is already given (use ARMY=KEY for one army)")),
                 None => choice.default = Some(v.trim().to_string()),
             }
         }
@@ -161,13 +181,39 @@ impl Default for SessionConfig {
             script: None,
             human_army: None,
             prebuilt: false,
+            model_viewer: false,
             launch: None,
             auto_teams: None,
             net_bot: false,
             fog_of_war: None,
             victory: None,
+            difficulty: None,
             mods: Vec::new(),
             ai_choice: AiChoice::default(),
+            factions: AiChoice::default(),
+            ai_cheat: None,
+        }
+    }
+}
+
+impl SessionConfig {
+    /// The model viewer's session, opened from the main menu: this one
+    /// with no AI, no commanders, no script or lobby launch and no fog,
+    /// running `selected` (the profile's selected sim mods) besides its
+    /// own `--mod`s, as a lobby game with them would.
+    pub fn model_viewer_session(&self, selected: &[String]) -> SessionConfig {
+        let mut mods = self.mods.clone();
+        mods.extend(selected.iter().filter(|uid| !self.mods.contains(uid)).cloned());
+        SessionConfig {
+            model_viewer: true,
+            ai: false,
+            create_initial_units: false,
+            human_army: None,
+            script: None,
+            launch: None,
+            fog_of_war: Some("none".into()),
+            mods,
+            ..self.clone()
         }
     }
 }
@@ -208,7 +254,7 @@ pub fn setup(lua: &Lua, cfg: &SessionConfig) -> LuaResult<()> {
         let lobby_army: Option<u32> = lua
             .load(include_str!("lua/session_launch.lua"))
             .set_name("=[engine session_launch]")
-            .call((scenario.as_str(), cfg.ai_armies, cfg.ai, cfg.human_army.unwrap_or(0), cfg.teams, cfg.prebuilt, launch, game_code(lua).name(), cfg.ai_choice.to_lua(lua)?))?;
+            .call((scenario.as_str(), cfg.ai_armies, cfg.ai, cfg.human_army.unwrap_or(0), cfg.teams, cfg.prebuilt, launch, game_code(lua).name(), cfg.ai_choice.to_lua(lua)?, cfg.factions.to_lua(lua)?, cfg.ai_cheat.as_deref()))?;
         cfg.human_army.or(lobby_army)
     };
     if let Some(fog) = &cfg.fog_of_war {
@@ -218,6 +264,10 @@ pub fn setup(lua: &Lua, cfg: &SessionConfig) -> LuaResult<()> {
     if let Some(victory) = &cfg.victory {
         let options: LuaTable = lua.globals().get::<LuaTable>("ScenarioInfo")?.get("Options")?;
         options.set("Victory", victory.as_str())?;
+    }
+    if let Some(difficulty) = cfg.difficulty {
+        let options: LuaTable = lua.globals().get::<LuaTable>("ScenarioInfo")?.get("Options")?;
+        options.set("Difficulty", difficulty)?;
     }
     // Moho takes CheatsEnabled from the launch options ('true' or true).
     let cheats = lua
@@ -230,8 +280,7 @@ pub fn setup(lua: &Lua, cfg: &SessionConfig) -> LuaResult<()> {
     lua.set_app_data(crate::engine::api::command_source::Cheats { enabled: cheats, cheaters: Vec::new() });
     {
         let _s = crate::prof_span!("SetupSession");
-        let setup: LuaFunction = lua.globals().get("SetupSession")?;
-        setup.call::<()>(())?;
+        crate::engine::api::callbacks::SimGlobals::setup_session(&lua.globals())?;
     }
     info!("SetupSession complete");
     // After the map's script (which may add start markers), before the
@@ -252,8 +301,7 @@ pub fn setup(lua: &Lua, cfg: &SessionConfig) -> LuaResult<()> {
     profile_begin_session(lua)?;
     {
         let _s = crate::prof_span!("BeginSession");
-        let begin: LuaFunction = lua.globals().get("BeginSession")?;
-        begin.call::<()>(())?;
+        crate::engine::api::callbacks::SimGlobals::begin_session(&lua.globals())?;
     }
     info!("BeginSession complete");
     {
@@ -267,6 +315,9 @@ pub fn setup(lua: &Lua, cfg: &SessionConfig) -> LuaResult<()> {
         // so one probe body gives the same here and in the real game.
         lua.load(crate::engine::lua_translation::translate(&code)).set_name(format!("@{path}")).exec()?;
         info!(path, "session script complete");
+    }
+    if cfg.model_viewer {
+        lua.load("import('/lua/sim/modelviewer.lua').Start()").set_name("=[engine model viewer]").exec()?;
     }
     Ok(())
 }
@@ -285,26 +336,31 @@ fn initialize_prebuilt_units(lua: &Lua) -> LuaResult<()> {
     if !on {
         return Ok(());
     }
-    let init: LuaFunction = lua.globals().get("InitializePrebuiltUnits")?;
+    let init: LuaFunction = lua.globals().get(crate::engine::api::callbacks::SimGlobals::INITIALIZE_PREBUILT_UNITS)?;
     let names: Vec<(String, bool)> = lua
         .app_data_ref::<crate::engine::sim::army::Armies>()
         .map(|a| a.list.iter().map(|army| (army.name.clone(), army.civilian)).collect())
         .unwrap_or_default();
     for (name, civilian) in names {
         if !civilian {
-            init.call::<()>(name)?;
+            crate::engine::api::callbacks::SimGlobals::call_initialize_prebuilt_units(&init, name)?;
         }
     }
     Ok(())
 }
 
 /// The session's scenario file as a VFS path: the lobby launch's
-/// `ScenarioFile`, else the configured one.
+/// `ScenarioFile`, a single-player launch's scenario info `file`
+/// (`LaunchSinglePlayerSession`), else the configured one.
 fn scenario_file(lua: &Lua, launch: Option<&LuaValue>, cfg: &SessionConfig) -> LuaResult<String> {
     let scenario = match launch {
         Some(LuaValue::Table(l)) => {
-            let options: LuaTable = l.get::<LuaTable>("Config")?.get("GameOptions")?;
-            options.get::<String>("ScenarioFile")?
+            let config: LuaTable = l.get("Config")?;
+            let options: LuaTable = config.get("GameOptions")?;
+            match options.get::<Option<String>>("ScenarioFile")? {
+                Some(file) => file,
+                None => config.get::<LuaTable>("ScenarioInfo")?.get::<String>("file")?,
+            }
         }
         _ => cfg.scenario.clone(),
     };
@@ -412,6 +468,10 @@ pub enum Launch {
     Game { config: crate::engine::sim::lua_data::LuaData, profile: Option<String> },
     /// A recorded game (`LaunchReplaySession`): its file.
     Replay(std::path::PathBuf),
+    /// The model viewer (`LaunchModelViewer`, the main menu's Extras): a
+    /// session with no AI and no commanders ([`SessionConfig::model_viewer`]),
+    /// running the profile's selected sim mods (`mods`, their uids).
+    Viewer { mods: Vec<String> },
     /// The last session again, from its start (`RestartSession`): the same
     /// game, or the same recording.
     Restart,
@@ -419,4 +479,8 @@ pub enum Launch {
     /// keyframe at or before this tick (a replay seek; from the start
     /// without one).
     Seek(u64),
+    /// A save game (`LoadSavedGame`, `--load`): its file. Its session starts
+    /// to the base, loads the save's keyframe and plays on live
+    /// (`engine::save`).
+    Save(std::path::PathBuf),
 }

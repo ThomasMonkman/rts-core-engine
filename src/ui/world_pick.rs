@@ -2,8 +2,9 @@
 //! `GetMouseWorldPos()` (FAF's radial dragger, ping and marker tools), and
 //! world to screen for a world view (`Project`). The renderer hands over
 //! each world view's camera each frame (`UserVm::set_pick_views`); a point
-//! is where the camera ray through the screen position meets the terrain,
-//! found as the renderer's own picking does (march, then bisect). Interface
+//! is where the camera ray through the screen position meets the terrain or
+//! the water's surface above it (as clicks do), found as the renderer's own
+//! picking does (march, then bisect). Interface
 //! coordinates are physical pixels / `ui_scale`.
 
 use crate::lua_api::shapes;
@@ -22,6 +23,9 @@ use crate::lua_api::{Obj, lua_fn, lua_method};
 pub struct PickView {
     /// The camera's name (`WorldCamera`, `WorldCamera2`, ...).
     pub camera: String,
+    /// The head whose window it is in: each window's points start at its
+    /// own top left.
+    pub head: usize,
     /// The view's top left in the window (physical pixels).
     pub origin: [f32; 2],
     pub view_proj: Mat4,
@@ -37,13 +41,6 @@ pub struct PickView {
 }
 
 impl PickView {
-    fn height_at(&self, x: f32, z: f32) -> f32 {
-        let Some(t) = &self.terrain else { return self.target_y };
-        let xi = (x.max(0.0) as u32).min(t.width);
-        let zi = (z.max(0.0) as u32).min(t.height);
-        t.heights.get((zi * (t.width + 1) + xi) as usize).copied().unwrap_or(self.target_y)
-    }
-
     /// Interface coordinates of world point `p` from the view's top left
     /// (moho's `Project` is in the view's own space; behind the camera: far
     /// off screen the way it points).
@@ -77,12 +74,11 @@ impl PickView {
     }
 
     /// The ground under interface point (x, y) (from the window's top
-    /// left), if any.
+    /// left), if any: over water its surface, not the seabed (real game,
+    /// `probe_engine_stats`: `GetMouseWorldPos` over sea answers the water
+    /// level, 17.5, with the floor at 4.75).
     pub fn ground(&self, x: f32, y: f32) -> Option<Vec3> {
-        match self.march(x, y, |x, z| self.height_at(x, z))? {
-            (p, true) => Some(Vec3::new(p.x, self.height_at(p.x, p.z), p.z)),
-            (p, false) => Some(p),
-        }
+        self.cursor(x, y).map(|(p, _)| p)
     }
 
     /// Where the ray through interface point (x, y) meets the terrain or,
@@ -142,31 +138,37 @@ impl PickView {
     }
 }
 
-/// Every world view's [`PickView`] this frame, in draw order.
+/// Every world view's [`PickView`] this frame, every head's, in draw order
+/// (a view projects through its own camera wherever the mouse is).
 #[derive(Clone, Default)]
 pub struct PickViews(pub Vec<PickView>);
 
 impl PickViews {
-    /// The view showing `camera`, else the first.
-    fn of(&self, camera: Option<&str>) -> Option<&PickView> {
-        camera.and_then(|c| self.0.iter().find(|v| v.camera.eq_ignore_ascii_case(c))).or(self.0.first())
+    /// The view showing `camera`, else head `head`'s first.
+    fn of(&self, camera: Option<&str>, head: usize) -> Option<&PickView> {
+        camera.and_then(|c| self.0.iter().find(|v| v.camera.eq_ignore_ascii_case(c))).or_else(|| self.first(head))
     }
 
-    /// The topmost view under interface point (x, y), else the first.
-    fn at(&self, x: f32, y: f32) -> Option<&PickView> {
-        self.under(x, y).or(self.0.first())
+    /// Head `head`'s topmost view under interface point (x, y), else its first.
+    fn at(&self, head: usize, x: f32, y: f32) -> Option<&PickView> {
+        self.under(head, x, y).or_else(|| self.first(head))
     }
 
-    /// The topmost view under interface point (x, y), if any.
-    pub fn under(&self, x: f32, y: f32) -> Option<&PickView> {
-        self.0.iter().rev().find(|v| v.contains(x, y))
+    /// Head `head`'s topmost view under interface point (x, y), if any.
+    pub fn under(&self, head: usize, x: f32, y: f32) -> Option<&PickView> {
+        self.0.iter().rev().find(|v| v.head == head && v.contains(x, y))
+    }
+
+    fn first(&self, head: usize) -> Option<&PickView> {
+        self.0.iter().find(|v| v.head == head)
     }
 }
 
 /// World view `view`'s pick view: the one of its camera.
 fn pick_view(lua: &Lua, view: &LuaTable) -> Option<PickView> {
     let camera = super::controls::view_camera(lua, view);
-    lua.app_data_ref::<PickViews>()?.of(camera.as_deref()).cloned()
+    let head = super::controls::mouse_head(lua);
+    lua.app_data_ref::<PickViews>()?.of(camera.as_deref(), head).cloned()
 }
 
 fn vector(lua: &Lua, p: Vec3) -> LuaResult<shapes::Vector> {
@@ -219,17 +221,37 @@ pub fn register_view_methods(lua: &Lua) -> LuaResult<()> {
     Ok(())
 }
 
+/// The ground under interface point (x, y) through `camera`'s view (else
+/// the first view), or under the mouse through the view it's over, when
+/// `at` is `None`. `None` when there's no view yet or the ray misses.
+pub fn ground_at(lua: &Lua, camera: &str, at: Option<(f32, f32)>) -> LuaResult<Option<Vec3>> {
+    let head = super::controls::mouse_head(lua);
+    let views = lua.app_data_ref::<PickViews>();
+    let Some(views) = views.as_ref() else { return Ok(None) };
+    Ok(match at {
+        Some((x, y)) => views.of(Some(camera), head).and_then(|v| v.ground(x, y)),
+        None => {
+            let g = lua.globals();
+            let (x, y) = (g.raw_get::<Option<f32>>("__engine_mouse_x")?.unwrap_or(0.0), g.raw_get::<Option<f32>>("__engine_mouse_y")?.unwrap_or(0.0));
+            views.at(head, x, y).and_then(|v| v.ground(x, y))
+        }
+    })
+}
+
 /// Replaces the `UnProject` / `GetMouseWorldPos` placeholders.
 pub fn register(lua: &Lua) -> LuaResult<()> {
     lua_fn!(lua, global,
-        /// `UnProject(view, {x, y})`: the ground under window point (x, y)
-        /// through the world view's camera; nil when there's no camera yet or
+        /// `UnProject(view, {x, y})`: the ground (the surface over water)
+        /// under window point (x, y) through the world view's camera; nil when there's no camera yet or
         /// the ray misses the world.
         UnProject = |lua, (view, pos): (Loose<Obj<moho::UIWorldView>>, shapes::Vector)| {
             let (x, y) = (pos.get::<f32>(1)?, pos.get::<f32>(2)?);
             let hit = match view.into_inner() {
                 LuaValue::Table(view) => pick_view(lua, &view),
-                _ => lua.app_data_ref::<PickViews>().and_then(|v| v.of(None).cloned()),
+                _ => {
+                    let head = super::controls::mouse_head(lua);
+                    lua.app_data_ref::<PickViews>().and_then(|v| v.of(None, head).cloned())
+                }
             }
             .and_then(|v| v.ground(x, y));
             match hit {
@@ -238,12 +260,13 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             }
         })?;
     lua_fn!(lua, global,
-        /// Where the mouse points in the world, through the camera of the world
+        /// Where the mouse points in the world (the surface over water), through the camera of the world
         /// view under it (the origin when unknown, as the placeholder answered).
         GetMouseWorldPos = |lua, ()| {
             let g = lua.globals();
             let (x, y) = (g.raw_get::<Option<f32>>("__engine_mouse_x")?.unwrap_or(0.0), g.raw_get::<Option<f32>>("__engine_mouse_y")?.unwrap_or(0.0));
-            let hit = lua.app_data_ref::<PickViews>().and_then(|v| v.at(x, y)?.ground(x, y));
+            let head = super::controls::mouse_head(lua);
+            let hit = lua.app_data_ref::<PickViews>().and_then(|v| v.at(head, x, y)?.ground(x, y));
             vector(lua, hit.unwrap_or(Vec3::ZERO))
         })?;
     Ok(())
@@ -261,7 +284,7 @@ mod tests {
         let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::new(10.0, 3.0, 20.0), Vec3::NEG_Z);
         let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 1.0, 1000.0);
         let terrain = TerrainView { width: 64, height: 64, heights: vec![3.0; 65 * 65], water: None, map: None };
-        let v = PickView { camera: "WorldCamera".into(), origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 2.0, target_y: 3.0, distance: 50.0, terrain: Some(Arc::new(terrain)) };
+        let v = PickView { camera: "WorldCamera".into(), head: 0, origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 2.0, target_y: 3.0, distance: 50.0, terrain: Some(Arc::new(terrain)) };
         let p = v.ground(50.0, 50.0).unwrap();
         assert!((p - Vec3::new(10.0, 3.0, 20.0)).length() < 0.1, "{p}");
     }
@@ -278,7 +301,7 @@ mod tests {
         let heights = (0..65 * 65).map(|i| (i % 65) as f32 * 0.5).collect::<Vec<_>>();
         let pick = |water| {
             let terrain = TerrainView { width: 64, height: 64, heights: heights.clone(), water, map: None };
-            let v = PickView { camera: "WorldCamera".into(), origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 2.0, target_y: 5.0, distance: 50.0, terrain: Some(Arc::new(terrain)) };
+            let v = PickView { camera: "WorldCamera".into(), head: 0, origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 2.0, target_y: 5.0, distance: 50.0, terrain: Some(Arc::new(terrain)) };
             v.cursor(50.0, 50.0).unwrap()
         };
         let (p, ground) = pick(None);
@@ -287,5 +310,18 @@ mod tests {
         let (p, ground) = pick(Some(8.0));
         assert!((p - Vec3::new(10.5, 8.0, 20.0)).length() < 0.01, "{p}");
         assert!((ground - 5.25).abs() < 0.01, "{ground}");
+    }
+
+    #[test]
+    fn a_tilted_view_meets_the_water_not_the_seabed() {
+        // Looking 45 degrees down at (32, 10, 32) on water 10 deep: the
+        // seabed is met 10 further on, which isn't where the mouse points.
+        let at = Vec3::new(32.0, 10.0, 32.0);
+        let view = glam::camera::rh::view::look_at_mat4(at + Vec3::new(0.0, 30.0, 30.0), at, Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 1.0, 1000.0);
+        let terrain = TerrainView { width: 64, height: 64, heights: vec![0.0; 65 * 65], water: Some(10.0), map: None };
+        let v = PickView { camera: "WorldCamera".into(), head: 0, origin: [0.0, 0.0], view_proj: proj * view, inv_view_proj: (proj * view).inverse(), screen: [200.0, 200.0], ui_scale: 1.0, target_y: 10.0, distance: 42.0, terrain: Some(Arc::new(terrain)) };
+        let p = v.ground(100.0, 100.0).unwrap();
+        assert!((p - at).length() < 0.05, "{p}");
     }
 }

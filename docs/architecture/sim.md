@@ -29,8 +29,8 @@ real game and what is inferred) are in the module comments of its file, listed b
 | Destroy | the destroy queue: the `OnDestroy` of everything destroyed this tick, first destroyed first (moho's end-of-beat drain) | `api/entity.rs` (`run_destroy_queue`) |
 | Sync | the `Sync` table for the interface | `engine/sync.rs` |
 | Compact | destroyed entities removed; their effects end | `sim/entity.rs` |
-| LuaGc | the Lua garbage collection, at fixed ticks only | `sim/gc.rs` |
 | Snapshot | the state handed to the renderer (windowed runs only) | `engine/snapshot/` |
+| LuaGc | the Lua garbage collection, at fixed ticks only; after the snapshot, so its pause comes out of the wait for the next tick | `sim/gc.rs` |
 
 The stage names are the ones in the log's `stage ms` lines and in Tracy.
 
@@ -91,6 +91,14 @@ biggest bubble. Moves, shape changes (`set_collision_override`: FAF drops a bubb
 it's down) and `destroy` re-list it. Area damage, damage rings, beams and the projectile step's
 shield gather ask it, never the whole world.
 
+Area damage, beams and projectile hit tests read units from a fourth index, the reach index
+(`spatial::ReachIndex`, `EntityWorld::index_unit_reaches`). It is rebuilt at the start of the
+Weapons and Projectiles stages, when few units will move before the next motion: 4-unit cells (32
+for units of reach over 8) holding each unit's position, collision reach and army inline, so a
+query rejects most candidates without reading the entities. A unit moved, reshaped or spawned
+after the build is tested as it is now, from a short list; past 64 of those (the motion stage),
+the index is off and queries read the 32-unit grid. Either way a query finds the same units.
+
 Other indexes, all kept in id order so passes need no sort:
 
 - `units()` / `unit_indices()`: every unit; `units_of(army)`: one army's (AI brain queries such
@@ -149,7 +157,9 @@ them; none of them touches sim state.
   at the start of that tick, in `(tick, client, seq)` order. In multiplayer a tick runs only once
   every client's commands for it have arrived ([networking.md](networking.md)).
 - **Checks.** Applying is defensive, as for any network input: only live units of the command's
-  army take it, and entity targets must exist.
+  army take it, only when the client it came from may command that army (`OkayToMessWithArmy`, by
+  the command source the network says sent it: an observer or another army's player changes
+  nothing without cheats), and entity targets must exist.
 - **Command sources** (`api/command_source.rs`): each human army's player in army order, then
   observers. `OkayToMessWithArmy` follows moho's rules (the army's own players, else cheats).
 - **Sim callbacks.** A command can carry a `SimCallback` (`Func`, `Args`) instead of an order. `Args`

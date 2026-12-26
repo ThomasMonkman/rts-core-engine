@@ -2,8 +2,9 @@ cargo-features = ["codegen-backend"]
 
 [package]
 name = "rts-core-engine"
-version = "0.2.1"
+version = "0.5.6"
 edition = "2024"
+repository = "https://github.com/ThomasMonkman/rts-core-engine"
 # Never published to crates.io (cargo-about then leaves it out of the
 # third-party notices).
 publish = false
@@ -95,16 +96,25 @@ inherits = "release"
 lto = "thin"
 codegen-units = 1
 incremental = false
-# What players get (dev/package): no symbols or line tables, and no paths
-# from the build machine (home folder, user name) left in the binary.
-debug = false
-strip = true
+# What players get (dev/package): symbols and line tables, so a crash's
+# backtrace in game.log names functions, files and lines (no types or locals:
+# those are only for a debugger, and full debug info is ~10x the size).
+# Windows writes them to a .pdb and macOS (the package script) to a .dSYM, each
+# shipped beside the program; Linux keeps them in the binary. No paths from
+# the build machine (home folder, user name): trim-paths remaps Rust's, the
+# package scripts remap the C/C++ compilers' (dev/package/build-paths.sh) and
+# check the package for any left (dev/package/check-build-paths.sh).
+debug = "line-tables-only"
+strip = false
 trim-paths = "all"
 
 [features]
 tracy = ["dep:tracing-tracy", "dep:tracy-client", "dep:tracy-client-sys", "dep:profiling", "profiling/profile-with-tracy"]
 
 [dependencies]
+# Mods' own mesh shaders (`render/mod_shaders.rs`) are WESL, linked against
+# the built-in ones at run time. (Also a build dependency, below.)
+wesl = "0.6"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 postcard = { version = "1", features = ["alloc"] }
@@ -135,9 +145,11 @@ tracy-client-sys = { version = "=0.28.0", optional = true }
 # wgpu's own scopes (command processing at submit, passes) in the same trace.
 profiling = { version = "1.0", optional = true }
 pollster = "0.4"
-zip = "8"
+zip = "9.9"
+# The tests' downloads are checked against recorded hashes (`test_data`)
+sha2 = "0.11"
 # `.zst` files in folder mounts (the audit map in tests/vault); zip already uses it
-zstd = { version = "0.13", features = ["zstdmt"] }
+zstd = { version = "0.14", features = ["zstdmt"] }
 rayon = "1.12"
 memmap2 = "0.9.10"
 miette = { version = "7.6.0", features = ["fancy"] }
@@ -154,8 +166,12 @@ xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 glam = { version = "0.33", features = ["bytemuck"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 png = "0.18.1"
+# JPEG and BMP interface images (mods' icons: src/engine/assets/dds.rs). Already
+# built for arboard, with more formats.
+image = { version = "0.25", default-features = false, features = ["jpeg", "bmp"] }
 clap = { version = "4.6.1", features = ["derive"] }
 texpresso = { version = "2.0.2", features = ["rayon"] }
+bcdec_rs = "0.2.1"
 # Process memory (the status bar, Tracy plots).
 memory-stats = "1.2.0"
 # LAN / direct-connect multiplayer (src/net): our own reliable, ordered
@@ -183,6 +199,9 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 # The "where is the game?" folder picker when the install isn't found
 # (src/install.rs).
 rfd = "0.17"
+# The scene's lock, handed fairly between the heads' present threads
+# (src/render/present.rs); the version wgpu already uses.
+parking_lot = "0.12"
 # The machine a log came from (OS, CPU, memory: src/diagnostics.rs).
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 # Watching the folder mounts for `--enable-disk-watch` (src/engine/disk_watch.rs).
@@ -192,7 +211,11 @@ notify = "8"
 wgpu = { version = "29", default-features = false, features = ["std", "metal", "wgsl", "parking_lot"] }
 # The GPU memory in use (MTLDevice.currentAllocatedSize, the status bar);
 # the version wgpu-hal already uses.
-objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice", "MTLBlitCommandEncoder", "MTLCommandBuffer", "MTLCommandEncoder", "MTLDrawable", "MTLPixelFormat", "MTLTexture"] }
+# Taking a window's drawables on a thread of their own (vsync off:
+# src/render/drawables.rs); the versions wgpu-hal already uses.
+objc2 = "0.6"
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-metal", "CALayer", "CAMetalLayer"] }
 # Opting the windowed game out of App Nap (src/render/mod.rs).
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSString"] }
 
@@ -203,10 +226,22 @@ libc = "0.2"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # `counters`: wgpu's buffer / texture byte counts (GPU memory in the status bar).
-wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "wgsl", "parking_lot", "counters"] }
+# `dx12`: Windows only (nothing on Linux), for `--gpu-backend dx12` and for
+# machines with no Vulkan driver (src/hardware.rs). `noop`: a device that
+# draws nothing, to make every pipeline on for `--precompile-dx12-shaders`
+# (src/render/dx12_shaders.rs).
+wgpu ={ version = "29", default-features = false, features = ["std", "vulkan", "dx12", "wgsl", "parking_lot", "counters", "noop"] }
+# The adapter's device-local heap size, the GPU tests' memory budget
+# (src/render/gpu_budget.rs); the version wgpu-hal already uses.
+ash = { version = "0.38", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Diagnostics_Debug", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
+
+[target.'cfg(windows)'.build-dependencies]
+# The exe's version resource (`build.rs`): the FAF client reads its
+# ProductName to tell a rebuilt engine from moho's exe.
+winresource = "0.1"
 
 # Luau with moho-compat VM patches (see vendor/luau0-src/MOHO_PATCHES.md).
 [patch.crates-io]
@@ -214,6 +249,13 @@ luau0-src = { path = "vendor/luau0-src" }
 
 [dev-dependencies]
 criterion = "0.5"
+# The HLSL writer on every platform, so the shader tests check on any machine
+# what the DX12 backend needs of the shaders (src/render/shader_tests.rs);
+# the version wgpu uses.
+naga = { version = "29", features = ["wgsl-in", "hlsl-out"] }
+# The noop device on every platform, for the precompiled DX12 shaders'
+# tests (src/render/dx12_shaders.rs).
+wgpu = { version = "29", default-features = false, features = ["noop"] }
 
 [[bench]]
 name = "engine"

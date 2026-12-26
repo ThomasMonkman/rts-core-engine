@@ -12,15 +12,18 @@ have, is worth a look. Where our source keeps an ordered list (`COMMAND_CAPS`,
 
     python3 dev/audit/enum_audit.py > docs/api/enums.md
 
-Options: --game DIR (default ../Supreme Commander Forged Alliance),
---fa DIR (default ../fa).
+Options: --game DIR (default `RTS_GAME_DIR`, else ../Supreme Commander Forged Alliance),
+--fa DIR (default `RTS_FA`, else ../fa).
 """
 import argparse
 import glob
 import os
 import re
 import struct
+import sys
 from collections import defaultdict
+
+from data_paths import FA, GAME, require_checkout, require_game
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, '..', '..'))
@@ -104,10 +107,14 @@ def our_ordered(name):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--game', default=os.path.join(REPO, '..', 'Supreme Commander Forged Alliance'))
-    ap.add_argument('--fa', default=os.path.join(REPO, '..', 'fa'))
+    ap.add_argument('--game', default=GAME)
+    ap.add_argument('--fa', default=FA)
     args = ap.parse_args()
+    require_checkout(args.fa)
+    require_game(args.game)
     bins = [p for p in (os.path.join(args.game, 'bin', n) for n in ('MohoEngine.dll', 'SupremeCommander.exe')) if os.path.exists(p)]
+    if not bins:
+        sys.exit(f'no game binaries under {args.game}/bin')
     moho = moho_enums(bins)
     faf = faf_enums(args.fa)
     ours = our_literals()

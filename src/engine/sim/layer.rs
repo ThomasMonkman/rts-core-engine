@@ -161,6 +161,33 @@ pub fn floats_on_water(bp: &mlua::Table) -> mlua::Result<bool> {
     Ok(LayerMask::build_caps(bp)?.contains(LayerMask::WATER))
 }
 
+/// Whether a mobile builder starts blueprint `bp` on the water surface
+/// rather than the seabed. Moho's build site is `COORDS_ToWorldPos`
+/// (MohoEngine.dll 0x101e3d0d, 0x100f86f0): the ground when the footprint's
+/// occupancy caps include `SEABED`, else the ground or the water, whichever
+/// is higher, and the unit keeps that height (0x101e37f1). So ships,
+/// submarines, hovercraft and aircraft start on the surface and amphibious
+/// units on the seabed; a structure's caps are its `BuildOnLayerCaps`
+/// ([`floats_on_water`]).
+pub fn built_on_surface(bp: &mlua::Table) -> mlua::Result<bool> {
+    use crate::engine::sim::nav::{caps, caps_of_motion_type};
+    let motion = match bp.get::<Option<mlua::Table>>("Physics")? {
+        Some(p) => p.get::<Option<String>>("MotionType")?.unwrap_or_default(),
+        None => String::new(),
+    };
+    match motion.as_str() {
+        "" | "RULEUMT_None" => floats_on_water(bp),
+        m => Ok(caps_of_motion_type(m).is_none_or(|c| c & caps::SEABED == 0)),
+    }
+}
+
+/// A structure blueprint that may be built under water, on the seabed
+/// (extractors, storage, HARMS), so not [`floats_on_water`].
+pub fn stands_under_water(bp: &mlua::Table) -> mlua::Result<bool> {
+    let caps = LayerMask::build_caps(bp)?;
+    Ok(!caps.contains(LayerMask::WATER) && caps.intersects(LayerMask::SEABED | LayerMask::SUB))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

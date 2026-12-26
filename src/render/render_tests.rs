@@ -5,38 +5,118 @@
 //! load. GPU-independent results, so they hold on any platform; image
 //! comparisons are a later layer.
 //!
-//! Skips without a GPU adapter; fails without the game data (`../fa`, the
-//! FA install) unless `RTS_SKIP_DATA_TESTS=1`.
+//! Skips without a GPU adapter; fails without FAF's Lua or the game
+//! install unless `RTS_SKIP_DATA_TESTS=1`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
 
 use crate::engine::snapshot::Snapshot;
-use rts_core_engine::debug_ui::DebugUiState;
 use rts_core_engine::engine;
 
 use super::scene::Scene;
 
-fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: None, force_fallback_adapter: false })
+/// Whether a test in this run has had a GPU device. Until one has, a test
+/// that gets none skips (no GPU, as in CI, or one that can't run them).
+/// After, the GPU demonstrably works, so getting none is a failure (out of
+/// memory, with many tests at once), not a skip that reads as a pass.
+static HAD_DEVICE: AtomicBool = AtomicBool::new(false);
+
+/// A windowless device for a test, with [`GpuErrors`] watching it; `None`
+/// (skip, saying why) without a GPU.
+fn device() -> Option<(wgpu::Device, wgpu::Queue, GpuErrors)> {
+    let got = pollster::block_on(async {
+        let adapter = rts_core_engine::hardware::windowless_adapter()
             .await
-            .ok()?;
+            .map(|(_, adapter)| adapter)?;
         adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("render tests"),
-                required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
-                required_limits: wgpu::Limits { max_sampled_textures_per_shader_stage: adapter.limits().max_sampled_textures_per_shader_stage.min(64), ..wgpu::Limits::default() },
+                required_features: super::required_features(&adapter),
+                required_limits: super::required_limits(&adapter),
                 ..Default::default()
             })
             .await
-            .ok()
-    })
+            .map_err(|e| format!("{} gave no device: {e}", adapter.get_info().name))
+    });
+    let (device, queue) = match got {
+        Ok(got) => got,
+        Err(why) if HAD_DEVICE.load(Ordering::Relaxed) => panic!("{why}\nanother test in this run had a device{}", memory_hint(true)),
+        Err(why) => {
+            eprintln!("skipping render tests: {why}");
+            return None;
+        }
+    };
+    HAD_DEVICE.store(true, Ordering::Relaxed);
+    let errors = GpuErrors::watch(&device);
+    Some((device, queue, errors))
 }
+
+/// The wgpu errors a test's device hit on rayon's workers. wgpu's own
+/// handler panics where the error happens, and on a `rayon::spawn` task
+/// (the model and texture loaders) a panic aborts the whole test binary,
+/// naming no test: on a GPU without the memory for every test at once, the
+/// loaders run out of it. So an error there is kept, and the test fails
+/// with it at its next frame or at its end, with the worker's backtrace
+/// when `RUST_BACKTRACE` asks for one. On any other thread it panics as
+/// wgpu's handler does.
+struct GpuErrors(Arc<Mutex<Vec<KeptError>>>);
+
+struct KeptError {
+    out_of_memory: bool,
+    message: String,
+    backtrace: std::backtrace::Backtrace,
+}
+
+/// What a failure adds when it ran out of GPU memory.
+fn memory_hint(out_of_memory: bool) -> &'static str {
+    if out_of_memory { "\nthe GPU ran out of memory: a smaller GPU test budget runs fewer at once (`RTS_TEST_GPU_SLOTS=2 cargo test --bin rts-core-engine`, docs/guides/testing.md \"GPU memory cap\")" } else { "" }
+}
+
+impl GpuErrors {
+    fn watch(device: &wgpu::Device) -> Self {
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            let out_of_memory = matches!(e, wgpu::Error::OutOfMemory { .. });
+            if rayon::current_thread_index().is_none() {
+                panic!("wgpu error: {e}{}", memory_hint(out_of_memory));
+            }
+            let error = KeptError { out_of_memory, message: e.to_string(), backtrace: std::backtrace::Backtrace::capture() };
+            kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(error);
+        }));
+        Self(errors)
+    }
+
+    /// Fails the test with the errors kept since the last check.
+    fn check(&self) {
+        let errors = std::mem::take(&mut *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let Some(first) = errors.first() else { return };
+        let count = if errors.len() > 1 { format!(" ({} in all)", errors.len()) } else { String::new() };
+        let hint = memory_hint(errors.iter().any(|e| e.out_of_memory));
+        let backtrace = match first.backtrace.status() {
+            std::backtrace::BacktraceStatus::Captured => format!("\nworker backtrace:\n{}", first.backtrace),
+            _ => String::new(),
+        };
+        panic!("wgpu error on a worker thread{count}: {}{hint}{backtrace}", first.message.trim_end());
+    }
+}
+
+impl Drop for GpuErrors {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.check();
+        }
+    }
+}
+
+/// The render tests' Texture Detail (`ren_MipSkipLevels`): the lowest, 4
+/// mips left out of every model and map texture, so a harness takes a
+/// fraction of the GPU memory ([`Harness::full_detail`] for whole ones).
+const TEST_MIP_SKIP: u32 = 4;
 
 struct Harness {
     engine: engine::Engine,
@@ -51,6 +131,11 @@ struct Harness {
     request: crate::engine::snapshot::SharedDebugRequest,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// After the rest, so it checks once they have dropped.
+    gpu_errors: GpuErrors,
+    /// This harness's share of the GPU test memory budget; last, so it's
+    /// given back after everything on the device is gone.
+    _gpu: super::gpu_budget::Permit<'static>,
 }
 
 impl Harness {
@@ -58,34 +143,59 @@ impl Harness {
     /// by it; `None` (test skipped) without a GPU, or without the data with
     /// `RTS_SKIP_DATA_TESTS=1` (otherwise missing data fails).
     fn new(script: Option<&str>, ai: bool, map: Option<&str>) -> Option<Self> {
-        Self::new_in(script, ai, map, std::path::Path::new("../faf-vault"))
+        Self::new_costed(script, ai, map, None, super::gpu_budget::HARNESS_MB)
+    }
+
+    /// [`Harness::new`] for a test whose GPU memory peaks at several
+    /// harnesses' worth ([`super::gpu_budget::HEAVY_HARNESS_MB`]).
+    fn heavy(script: Option<&str>, ai: bool, map: Option<&str>) -> Option<Self> {
+        Self::new_costed(script, ai, map, None, super::gpu_budget::HEAVY_HARNESS_MB)
     }
 
     /// [`Harness::new`] mounting maps from `vault` (e.g. `dev/vault`, the
     /// stress maps).
     fn new_in(script: Option<&str>, ai: bool, map: Option<&str>, vault: &std::path::Path) -> Option<Self> {
+        Self::new_costed(script, ai, map, Some(vault), super::gpu_budget::HARNESS_MB)
+    }
+
+    /// [`Harness::new_in`] charged `gpu_mb` of the GPU test budget, waited
+    /// for before the device is made (`gpu_budget.rs`).
+    fn new_costed(script: Option<&str>, ai: bool, map: Option<&str>, vault: Option<&std::path::Path>, gpu_mb: u64) -> Option<Self> {
         // Fails without the game data (`RTS_SKIP_DATA_TESTS=1` skips).
-        if !rts_core_engine::test_data::require_game("render tests") {
-            return None;
-        }
-        let Some((device, queue)) = device() else {
-            eprintln!("skipping render tests: no GPU adapter");
-            return None;
-        };
-        let mut engine = engine::Engine::new_with_vault(crate::INIT_LUA_PATH, crate::FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), vault.exists().then_some(vault)).expect("engine");
+        let data = rts_core_engine::test_data::require_game("render tests")?;
+        let gpu = super::gpu_budget::acquire(gpu_mb);
+        let (device, queue, gpu_errors) = device()?;
+        let mut engine = data.engine_with_vault(vault.filter(|v| v.exists()));
         let (sink, rx, request) = crate::engine::snapshot::channel();
+        // Tests see everything unless they ask for an army's view (no
+        // interface hands one over here).
+        request.lock().unwrap().view = crate::engine::snapshot::View::Observer;
         engine.set_snapshot_sink(sink);
         let mut session = engine::session::SessionConfig { script: script.map(String::from), ticks: Some(0), create_initial_units: ai, ai, ai_armies: if map.is_some_and(|m| m.contains("stress")) { 0 } else { 2 }, ..Default::default() };
         if let Some(m) = map {
             session.scenario = m.to_owned();
         }
         engine.start(&session).expect("session");
-        let mut scene = Scene::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb, 640, 480);
+        let mut scene = Scene::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm, 640, 480);
         scene.fixed_alpha = Some(1.0);
         scene.record_all_bones = true;
         scene.stage.particles.record_anchors = true;
-        let world = super::world::World::new(640, 480);
-        Some(Self { engine, scene, world, input: Default::default(), settings: Default::default(), rx, request, device, queue })
+        // Textures at the lowest detail: a test drawing pixels from them
+        // asks for them whole (`full_detail`).
+        scene.set_mip_skip(TEST_MIP_SKIP);
+        let mut world = super::world::World::new(640, 480);
+        // (The scene's blend: the world's lookups draw entities where it does.)
+        world.fixed_blend = Some(1.0);
+        let settings = super::world::RenderSettings { mip_skip: TEST_MIP_SKIP, ..Default::default() };
+        Some(Self { engine, scene, world, input: Default::default(), settings, rx, request, device, queue, gpu_errors, _gpu: gpu })
+    }
+
+    /// Textures loaded whole (Texture Detail High), for a test whose
+    /// pixels or texture levels need them; before the first frame.
+    fn full_detail(mut self) -> Self {
+        self.scene.set_mip_skip(0);
+        self.settings.mip_skip = 0;
+        self
     }
 
     fn frame(&mut self) {
@@ -94,9 +204,10 @@ impl Harness {
         }
         self.sync();
         self.scene.prepare(&self.device, &self.queue);
-        self.world.frame = self.scene.results();
+        self.world.set_frame(self.scene.results());
         let bounds = self.scene.take_new_mesh_bounds();
         self.world.add_mesh_bounds(&bounds);
+        self.gpu_errors.check();
     }
 
     /// Hands the scene the world's cameras, views and tables with the
@@ -148,13 +259,34 @@ impl Harness {
 }
 
 impl Harness {
+    /// An interface renderer wired to the scene's entity table, as the
+    /// presenter wires its own (the strategic icons draw in its pass).
+    fn icon_renderer(&self) -> super::ui::UiRenderer {
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let mut ui = super::ui::UiRenderer::new(&self.device, format, &super::ui::target_view_formats(format));
+        ui.set_vfs(self.world.models_vfs().expect("vfs"));
+        ui.set_table_layout(&self.device, self.scene.compute.icon_layout());
+        ui
+    }
+
+    /// The strategic icons each cull view shows this frame (entity ids in
+    /// draw order), read back from the lists the GPU's passes made.
+    fn shown_icons(&mut self) -> [Vec<u32>; super::frame_compute::VIEWS] {
+        let mut ui = self.icon_renderer();
+        self.scene.sync_icons(&self.device, &self.queue, &mut ui);
+        self.scene.compute.read_back(&self.device, &self.queue).0
+    }
+}
+
+impl Harness {
     /// The next session in the same process, as the engine thread runs them
     /// one after another (`main.rs`): a fresh engine on `map` takes over the
     /// renderer's snapshot channel. The scene isn't swapped (the presenter
     /// does that); tests of it read the world only (`world_frames`).
     fn next_session(&mut self, map: &str) {
+        let data = rts_core_engine::test_data::require_game("render tests").expect("game data");
         let (sink, _) = self.engine.release_renderer();
-        let mut engine = engine::Engine::new_with_vault(crate::INIT_LUA_PATH, crate::FA_PATH, Arc::new(Mutex::new(DebugUiState::new())), Some(std::path::Path::new("../faf-vault"))).expect("engine");
+        let mut engine = data.engine();
         engine.set_snapshot_sink(sink.expect("the renderer's sink"));
         let session = engine::session::SessionConfig { ticks: Some(0), create_initial_units: false, ai: false, ai_armies: 2, scenario: map.to_owned(), ..Default::default() };
         engine.start(&session).expect("session");
@@ -259,17 +391,87 @@ fn attached_effects_sit_on_posed_bones() {
     assert!(checked > 0, "no attached Fatboy effects to check");
 }
 
+/// A turret's first muzzle flash is drawn on its muzzle as turned. The
+/// Percival turns a quarter circle to its target; the six flash emitters
+/// of its first shot arrive with the snapshot that shot is in, their
+/// blueprints not yet loaded (first use), and are gone a tick later, so
+/// they are emitted late: from where they were drawn (the posed muzzle),
+/// not from the sim's place for them, which is the rest pose. (Reported:
+/// the first shot's flash where the barrel pointed before the turn.)
+#[test]
+fn first_muzzle_flash_sits_on_the_turned_muzzle() {
+    let Some(mut h) = Harness::new(Some("tests/scenarios/percival_first_shot.lua"), false, None) else { return };
+    h.ticks(5);
+    h.settle();
+    // As a game draws: only effect carriers' bones recorded, the frame
+    // early in the tick, the camera on the unit (one out of view isn't
+    // posed).
+    h.scene.record_all_bones = false;
+    h.scene.fixed_alpha = Some(0.25);
+    {
+        let cam = h.world.camera_mut().expect("camera");
+        cam.target = Vec3::new(420.0, cam.target.y, 600.0);
+        cam.zoom = 60.0;
+    }
+    let percival = {
+        let world = h.engine.sim_lua().app_data_ref::<crate::engine::sim::entity::EntityWorld>().expect("world");
+        world.iter().find(|e| e.cold.blueprint_id == "xel0305" && !e.destroyed).map(|e| e.id).expect("the scenario's Percival")
+    };
+    // (Where the scenario stands it.)
+    let centre = Vec3::new(420.0, 0.0, 600.0);
+    let mut direct = 0;
+    let mut wrong = Vec::new();
+    let mut muzzle = None;
+    for tick in 0..120 {
+        h.engine.tick().expect("tick");
+        h.frame();
+        std::thread::sleep(Duration::from_millis(5));
+        let effects = h.world.latest.as_ref().map_or_else(Vec::new, |s| s.effects.clone());
+        for e in effects.iter().filter(|e| e.attached && e.entity == percival && e.bone != u32::MAX) {
+            let Some(&(anchor, _)) = h.scene.stage.particles.anchors.get(&e.id) else { continue };
+            let Some(bone) = h.scene.bone_world(percival, e.bone) else {
+                wrong.push(format!("tick {tick}: effect {} on bone {}: its bones weren't recorded", e.id, e.bone));
+                continue;
+            };
+            let (_, r, t) = bone.to_scale_rotation_translation();
+            let expected = t + r * Vec3::from_array(e.offset);
+            muzzle = Some(expected);
+            if anchor.distance(expected) > 1e-2 {
+                wrong.push(format!("tick {tick}: effect {} on bone {}: drawn at {anchor}, its posed bone at {expected}", e.id, e.bone));
+            }
+            direct += 1;
+        }
+        if direct >= 6 && tick > 40 {
+            break;
+        }
+    }
+    let muzzle = muzzle.expect("the Percival fired");
+    // The target is to the east: the turned muzzle is east of the unit, the
+    // rest pose's to its south.
+    assert!(muzzle.x - centre.x > 0.5, "the muzzle didn't turn east: {muzzle} from {centre}");
+    let late: Vec<_> = h.scene.stage.particles.late_placed.iter().filter(|(_, entity, _)| *entity == percival).collect();
+    for (id, _, at) in &late {
+        if at.distance(muzzle) > 0.4 {
+            wrong.push(format!("effect {id} emitted late at {at}: the turned muzzle is at {muzzle}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(direct >= 6, "only {direct} muzzle flash emitters seen");
+    eprintln!("first shot: {direct} flash emitters placed, {} emitted late", late.len());
+}
+
 /// A normal AI game on SCMP_009: after loading, nothing with a mesh is
 /// still a box and no model, map or effect asset failed to load.
 #[test]
 fn stock_game_assets_all_load() {
-    let Some(mut h) = Harness::new(None, true, None) else { return };
+    let Some(mut h) = Harness::heavy(None, true, None) else { return };
     h.ticks(400);
     h.settle();
     h.ticks(1);
     let failures = h.scene.asset_failures();
     assert!(failures.is_empty(), "{} assets failed to load:\n{}", failures.len(), failures.join("\n"));
-    assert!(h.scene.stage.boxed.is_empty(), "{} entities still drawn as boxes: {:?}", h.scene.stage.boxed.len(), &h.scene.stage.boxed[..h.scene.stage.boxed.len().min(10)]);
+    let unloaded = h.scene.unloaded_meshes();
+    assert!(unloaded.is_empty(), "{} meshes on the map never loaded: {:?}", unloaded.len(), &unloaded[..unloaded.len().min(10)]);
     assert!(h.scene.map.is_ready(), "map textures not uploaded");
     // And every level of detail those meshes have (LOD1+ meshes and their
     // textures, or LOD0's where a level has none).
@@ -282,14 +484,19 @@ fn stock_game_assets_all_load() {
 }
 
 /// FAF vault maps (TTerrainXP, Terrain200) load all their map textures.
-/// Fails without `../faf-vault` (`RTS_SKIP_DATA_TESTS=1` skips).
+/// Cached on demand into `<cache_dir>/test-vault/maps/` when absent locally
+/// (`RTS_SKIP_DATA_TESTS=1` skips).
 #[test]
 fn vault_map_textures_load() {
-    if !rts_core_engine::test_data::require("vault map textures", &["../faf-vault/maps"]) {
+    if rts_core_engine::test_data::require_game_dir("vault map textures").is_none() {
         return;
     }
-    for map in ["/maps/adaptive_monument_valley.v0005/adaptive_monument_valley_scenario.lua", "/maps/texture_test_map.v0003/texture_test_map_scenario.lua"] {
-        let Some(mut h) = Harness::new(None, false, Some(map)) else { return };
+    let Some(vault) = rts_core_engine::test_data::require_vault_maps("vault map textures") else {
+        return;
+    };
+    for folder in rts_core_engine::test_data::VAULT_MAPS {
+        let map = format!("/{}", rts_core_engine::test_data::vault_map_file(folder, "_scenario.lua"));
+        let Some(mut h) = Harness::new_in(None, false, Some(&map), &vault) else { return };
         h.ticks(2);
         h.settle();
         assert!(h.scene.map.is_ready(), "{map}: map textures not uploaded");
@@ -317,7 +524,7 @@ fn shadow_cost() {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        format: wgpu::TextureFormat::Bgra8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
@@ -349,7 +556,7 @@ fn shadow_cost() {
     };
     let (prep_off, prep_on) = (prep(&mut h, false), prep(&mut h, true));
     eprintln!("prepare (CPU): shadows off {prep_off:.2} ms, on {prep_on:.2} ms");
-    eprintln!("frame (draw + GPU) at 1920x1080, {} entities: shadows off {off:.2} ms, on {on:.2} ms (+{:.2} ms); casters per cascade {:?}", h.scene.frame_entities.len(), on - off, h.scene.shadow_caster_counts());
+    eprintln!("frame (draw + GPU) at 1920x1080, {} entities: shadows off {off:.2} ms, on {on:.2} ms (+{:.2} ms); casters per cascade {:?}", h.scene.frame_entities().len(), on - off, h.scene.shadow_caster_counts(&h.device, &h.queue));
 }
 
 /// Box select keeps the highest `SelectionPriority` in the box: engineers
@@ -429,7 +636,7 @@ fn box_select_takes_a_unit_the_box_only_partly_covers() {
     }
     h.settle();
     h.frame();
-    let e = *h.world.entities().iter().find(|e| e.id == id).expect("the factory");
+    let e = h.world.entity(id).expect("the factory");
     let bounds = h.world.mesh_bounds.get(e.mesh as usize).copied().flatten().expect("its mesh's bounds came back");
     let mesh_half = (bounds[3] - bounds[0]) * 0.5 * e.scale[0];
     assert!(mesh_half > 1.0, "a factory-sized mesh: {mesh_half}");
@@ -471,7 +678,7 @@ fn click_picks_a_naval_factory_by_its_top_only() {
     }
     h.settle();
     h.frame();
-    let e = *h.world.entities().iter().find(|e| e.id == id).expect("the factory");
+    let e = h.world.entity(id).expect("the factory");
     let b = h.world.mesh_bounds.get(e.mesh as usize).copied().flatten().expect("its mesh's bounds came back");
     let s = e.scale;
     let p = Vec3::from_array(e.position);
@@ -528,7 +735,7 @@ fn unselectable_build_bots_are_not_picked() {
     h.frame();
     let screen = [640.0, 480.0];
     let at = |h: &Harness, id: u32| -> (f32, f32) {
-        let e = h.world.entities().iter().find(|e| e.id == id).expect("on the map");
+        let e = h.world.entity(id).expect("on the map");
         let [x, y] = h.world.camera().unwrap().project(Vec3::from_array(e.position), screen).expect("on screen");
         (x, y)
     };
@@ -544,10 +751,106 @@ fn unselectable_build_bots_are_not_picked() {
     assert_eq!(p.selection, vec![tank], "a box over both takes the tank");
 }
 
+/// Units riding a transport aren't picked, for a click, the rollover or a
+/// drag (#251): moho's interface picks the transport. A box over both
+/// takes the transport alone.
+#[test]
+fn transport_cargo_is_not_picked() {
+    use super::player::{Event, Mods, PlayerControl};
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let ids: mlua::Table = h
+        .engine
+        .sim_lua()
+        .load(
+            r#"
+            local tr = CreateUnitHPR('uea0107', 'ARMY_1', 300, GetTerrainHeight(300, 600) + 10, 600, 0, 0, 0)
+            local tank = CreateUnitHPR('uel0201', 'ARMY_1', 304, GetTerrainHeight(304, 600), 600, 0, 0, 0)
+            IssueTransportLoad({ tank }, tr)
+            return { tonumber(tr:GetEntityId()), tonumber(tank:GetEntityId()) }
+            "#,
+        )
+        .eval()
+        .expect("spawn");
+    let (transport, tank): (u32, u32) = (ids.get(1).unwrap(), ids.get(2).unwrap());
+    for _ in 0..300 {
+        h.ticks(1);
+        if h.engine.sim_lua().app_data_ref::<crate::engine::sim::entity::EntityWorld>().unwrap().get(tank).is_some_and(|e| e.attachment.is_some()) {
+            break;
+        }
+    }
+    h.ticks(3);
+    let at = h.world.entity(transport).expect("on the map").position;
+    {
+        let cam = h.world.camera_mut().expect("camera");
+        cam.target = Vec3::from_array(at);
+        cam.zoom = 40.0;
+    }
+    h.settle();
+    h.frame();
+    assert!(h.world.entity(tank).expect("drawn").attached, "the tank is aboard");
+    let screen = [640.0, 480.0];
+    let e = h.world.entity(tank).expect("on the map");
+    let [x, y] = h.world.camera().unwrap().project(Vec3::from_array(e.position), screen).expect("on screen");
+    assert_ne!(h.world.pick(x, y), Some(tank), "the cargo isn't picked");
+    let mut p = PlayerControl::new(None, Vec::new(), None);
+    p.handle(&mut h.world, Event::LeftDown(1.0, 1.0), Mods::default(), None);
+    p.handle(&mut h.world, Event::LeftUp(639.0, 479.0), Mods::default(), None);
+    assert_eq!(p.selection, vec![transport], "a box over both takes the transport");
+}
+
+/// The snapshot's cargo -> carrier pairs (what `SelectUnits` swaps cargo
+/// for) are only the viewer's side's, as its units' details are: an enemy
+/// transport's cargo gives none; an observer sees every army's.
+#[test]
+fn carrier_pairs_are_the_viewer_s_own() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let ids: mlua::Table = h
+        .engine
+        .sim_lua()
+        .load(
+            r#"
+            local out = {}
+            for i, army in { 'ARMY_1', 'ARMY_2' } do
+                local x = 300 + i * 40
+                local tr = CreateUnitHPR('uea0107', army, x, GetTerrainHeight(x, 600) + 10, 600, 0, 0, 0)
+                local tank = CreateUnitHPR('uel0201', army, x + 4, GetTerrainHeight(x + 4, 600), 600, 0, 0, 0)
+                IssueTransportLoad({ tank }, tr)
+                table.insert(out, tonumber(tr:GetEntityId()))
+                table.insert(out, tonumber(tank:GetEntityId()))
+            end
+            return out
+            "#,
+        )
+        .eval()
+        .expect("spawn");
+    let ids: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
+    let (own, enemy) = ((ids[1], ids[0]), (ids[3], ids[2]));
+    let aboard = |h: &Harness| {
+        let w = h.engine.sim_lua().app_data_ref::<crate::engine::sim::entity::EntityWorld>().unwrap();
+        [own.0, enemy.0].iter().all(|&t| w.get(t).is_some_and(|e| e.attachment.is_some()))
+    };
+    for _ in 0..300 {
+        h.ticks(1);
+        if aboard(&h) {
+            break;
+        }
+    }
+    assert!(aboard(&h), "both tanks boarded");
+    let pairs = |h: &Harness| h.world.latest.as_ref().map_or_else(Vec::new, |s| s.carriers.clone());
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
+    h.ticks(2);
+    assert_eq!(pairs(&h), vec![own], "the enemy's cargo gives no pair");
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Observer;
+    h.ticks(2);
+    assert_eq!(pairs(&h), vec![own, enemy], "an observer sees both");
+}
+
 /// Selection and right-click orders on a real scene: a box selects the six
 /// tanks (the observer gets the army with most units in the box), a
-/// double-click selects every tank of that type on screen, a right drag sends
-/// a formation move facing the drag, a right click on the enemy sends an attack.
+/// double-click selects every tank of that type on screen, a quick right drag
+/// sends a plain move, the held right button places a formation (turned by
+/// the mouse, switched by a left click, queued with Shift, attack-moving
+/// with Alt), a right click on the enemy sends an attack.
 #[test]
 fn box_select_and_right_click_orders() {
     use super::player::{Event, Mods, PlayerControl};
@@ -582,7 +885,7 @@ fn box_select_and_right_click_orders() {
     h.frame();
     let screen = [640.0, 480.0];
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut p = PlayerControl::new(None, Vec::new(), Some(tx));
+    let mut p = PlayerControl::new(None, Vec::new(), Some(tx.into()));
     let none = Mods::default();
     p.handle(&mut h.world, Event::LeftDown(1.0, 1.0), none, None);
     p.handle(&mut h.world, Event::LeftUp(639.0, 479.0), none, None);
@@ -593,7 +896,7 @@ fn box_select_and_right_click_orders() {
         (sx as f64, sy as f64)
     };
     // Click one tank, then double-click it: all six again.
-    let tank = h.scene.frame_entities.iter().find(|e| e.id == ids[0]).unwrap().position;
+    let tank = h.scene.frame_entities().iter().find(|e| e.id == ids[0]).unwrap().position;
     let (tx_, ty_) = at(&h, tank[0], tank[2]);
     p.handle(&mut h.world, Event::LeftDown(tx_, ty_), none, None);
     p.handle(&mut h.world, Event::LeftUp(tx_, ty_), none, None);
@@ -602,26 +905,82 @@ fn box_select_and_right_click_orders() {
     p.handle(&mut h.world, Event::LeftUp(tx_, ty_), none, None);
     assert_eq!(p.selection, ids, "double-click: every uel0201 of army 1 on screen");
 
-    // Right drag from open ground eastwards: a plain move (the sim ignores
-    // the formation fields for hand-issued orders; kept for replay format
-    // stability, still sent with the drag's facing).
+    // A quick right drag from open ground: a plain move to the press, no
+    // formation (the preview never showed).
     let (ax, ay) = at(&h, 386.0, 596.0);
     let (bx, by) = at(&h, 392.0, 596.0);
     p.handle(&mut h.world, Event::RightDown(ax, ay), none, None);
+    assert!(p.formation_preview().is_none(), "no preview before the button is held");
     p.handle(&mut h.world, Event::RightUp(bx, by), none, None);
     let c = rx.try_recv().expect("a move order");
     assert_eq!((c.army, c.kind, c.units.clone(), c.queue), (1, CommandKind::Move, ids.clone(), false));
-    assert_eq!(c.formation.as_deref(), Some("AttackFormation"));
-    let facing = c.facing.expect("drag sets the facing");
-    assert!((facing - 90).abs() <= 3, "facing {facing}");
+    assert_eq!((c.formation.as_deref(), c.facing), (None, None));
     let CommandTarget::Ground(g) = c.target else { panic!("ground target") };
     let (gx, _, gz) = g.to_f64();
     assert!((gx - 386.0).abs() < 1.5 && (gz - 596.0).abs() < 1.5, "target where the drag started: ({gx:.1}, {gz:.1})");
 
-    // Shift + right click on the enemy tank: a queued attack.
-    let e = h.scene.frame_entities.iter().find(|e| e.id == enemy).unwrap().position;
-    let (ex, ey) = at(&h, e[0], e[2]);
+    // Held: the formation preview shows round the press, facing away from
+    // the tanks (centre 394, 582: about -30 degrees); dragging east turns
+    // it east; letting go is a formation move in the shown formation.
+    p.handle(&mut h.world, Event::RightDown(ax, ay), none, None);
+    p.age_right_press(super::player::FORMATION_PREVIEW_DELAY);
+    let shown = p.formation_preview().expect("the preview shows once held");
+    assert_eq!((shown.formation, shown.units.iter().map(|u| u.0).collect::<Vec<_>>()), ("AttackFormation", ids.clone()));
+    assert!((shown.facing + 30).abs() <= 3, "away from the tanks: {}", shown.facing);
+    p.handle(&mut h.world, Event::Move(bx, by), none, None);
+    let turned = p.formation_preview().unwrap().facing;
+    assert!((turned - 90).abs() <= 3, "turned to the cursor: {turned}");
+    p.handle(&mut h.world, Event::RightUp(bx, by), none, None);
+    assert!(p.formation_preview().is_none(), "gone on release");
+    let c = rx.try_recv().expect("a formation move");
+    assert_eq!((c.kind, c.units.clone(), c.queue, c.formation.as_deref(), c.facing), (CommandKind::FormMove, ids.clone(), false, Some("AttackFormation"), Some(turned)));
+    assert_eq!(c.target, CommandTarget::Ground(g), "at the press point");
+    assert!(rx.try_recv().is_err(), "one order per release");
+
+    // A left click while held switches formation and shows it at once (no
+    // selection change); it's kept for the next drag. Shift queues it.
     let shift = Mods { shift: true, ..Mods::default() };
+    p.handle(&mut h.world, Event::RightDown(ax, ay), shift, None);
+    assert!(p.formation_preview().is_none());
+    p.handle(&mut h.world, Event::LeftDown(bx, by), shift, None);
+    p.handle(&mut h.world, Event::LeftUp(bx, by), shift, None);
+    assert_eq!(p.selection, ids, "the left click selects nothing");
+    assert_eq!(p.formation_preview().map(|r| r.formation), Some("GrowthFormation"));
+    p.handle(&mut h.world, Event::RightUp(ax, ay), shift, None);
+    let c = rx.try_recv().expect("a queued formation move");
+    assert_eq!((c.kind, c.queue, c.formation.as_deref()), (CommandKind::FormMove, true, Some("GrowthFormation")));
+    assert!((c.facing.unwrap() + 30).abs() <= 3, "not turned: {:?}", c.facing);
+    assert_eq!(p.formation_name(), "GrowthFormation", "kept");
+    p.handle(&mut h.world, Event::RightDown(ax, ay), none, None);
+    p.handle(&mut h.world, Event::LeftDown(bx, by), none, None);
+    p.handle(&mut h.world, Event::RightUp(ax, ay), none, None);
+    assert_eq!(rx.try_recv().expect("formation move").formation.as_deref(), Some("AttackFormation"), "cycles back");
+
+    // Alt + held: a formation attack-move.
+    let alt = Mods { alt: true, ..Mods::default() };
+    p.handle(&mut h.world, Event::RightDown(ax, ay), alt, None);
+    p.age_right_press(super::player::FORMATION_PREVIEW_DELAY);
+    p.handle(&mut h.world, Event::RightUp(ax, ay), alt, None);
+    let c = rx.try_recv().expect("an attack-move");
+    assert_eq!((c.kind, c.formation.as_deref()), (CommandKind::FormAggressiveMove, Some("AttackFormation")));
+
+    // An armed order is cancelled by the right press: no drag, no order.
+    p.handle(&mut h.world, Event::Key(winit::keyboard::KeyCode::KeyT), none, None);
+    p.handle(&mut h.world, Event::RightDown(ax, ay), none, None);
+    assert!(!p.right_held());
+    p.handle(&mut h.world, Event::RightUp(ax, ay), none, None);
+    assert!(rx.try_recv().is_err(), "the cancelling click orders nothing");
+
+    // Held over the enemy tank: still an attack, never a formation.
+    let e = h.scene.frame_entities().iter().find(|e| e.id == enemy).unwrap().position;
+    let (ex, ey) = at(&h, e[0], e[2]);
+    p.handle(&mut h.world, Event::RightDown(ex, ey), none, None);
+    p.age_right_press(super::player::FORMATION_PREVIEW_DELAY);
+    p.handle(&mut h.world, Event::RightUp(ex, ey), none, None);
+    let c = rx.try_recv().expect("an attack order");
+    assert_eq!((c.kind, c.target, c.formation), (CommandKind::Attack, CommandTarget::Entity(enemy), None));
+
+    // Shift + right click on the enemy tank: a queued attack.
     p.handle(&mut h.world, Event::RightDown(ex, ey), shift, None);
     p.handle(&mut h.world, Event::RightUp(ex, ey), shift, None);
     let c = rx.try_recv().expect("an attack order");
@@ -653,7 +1012,7 @@ fn unit_in_factory_is_not_selectable() {
     let mut built = None;
     for _ in 0..100 {
         h.ticks(1);
-        built = h.scene.frame_entities.iter().find(|e| e.in_builder).map(|e| e.id);
+        built = h.scene.frame_entities().iter().find(|e| e.in_builder).map(|e| e.id);
         if built.is_some() {
             break;
         }
@@ -673,7 +1032,7 @@ fn unit_in_factory_is_not_selectable() {
     p.handle(&mut h.world, Event::LeftUp(639.0, 479.0), none, None);
     assert_eq!(p.selection, vec![fac], "box over both: just the factory");
 
-    let tank = h.scene.frame_entities.iter().find(|e| e.id == built).unwrap().position;
+    let tank = h.scene.frame_entities().iter().find(|e| e.id == built).unwrap().position;
     let [x, y] = h.world.camera().unwrap().project(Vec3::from_array(tank), screen).expect("on screen");
     p.selection.clear();
     p.handle(&mut h.world, Event::LeftDown(x as f64, y as f64), none, None);
@@ -723,14 +1082,14 @@ fn friendly_commander_offers_guard_not_attack() {
     }
     h.frame();
     let (tx, _rx) = std::sync::mpsc::channel();
-    let p = PlayerControl::new(Some(1), vec![tank], Some(tx));
+    let p = PlayerControl::new(Some(1), vec![tank], Some(tx.into()));
     let screen = [640.0, 480.0];
     let at = |h: &Harness, x: f32, z: f32| -> (f64, f64) {
         let [sx, sy] = h.world.camera().unwrap().project(Vec3::new(x, h.scene.height_at(x, z), z), screen).expect("on screen");
         (sx as f64, sy as f64)
     };
     for (id, what) in [(acu1, "own commander"), (acu2, "allied commander")] {
-        let e = h.scene.frame_entities.iter().find(|e| e.id == id).unwrap().position;
+        let e = h.scene.frame_entities().iter().find(|e| e.id == id).unwrap().position;
         let (ex, ey) = at(&h, e[0], e[2]);
         assert_eq!(h.world.pick(ex as f32, ey as f32), Some(id), "cursor is over the {what}");
         assert_eq!(p.right_click_order(&h.world, (ex, ey)), Some(CommandKind::Guard), "hovering {what} offers guard");
@@ -783,28 +1142,28 @@ fn transport_hover_offers_load_both_ways() {
     };
     let (tx, _rx) = std::sync::mpsc::channel();
     // A tank ordered onto a transport walks aboard.
-    let p = PlayerControl::new(Some(1), vec![tank], Some(tx));
-    let e = h.scene.frame_entities.iter().find(|e| e.id == transport).unwrap().position;
+    let p = PlayerControl::new(Some(1), vec![tank], Some(tx.into()));
+    let e = h.scene.frame_entities().iter().find(|e| e.id == transport).unwrap().position;
     let (ex, ey) = at(&h, e[0], e[2]);
     assert_eq!(h.world.pick(ex as f32, ey as f32), Some(transport), "cursor is over the transport");
     assert_eq!(p.right_click_order(&h.world, (ex, ey)), Some(CommandKind::TransportLoadUnits), "tank onto transport offers load");
     // A transport ordered onto a tank flies out to pick it up.
     let (tx, _rx) = std::sync::mpsc::channel();
-    let p = PlayerControl::new(Some(1), vec![transport], Some(tx));
-    let e = h.scene.frame_entities.iter().find(|e| e.id == tank).unwrap().position;
+    let p = PlayerControl::new(Some(1), vec![transport], Some(tx.into()));
+    let e = h.scene.frame_entities().iter().find(|e| e.id == tank).unwrap().position;
     let (ex, ey) = at(&h, e[0], e[2]);
     assert_eq!(h.world.pick(ex as f32, ey as f32), Some(tank), "cursor is over the tank");
     assert_eq!(p.right_click_order(&h.world, (ex, ey)), Some(CommandKind::TransportReverseLoadUnits), "transport onto tank offers reverse load");
     // Not an aircraft either way (the shared carry rule, `sim::carry`: a
     // transport that isn't air staging takes no air unit).
     let (tx, _rx) = std::sync::mpsc::channel();
-    let p = PlayerControl::new(Some(1), vec![scout], Some(tx));
-    let e = h.scene.frame_entities.iter().find(|e| e.id == transport).unwrap().position;
+    let p = PlayerControl::new(Some(1), vec![scout], Some(tx.into()));
+    let e = h.scene.frame_entities().iter().find(|e| e.id == transport).unwrap().position;
     let (ex, ey) = at(&h, e[0], e[2]);
     assert_eq!(p.right_click_order(&h.world, (ex, ey)), Some(CommandKind::Guard), "an aircraft onto a transport guards it");
     let (tx, _rx) = std::sync::mpsc::channel();
-    let p = PlayerControl::new(Some(1), vec![transport], Some(tx));
-    let e = h.scene.frame_entities.iter().find(|e| e.id == scout).unwrap().position;
+    let p = PlayerControl::new(Some(1), vec![transport], Some(tx.into()));
+    let e = h.scene.frame_entities().iter().find(|e| e.id == scout).unwrap().position;
     let (ex, ey) = at(&h, e[0], e[2]);
     assert_eq!(h.world.pick(ex as f32, ey as f32), Some(scout), "cursor is over the scout");
     assert_ne!(p.right_click_order(&h.world, (ex, ey)), Some(CommandKind::TransportReverseLoadUnits), "no pick-up of an aircraft");
@@ -850,17 +1209,20 @@ fn ferry_beacon_offers_load() {
     }
     h.frame();
     let screen = [640.0, 480.0];
-    let e = h.scene.frame_entities.iter().find(|e| e.id == beacon).expect("the beacon is drawn").position;
+    let e = h.scene.frame_entities().iter().find(|e| e.id == beacon).expect("the beacon is drawn").position;
     let [sx, sy] = h.world.camera().unwrap().project(Vec3::new(e[0], h.scene.height_at(e[0], e[2]), e[2]), screen).expect("on screen");
     let at = (sx as f64, sy as f64);
     assert_eq!(h.world.pick(at.0 as f32, at.1 as f32), Some(beacon), "cursor is over the beacon");
     let order = |selection: Vec<u32>| {
         let (tx, _rx) = std::sync::mpsc::channel();
-        PlayerControl::new(Some(1), selection, Some(tx)).right_click_order(&h.world, at)
+        PlayerControl::new(Some(1), selection, Some(tx.into())).right_click_order(&h.world, at)
     };
     assert_eq!(order(vec![tank]), Some(CommandKind::TransportLoadUnits), "a tank waits for the ferry");
     assert_eq!(order(vec![factory]), Some(CommandKind::TransportLoadUnits), "a factory sends its units there");
     assert_ne!(order(vec![ferry]), Some(CommandKind::TransportLoadUnits), "a transport doesn't board it");
+    // Nothing selected (grabbing the route's waypoint to drag it): no load
+    // cursor. (Every unit of an empty selection is a factory, vacuously.)
+    assert_eq!(order(vec![]), None, "nothing selected offers nothing");
 }
 
 /// Repro: with an engineer selected, a Fatboy under
@@ -910,8 +1272,8 @@ fn engineer_onto_half_built_fatboy_offers_repair() {
         (sx as f64, sy as f64)
     };
     let (tx, _rx) = std::sync::mpsc::channel();
-    let p = PlayerControl::new(Some(1), vec![engineer], Some(tx));
-    let e = h.scene.frame_entities.iter().find(|e| e.id == fatboy).unwrap().position;
+    let p = PlayerControl::new(Some(1), vec![engineer], Some(tx.into()));
+    let e = h.scene.frame_entities().iter().find(|e| e.id == fatboy).unwrap().position;
     let (ex, ey) = at(&h, e[0], e[2]);
     assert_eq!(h.world.pick(ex as f32, ey as f32), Some(fatboy), "cursor is over the half-built Fatboy");
     assert_eq!(p.right_click_order(&h.world, (ex, ey)), Some(CommandKind::Repair), "engineer onto a half-built Fatboy offers repair");
@@ -976,13 +1338,13 @@ fn engineers_assisting_one_of_themselves_leave_its_build_alone() {
     }
     h.frame();
     let screen = [640.0, 480.0];
-    let e = h.scene.frame_entities.iter().find(|e| e.id == builder).unwrap().position;
+    let e = h.scene.frame_entities().iter().find(|e| e.id == builder).unwrap().position;
     let [sx, sy] = h.world.camera().unwrap().project(Vec3::new(e[0], h.scene.height_at(e[0], e[2]), e[2]), screen).expect("on screen");
     let (ex, ey) = (sx as f64, sy as f64);
     assert_eq!(h.world.pick(ex as f32, ey as f32), Some(builder), "cursor is over the building engineer");
 
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut p = PlayerControl::new(Some(1), ids.clone(), Some(tx));
+    let mut p = PlayerControl::new(Some(1), ids.clone(), Some(tx.into()));
     assert_eq!(p.right_click_order(&h.world, (ex, ey)), Some(CommandKind::Guard), "the selection over one of its own offers assist");
     p.handle(&mut h.world, Event::RightDown(ex, ey), Mods::default(), None);
     p.handle(&mut h.world, Event::RightUp(ex, ey), Mods::default(), None);
@@ -1045,13 +1407,13 @@ fn the_unit_under_the_cursor_with_no_order_on_it_from_the_rest() {
     }
     h.frame();
     let screen = [640.0, 480.0];
-    let e = h.scene.frame_entities.iter().find(|e| e.id == engineer).unwrap().position;
+    let e = h.scene.frame_entities().iter().find(|e| e.id == engineer).unwrap().position;
     let [sx, sy] = h.world.camera().unwrap().project(Vec3::new(e[0], h.scene.height_at(e[0], e[2]), e[2]), screen).expect("on screen");
     let (ex, ey) = (sx as f64, sy as f64);
     assert_eq!(h.world.pick(ex as f32, ey as f32), Some(engineer), "cursor is over the engineer");
     let click = |h: &mut Harness, selection: Vec<u32>| {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut p = PlayerControl::new(Some(1), selection, Some(tx));
+        let mut p = PlayerControl::new(Some(1), selection, Some(tx.into()));
         p.handle(&mut h.world, Event::RightDown(ex, ey), Mods::default(), None);
         p.handle(&mut h.world, Event::RightUp(ex, ey), Mods::default(), None);
         rx.try_iter().map(|c| (c.kind, c.units, matches!(c.target, CommandTarget::Ground(_)))).collect::<Vec<_>>()
@@ -1124,7 +1486,7 @@ fn a_mixed_selection_gets_one_order() {
     h.frame();
     let screen = [640.0, 480.0];
     let at = |h: &Harness, id: u32| -> (f64, f64) {
-        let e = h.scene.frame_entities.iter().find(|e| e.id == id).unwrap_or_else(|| panic!("{id} drawn")).position;
+        let e = h.scene.frame_entities().iter().find(|e| e.id == id).unwrap_or_else(|| panic!("{id} drawn")).position;
         let [sx, sy] = h.world.camera().unwrap().project(Vec3::new(e[0], h.scene.height_at(e[0], e[2]), e[2]), screen).expect("on screen");
         (sx as f64, sy as f64)
     };
@@ -1133,7 +1495,7 @@ fn a_mixed_selection_gets_one_order() {
     // applied to the sim.
     let click = |h: &mut Harness, (x, y): (f64, f64), switch: bool, hold: bool| -> Vec<PlayerCommand> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut p = PlayerControl::new(Some(1), selection.clone(), Some(tx));
+        let mut p = PlayerControl::new(Some(1), selection.clone(), Some(tx.into()));
         p.switch_right_click = switch;
         p.handle(&mut h.world, Event::RightDown(x, y), Mods::default(), None);
         if hold {
@@ -1261,7 +1623,7 @@ fn attack_move_and_patrol_go_to_the_whole_selection() {
     h.frame();
     let screen = [640.0, 480.0];
     let at = |h: &Harness, id: u32| -> (f64, f64) {
-        let e = h.scene.frame_entities.iter().find(|e| e.id == id).unwrap_or_else(|| panic!("{id} drawn")).position;
+        let e = h.scene.frame_entities().iter().find(|e| e.id == id).unwrap_or_else(|| panic!("{id} drawn")).position;
         let [sx, sy] = h.world.camera().unwrap().project(Vec3::new(e[0], h.scene.height_at(e[0], e[2]), e[2]), screen).expect("on screen");
         (sx as f64, sy as f64)
     };
@@ -1275,7 +1637,7 @@ fn attack_move_and_patrol_go_to_the_whole_selection() {
     let alt = Mods { alt: true, ..Mods::default() };
     let right = |h: &mut Harness, (x, y): (f64, f64), mods: Mods| -> Vec<PlayerCommand> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut p = PlayerControl::new(Some(1), selection.clone(), Some(tx));
+        let mut p = PlayerControl::new(Some(1), selection.clone(), Some(tx.into()));
         p.handle(&mut h.world, Event::RightDown(x, y), mods, None);
         p.handle(&mut h.world, Event::RightUp(x, y), mods, None);
         rx.try_iter().collect()
@@ -1294,7 +1656,7 @@ fn attack_move_and_patrol_go_to_the_whole_selection() {
 
     // The interface's attack mode on the ground: the same split.
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut p = PlayerControl::new(Some(1), selection.clone(), Some(tx));
+    let mut p = PlayerControl::new(Some(1), selection.clone(), Some(tx.into()));
     p.issue_mode(&h.world, ground, CommandKind::Attack, None, None, false);
     let mut got = summary(&rx.try_iter().collect::<Vec<_>>());
     got.sort_by_key(|c| c.0 as u8);
@@ -1318,7 +1680,7 @@ fn attack_move_and_patrol_go_to_the_whole_selection() {
 
     // Patrol: the whole selection.
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut p = PlayerControl::new(Some(1), selection.clone(), Some(tx));
+    let mut p = PlayerControl::new(Some(1), selection.clone(), Some(tx.into()));
     p.mode = Mode::Patrol;
     p.handle(&mut h.world, Event::LeftDown(ground.0, ground.1), Mods::default(), None);
     assert_eq!(summary(&rx.try_iter().collect::<Vec<_>>()), vec![(CommandKind::Patrol, selection.clone(), true)]);
@@ -1441,7 +1803,7 @@ fn frame_cost_16k() {
     let Some(mut h) = Harness::new_in(Some("dev/scenes/stress/stress.lua"), false, Some("/maps/stress_16/stress_16_scenario.lua"), std::path::Path::new("dev/vault")) else { return };
     // `FRAME_COST_VIEW=<army>`: seen as that army, fog of war on (its
     // side's vision circles drawn).
-    h.request.lock().unwrap().view_army = std::env::var("FRAME_COST_VIEW").ok().and_then(|v| v.parse().ok());
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::of_focus_army(std::env::var("FRAME_COST_VIEW").ok().and_then(|v| v.parse().ok()));
     h.ticks(60);
     h.settle();
     h.ticks(2);
@@ -1451,7 +1813,7 @@ fn frame_cost_16k() {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        format: wgpu::TextureFormat::Bgra8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
@@ -1459,8 +1821,8 @@ fn frame_cost_16k() {
     h.resize(1920, 1080);
     // As the game draws: only what's in view is posed and drawn.
     h.scene.record_all_bones = false;
-    let units = h.scene.frame_entities.iter().filter(|e| e.kind == crate::engine::snapshot::ViewKind::Unit).count();
-    let first = h.scene.frame_entities.iter().find(|e| e.kind == crate::engine::snapshot::ViewKind::Unit).map(|e| e.position).unwrap_or([0.0; 3]);
+    let units = h.scene.frame_entities().iter().filter(|e| e.kind == crate::engine::snapshot::ViewKind::Unit).count();
+    let first = h.scene.frame_entities().iter().find(|e| e.kind == crate::engine::snapshot::ViewKind::Unit).map(|e| e.position).unwrap_or([0.0; 3]);
     let (w, d) = h.scene.map_size.unwrap_or((1024.0, 1024.0));
     for (name, at, dist) in [("whole map", Vec3::new(w / 2.0, 0.0, d / 2.0), w.max(d)), ("one army", Vec3::from_array(first), 120.0)] {
         if let Some(c) = h.world.camera_mut() {
@@ -1479,7 +1841,72 @@ fn frame_cost_16k() {
             let _ = h.device.poll(wgpu::PollType::wait_indefinitely());
             draw = draw.min(t.elapsed().as_secs_f64() * 1000.0);
         }
-        eprintln!("frame_cost_16k {name}: {units} units, {} entities ({} culled), {} vision circles; prepare {prep:.2} ms, draw + GPU {draw:.2} ms", h.scene.frame_entities.len(), h.scene.stage.culled, h.scene.vision_circles().len());
+        eprintln!("frame_cost_16k {name}: {units} units, {} entities ({} meshes drawn), {} vision circles; prepare {prep:.2} ms, draw + GPU {draw:.2} ms", h.scene.frame_entities().len(), h.scene.drawn_meshes(&h.device, &h.queue).len(), h.scene.vision_circles().len());
+    }
+}
+
+/// The water's cost with a fleet on it (`dev/scenes/stress/naval.lua`: up to
+/// 2,000 ships on Seton's Clutch) at High Fidelity, 1920x1080: CPU prepare
+/// and draw + GPU wait, best of the runs, with the water's unit reflection
+/// pass on and off, zoomed out over the water and in over the fleet.
+/// Measurement:
+/// `cargo test --release --bin rts-core-engine frame_cost_water -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn frame_cost_water() {
+    let Some(mut h) = Harness::new(Some("dev/scenes/stress/naval.lua"), false, None) else { return };
+    h.ticks(30);
+    h.settle();
+    h.ticks(2);
+    let target = h.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("offscreen"),
+        size: wgpu::Extent3d { width: 1920, height: 1080, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    h.resize(1920, 1080);
+    h.scene.record_all_bones = false;
+    let ships = h.scene.frame_entities().iter().filter(|e| e.kind == crate::engine::snapshot::ViewKind::Unit).count();
+    assert!(ships > 500, "only {ships} ships placed");
+    let iters: u32 = std::env::var("FRAME_COST_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    for (name, at, dist) in [("whole water", Vec3::new(600.0, 0.0, 710.0), 650.0f32), ("over the fleet", Vec3::new(560.0, 0.0, 700.0), 160.0f32)] {
+        if let Some(c) = h.world.camera_mut() {
+            c.target = at;
+            c.zoom = dist.clamp(c.min_zoom, c.max_zoom);
+        }
+        // Warm up, then on and off every other frame (the frame times drift
+        // over a run), the best of each.
+        for _ in 0..20 {
+            h.frame();
+            h.queue.submit(h.scene.draw(&h.device, &view, None, None).into_iter().map(|e| e.finish()));
+            let _ = h.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let mut best = [[f64::MAX; 2]; 2];
+        for i in 0..iters * 2 {
+            let on = i % 2 == 0;
+            h.scene.water_reflections = on;
+            let t = Instant::now();
+            h.frame();
+            let prep = t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            h.queue.submit(h.scene.draw(&h.device, &view, None, None).into_iter().map(|e| e.finish()));
+            let _ = h.device.poll(wgpu::PollType::wait_indefinitely());
+            let draw = t.elapsed().as_secs_f64() * 1000.0;
+            let b = &mut best[on as usize];
+            b[0] = b[0].min(prep);
+            b[1] = b[1].min(draw);
+        }
+        h.scene.water_reflections = true;
+        let drawn = h.scene.drawn_meshes(&h.device, &h.queue).len();
+        eprintln!(
+            "frame_cost_water {name}: {ships} ships, {drawn} entities in view; reflections on: prepare {:.2} ms, draw + GPU {:.2} ms; off: prepare {:.2} ms, draw + GPU {:.2} ms",
+            best[1][0], best[1][1], best[0][0], best[0][1]
+        );
     }
 }
 
@@ -1492,7 +1919,7 @@ fn render_rgba(h: &mut Harness, w: u32, ht: u32) -> Vec<u8> {
 /// the frame).
 fn render_views_rgba(h: &mut Harness, w: u32, ht: u32, views: Vec<super::camera::View>) -> Vec<u8> {
     // The scene's pipelines are built for the harness's BGRA target.
-    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let format = wgpu::TextureFormat::Bgra8Unorm;
     let target = h.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("golden"),
         size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
@@ -1538,41 +1965,18 @@ fn render_views_rgba(h: &mut Harness, w: u32, ht: u32, views: Vec<super::camera:
 }
 
 /// Compares `rgba` with `tests/golden/images/<name>.png` (or writes it with
-/// `UPDATE_GOLDEN=1`). Tolerant of GPU / driver rounding: mean channel
-/// difference under 2, and under 1% of pixels off by more than 32 in any
-/// channel. A failing frame is saved beside it as `<name>.actual.png`.
+/// `UPDATE_GOLDEN=1`), see `render/golden.rs`. Tolerant of GPU / driver
+/// rounding: mean channel difference under 2, and under 1% of pixels off
+/// by more than 32 in any channel. A failing frame is saved beside it as
+/// `<name>.actual.png`, with `<name>.diff.png`.
 fn golden_image(name: &str, rgba: &[u8], w: u32, h: u32) {
-    let dir = std::path::Path::new("tests/golden/images");
-    let path = dir.join(format!("{name}.png"));
-    let write = |p: &std::path::Path| {
-        std::fs::create_dir_all(dir).unwrap();
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap()), w, h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.write_header().unwrap().write_image_data(rgba).unwrap();
-    };
-    if std::env::var("UPDATE_GOLDEN").is_ok() || !path.exists() {
-        write(&path);
-        eprintln!("golden image written: {}", path.display());
-        return;
-    }
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
-    let mut reader = decoder.read_info().unwrap();
-    let mut want = vec![0; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut want).unwrap();
-    assert_eq!((info.width, info.height), (w, h), "{name}: golden size differs");
-    let (mut sum, mut bad) = (0u64, 0usize);
-    for (a, b) in rgba.chunks_exact(4).zip(want.chunks_exact(4)) {
-        let d: Vec<u32> = (0..3).map(|i| (a[i] as i32 - b[i] as i32).unsigned_abs()).collect();
-        sum += d.iter().map(|&x| x as u64).sum::<u64>();
-        bad += d.iter().any(|&x| x > 32) as usize;
-    }
-    let pixels = (w * h) as usize;
-    let mean = sum as f64 / (pixels * 3) as f64;
-    let frac = bad as f64 / pixels as f64;
-    if mean >= 2.0 || frac >= 0.01 {
-        write(&dir.join(format!("{name}.actual.png")));
-        panic!("{name}: frame differs from its golden (mean channel diff {mean:.2}, {:.2}% pixels off by > 32); see {name}.actual.png, re-record with UPDATE_GOLDEN=1 if intended", frac * 100.0);
+    golden_image_within(name, rgba, w, h, super::golden::Tolerance::SCENE);
+}
+
+/// `golden_image` with its own tolerance.
+fn golden_image_within(name: &str, rgba: &[u8], w: u32, h: u32, tolerance: super::golden::Tolerance) {
+    if let Err(e) = super::golden::check(std::path::Path::new("tests/golden/images"), name, rgba, w, h, tolerance) {
+        panic!("{e}");
     }
 }
 
@@ -1583,7 +1987,7 @@ fn golden_image(name: &str, rgba: &[u8], w: u32, h: u32) {
 /// `UPDATE_GOLDEN=1 cargo test --bin rts-core-engine golden_images`.
 #[test]
 fn golden_images() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     h.engine
         .sim_lua()
         .load(
@@ -1620,12 +2024,79 @@ fn golden_images() {
     }
 }
 
+/// Every look at every Fidelity, against its golden (`look_<look>_<fidelity>`):
+/// ships of the four factions off Seton's Clutch's beach, close and nearly
+/// level, so their hulls fill much of the frame (a look's unit shaders
+/// change 3-4% of the pixels by more than the tolerance at High, 1.3% at
+/// Medium) with their reflections, the water (refraction, crests; Low and
+/// Medium's flat tints), the beach and the sky behind. (Tanks on the beach
+/// and a submerged submarine are spawned too, mostly out of frame.) On
+/// FAF's data, with the look forced: the classic and LOUD images pin our
+/// ports of their shaders, not those games' own data. Low is the same in
+/// every look, and LOUD's Medium is the classic one. Compared with
+/// `Tolerance::WATER`'s higher mean (the GPUs' wave filtering).
+#[test]
+fn looks_and_fidelities() {
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local function depth(x, z) return GetSurfaceHeight(x, z) - GetTerrainHeight(x, z) end
+            local function find(x0, z0, ok)
+                for r = 0, 60, 2 do
+                    for a = 0, 15 do
+                        local x, z = x0 + r * math.cos(a * 0.39), z0 + r * math.sin(a * 0.39)
+                        if ok(depth(x, z)) then return x, z end
+                    end
+                end
+                return x0, z0
+            end
+            for i, id in { 'uel0201', 'url0107', 'ual0201', 'xsl0201' } do
+                local x, z = find(392 + i * 5, 872, function(d) return d <= -0.3 end)
+                CreateUnitHPR(id, 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 2.5, 0):SetFireState(1)
+            end
+            for i, id in { 'ues0201', 'urs0201', 'uas0201', 'xss0201' } do
+                local x, z = find(405 + i * 9, 852, function(d) return d >= 3 end)
+                CreateUnitHPR(id, 'ARMY_2', x, GetSurfaceHeight(x, z), z, 0, 1.2, 0):SetFireState(1)
+            end
+            local x, z = find(430, 846, function(d) return d >= 4 end)
+            IssueDive({ CreateUnitHPR('ues0203', 'ARMY_2', x, GetSurfaceHeight(x, z), z, 0, 0.4, 0) })
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(40);
+    h.settle();
+    h.ticks(1);
+    h.scene.record_all_bones = false;
+    h.scene.frozen_time = Some(0.0);
+    let (w, ht) = (480, 270);
+    if let Some(c) = h.world.camera_mut() {
+        c.target = Vec3::new(426.0, 17.5, 852.0);
+        c.zoom = 13.0;
+        // Tilted toward level, so the hulls' reflections lie on the water.
+        c.spin(0.0, -50.0, w as f32);
+    }
+    for (look, name) in [(super::look::Look::Classic, "classic"), (super::look::Look::Faf, "faf"), (super::look::Look::Loud, "loud")] {
+        for fidelity in 0..3u8 {
+            h.settings.look = Some(look);
+            h.settings.fidelity = fidelity;
+            h.frame();
+            h.settle();
+            let rgba = render_rgba(&mut h, w, ht);
+            // Mostly water: see `Tolerance::WATER`.
+            golden_image_within(&format!("look_{name}_{fidelity}"), &rgba, w, ht, super::golden::Tolerance::WATER);
+        }
+    }
+}
+
 /// A camera turned and tilted by Space and the mouse (moho's spin): the
 /// start area seen from the east, nearly level, against its golden; a tank
 /// projects into the frame and the ground picked under it is the tank's.
 #[test]
 fn spun_camera_image() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     h.engine
         .sim_lua()
         .load(
@@ -1657,7 +2128,7 @@ fn spun_camera_image() {
     golden_image("spun_camera", &rgba, w, ht);
     let cam = *h.world.camera().unwrap();
     assert!((cam.heading + std::f32::consts::FRAC_PI_2).abs() < 1e-3, "faces west: {}", cam.heading);
-    let tank = h.scene.frame_entities.iter().find(|e| e.kind == crate::engine::snapshot::ViewKind::Unit).copied().expect("a tank");
+    let tank = h.scene.frame_entities().iter().find(|e| e.kind == crate::engine::snapshot::ViewKind::Unit).copied().expect("a tank");
     let [x, y] = cam.project(Vec3::from_array(tank.position) + Vec3::Y * 0.3, [w as f32, ht as f32]).expect("in front");
     assert!(x >= 0.0 && y >= 0.0 && x < w as f32 && y < ht as f32, "the tank is in view: {x}, {y}");
     let g = h.world.ground_at(x, y).expect("ground");
@@ -1669,7 +2140,7 @@ fn spun_camera_image() {
 /// ground) and further out, against their goldens.
 #[test]
 fn spread_orders_command_graph_images() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     let ids: mlua::Table = h
         .engine
         .sim_lua()
@@ -1695,6 +2166,7 @@ fn spread_orders_command_graph_images() {
     let mut selection: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
     selection.sort_unstable();
     h.input.selection = selection.clone();
+    h.input.show_orders = true;
     h.request.lock().unwrap().selection = selection;
     h.ticks(3);
     h.settle();
@@ -1720,7 +2192,7 @@ fn spread_orders_command_graph_images() {
 /// further out; and the same with every grid cell's list overflowed.
 #[test]
 fn selected_range_ring_images() {
-    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
     let ids: mlua::Table = h
         .engine
         .sim_lua()
@@ -1796,6 +2268,47 @@ fn selected_range_ring_images() {
     }
 }
 
+/// The bloom adds what the real game's does to plain ground and water
+/// (Seton's Clutch, bloom on against off; the real game: +1 a channel on
+/// mid-tone land, none below 42 / 255, exactly 0 on open water). The
+/// terrain's glow (0.01) is 2 / 255 in the game's frame alpha: as 3 / 255
+/// the grass gained 5-6 levels and the water 9-13.
+#[test]
+fn bloom_gain_on_ground_and_water() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.ticks(3);
+    h.settle();
+    h.ticks(1);
+    h.scene.frozen_time = Some(0.0);
+    let (w, ht) = (480, 270);
+    h.resize(w, ht);
+    // Each channel's gain a pixel, bloom on against off, looking at `at`.
+    let mut gains = |at: Vec3, zoom: f32| {
+        let c = h.world.camera_mut().expect("camera");
+        c.target = at;
+        c.zoom = zoom;
+        h.frame();
+        h.settle();
+        h.settings.bloom = false;
+        let off = render_views_rgba(&mut h, w, ht, Vec::new());
+        h.settings.bloom = true;
+        let on = render_views_rgba(&mut h, w, ht, Vec::new());
+        off.chunks_exact(4).zip(on.chunks_exact(4)).map(|(a, b)| [0, 1, 2].map(|i| (a[i], b[i] as i32 - a[i] as i32))).collect::<Vec<_>>()
+    };
+    // Grass on the south-west plateau: red and green (about 70) gain one
+    // level, blue (about 36) next to none (0.15 in the real game).
+    let grass = gains(Vec3::new(345.0, 19.0, 900.0), 40.0);
+    let share = |i: usize, gain: i32| grass.iter().filter(|p| (48..112).contains(&p[i].0) && p[i].1 == gain).count() as f32 / grass.iter().filter(|p| (48..112).contains(&p[i].0)).count().max(1) as f32;
+    assert!(share(0, 1) > 0.9 && share(1, 1) > 0.9, "mid-tone ground gains one level: red {} green {}", share(0, 1), share(1, 1));
+    let blue = grass.iter().map(|p| p[2].1).sum::<i32>() as f32 / grass.len() as f32;
+    assert!(blue < 0.4, "the grass's dark blue (under 42 / 255) gains next to nothing: {blue}");
+    // Open water in the middle of the map.
+    let water = gains(Vec3::new(512.0, 18.5, 700.0), 120.0);
+    let lit = water.iter().filter(|p| p.iter().any(|c| c.1 != 0)).count();
+    assert!(water.iter().filter(|p| p[2].0 > p[0].0 + 40).count() * 10 > water.len() * 9, "the view is open water");
+    assert!(lit * 50 < water.len(), "open water doesn't bloom: {lit} of {} pixels changed", water.len());
+}
+
 /// FAF's split view: two world views side by side, each drawing its own
 /// camera into its half (`WorldCamera` close on the UEF start area on the
 /// left, `WorldCamera2` over the whole map on the right), matching their
@@ -1848,12 +2361,13 @@ fn split_view_draws_each_camera_in_its_half() {
     let gap = (0..ht).map(|y| &rgba[((y * w + 240) * 4) as usize..((y * w + 240) * 4 + 3) as usize]).filter(|p| p.iter().any(|&c| c > 8)).count();
     assert_eq!(gap, 0, "the gap between the views was drawn over");
     // Icons per view: the far camera's list, not the close one's.
-    assert_eq!(h.scene.icon_cameras, ["WorldCamera", "WorldCamera2"]);
-    let own = |l: &Vec<super::scene::Icon>| l.iter().filter(|i| i.2 == 1).count();
-    assert_eq!(own(&h.scene.icons[0]), 0, "the close view shows meshes, no icons");
-    assert!(own(&h.scene.icons[1]) >= 10, "the whole-map view shows the tanks' icons: {}", own(&h.scene.icons[1]));
+    let shown = h.shown_icons();
+    let own = |l: &Vec<u32>| l.iter().filter(|&&id| h.scene.frame_entities().iter().any(|e| e.id == id && e.army == 1)).count();
+    assert_eq!(own(&shown[0]), 0, "the close view shows meshes, no icons");
+    assert!(own(&shown[1]) >= 10, "the whole-map view shows the tanks' icons: {}", own(&shown[1]));
+    assert!(shown[2].is_empty() && shown[super::frame_compute::MINIMAP_VIEW].is_empty(), "no third view, no minimap");
     // Each half picks and finds the ground through its own camera.
-    let tank = h.scene.frame_entities.iter().find(|e| e.army == 1 && e.kind == crate::engine::snapshot::ViewKind::Unit).copied().expect("a tank");
+    let tank = h.scene.frame_entities().iter().find(|e| e.army == 1 && e.kind == crate::engine::snapshot::ViewKind::Unit).copied().expect("a tank");
     for (v, cam) in views.iter().map(|v| (v, *h.world.cameras.get(&v.camera).unwrap())) {
         let [x, y] = v.project(&cam, Vec3::from_array(tank.position) + Vec3::Y * 0.3).expect("in front");
         assert!(v.contains(x, y), "{}: the tank projects into its view", v.camera);
@@ -1933,7 +2447,7 @@ fn build_placement_ghost() {
     h.ticks(2);
     let bp = h.world.blueprints.as_ref().unwrap().iter().position(|b| b == "ueb0101").unwrap() as u32;
     let mesh = h.world.blueprint_meshes.as_ref().unwrap()[bp as usize];
-    assert_ne!(mesh.0, u32::MAX, "the land factory's mesh is sent for placement");
+    assert_ne!(mesh.mesh, u32::MAX, "the land factory's mesh is sent for placement");
     h.scene.record_all_bones = false;
     if let Some(c) = h.world.camera_mut() {
         c.target = Vec3::new(672.0, 18.0, 366.0);
@@ -1964,6 +2478,120 @@ fn build_placement_ghost() {
             enc.write_header().unwrap().write_image_data(&rgba).unwrap();
         }
     }
+}
+
+/// The held right button's formation preview (moho's `UnitFormationPreview`):
+/// zoomed in, each unit's mesh at its slot as a yellow `UnitPlace` ghost
+/// raised by its `SizeY` (an aircraft's by its `Physics.Elevation` too);
+/// zoomed out past the meshes' last LOD, each unit's `_over` strategic icon
+/// in its army's colour instead. `FORMATION_PNG=<dir>` saves the frames.
+#[test]
+fn formation_preview_ghosts_then_icons() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let ids: mlua::Table = h
+        .engine
+        .sim_lua()
+        .load(
+            r#"
+            local ids = {}
+            for i, bp in {'uel0201', 'uel0201', 'uel0103', 'uea0102'} do
+                local x, z = 380 + i * 3, 580
+                table.insert(ids, tonumber(CreateUnitHPR(bp, 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0):GetEntityId()))
+            end
+            return ids
+            "#,
+        )
+        .eval()
+        .expect("spawn");
+    let ids: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
+    h.ticks(3);
+    h.scene.record_all_bones = false;
+    // A row 20 south of the units, facing east.
+    let slots: Vec<(u32, [f32; 2])> = ids.iter().enumerate().map(|(i, &id)| (id, [384.0 + i as f32 * 4.0, 600.0])).collect();
+    let look = |h: &mut Harness, zoom: f32| {
+        if let Some(c) = h.world.camera_mut() {
+            c.target = Vec3::new(390.0, h.scene.height_at(390.0, 600.0), 600.0);
+            c.zoom = zoom;
+        }
+        h.frame();
+    };
+    let save = |h: &mut Harness, name: &str| {
+        if let Ok(dir) = std::env::var("FORMATION_PNG") {
+            let (w, ht) = (640, 360);
+            let rgba = render_rgba(h, w, ht);
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(std::path::Path::new(&dir).join(format!("formation_{name}.png"))).unwrap()), w, ht);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+        }
+    };
+    // Zoomed in: a ghost each, no icon.
+    look(&mut h, 30.0);
+    let (ghosts, icons) = h.world.formation_marks(&slots, 90);
+    assert_eq!((ghosts.len(), icons.len()), (4, 0), "{ghosts:?} {icons:?}");
+    let elevation = h.world.blueprint_elevation.clone().expect("elevations sent");
+    for (g, &(id, [x, z])) in ghosts.iter().zip(&slots) {
+        let e = h.world.entity(id).unwrap();
+        assert_eq!((g.blueprint, g.facing), (e.blueprint, 90));
+        let lift = 2.0 * e.half[1] + elevation[e.blueprint as usize];
+        assert!(lift > 0.0 && (g.position - Vec3::new(x, h.world.surface_at(x, z) + lift, z)).length() < 1e-4, "{g:?}");
+    }
+    let plane = h.world.entity(ids[3]).unwrap();
+    assert!(elevation[plane.blueprint as usize] > 5.0 && ghosts[3].position.y > ghosts[0].position.y + 5.0, "the interceptor's ghost at its flying height");
+    h.input.formation_ghosts = ghosts;
+    h.settle();
+    assert_eq!(h.scene.formation_ghosts(), 4, "every ghost's mesh drawn");
+    save(&mut h, "ghosts");
+    // A unit that died shows nothing.
+    assert_eq!(h.world.formation_marks(&[(u32::MAX - 1, [384.0, 600.0])], 0).0.len(), 0);
+    // Zoomed out past the meshes: the icons, each unit's `_over` texture in
+    // the army's colour, centred where its slot is on screen.
+    look(&mut h, 600.0);
+    let (ghosts, icons) = h.world.formation_marks(&slots, 90);
+    assert_eq!((ghosts.len(), icons.len()), (0, 4), "{ghosts:?} {icons:?}");
+    let army = h.world.army_rgb[0];
+    for q in &icons {
+        assert!(q.texture.starts_with("/textures/ui/common/game/strategicicons/") && q.texture.ends_with("_over.dds"), "{q:?}");
+        assert_eq!((q.color, q.uv), (army, [0.0, 0.0, 1.0, 1.0]));
+        assert!(q.rect[2] - q.rect[0] >= 8.0 && q.rect[0].fract() == 0.0, "{q:?}");
+    }
+    assert!(icons[0].rect[0] < icons[1].rect[0], "left to right as the slots are");
+    // Drawn with the strategic icons' shader: the grey fill in the army's
+    // colour.
+    h.input.formation_ghosts = ghosts;
+    h.frame();
+    assert_eq!(h.scene.formation_ghosts(), 0);
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut ui = h.icon_renderer();
+    let (w, ht) = (h.world.head_views(0)[0].rect[2] as u32, h.world.head_views(0)[0].rect[3] as u32);
+    ui.icon_quads = icons.clone();
+    h.scene.sync_icons(&h.device, &h.queue, &mut ui);
+    ui.prepare(&h.device, &h.queue, &[&[rts_core_engine::ui::controls::DrawItem::Quad { rect: [0.0, 0.0, w as f32, ht as f32], texture: None, uv: [0.0, 0.0, 1.0, 1.0], color: [0.0, 0.0, 0.0, 1.0], tiled: false }]], super::ui::WorldIcons { at: 1, views: 0 }, [w as f32, ht as f32]);
+    let target = h.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("formation icon test"),
+        size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &super::ui::target_view_formats(format),
+    });
+    let view = target.create_view(&Default::default());
+    let mut enc = h.device.create_command_encoder(&Default::default());
+    ui.draw(&h.device, &mut enc, &target, None);
+    h.queue.submit([enc.finish()]);
+    let data = texture_levels(&h, &view).remove(0);
+    let want = army.map(|c| (c * 255.0).round() as u8);
+    for q in &icons {
+        let [l, t, r, b] = q.rect.map(|v| v as u32);
+        let tinted = (l..r).flat_map(|x| (t..b).map(move |y| (x, y))).filter(|&(x, y)| {
+            let i = ((y * w + x) * 4) as usize;
+            [data[i + 2], data[i + 1], data[i]].iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 1)
+        });
+        assert!(tinted.count() > 8, "the icon's fill in the army's colour {want:?}: {q:?}");
+    }
+    save(&mut h, "icons_world");
 }
 
 /// Units under construction wear FAF's `<mesh>_build` blueprint and draw
@@ -1998,7 +2626,7 @@ fn units_under_construction_use_build_shaders() {
     }
     h.ticks(60);
     h.settle();
-    let drawn = h.scene.drawn_build_models();
+    let drawn = h.scene.drawn_build_models(&h.device, &h.queue);
     for style in [BuildShader::Uef, BuildShader::Cybran, BuildShader::Seraphim] {
         let f = drawn.iter().find(|(s, _)| *s == style).unwrap_or_else(|| panic!("{style:?} build model drawn: {drawn:?}")).1;
         assert!(f > 0.0 && f < 1.0, "{style:?} fraction complete {f}");
@@ -2055,7 +2683,7 @@ fn cybran_build_hides_what_is_behind_it() {
     }
     h.ticks(30);
     h.settle();
-    let drawn = h.scene.drawn_build_models();
+    let drawn = h.scene.drawn_build_models(&h.device, &h.queue);
     assert!(drawn.iter().any(|&(s, f)| s == BuildShader::Cybran && (f - 0.5).abs() < 0.01), "the Cybran build mesh draws at 50%: {drawn:?}");
     let (w, ht) = (480, 270);
     let bare = render_rgba(&mut h, w, ht);
@@ -2180,7 +2808,7 @@ fn lod_scale_moves_the_cutoffs() {
         let c = h.world.camera_mut().expect("camera");
         (c.target, c.zoom, c.lod_scale) = (at, distance, scale);
         h.frame();
-        h.scene.mesh_drawn(id)
+        h.scene.mesh_drawn(&h.device, &h.queue, id)
     };
     // Its last cutoff at scale 1, to 5 units.
     let cutoff = (1..200).map(|i| i as f32 * 5.0).find(|&d| !drawn(&mut h, d, 1.0)).expect("the mesh stops drawing zoomed out") - 5.0;
@@ -2221,16 +2849,27 @@ fn trees_sway_with_game_time() {
     (c.target, c.zoom) = (at, 14.0);
     h.frame();
     let motion = crate::engine::api::mesh::VertexMotion::Undulating as u32;
-    assert!(h.scene.drawn_vertex_motions().contains(&motion), "the pine draws with the undulating motion");
+    assert!(h.scene.drawn_vertex_motions(&h.device, &h.queue).contains(&motion), "the pine draws with the undulating motion");
     let (w, ht) = (320, 240);
-    let changed = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p, q)| (0..3).any(|i| (p[i] as i32 - q[i] as i32).abs() > 16)).count();
+    let differs = |p: &[u8], q: &[u8]| (0..3).any(|i| (p[i] as i32 - q[i] as i32).abs() > 16);
+    let changed = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p, q)| differs(p, q)).count();
     render_rgba(&mut h, w, ht);
     let first = render_rgba(&mut h, w, ht);
     std::thread::sleep(Duration::from_millis(50));
     let again = render_rgba(&mut h, w, ht);
-    // (A stray pixel or two can differ between identical frames.)
+    // A few stray pixels can differ between identical frames: up to 8 of
+    // the 76,800 under a loaded full test run. A sway moves 100+ (below).
     let still = changed(&first, &again);
-    assert!(still <= 4, "no game time passed: the tree stands still ({still} pixels changed)");
+    if still > 16 {
+        // Where they are tells GPU noise (scattered) from a wall-clock leak
+        // in the tree's motion (clustered on the tree, mid-frame).
+        let (mut x0, mut y0, mut x1, mut y1) = (w, ht, 0, 0);
+        for (n, _) in first.chunks_exact(4).zip(again.chunks_exact(4)).enumerate().filter(|(_, (p, q))| differs(p, q)) {
+            let (x, y) = (n as u32 % w, n as u32 / w);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        panic!("no game time passed: the tree stands still ({still} pixels changed, within x {x0}..={x1}, y {y0}..={y1} of {w}x{ht})");
+    }
     // sin^2 at 0.05 a tick: a sway every 63 ticks; 16 and 32 ticks on, at
     // least one of the two is well away from the first pose.
     let mut moved = 0;
@@ -2262,7 +2901,7 @@ fn iconless_units_draw_nothing_past_their_last_cutoff() {
         let c = h.world.camera_mut().expect("camera");
         (c.target, c.zoom, c.lod_scale) = (at, distance, 1.0);
         h.frame();
-        h.scene.mesh_drawn(id)
+        h.scene.mesh_drawn(&h.device, &h.queue, id)
     };
     assert!(drawn(&mut h, 50.0), "the drone's mesh draws zoomed in");
     assert!(!drawn(&mut h, 300.0), "past its last cutoff the mesh doesn't draw");
@@ -2270,7 +2909,6 @@ fn iconless_units_draw_nothing_past_their_last_cutoff() {
     // through the box pipeline; nothing may (the count is the box pass's
     // instance uploads).
     assert_eq!(h.scene.drawn_box_instances(), 0, "nothing stands in past the cutoff");
-    assert!(!h.scene.stage.boxed.contains(&id), "no box stands in past the cutoff");
     let failures = h.scene.asset_failures();
     assert!(failures.is_empty(), "{} assets failed to load:\n{}", failures.len(), failures.join("\n"));
 }
@@ -2371,6 +3009,14 @@ fn selected_orders_draw_the_command_graph() {
     h.ticks(3);
     h.settle();
     h.ticks(2);
+    // Without Shift: no lines, waypoints or sites (the base game's), but
+    // the queued builds' ghosts.
+    let g = h.scene.graph(0).expect("view prepared");
+    assert!(g.waypoints.is_empty() && g.lines.is_empty() && g.sites.is_empty(), "no command graph without Shift");
+    assert_eq!(g.brackets, 3, "brackets show anyway");
+    assert_eq!(h.scene.queued_ghosts(), 2, "ghosts show anyway");
+    h.input.show_orders = true;
+    h.ticks(2);
     let kinds: Vec<u8> = h.scene.graph(0).expect("view prepared").waypoints.iter().map(|w| w.kind).collect();
     use crate::engine::sim::command::CommandKind as K;
     assert_eq!(kinds.iter().filter(|&&k| matches!(K::from_u8(k), Some(K::Move | K::FormMove | K::Patrol | K::FormPatrol))).count(), 3, "one waypoint per shared order: {kinds:?}");
@@ -2397,6 +3043,128 @@ fn selected_orders_draw_the_command_graph() {
     assert!(failed.is_empty(), "command graph assets load: {failed:?}");
 }
 
+/// Queued builds show as ghosts whether or not their engineer is
+/// selected (the base game: `probe_rf_visual2` `eng-unsel`), once per
+/// order, only the viewing army's.
+#[test]
+fn queued_builds_ghost_unselected() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            "local e = CreateUnitHPR('uel0105', 'ARMY_1', 372, GetTerrainHeight(372, 590), 590, 0, 0, 0)
+             local f = CreateUnitHPR('uel0105', 'ARMY_1', 374, GetTerrainHeight(374, 590), 590, 0, 0, 0)
+             IssueBuildMobile({ e, f }, Vector(400, GetTerrainHeight(400, 610), 610), 'ueb1101', {})
+             IssueBuildMobile({ e }, Vector(410, GetTerrainHeight(410, 610), 610), 'ueb1101', {})
+             local x = CreateUnitHPR('uel0105', 'ARMY_2', 472, GetTerrainHeight(472, 590), 590, 0, 0, 0)
+             IssueBuildMobile({ x }, Vector(480, GetTerrainHeight(480, 610), 610), 'ueb1101', {})",
+        )
+        .exec()
+        .expect("spawn");
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
+    h.ticks(3);
+    h.settle();
+    h.ticks(2);
+    let builds = h.world.debug().map(|d| d.queued_builds.clone()).unwrap_or_default();
+    assert_eq!(builds.len(), 2, "the shared order once, ARMY_2's not at all: {builds:?}");
+    assert!(builds.iter().all(|b| b.position[0] < 450.0), "{builds:?}");
+    assert_eq!(h.scene.queued_ghosts(), 2, "both drawn with nothing selected");
+}
+
+/// Over water a queued build's ghost stands where the structure will: a
+/// naval factory on the surface, mass storage on the seabed.
+#[test]
+fn queued_ghosts_over_water_stand_where_they_are_built() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            "local e = CreateUnitHPR('uel0105', 'ARMY_1', 372, GetTerrainHeight(372, 590), 590, 0, 0, 0)
+             IssueBuildMobile({ e }, Vector(410, 0, 336), 'ueb0103', {})
+             IssueBuildMobile({ e }, Vector(430, 0, 336), 'ueb1106', {})",
+        )
+        .exec()
+        .expect("spawn");
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
+    h.ticks(3);
+    h.settle();
+    h.ticks(2);
+    let ghosts = h.scene.queued_ghost_positions();
+    let at = |x: f32| *ghosts.iter().find(|p| (p.x - x).abs() < 3.0).unwrap_or_else(|| panic!("a ghost near {x}: {ghosts:?}"));
+    let (factory, storage) = (at(410.0), at(430.0));
+    let (surface, seabed) = (h.scene.surface_at(factory.x, factory.z), h.scene.height_at(storage.x, storage.z));
+    assert!(surface - h.scene.height_at(factory.x, factory.z) > 5.0, "deep water there");
+    assert_eq!(factory.y, surface, "the factory floats");
+    assert_eq!(storage.y, seabed, "storage is on the seabed");
+}
+
+/// An order just given draws at once, before the sim has it: a build's
+/// ghost always, a move's waypoint with the command graph shown
+/// (`pending_orders`).
+#[test]
+fn orders_draw_before_the_sim_has_them() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let id: u32 = h.engine.sim_lua().load("return tonumber(CreateUnitHPR('uel0105', 'ARMY_1', 372, GetTerrainHeight(372, 590), 590, 0, 0, 0):GetEntityId())").eval().expect("spawn");
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
+    h.ticks(3);
+    h.settle();
+    assert_eq!(h.scene.queued_ghosts(), 0);
+    use crate::engine::sim::command::{CommandKind, CommandTarget};
+    let at = |x: f64, z: f64| CommandTarget::Ground(crate::engine::sim::math::FxVec3::from_f64(x, 20.0, z));
+    let sent = h.world.latest.as_ref().map_or(0, |l| l.local_acked) + 1;
+    let (bps, skirts) = (h.world.blueprints.clone(), h.world.blueprint_skirts.clone());
+    let mut pending = crate::render::pending_orders::PendingOrders::default();
+    pending.add(CommandKind::BuildMobile, at(400.0, 610.0), false, Some("ueb1101"), &[id], sent, 1, bps.as_deref().map(|b| b.as_slice()), skirts.as_deref().map(|b| b.as_slice()), |id| Some((h.world.drawn_position(id)?, true)));
+    pending.add(CommandKind::Move, at(420.0, 640.0), true, None, &[id], sent, 1, None, None, |id| Some((h.world.drawn_position(id)?, true)));
+    h.input.pending_orders = pending;
+    // A frame, no sim tick: the ghost shows; the move's waypoint only with
+    // the graph shown.
+    h.frame();
+    h.settle();
+    assert_eq!(h.scene.queued_ghosts(), 1, "the build's ghost, ahead of the sim");
+    assert!(h.scene.graph(0).expect("view prepared").waypoints.is_empty());
+    h.input.show_orders = true;
+    h.frame();
+    let mut kinds: Vec<u8> = h.scene.graph(0).expect("view prepared").waypoints.iter().map(|w| w.kind).collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, vec![CommandKind::Move as u8, CommandKind::BuildMobile as u8], "both waypoints, ahead of the sim");
+    // Dragged elsewhere, still no tick (a paused game): its ghost moves.
+    let command = h.input.pending_orders.builds().next().expect("the build").0;
+    assert!(h.input.pending_orders.move_pending(command, at(410.0, 610.0), [410.0, 20.0, 610.0], |_| true));
+    h.frame();
+    let ghosts = h.scene.queued_ghost_positions();
+    assert!(ghosts.len() == 1 && (ghosts[0].x - 410.0).abs() < 1.0, "{ghosts:?}");
+}
+
+/// The snapshot that first acknowledges a local command (`local_acked`) is
+/// the first whose sim has it: the renderer's drawn-ahead order hands over
+/// to the real one with no gap and no frame of both.
+#[test]
+fn a_local_command_is_acked_by_the_snapshot_that_has_it() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let id: u32 = h.engine.sim_lua().load("return tonumber(CreateUnitHPR('uel0201', 'ARMY_1', 400, GetTerrainHeight(400, 580), 580, 0, 0, 0):GetEntityId())").eval().expect("spawn");
+    let (tx, link) = crate::engine::sim::input::channel();
+    h.engine.set_input_link(link);
+    h.request.lock().unwrap().selection = vec![id];
+    h.ticks(2);
+    use crate::engine::sim::command::{CommandKind, CommandTarget};
+    let target = CommandTarget::Ground(crate::engine::sim::math::FxVec3::from_f64(420.0, 20.0, 640.0));
+    tx.send(crate::engine::sim::input::PlayerCommand { army: 1, kind: CommandKind::Move, units: vec![id], target, queue: false, formation: None, facing: None, blueprint: None, count: 0, toggle: None, script: None, callback: None, category: None, retarget: None, spawn: None }).unwrap();
+    let sent = tx.sent();
+    let state = |h: &Harness| {
+        let l = h.world.latest.as_ref().expect("a snapshot");
+        (l.local_acked >= sent, l.debug.orders.iter().any(|(u, m)| *u == id && !m.is_empty()))
+    };
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        h.ticks(1);
+        seen.push(state(&h));
+    }
+    // Each snapshot: acked exactly when the order is in it.
+    assert!(seen.iter().all(|&(acked, has)| acked == has), "{seen:?}");
+    assert_eq!((seen[0], seen[3]), ((false, false), (true, true)), "drawn ahead first, then handed over: {seen:?}");
+}
+
 /// Holding Shift shows existing orders (issue #9): the command graph draws
 /// every unit of the player's army with orders, not only the selection's,
 /// and never another army's.
@@ -2420,10 +3188,11 @@ fn shift_shows_the_armys_orders() {
     let ids: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
     let (a, b, c) = (ids[0], ids[1], ids[2]);
     h.input.selection = vec![a];
+    h.input.show_orders = true;
     {
         let mut r = h.request.lock().unwrap();
         r.selection = vec![a];
-        r.view_army = Some(1);
+        r.view = crate::engine::snapshot::View::Army(1);
     }
     h.ticks(2);
     let units = |h: &Harness| h.world.debug().map(|d| d.orders.iter().map(|(u, _)| *u).collect::<Vec<u32>>()).unwrap_or_default();
@@ -2451,7 +3220,7 @@ fn shift_shows_the_armys_orders() {
     assert!(sel.path.is_empty() && sel.orders.is_empty(), "and its path and orders in the inspector");
     let queue = |h: &Harness| h.world.debug().and_then(|d| d.units.iter().find(|u| u.id == c).map(|u| u.commands.len()));
     assert_eq!(queue(&h), Some(0), "its details come without its queue");
-    h.request.lock().unwrap().view_army = None;
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Observer;
     h.ticks(2);
     assert_eq!(units(&h), vec![c], "an observer sees every army's orders");
     assert_eq!(queue(&h), Some(1));
@@ -2477,7 +3246,7 @@ fn selected_unit_details_carry_build_restrictions() {
 fn prop_changes_reach_the_scene() {
     let Some(mut h) = Harness::new(None, false, None) else { return };
     h.ticks(2);
-    let props = |h: &Harness| h.scene.frame_entities.iter().filter(|e| e.kind == crate::engine::snapshot::ViewKind::Prop).count();
+    let props = |h: &Harness| h.scene.frame_entities().iter().filter(|e| e.kind == crate::engine::snapshot::ViewKind::Prop).count();
     let before = props(&h);
     assert!(before > 1000, "the map's props are drawn: {before}");
     let id: u32 = h
@@ -2487,11 +3256,11 @@ fn prop_changes_reach_the_scene() {
         .eval()
         .expect("prop");
     h.ticks(2);
-    assert!(h.scene.frame_entities.iter().any(|e| e.id == id), "the new prop is drawn");
+    assert!(h.scene.frame_entities().iter().any(|e| e.id == id), "the new prop is drawn");
     assert_eq!(props(&h), before + 1);
     h.engine.sim_lua().load("TestProp:Destroy()").exec().expect("destroy");
     h.ticks(2);
-    assert!(!h.scene.frame_entities.iter().any(|e| e.id == id), "the destroyed prop is gone");
+    assert!(!h.scene.frame_entities().iter().any(|e| e.id == id), "the destroyed prop is gone");
     assert_eq!(props(&h), before);
 }
 
@@ -2633,7 +3402,7 @@ fn unfinished_upgrade_shows_no_range_ring() {
     let radius = |id: &str| ranges[bps.iter().position(|b| b == id).unwrap()].iter().find(|r| r.0 == radar).expect("a radar ring").2;
     let (t1, t2) = (radius("ueb3101"), radius("ueb3201"));
     assert!(t2 > t1);
-    let building = |h: &Harness| h.scene.frame_entities.iter().any(|e| bps.get(e.blueprint as usize).is_some_and(|b| b == "ueb3201") && e.build < 1.0);
+    let building = |h: &Harness| h.scene.frame_entities().iter().any(|e| bps.get(e.blueprint as usize).is_some_and(|b| b == "ueb3201") && e.build < 1.0);
     assert!(building(&h), "the T2 radar is being built");
     h.input.range_filters = std::sync::Arc::new(vec![rts_core_engine::ui::OverlayFilter {
         name: "Radar".into(),
@@ -2736,7 +3505,7 @@ fn shield_strength_reaches_the_frame() {
         .expect("spawn");
     let (generator, pgen): (u32, u32) = (ids.raw_get(1).unwrap(), ids.raw_get(2).unwrap());
     h.ticks(80);
-    let shield = |h: &Harness, id: u32| h.scene.frame_entities.iter().find(|e| e.id == id).map(|e| e.shield).unwrap();
+    let shield = |h: &Harness, id: u32| h.scene.frame_entities().iter().find(|e| e.id == id).map(|e| e.shield).unwrap();
     assert_eq!(shield(&h, generator), 1.0, "a full shield");
     assert_eq!(shield(&h, pgen), -1.0, "no shield");
     h.engine.sim_lua().load(format!("local s = GetUnitById('{generator}').MyShield s:ApplyDamage(nil, s:GetMaxHealth() / 2, Vector(0, 0, 0), 'Normal')")).exec().expect("damage");
@@ -2755,14 +3524,16 @@ fn strategic_icon_transparent_texels_draw_nothing() {
     let Some(mut h) = Harness::new(None, false, None) else { return };
     h.frame();
     let vfs = h.world.models_vfs().expect("vfs");
-    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
-    let mut ui = super::ui::UiRenderer::new(&h.device, format);
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut ui = super::ui::UiRenderer::new(&h.device, format, &super::ui::target_view_formats(format));
     ui.set_vfs(vfs);
     let (w, ht) = (64u32, 64u32);
     // The 16x16 icon at twice its size (a retina interface scale), tinted.
     let icon = "/textures/ui/common/game/strategicicons/icon_land1_directfire_rest.dds";
     let item = rts_core_engine::ui::controls::DrawItem::Quad { rect: [16.0, 16.0, 48.0, 48.0], texture: Some(icon.into()), uv: [0.0, 0.0, 1.0, 1.0], color: [0.1, 0.3, 0.9, 1.0], tiled: false };
-    ui.prepare(&h.device, &h.queue, &[item], [w as f32, ht as f32]);
+    // And a half-transparent black panel in a corner (see below).
+    let panel = rts_core_engine::ui::controls::DrawItem::Quad { rect: [0.0, 48.0, 16.0, 64.0], texture: None, uv: [0.0, 0.0, 1.0, 1.0], color: [0.0, 0.0, 0.0, 0.5], tiled: false };
+    ui.prepare(&h.device, &h.queue, &[&[item, panel]], super::ui::WorldIcons::default(), [w as f32, ht as f32]);
     let target = h.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("icon test"),
         size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
@@ -2771,7 +3542,7 @@ fn strategic_icon_transparent_texels_draw_nothing() {
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
+        view_formats: &super::ui::target_view_formats(format),
     });
     let view = target.create_view(&Default::default());
     let row = (w * 4).div_ceil(256) * 256;
@@ -2786,7 +3557,7 @@ fn strategic_icon_transparent_texels_draw_nothing() {
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    ui.draw(&mut enc, &view);
+    ui.draw(&h.device, &mut enc, &target, None);
     enc.copy_texture_to_buffer(
         target.as_image_copy(),
         wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(ht) } },
@@ -2811,10 +3582,616 @@ fn strategic_icon_transparent_texels_draw_nothing() {
     }
     // The diamond's centre is drawn (the tint over the texture's grey).
     assert_ne!(px(32, 28), ground, "the icon itself drew nothing");
+    // The interface blends as moho does, on the sRGB values: half-transparent
+    // black halves what's under it (in linear light it would leave ~73%).
+    let under = px(8, 56);
+    for c in 0..3 {
+        assert!((under[c] as i32 - ground[c] as i32 / 2).abs() <= 2, "half-transparent black over {ground:?} gave {under:?}");
+    }
+}
+
+/// The world views' strategic icons (the entity table's, `icons.wesl`) draw
+/// between the interface items before `at` and those after: over a quad
+/// before it (seen through the icon's transparent texels), under one after
+/// it, their grey fill replaced by the army's colour.
+#[test]
+fn table_strategic_icons_draw_between_the_items() {
+    use rts_core_engine::ui::controls::DrawItem;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine.sim_lua().load("CreateUnitHPR('uel0201', 'ARMY_1', 512, GetTerrainHeight(512, 512), 512, 0, 0, 0)").exec().expect("spawn");
+    h.ticks(2);
+    if let Some(c) = h.world.camera_mut() {
+        c.target = Vec3::new(512.0, 18.0, 512.0);
+        c.zoom = 400.0;
+    }
+    h.frame();
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut ui = h.icon_renderer();
+    let (w, ht) = (640u32, 480u32);
+    let quad = |rect: [f32; 4], color: [f32; 4]| DrawItem::Quad { rect, texture: None, uv: [0.0, 0.0, 1.0, 1.0], color, tiled: false };
+    // A black quad under the icons, a white one over the frame's right half
+    // (the tank's icon is at the middle: half under it).
+    let items = [quad([0.0, 0.0, 640.0, 480.0], [0.0, 0.0, 0.0, 1.0]), quad([320.0, 0.0, 640.0, 480.0], [1.0; 4])];
+    h.scene.sync_icons(&h.device, &h.queue, &mut ui);
+    ui.prepare(&h.device, &h.queue, &[&items], super::ui::WorldIcons { at: 1, views: 1 }, [w as f32, ht as f32]);
+    h.scene.compute.sync_entries(&h.device, &h.queue, &ui);
+    // (The frame's uniform has the atlas's size from the entries.)
+    h.frame();
+    let target = h.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("icon test"),
+        size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &super::ui::target_view_formats(format),
+    });
+    let view = target.create_view(&Default::default());
+    let mut enc = h.device.create_command_encoder(&Default::default());
+    h.scene.compute.encode(&mut enc);
+    ui.draw(&h.device, &mut enc, &target, h.scene.compute.icon_pass().as_ref());
+    h.queue.submit([enc.finish()]);
+    let data = texture_levels(&h, &view).remove(0);
+    let px = |x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * w + x) * 4) as usize;
+        [data[i + 2], data[i + 1], data[i]]
+    };
+    let army = h.input.army_rgb[0].map(|c| (c * 255.0).round() as u8);
+    let near = |p: [u8; 3]| p.iter().zip(&army).all(|(a, b)| a.abs_diff(*b) <= 1);
+    assert_eq!(px(100, 100), [0, 0, 0], "the quad before the icons, away from them");
+    let tinted = |xs: std::ops::Range<u32>| xs.flat_map(|x| (220..260).map(move |y| (x, y))).filter(|&(x, y)| near(px(x, y))).count();
+    assert!(tinted(300..320) > 8, "the icon's grey fill takes the army's colour {army:?} over the quad before it ({} pixels)", tinted(300..320));
+    assert_eq!(tinted(320..340), 0, "the quad after the icons is over them");
+    assert_eq!(px(325, 240), [255, 255, 255]);
+}
+
+/// The pause and stun badges draw on a unit zoomed in (no strategic icon
+/// there) and over its icon zoomed out; an enemy shows only the stun, unless observing.
+#[test]
+fn badges_draw_on_paused_and_stunned_units() {
+    use rts_core_engine::ui::controls::DrawItem;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let lua = |h: &Harness, code: &str| h.engine.sim_lua().load(code).exec().expect("sim code");
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let (w, ht) = (640u32, 480u32);
+    // The pixels the icons draw over black, this frame.
+    let draw = |h: &mut Harness, viewer: Option<u32>| -> Vec<u8> {
+        h.frame();
+        let mut ui = h.icon_renderer();
+        let items = [DrawItem::Quad { rect: [0.0, 0.0, 640.0, 480.0], texture: None, uv: [0.0, 0.0, 1.0, 1.0], color: [0.0, 0.0, 0.0, 1.0], tiled: false }];
+        h.scene.compute.forget_icons();
+        h.scene.sync_icons(&h.device, &h.queue, &mut ui);
+        ui.prepare(&h.device, &h.queue, &[&items], super::ui::WorldIcons { at: 1, views: 1 }, [w as f32, ht as f32]);
+        h.scene.compute.sync_entries(&h.device, &h.queue, &ui);
+        h.input.overlays.rules.viewer = viewer;
+        h.frame();
+        let target = h.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("badge test"),
+            size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &super::ui::target_view_formats(format),
+        });
+        let view = target.create_view(&Default::default());
+        let mut enc = h.device.create_command_encoder(&Default::default());
+        h.scene.compute.encode(&mut enc);
+        ui.draw(&h.device, &mut enc, &target, h.scene.compute.icon_pass().as_ref());
+        h.queue.submit([enc.finish()]);
+        texture_levels(h, &view).remove(0)
+    };
+    for (viewer, army, pause) in [(Some(1), 1, true), (Some(1), 2, false), (None, 2, true)] {
+        lua(&h, &format!("local old = rawget(_G, 'BadgeUnit') if old then old:Destroy() end rawset(_G, 'BadgeUnit', CreateUnitHPR('uel0105', 'ARMY_{army}', 512, GetTerrainHeight(512, 512), 512, 0, 0, 0))"));
+        h.ticks(3);
+        for (zoom, icon) in [(30.0, false), (400.0, true)] {
+            if let Some(c) = h.world.camera_mut() {
+                c.target = Vec3::new(512.0, 18.0, 512.0);
+                c.zoom = zoom;
+            }
+            let plain = draw(&mut h, viewer);
+            // (Lifebars are drawn here too: compare with the unit as it was.)
+            let changed = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();
+            lua(&h, "BadgeUnit:SetPaused(true)");
+            h.ticks(2);
+            let paused = draw(&mut h, viewer);
+            lua(&h, "BadgeUnit:SetPaused(false) BadgeUnit:SetStunned(0.5)");
+            h.ticks(2);
+            let stunned = draw(&mut h, viewer);
+            // The stun runs out.
+            h.ticks(6);
+            let after = draw(&mut h, viewer);
+            assert_eq!(changed(&plain, &paused) > 10, pause, "viewer {viewer:?}, army {army}, icon {icon}: the pause badge ({} pixels)", changed(&plain, &paused));
+            assert!(changed(&plain, &stunned) > 10, "army {army}, icon {icon}: the stun badge ({} pixels)", changed(&plain, &stunned));
+            assert_eq!(changed(&plain, &after), 0, "army {army}, icon {icon}: gone after");
+        }
+    }
+}
+
+/// Icons piled on each other draw the same picture with their occluders
+/// (`icons.wesl`: the texels under a later icon's opaque ones are never
+/// shaded) as every icon drawn whole in order: two armies' units packed
+/// together and zoomed out, some selected, one under the cursor.
+#[test]
+fn piled_strategic_icons_draw_the_same_with_their_occluders() {
+    use rts_core_engine::ui::controls::DrawItem;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local ids = {'uel0201', 'uea0102', 'ueb1101', 'uel0105', 'uel0001', 'uea0203'}
+            for i = 0, 699 do
+                local x, z = 480 + math.mod(i, 35) * 2, 480 + math.floor(i / 35) * 2
+                local u = CreateUnitHPR(ids[math.mod(i, 6) + 1], math.mod(i, 2) == 0 and 'ARMY_2' or 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0)
+                u:SetFireState(1)
+            end
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(3);
+    h.settle();
+    h.scene.fixed_alpha = Some(0.4);
+    let units: Vec<u32> = h.scene.frame_entities().iter().filter(|e| e.kind.is_unit()).map(|e| e.id).collect();
+    h.input.selection = units.iter().copied().step_by(37).collect();
+    h.input.icon_hover = Some(units[units.len() / 2]);
+    if let Some(c) = h.world.camera_mut() {
+        c.target = Vec3::new(515.0, 18.0, 500.0);
+        c.zoom = 500.0;
+    }
+    h.frame();
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut ui = h.icon_renderer();
+    let (w, ht) = (640u32, 480u32);
+    // (A grey quad under the icons, a strip over them.)
+    let quad = |rect: [f32; 4], color: [f32; 4]| DrawItem::Quad { rect, texture: None, uv: [0.0, 0.0, 1.0, 1.0], color, tiled: false };
+    let items = [quad([0.0, 0.0, 640.0, 480.0], [0.3, 0.3, 0.3, 1.0]), quad([330.0, 0.0, 340.0, 480.0], [1.0, 1.0, 1.0, 0.5])];
+    h.scene.sync_icons(&h.device, &h.queue, &mut ui);
+    ui.prepare(&h.device, &h.queue, &[&items], super::ui::WorldIcons { at: 1, views: 1 }, [w as f32, ht as f32]);
+    h.scene.compute.sync_entries(&h.device, &h.queue, &ui);
+    h.frame();
+    let mut draw = |occlude: bool| {
+        ui.occlude_icons = occlude;
+        let target = h.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("icon test"),
+            size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &super::ui::target_view_formats(format),
+        });
+        let view = target.create_view(&Default::default());
+        let mut enc = h.device.create_command_encoder(&Default::default());
+        h.scene.compute.encode(&mut enc);
+        ui.draw(&h.device, &mut enc, &target, h.scene.compute.icon_pass().as_ref());
+        h.queue.submit([enc.finish()]);
+        texture_levels(&h, &view).remove(0)
+    };
+    let (whole, occluded) = (draw(false), draw(true));
+    let background = [77u8, 77, 77];
+    let drawn = whole.chunks_exact(4).filter(|p| p[..3] != background).count();
+    assert!(drawn > 2000, "the icons cover a good part of the frame: {drawn} pixels");
+    let differing = whole.chunks_exact(4).zip(occluded.chunks_exact(4)).filter(|(a, b)| a != b).count();
+    assert_eq!(differing, 0, "pixels that differ with the occluders drawn");
+}
+
+/// The minimap's layers the GPU draws from its own data (`minimap_gpu.rs`),
+/// against what the CPU images they replace drew: fog of war black at alpha
+/// 0.33 on every pixel outside the frame's vision circles (a hard edge);
+/// the range rings' outlines by the world views' rule, a line at least a
+/// pixel wide; the units' icons; the main camera's outline on exactly the
+/// pixels of a one-pixel line between its corners.
+#[test]
+fn minimap_layers_draw_fog_rings_icons_and_outline() {
+    use super::ranges::{Group, Ring};
+    use rts_core_engine::ui::controls::DrawItem;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            for i = 0, 2 do
+                local x, z = 640 + i * 30, 350 + i * 12
+                CreateUnitHPR('uel0201', 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0)
+            end
+            CreateUnitHPR('ual0201', 'ARMY_2', 760, GetTerrainHeight(760, 366), 366, 0, 0, 0)
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
+    h.ticks(3);
+    h.settle();
+    let map = h.scene.map_size.expect("map");
+    let (w, ht) = (256u32, 256u32);
+    let rect = [20.0, 30.0, 220.0, 230.0];
+    let size = [200.0, 200.0];
+    let mut camera = super::minimap::MinimapCamera::default();
+    camera.fit(size, map);
+    camera.snap(Some([680.0, 366.0]), Some(200.0), size, map);
+    let map_rect = camera.map_rect(rect, map).expect("the map shows");
+    // The main view's corners, somewhere on the minimap (a slanted box).
+    let outline = [[60.3, 70.8], [180.2, 64.1], [171.9, 190.5], [52.4, 150.0]];
+    let view = super::minimap::MinimapView { rect, map: map_rect, camera, fog: true, ranges: true, outline: Some(outline), line: 1.0 };
+    h.input.minimap = Some(view.clone());
+    h.frame();
+    // Two overlapping rings and one with a minimum range, lines under a
+    // pixel wide.
+    let ring = |x: f32, z: f32, r: f32, min: f32| Ring { center_band: [x, z, f32::MIN, f32::MAX], radii: [r, 0.3, min, 0.3] };
+    let groups = vec![Group { color: [1.0, 0.0, 0.0, 1.0], rings: vec![ring(650.0, 330.0, 40.0, 0.0), ring(690.0, 340.0, 30.0, 0.0), ring(720.0, 420.0, 35.0, 15.0)] }];
+    let circles = h.scene.vision_circles();
+    assert_eq!(circles.len(), 3, "the view army's three tanks see: {circles:?}");
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut ui = h.icon_renderer();
+    let draw = |h: &mut Harness, ui: &mut super::ui::UiRenderer, over: bool| -> Vec<[u8; 3]> {
+        let white = DrawItem::Quad { rect: [0.0, 0.0, w as f32, ht as f32], texture: None, uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4], tiled: false };
+        let items = [white, DrawItem::MinimapLayers { over }];
+        h.scene.sync_icons(&h.device, &h.queue, ui);
+        ui.prepare(&h.device, &h.queue, &[&items], super::ui::WorldIcons::default(), [w as f32, ht as f32]);
+        h.scene.compute.sync_entries(&h.device, &h.queue, ui);
+        h.frame();
+        ui.minimap.prepare(&h.device, &h.queue, h.input.minimap.as_ref(), &groups, h.scene.minimap_layers().1, [w as f32, ht as f32]);
+        let target = h.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("minimap test"),
+            size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &super::ui::target_view_formats(format),
+        });
+        let texture_view = target.create_view(&Default::default());
+        let mut enc = h.device.create_command_encoder(&Default::default());
+        h.scene.encode_tables(&mut enc);
+        ui.minimap.encode(&mut enc);
+        ui.draw(&h.device, &mut enc, &target, h.scene.compute.icon_pass().as_ref());
+        h.queue.submit([enc.finish()]);
+        let data = texture_levels(h, &texture_view).remove(0);
+        data.chunks_exact(4).map(|p| [p[2], p[1], p[0]]).collect()
+    };
+    // Under the icons: fog, then rings.
+    let under = draw(&mut h, &mut ui, false);
+    let px = |img: &[[u8; 3]], x: u32, y: u32| img[(y * w + x) as usize];
+    let pixel_world = 1.0 / camera.scale(size);
+    let (mut fogged, mut clear, mut ringed) = (0, 0, 0);
+    for y in 0..ht {
+        for x in 0..w {
+            let got = px(&under, x, y);
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            if fx < map_rect[0] || fy < map_rect[1] || fx >= map_rect[2] || fy >= map_rect[3] {
+                assert_eq!(got, [255; 3], "nothing outside the map's rectangle at {x},{y}");
+                continue;
+            }
+            let [wx, wz] = camera.to_world(rect, [fx, fy]);
+            let dist = |c: [f32; 2]| ((wx - c[0]).powi(2) + (wz - c[1]).powi(2)).sqrt();
+            // The rings' rule (`ranges_walk.wesl`), every ring tested; a
+            // pixel within a hair of a line's edge may go either way.
+            let (mut inside, mut inner, mut min_line, mut edge) = (false, false, false, false);
+            for r in &groups[0].rings {
+                let d = dist([r.center_band[0], r.center_band[1]]);
+                let (line, min_width) = (r.radii[1].max(pixel_world), r.radii[3].max(pixel_world));
+                inside |= d <= r.radii[0];
+                inner |= d <= r.radii[0] - line;
+                min_line |= r.radii[2] > 0.0 && d <= r.radii[2] && d >= r.radii[2] - min_width;
+                edge |= [r.radii[0], r.radii[0] - line, r.radii[2], r.radii[2] - min_width].iter().any(|e| (d - e).abs() < 0.02);
+            }
+            let on_ring = (inside && !inner) || min_line;
+            let in_circle = circles.iter().any(|c| dist([c[0], c[1]]) <= c[2]);
+            let circle_edge = circles.iter().any(|c| (dist([c[0], c[1]]) - c[2]).abs() < 0.02);
+            if edge || circle_edge {
+                continue;
+            }
+            let want = if on_ring { [255, 0, 0] } else if in_circle { [255; 3] } else { [171; 3] };
+            assert_eq!(got, want, "at {x},{y} (world {wx}, {wz})");
+            fogged += (want == [171; 3]) as u32;
+            clear += (want == [255; 3]) as u32;
+            ringed += on_ring as u32;
+        }
+    }
+    assert!(fogged > 10_000 && clear > 1_000 && ringed > 300, "fogged {fogged}, clear {clear}, on a ring {ringed}");
+    // Over them: the icons, then the camera's outline on the pixels of a
+    // one-pixel line between its corners.
+    let over = draw(&mut h, &mut ui, true);
+    let mut line = std::collections::BTreeSet::new();
+    for k in 0..4 {
+        let (a, b) = (outline[k], outline[(k + 1) % 4]);
+        let (x0, y0, x1, y1) = (a[0].floor() as i32, a[1].floor() as i32, b[0].floor() as i32, b[1].floor() as i32);
+        let n = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+        for s in 0..=n {
+            let t = s as f32 / n as f32;
+            line.insert(((x0 as f32 + (x1 - x0) as f32 * t).round() as u32, (y0 as f32 + (y1 - y0) as f32 * t).round() as u32));
+        }
+    }
+    let yellow: std::collections::BTreeSet<(u32, u32)> = (0..ht).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| px(&over, x, y) == [255, 255, 0]).collect();
+    assert_eq!(yellow, line, "the outline's pixels");
+    // (The enemy's tank is out of sight: no icon of its.)
+    let tinted = |army: usize| {
+        let rgb = h.input.army_rgb[army].map(|c| (c * 255.0).round() as u8);
+        over.iter().filter(|p| p.iter().zip(&rgb).all(|(a, b)| a.abs_diff(*b) <= 1)).count()
+    };
+    assert!(tinted(0) > 20, "the view army's icons in its colour: {} pixels", tinted(0));
+    assert_eq!(tinted(1), 0, "an enemy out of sight has no icon");
+}
+
+/// The fog's circles are binned once a tick, by what each sweeps between
+/// the two ticks (`vision_blend.wesl` `cs_sweep`), and every frame of the
+/// tick reads that grid: at any fraction the fog's pixels are the frame's
+/// own circles', a scout plane's among them, that moves units a tick.
+#[test]
+fn fog_follows_moving_circles_through_a_tick_binned_once() {
+    use rts_core_engine::ui::controls::DrawItem;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local tank = CreateUnitHPR('uel0201', 'ARMY_1', 640, GetTerrainHeight(640, 350), 350, 0, 0, 0)
+            local still = CreateUnitHPR('uel0201', 'ARMY_1', 700, GetTerrainHeight(700, 380), 380, 0, 0, 0)
+            local scout = CreateUnitHPR('uea0101', 'ARMY_1', 600, GetTerrainHeight(600, 400) + 12, 400, 0, 0, 0)
+            IssueMove({ tank }, { 760, 0, 300 })
+            IssueMove({ scout }, { 900, 0, 340 })
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
+    h.ticks(3);
+    h.settle();
+    h.ticks(40);
+    let map = h.scene.map_size.expect("map");
+    let (w, ht) = (256u32, 256u32);
+    let rect = [0.0, 0.0, 256.0, 256.0];
+    let size = [256.0, 256.0];
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut ui = h.icon_renderer();
+    let (mut moved, mut edges) = (0.0f32, Vec::<Vec<[f32; 3]>>::new());
+    for alpha in [0.0, 0.3, 0.7, 1.0, 0.1] {
+        // (No tick between these: the grid is the first frame's.)
+        h.scene.fixed_alpha = Some(alpha);
+        h.frame();
+        let circles = h.scene.vision_circles();
+        assert_eq!(circles.len(), 3, "{circles:?}");
+        let start: Vec<[f32; 3]> = edges.first().unwrap_or(&circles).clone();
+        moved = moved.max(circles.iter().zip(&start).map(|(a, b): (&[f32; 3], &[f32; 3])| (a[0] - b[0]).hypot(a[1] - b[1])).fold(0.0, f32::max));
+        edges.push(circles.clone());
+        // On the fastest circle, where a stale or a too generous cell
+        // would show.
+        let scout = circles.iter().zip(&start).max_by(|a, b| (a.0[0] - a.1[0]).abs().total_cmp(&(b.0[0] - b.1[0]).abs())).map_or(circles[0], |c| *c.0);
+        let mut camera = super::minimap::MinimapCamera::default();
+        camera.fit(size, map);
+        camera.snap(Some([scout[0], scout[1]]), Some(scout[2] * 3.0), size, map);
+        let map_rect = camera.map_rect(rect, map).expect("the map shows");
+        h.input.minimap = Some(super::minimap::MinimapView { rect, map: map_rect, camera, fog: true, ranges: false, outline: None, line: 1.0 });
+        let white = DrawItem::Quad { rect: [0.0, 0.0, w as f32, ht as f32], texture: None, uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4], tiled: false };
+        let items = [white, DrawItem::MinimapLayers { over: false }];
+        h.scene.sync_icons(&h.device, &h.queue, &mut ui);
+        ui.prepare(&h.device, &h.queue, &[&items], super::ui::WorldIcons::default(), [w as f32, ht as f32]);
+        h.scene.compute.sync_entries(&h.device, &h.queue, &ui);
+        h.frame();
+        ui.minimap.prepare(&h.device, &h.queue, h.input.minimap.as_ref(), &[], h.scene.minimap_layers().1, [w as f32, ht as f32]);
+        let target = h.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fog test"),
+            size: wgpu::Extent3d { width: w, height: ht, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &super::ui::target_view_formats(format),
+        });
+        let texture_view = target.create_view(&Default::default());
+        let mut enc = h.device.create_command_encoder(&Default::default());
+        h.scene.encode_tables(&mut enc);
+        ui.minimap.encode(&mut enc);
+        ui.draw(&h.device, &mut enc, &target, h.scene.compute.icon_pass().as_ref());
+        h.queue.submit([enc.finish()]);
+        let data = texture_levels(&h, &texture_view).remove(0);
+        let (mut fogged, mut clear) = (0, 0);
+        for y in 0..ht {
+            for x in 0..w {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                if fx < map_rect[0] || fy < map_rect[1] || fx >= map_rect[2] || fy >= map_rect[3] {
+                    continue;
+                }
+                let [wx, wz] = camera.to_world(rect, [fx, fy]);
+                let dist = |c: &[f32; 3]| (wx - c[0]).hypot(wz - c[1]) - c[2];
+                if circles.iter().any(|c| dist(c).abs() < 0.02) {
+                    continue;
+                }
+                let want = if circles.iter().any(|c| dist(c) <= 0.0) { 255 } else { 171 };
+                let got = data[((y * w + x) * 4) as usize];
+                assert_eq!(got, want, "at {x},{y} (world {wx}, {wz}), fraction {alpha}: {circles:?}");
+                fogged += (want == 171) as u32;
+                clear += (want == 255) as u32;
+            }
+        }
+        assert!(fogged > 5_000 && clear > 5_000, "fraction {alpha}: fogged {fogged}, clear {clear}");
+    }
+    assert!(moved > 1.0, "a circle moves over the tick: {moved}");
+}
+
+/// The main thread picks strategic icons on demand (`World::icons_at`): the
+/// tick's cell grid gives the entities near the cursor, and the rule the
+/// GPU lists them by says whose icon is there. In a world view and on the
+/// minimap.
+#[test]
+fn icons_are_picked_on_demand_through_the_cell_grid() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    let ids: mlua::Table = h
+        .engine
+        .sim_lua()
+        .load(
+            r#"
+            local a = CreateUnitHPR('uel0201', 'ARMY_1', 300, GetTerrainHeight(300, 700), 700, 0, 0, 0)
+            local b = CreateUnitHPR('uel0201', 'ARMY_2', 800, GetTerrainHeight(800, 200), 200, 0, 0, 0)
+            local c = CreateUnitHPR('uea0102', 'ARMY_1', 300, GetTerrainHeight(300, 700) + 12, 700, 0, 0, 0)
+            return { tonumber(a:GetEntityId()), tonumber(b:GetEntityId()), tonumber(c:GetEntityId()) }
+            "#,
+        )
+        .eval()
+        .expect("spawn");
+    let ids: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
+    h.ticks(3);
+    let at = |h: &Harness, id: u32| Vec3::from_array(h.world.drawn_position(id).expect("drawn"));
+    for zoom in [60.0f32, 900.0] {
+        if let Some(c) = h.world.camera_mut() {
+            c.target = Vec3::new(512.0, 18.0, 512.0);
+            c.zoom = zoom;
+        }
+        h.frame();
+        h.frame();
+        let (view, cam) = (h.world.views()[0].clone(), *h.world.camera().expect("camera"));
+        let pixel = |h: &Harness, id: u32| view.project(&cam, at(h, id));
+        if zoom < 130.0 {
+            if let Some([x, y]) = pixel(&h, ids[0]) {
+                assert!(h.world.icons_at(x, y).is_empty(), "zoomed in: meshes, no icons");
+            }
+            continue;
+        }
+        let [x, y] = pixel(&h, ids[1]).expect("in view");
+        assert_eq!(h.world.icons_at(x + 3.0, y - 2.0), [ids[1]], "the far tank's icon");
+        assert_eq!(h.world.icon_over(x, y), Some(ids[1]));
+        assert!(h.world.icons_at(x + 30.0, y).is_empty(), "off its icon");
+        // The fighter over the first tank: the aircraft's layer is on top;
+        // selected, the tank's is.
+        let [x, y] = pixel(&h, ids[0]).expect("in view");
+        assert_eq!(h.world.icons_at(x, y), [ids[2], ids[0]], "topmost first");
+        h.world.icon_rules.selection = vec![ids[0]];
+        h.frame();
+        assert_eq!(h.world.icons_at(x, y), [ids[0], ids[2]], "a selected unit's icon is on the top layer");
+        h.world.icon_rules.selection.clear();
+    }
+    // On the minimap: its camera, every unit at any zoom.
+    let map = h.scene.map_size.expect("map");
+    let rect = [400.0, 20.0, 600.0, 220.0];
+    let mut camera = super::minimap::MinimapCamera::default();
+    camera.fit([200.0, 200.0], map);
+    h.world.minimap = Some(super::minimap::MinimapPointer { rect, camera, map });
+    h.frame();
+    let p = at(&h, ids[1]);
+    let [x, y] = camera.to_screen(rect, [p.x, p.z]);
+    assert_eq!(h.world.icons_at(x, y), [ids[1]], "the tank under the cursor on the minimap");
+    assert_eq!(h.world.pick(x, y), Some(ids[1]), "rolled over through the minimap");
+    assert_eq!(h.world.icon_over(x, y), None, "the minimap's icons have no `_over` state");
+    assert_eq!(h.world.pick(x + 40.0, y + 40.0), None, "open ground on the minimap picks nothing (never the world under it)");
+}
+
+/// The lists the GPU's passes make of what each view shows
+/// (`frame_compute.wesl`) hold exactly the icons the CPU's rule gives
+/// (`overlays::icon_shown`, which the picks use), in draw order: the layers
+/// bottom first, entity order within one, the icon under the cursor last.
+/// And the blend pass's instances are the entities where the CPU's blend
+/// puts them.
+#[test]
+fn gpu_icon_lists_match_the_cpu_rule() {
+    use super::overlays::{icon_shown, IconView, SELECTED_LAYER};
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local ids = {'uel0201', 'uea0102', 'ueb1101', 'uel0105', 'uel0001', 'uea0203'}
+            for i = 0, 29 do
+                local x, z = 600 + math.mod(i, 6) * 25, 330 + math.floor(i / 6) * 20
+                local u = CreateUnitHPR(ids[math.mod(i, 6) + 1], i < 18 and 'ARMY_1' or 'ARMY_2', x, GetTerrainHeight(x, z), z, 0, 0.3 * i, 0)
+                u:SetFireState(1)
+                if math.mod(i, 4) == 0 then IssueMove({ u }, Vector(x + 40, GetTerrainHeight(x + 40, z), z + 10)) end
+            end
+            -- (Enough that the lists' counts span several blocks of words.)
+            for i = 0, 699 do
+                local x, z = 560 + math.mod(i, 40) * 5, 420 + math.floor(i / 40) * 5
+                local u = CreateUnitHPR(ids[math.mod(i, 4) + 1], math.mod(i, 2) == 0 and 'ARMY_2' or 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0)
+                u:SetFireState(1)
+            end
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(3);
+    h.settle();
+    h.scene.record_all_bones = false;
+    h.scene.fixed_alpha = Some(0.4);
+    let units: Vec<u32> = h.scene.frame_entities().iter().filter(|e| e.kind.is_unit()).map(|e| e.id).collect();
+    assert!(units.len() >= 30);
+    // A selection and an icon under the cursor.
+    h.input.selection = vec![units[3], units[11]];
+    h.input.icon_hover = Some(units[7]);
+    h.ticks(2);
+    for zoom in [40.0f32, 135.0, 250.0, 900.0] {
+        if let Some(c) = h.world.camera_mut() {
+            c.target = Vec3::new(660.0, 18.0, 370.0);
+            c.zoom = zoom;
+        }
+        h.frame();
+        let (names, layers, fades) = (h.input.blueprint_icons.clone().expect("names"), h.input.blueprint_icon_layer.clone().expect("layers"), h.input.blueprint_icon_zoom.clone());
+        let cutoffs = h.scene.last_cutoffs();
+        let (view, cam) = (h.world.views()[0].clone(), *h.world.camera().expect("camera"));
+        let icon_view = IconView { zoom: cam.zoom, lod: Some(super::scene::CamView::of(&cam).lod_plane()), always: false };
+        let latest = h.scene.latest.clone().expect("a tick");
+        let mut expected: Vec<(i16, u32)> = Vec::new();
+        for e in &latest.entities {
+            let all = &h.scene.frame_entities();
+            let drawn = &all[all.binary_search_by_key(&e.id, |d| d.id).expect("drawn")];
+            let bp = e.blueprint as usize;
+            // A projectile with an icon: under every unit's, zoomed out.
+            if e.kind == crate::engine::snapshot::ViewKind::Projectile {
+                let icon = h.input.overlays.projectile_icons.get(bp).cloned().flatten();
+                let on_view = view.project(&cam, Vec3::from_array(drawn.position)).is_some_and(|[x, y]| x >= view.rect[0] - 32.0 && y >= view.rect[1] - 32.0 && x <= view.rect[2] + 32.0 && y <= view.rect[3] + 32.0);
+                if icon.is_some_and(|i| i.texture.is_some() || i.size > 0.0) && cam.zoom >= super::overlays::STRATEGIC_PROJECTILE_ZOOM && on_view {
+                    expected.push((-1, e.id));
+                }
+                continue;
+            }
+            let named = names.get(bp).is_some_and(|n| !n.is_empty());
+            let selected = h.input.selection.contains(&e.id);
+            let Some(shown) = icon_shown(e, named, layers.get(bp).copied().unwrap_or(0), fades.as_ref().and_then(|f| f.get(bp).copied()), cutoffs.get(e.mesh as usize).copied().unwrap_or(f32::MAX), &icon_view, selected) else { continue };
+            let Some([x, y]) = view.project(&cam, Vec3::from_array(drawn.position)) else { continue };
+            if x < view.rect[0] - 32.0 || y < view.rect[1] - 32.0 || x > view.rect[2] + 32.0 || y > view.rect[3] + 32.0 {
+                continue;
+            }
+            expected.push((i16::from(if h.input.icon_hover == Some(e.id) { SELECTED_LAYER + 1 } else { shown.layer }), e.id));
+        }
+        expected.sort();
+        let expected: Vec<u32> = expected.into_iter().map(|(_, id)| id).collect();
+        let mut ui = h.icon_renderer();
+        h.scene.sync_icons(&h.device, &h.queue, &mut ui);
+        let (views, instances) = h.scene.compute.read_back(&h.device, &h.queue);
+        assert_eq!(views[0], expected, "zoom {zoom}: the view's icons in draw order");
+        if zoom == 900.0 {
+            assert!(expected.len() >= 30, "zoomed out, every unit's icon: {}", expected.len());
+            assert_eq!(expected.last(), Some(&units[7]), "the icon under the cursor is drawn last");
+        }
+        // The blended instances: where the CPU's blend puts each entity
+        // (the snapshot's; the props are kept apart, with no rows).
+        assert_eq!(instances.len(), h.scene.latest.as_ref().expect("a tick").entities.len());
+        for (id, rows) in &instances {
+            let drawn = &h.scene.frame_entities();
+            let e = &drawn[drawn.binary_search_by_key(id, |e| e.id).expect("drawn")];
+            let m = glam::Mat4::from_translation(Vec3::from_array(e.position)) * glam::Mat4::from_quat(glam::Quat::from_array(e.rotation).normalize()) * glam::Mat4::from_scale(Vec3::from_array(e.scale));
+            for (r, row) in rows.iter().enumerate() {
+                let want = m.row(r).to_array();
+                for c in 0..4 {
+                    let tolerance = if c == 3 { 2e-3 } else { 2e-4 };
+                    assert!((row[c] - want[c]).abs() <= tolerance * want[c].abs().max(1.0), "entity {id} row {r}: {row:?} against {want:?}");
+                }
+            }
+        }
+    }
 }
 
 /// Every mip level of `view`'s texture, read back from the GPU.
 fn texture_levels(h: &Harness, view: &wgpu::TextureView) -> Vec<Vec<u8>> {
+    device_texture_levels(&h.device, &h.queue, view)
+}
+
+/// [`texture_levels`] on any device.
+fn device_texture_levels(device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureView) -> Vec<Vec<u8>> {
     let tex = view.texture();
     let block = tex.format().block_copy_size(None).expect("a copyable format");
     let (bw, bh) = tex.format().block_dimensions();
@@ -2823,21 +4200,54 @@ fn texture_levels(h: &Harness, view: &wgpu::TextureView) -> Vec<Vec<u8>> {
             let size = tex.size().mip_level_size(l, wgpu::TextureDimension::D2);
             let (cols, rows) = (size.width.div_ceil(bw), size.height.div_ceil(bh));
             let row = (cols * block).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-            let buffer = h.device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: u64::from(row * rows), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
-            let mut enc = h.device.create_command_encoder(&Default::default());
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: u64::from(row * rows), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            let mut enc = device.create_command_encoder(&Default::default());
             enc.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo { texture: tex, mip_level: l, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(rows) } },
                 wgpu::Extent3d { width: cols * bw, height: rows * bh, depth_or_array_layers: 1 },
             );
-            h.queue.submit([enc.finish()]);
+            queue.submit([enc.finish()]);
             let slice = buffer.slice(..);
             slice.map_async(wgpu::MapMode::Read, |_| {});
-            let _ = h.device.poll(wgpu::PollType::wait_indefinitely());
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             let data = slice.get_mapped_range();
             (0..rows).flat_map(|y| data[(y * row) as usize..(y * row + cols * block) as usize].to_vec()).collect()
         })
         .collect()
+}
+
+/// A BC7 `.dds` (DX10 header, a chain down to a block, as BC7 writers leave it) is
+/// streamed straight to the GPU as BC7, sRGB or not as asked, holding what
+/// the old path uploads; on a GPU without BC it's declined (decoded
+/// instead, to RGBA).
+#[test]
+fn bc7_textures_stream_as_stored() {
+    use rts_core_engine::engine::assets::{dds, mips};
+    let Some((device, queue, _gpu_errors)) = device() else { return };
+    let (w, h) = (64u32, 32u32);
+    let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 4) as u8, (i / w * 8) as u8, 90, 255]).collect();
+    let mut t = dds::read(&dds::write(&dds::Texture { width: w, height: h, format: dds::Format::Rgba8, levels: vec![rgba] }), false).unwrap();
+    mips::complete(&mut t, false);
+    let levels: Vec<Vec<u8>> = t.levels.iter().enumerate().take(mips::full_chain(dds::Format::Bc7, w, h)).map(|(l, px)| mips::encode_bc7(px, (w >> l).max(1), (h >> l).max(1))).collect();
+    let bytes = dds::write(&dds::Texture { width: w, height: h, format: dds::Format::Bc7, levels });
+    assert_eq!(&bytes[84..88], b"DX10");
+    let bc = device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+    for srgb in [true, false] {
+        let mut enc = device.create_command_encoder(&Default::default());
+        let new = super::texture_load::stream(&device, &mut enc, &mut std::io::Cursor::new(&bytes), srgb, bc, 0, "bc7").unwrap();
+        queue.submit([enc.finish()]);
+        let Some(new) = new else {
+            assert!(!bc, "a BC7 texture wasn't streamed on a GPU with BC");
+            let decoded = super::models::upload_texture(&device, &queue, &dds::read(&bytes, false).unwrap(), srgb, "decoded").expect("decoded upload");
+            assert_eq!(decoded.texture().mip_level_count(), 4);
+            continue;
+        };
+        assert_eq!(new.texture().format(), if srgb { wgpu::TextureFormat::Bc7RgbaUnormSrgb } else { wgpu::TextureFormat::Bc7RgbaUnorm });
+        let old = super::models::upload_texture(&device, &queue, &dds::read(&bytes, true).unwrap(), srgb, "old").expect("old upload");
+        assert_eq!(new.texture().mip_level_count(), 4, "64x32 to 8x4");
+        assert!(device_texture_levels(&device, &queue, &old) == device_texture_levels(&device, &queue, &new), "levels differ");
+    }
 }
 
 /// A texture streamed from its file into GPU memory (`texture_load`) holds
@@ -2882,6 +4292,96 @@ fn streamed_textures_match_the_old_upload() {
     assert!(checked >= 4, "only {checked} of the test textures were found");
 }
 
+/// `ren_MipSkipLevels`: a texture loaded skipping levels is the full one
+/// without its largest, streamed or decoded (32-bit BGRA, decoded the old
+/// way), and the skip never takes a BC texture below a whole block.
+#[test]
+fn skipped_mips_are_the_full_textures_smaller_levels() {
+    use rts_core_engine::engine::assets::dds;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.ticks(1);
+    h.frame();
+    let vfs = h.scene.vfs().expect("vfs").clone();
+    let mut checked = 0;
+    for path in ["/units/uel0201/uel0201_albedo.dds", "/units/xsl0401/xsl0401_normalsts.dds", "/units/dra0202/dra0202_specteam.dds"] {
+        let Ok(bytes) = vfs.read().unwrap().read(path) else { continue };
+        let full = dds::read(&bytes, true).unwrap();
+        let whole = texture_levels(&h, &super::models::upload_texture(&h.device, &h.queue, &full, true, "full").expect("full"));
+        for skip in [1, 2] {
+            let mut enc = h.device.create_command_encoder(&Default::default());
+            let streamed = super::texture_load::load_into(&h.device, &h.queue, &mut enc, &vfs.read().unwrap(), path, true, true, skip, "skipped").expect("skipped load");
+            h.queue.submit([enc.finish()]);
+            assert_eq!(streamed.texture().width(), full.width >> skip, "{path} skip {skip}");
+            let mut levels = texture_levels(&h, &streamed);
+            if streamed.texture().format() == wgpu::TextureFormat::Bgra8UnormSrgb {
+                levels.iter_mut().flat_map(|l| l.chunks_exact_mut(4)).for_each(|p| p.swap(0, 2));
+            }
+            assert!(levels == whole[skip as usize..], "{path} skip {skip}: streamed levels differ");
+            let mut decoded = full.clone();
+            super::texture_load::skip_levels(&mut decoded, skip);
+            let decoded = texture_levels(&h, &super::models::upload_texture(&h.device, &h.queue, &decoded, true, "decoded").expect("decoded"));
+            assert!(decoded == whole[skip as usize..], "{path} skip {skip}: decoded levels differ");
+        }
+        checked += 1;
+    }
+    assert!(checked >= 2, "only {checked} of the test textures were found");
+    // An 8x8 BC1 with levels 8, 4: skipping 2 stops at 4 (the next would be 2x2).
+    assert_eq!(super::texture_load::skip_for(dds::Format::Bc1, [(8, 8), (4, 4)].into_iter(), 2), 1);
+    assert_eq!(super::texture_load::skip_for(dds::Format::Bgra8, [(8, 8), (4, 4), (2, 2), (1, 1)].into_iter(), 2), 2);
+    assert_eq!(super::texture_load::skip_for(dds::Format::Bc3, [(8, 8)].into_iter(), 3), 0);
+}
+
+/// `ren_MipSkipLevels` on the map: a change loads the map's textures again
+/// (the old ones drawing meanwhile), and then each stratum (albedo and
+/// normals) and wave normal on the GPU is the full upload without its
+/// largest levels, as many as the skip (fewer where a BC texture's next
+/// level isn't whole blocks, never past its smallest); the strata masks
+/// and the water map stay whole, as moho's do.
+#[test]
+fn terrain_textures_load_without_skipped_mips() {
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
+    h.ticks(1);
+    h.settle();
+    assert!(h.scene.map.is_ready(), "map textures not uploaded");
+    // Albedo 0..10, normals 10..19, masks 19 and 20, water map 21, ramp 22,
+    // waves 23..27; the water cube (27, whole) and a missing texture's 1x1
+    // fallback are left out.
+    let read = |v: &wgpu::TextureView| v.texture().width() > 1 && v.texture().dimension() == wgpu::TextureDimension::D2 && v.texture().depth_or_array_layers() == 1;
+    let full: Vec<(wgpu::TextureView, Vec<Vec<u8>>)> = h.scene.map.texture_views().expect("views").iter().map(|v| (v.clone(), if read(v) { texture_levels(&h, v) } else { Vec::new() })).collect();
+    let skip = 2u32;
+    h.settings.mip_skip = skip;
+    h.frame();
+    assert!(h.scene.map.loading(), "a skip change starts loading the map's textures again");
+    assert!(h.scene.map.is_ready(), "the old textures draw until the new are in");
+    h.settle();
+    let views = h.scene.map.texture_views().expect("views").to_vec();
+    assert_eq!(views.len(), full.len());
+    let mut skipped = 0;
+    for (i, (view, (old, whole))) in views.iter().zip(&full).enumerate() {
+        let (new, old) = (view.texture(), old.texture());
+        if !read(view) {
+            continue;
+        }
+        let k = (old.mip_level_count() - new.mip_level_count()) as usize;
+        let expected = if matches!(i, 19..=21) { 0 } else { super::texture_load::skip_for(dds_format(old.format()), (0..old.mip_level_count()).map(|l| ((old.width() >> l).max(1), (old.height() >> l).max(1))), skip) };
+        assert_eq!(k, expected, "texture {i} ({}x{}, {} levels): {k} levels skipped", old.width(), old.height(), old.mip_level_count());
+        assert_eq!((new.width(), new.height()), ((old.width() >> k).max(1), (old.height() >> k).max(1)), "texture {i}");
+        assert!(texture_levels(&h, view) == whole[k..], "texture {i}: levels differ from the full upload's");
+        skipped += usize::from(k == skip as usize);
+    }
+    assert!(skipped >= 4, "only {skipped} map textures lost {skip} levels");
+}
+
+/// The `dds` format whose block rules `format` (an uploaded texture's) has.
+fn dds_format(format: wgpu::TextureFormat) -> rts_core_engine::engine::assets::dds::Format {
+    use rts_core_engine::engine::assets::dds::Format;
+    match format {
+        wgpu::TextureFormat::Bc1RgbaUnorm | wgpu::TextureFormat::Bc1RgbaUnormSrgb => Format::Bc1,
+        f if f.is_compressed() => Format::Bc3,
+        _ => Format::Rgba8,
+    }
+}
+
 /// A texture stored without mips gets its levels generated, and a second
 /// load streams them from the mip cache: the same levels on the GPU, with
 /// nothing generated again.
@@ -2904,7 +4404,7 @@ fn cached_mips_upload_as_generated() {
         }
         let load = |h: &Harness| {
             let mut encoder = h.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            let view = super::texture_load::load_with_cache(&h.device, &h.queue, &mut encoder, &vfs, path, true, true, "test", Some(&cache)).expect("load");
+            let view = super::texture_load::load_with_cache(&h.device, &h.queue, &mut encoder, &vfs, path, true, true, 0, "test", Some(&cache)).expect("load");
             h.queue.submit([encoder.finish()]);
             view
         };
@@ -2933,12 +4433,12 @@ fn shared_textures_load_once() {
     let vfs = vfs.read().unwrap();
     let cache = super::texture_load::Cache::default();
     let path = "/units/uel0201/uel0201_albedo.dds";
-    let a = cache.load(&h.device, &h.queue, &vfs, path, true, true, "a").expect("loads");
-    let b = cache.load(&h.device, &h.queue, &vfs, path, true, true, "b").expect("loads");
-    let linear = cache.load(&h.device, &h.queue, &vfs, path, false, true, "c").expect("loads");
+    let a = cache.load(&h.device, &h.queue, &vfs, path, true, true, 0, "a").expect("loads");
+    let b = cache.load(&h.device, &h.queue, &vfs, path, true, true, 0, "b").expect("loads");
+    let linear = cache.load(&h.device, &h.queue, &vfs, path, false, true, 0, "c").expect("loads");
     assert!(a.texture() == b.texture());
     assert!(a.texture() != linear.texture());
-    assert!(cache.load(&h.device, &h.queue, &vfs, "/no/such.dds", true, true, "d").is_none());
+    assert!(cache.load(&h.device, &h.queue, &vfs, "/no/such.dds", true, true, 0, "d").is_none());
 }
 
 /// A terrain change (a structure flattening its footprint) applied in
@@ -3003,13 +4503,79 @@ fn terrain_changes_queued_behind_one_another_end_at_the_newest() {
     assert_eq!(range, full_range);
 }
 
+/// The lifebars the frame's compute passes list for a view (`table.wesl`
+/// `bar_shown`, drawn by `icons.wesl` `vs_bar`) are the ones moho's rule
+/// gives on the CPU (`overlays::bar_visible`): the units that can carry
+/// one, whose mesh the view draws, nearer than `LIFEBAR_LOD`, the
+/// player's own and allied (every army's when observing), an enemy's only
+/// when forced or under the cursor; none with the bars off.
+#[test]
+fn gpu_bar_lists_match_the_cpu_rule() {
+    use super::overlays::{bar_visible, BarRules, LIFEBAR_LOD};
+    use super::scene::shows_bar;
+    use crate::engine::sim::army::Alliance;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local ids = {'uel0001', 'ueb1101', 'uel0201', 'ueb0101'}
+            for i = 0, 11 do
+                local x, z = 648 + math.mod(i, 4) * 8, 362 + math.floor(i / 4) * 8
+                local u = CreateUnitHPR(ids[math.mod(i, 4) + 1], i < 6 and 'ARMY_1' or 'ARMY_2', x, GetTerrainHeight(x, z), z, 0, 0, 0)
+                u:SetFireState(1)
+                if math.mod(i, 3) == 0 then u:SetHealth(u, u:GetMaxHealth() * 0.4) end
+            end
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(3);
+    h.settle();
+    h.scene.record_all_bones = false;
+    let units: Vec<u32> = h.scene.frame_entities().iter().filter(|e| e.kind.is_unit() && e.army == 2).map(|e| e.id).collect();
+    assert!(units.len() >= 6);
+    let mut some = 0;
+    let rules = |render, force_enemy, viewer, hovered| BarRules { render, force_enemy, show_attached: true, viewer, hovered };
+    for (zoom, r) in [
+        (60.0f32, rules(true, false, Some(1), None)),
+        (60.0, rules(true, true, Some(1), None)),
+        (60.0, rules(true, false, Some(1), Some(units[2]))),
+        (60.0, rules(true, false, Some(2), None)),
+        (120.0, rules(true, false, None, None)),
+        (60.0, rules(false, true, None, None)),
+        (500.0, rules(true, true, None, None)),
+    ] {
+        if let Some(c) = h.world.camera_mut() {
+            c.target = Vec3::new(660.0, 18.0, 370.0);
+            c.zoom = zoom;
+        }
+        h.input.overlays.rules = r;
+        h.frame();
+        let cam = *h.world.camera().expect("camera");
+        let lod = super::scene::CamView::of(&cam).lod_plane();
+        let allied = |army: u32| r.viewer.is_some_and(|v| v == army || h.input.overlays.alliances.as_deref().is_some_and(|l| l.iter().any(|&(f, t, x)| f == v && t == army && x == Alliance::Ally)));
+        let mut expected = Vec::new();
+        for e in h.scene.frame_entities() {
+            if shows_bar(&e) && bar_visible(&e, allied(e.army), &r) && lod.forward.dot(Vec3::from_array(e.position) - lod.eye) < LIFEBAR_LOD && h.scene.mesh_drawn(&h.device, &h.queue, e.id) {
+                expected.push(e.id);
+            }
+        }
+        let shown = h.scene.shown_bars(&h.device, &h.queue);
+        assert_eq!(shown[0], expected, "zoom {zoom}, {r:?}");
+        assert!(shown[1..].iter().all(Vec::is_empty), "only the one world view has bars");
+        some += expected.len();
+    }
+    assert!(some >= 20, "the cases show bars: {some}");
+}
+
 /// A structure the view army scouted but can't see now keeps its last-seen
 /// look (the mesh at rest pose, darkened by the fog at its spot, no bar or
 /// ranges) and its strategic icon stays, in its army's colour
 /// (probe_re3_intel); seen again, all of it comes back live.
 #[test]
 fn scouted_structure_keeps_its_last_seen_look_and_icon() {
-    use super::scene::{IconKind, shows_bar};
+    use super::scene::shows_bar;
     let Some(mut h) = Harness::new(None, false, None) else { return };
     let ids: mlua::Table = h
         .engine
@@ -3026,11 +4592,10 @@ fn scouted_structure_keeps_its_last_seen_look_and_icon() {
         .expect("spawn");
     let ids: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
     let factory = ids[1];
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
-    let at = |h: &Harness| h.scene.frame_entities.iter().find(|e| e.id == factory).copied().expect("the factory is drawn");
-    let index = |h: &Harness| h.scene.frame_entities.iter().position(|e| e.id == factory).expect("the factory is drawn");
+    let at = |h: &Harness| h.scene.frame_entities().iter().find(|e| e.id == factory).copied().expect("the factory is drawn");
     let inside = |h: &mut Harness, distance: f32| {
         let c = h.world.camera_mut().expect("camera");
         c.target = Vec3::new(674.0, 0.0, 388.0);
@@ -3041,15 +4606,16 @@ fn scouted_structure_keeps_its_last_seen_look_and_icon() {
     let seen = at(&h);
     assert_eq!(seen.sighting, crate::engine::snapshot::Sighting::Seen, "in the ACU's vision");
     assert!(shows_bar(&seen), "in sight, a bar");
-    assert!(h.scene.mesh_drawn(factory), "in sight, the mesh draws");
-    assert_eq!(h.scene.icons.iter().flatten().filter(|i| i.0 == factory).map(|i| i.4).collect::<Vec<_>>(), vec![IconKind::Full], "in sight, the strategic icon in the army's colour");
+    assert!(h.scene.mesh_drawn(&h.device, &h.queue, factory), "in sight, the mesh draws");
+    let icons = |h: &mut Harness| h.shown_icons()[0].iter().filter(|&&id| id == factory).count();
+    assert_eq!(icons(&mut h), 1, "in sight and zoomed out, its strategic icon");
     // The ACU walks away; past its vision the factory becomes remembered.
     h.engine.sim_lua().load("IssueMove({ acu_harness_unit }, Vector(868, GetTerrainHeight(868, 366), 366))").exec().expect("move");
     let mut remembered = None;
     for _ in 0..300 {
         h.engine.tick().expect("tick");
         h.frame();
-        let s = h.scene.frame_entities.iter().find(|e| e.id == factory).map(|e| e.sighting);
+        let s = h.scene.frame_entities().iter().find(|e| e.id == factory).map(|e| e.sighting);
         if matches!(s, Some(crate::engine::snapshot::Sighting::Remembered)) {
             remembered = Some(true);
             break;
@@ -3064,16 +4630,18 @@ fn scouted_structure_keeps_its_last_seen_look_and_icon() {
     assert_eq!(out.army, 2, "shown as the owner's");
     assert_eq!((out.pose_start, out.pose_len), (0, 0), "the last-seen rest pose");
     assert!(!shows_bar(&out), "out of sight, no bar");
-    assert!(!h.scene.bars.contains(&(index(&h) as u32)), "not among the posed bars");
+    h.input.overlays.rules = super::overlays::BarRules { render: true, force_enemy: true, show_attached: true, viewer: None, hovered: None };
+    inside(&mut h, 60.0);
+    assert!(!h.scene.shown_bars(&h.device, &h.queue)[0].contains(&factory), "not among the bars");
     // Zoomed in: the building remains as last seen (the fog's factor greys
-    // it); zoomed out: its remembered icon. Never a live (Full) icon while
-    // it's out of sight.
+    // it), without an icon; zoomed out: its icon, by the zoom as any
+    // structure's (in its army's colour: it was scouted).
     inside(&mut h, 30.0);
-    assert!(h.scene.mesh_drawn(factory), "the last-seen building still draws");
-    assert!(h.scene.icons.iter().flatten().all(|i| i.0 != factory || i.4 == IconKind::Remembered), "never a full icon while it's out of sight");
+    assert!(h.scene.mesh_drawn(&h.device, &h.queue, factory), "the last-seen building still draws");
+    assert_eq!(icons(&mut h), 0, "zoomed in, no icon");
     inside(&mut h, 400.0);
-    assert!(h.scene.mesh_drawn(factory), "the last-seen building still draws, zoomed out");
-    assert_eq!(h.scene.icons.iter().flatten().filter(|i| i.0 == factory).map(|i| i.4).collect::<Vec<_>>(), vec![IconKind::Remembered], "zoomed out, one remembered icon");
+    assert!(h.scene.mesh_drawn(&h.device, &h.queue, factory), "the last-seen building still draws, zoomed out");
+    assert_eq!(icons(&mut h), 1, "zoomed out, its remembered icon");
     h.ticks(2);
     assert_eq!(at(&h).sighting, crate::engine::snapshot::Sighting::Remembered, "still there without a sighting");
 }
@@ -3106,6 +4674,7 @@ fn shared_build_eta() {
     let mut selection: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
     selection.sort_unstable();
     h.input.selection = selection.clone();
+    h.input.show_orders = true;
     h.request.lock().unwrap().selection = selection;
     h.ticks(10);
     h.settle();
@@ -3156,7 +4725,7 @@ fn fog_circles_frame() {
         )
         .exec()
         .expect("spawn");
-    h.request.lock().unwrap().view_army = Some(1);
+    h.request.lock().unwrap().view = crate::engine::snapshot::View::Army(1);
     h.ticks(3);
     h.settle();
     for (name, zoom) in [("fog_circles", 90.0), ("fog_circles_far", 220.0)] {
@@ -3212,8 +4781,13 @@ fn shield_bubble_surface_holds_still() {
     }
     let (w, ht) = (480, 360);
     let mut frames = Vec::new();
-    for t in [0.0, 0.5, 1.0] {
-        h.scene.frozen_time = Some(t);
+    // The shield's shader clock is the game's (`fa_time`): half a second
+    // is five ticks.
+    h.scene.frozen_time = Some(0.0);
+    for i in 0..3 {
+        if i > 0 {
+            h.ticks(5);
+        }
         h.frame();
         frames.push(render_rgba(&mut h, w, ht));
     }
@@ -3225,4 +4799,503 @@ fn shield_bubble_surface_holds_still() {
         // single-texel sampling swept the dome at ~18.
         assert!(mean < 9.0, "the bubble's surface changed by {mean:.2} per channel in half a second");
     }
+}
+
+/// A shield bubble draws its whole front face over its own `ShieldFill`:
+/// the fill (a second entity, the same sphere at the same transform)
+/// writes the depth the shield then passes `LessEqual` on, so any
+/// difference between the two would leave holes. Along the row through the
+/// bubble's centre, every pixel between its edges changes when the shield
+/// goes down.
+#[test]
+fn shield_bubble_draws_whole_over_its_fill() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local b = ArmyBrains[1]
+            b:__engine_SetStorage('ENERGY', 1e6) b:GiveResource('ENERGY', 1e6)
+            rawset(_G, 'shield_gen', CreateUnitHPR('ueb4202', 'ARMY_1', 668, GetTerrainHeight(668, 366), 366, 0, 0, 0))
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(80);
+    h.settle();
+    h.scene.record_all_bones = false;
+    h.scene.frozen_time = Some(0.0);
+    if let Some(c) = h.world.camera_mut() {
+        c.target = Vec3::new(668.0, 18.0, 366.0);
+        c.zoom = 60.0;
+    }
+    let (w, ht) = (480, 360);
+    h.frame();
+    let up = render_rgba(&mut h, w, ht);
+    let fills = h.scene.frame_entities().iter().filter(|e| h.scene.stage.models.ready(e.mesh).is_some_and(|m| m.shading == crate::engine::api::mesh::Shading::ShieldFill)).count();
+    assert_eq!(fills, 1, "the bubble's fill entity is in the frame");
+    h.engine.sim_lua().load("shield_gen.MyShield:TurnOff()").exec().expect("turn off");
+    h.ticks(2);
+    h.settle();
+    h.frame();
+    let down = render_rgba(&mut h, w, ht);
+    let row = (ht / 2) as usize;
+    let changed: Vec<bool> = (0..w as usize).map(|x| {
+        let i = (row * w as usize + x) * 4;
+        (0..3).any(|c| up[i + c] != down[i + c])
+    }).collect();
+    let first = changed.iter().position(|&c| c).expect("the shield shows");
+    // The bubble is centred in the view, so its right edge mirrors its
+    // left one. Pixels further right change too (the effects of switching
+    // the shield off), and aren't the bubble's.
+    let last = (w as usize - 1 - first).min(changed.iter().rposition(|&c| c).unwrap());
+    let span = &changed[first..=last];
+    let holes = span.iter().filter(|&&c| !c).count();
+    eprintln!("shield row: {first}..{last}, {holes} unchanged");
+    assert!(last - first > w as usize / 4, "the bubble spans the view: {first}..{last}");
+    assert!(holes * 50 < span.len(), "{holes} of {} pixels across the bubble unchanged (its fill hid them)", span.len());
+}
+
+/// A texture detail change reaches the models with the input that carries
+/// it (the frame it was set in).
+#[test]
+fn texture_detail_set_in_a_frame_applies_with_its_input() {
+    let Some(mut h) = Harness::new(None, false, None).map(Harness::full_detail) else { return };
+    h.frame();
+    assert_eq!(h.scene.stage.models.mip_skip(), 0);
+    h.settings.mip_skip = 2;
+    h.sync();
+    assert_eq!(h.scene.stage.models.mip_skip(), 2, "applied with the input");
+}
+
+/// Largest difference between the bone matrices the GPU's pose pass made
+/// for the posed entities drawn this frame (`pose.wesl`, read back) and the
+/// CPU evaluator's (`render_pose::evaluate` over `interpolate`d ops, which
+/// effects' anchors still use), relative to each entry's size; with how
+/// many entities and bones were compared, how many of the entities play a
+/// bound clip, and the longest skeleton among them.
+fn gpu_vs_cpu_poses(h: &Harness) -> (f32, usize, usize, usize, usize) {
+    use rts_core_engine::render_pose::{evaluate, interpolate, Scratch};
+    let drawn = h.scene.drawn().expect("a tick");
+    let models = h.scene.stage.models.view();
+    let (instances, palette) = h.scene.compute.read_bones(&h.device, &h.queue);
+    let (mut worst, mut entities, mut bones, mut clips, mut longest) = (0.0f32, 0, 0, 0, 0);
+    let mut scratch = Scratch::default();
+    for (e, before) in drawn.pairs() {
+        let ops = drawn.ops(e);
+        // (Posed where its first level is loaded: that one draws here.)
+        let Some(m) = models.ready(e.mesh).filter(|m| !ops.is_empty() && !m.skeleton.is_empty()) else { continue };
+        let slot = h.scene.compute.slot_of(e.id).expect("a slot") as usize;
+        let base = instances[slot].bits[0];
+        assert_ne!(base, super::frame_compute::NONE, "entity {} has pose ops and a skeleton, but no run of the palette", e.id);
+        let ops_before = drawn.ops_before(before);
+        let mut cpu = Vec::new();
+        evaluate(&m.skeleton, ops.iter().map(|op| interpolate(op, ops_before, drawn.alpha)), |c| models.clip_for(e.mesh, c), &mut scratch, &mut cpu);
+        if ops.iter().any(|op| matches!(op.op, crate::engine::snapshot::PoseOp::Clip { clip, .. } if models.clip_for(e.mesh, clip).is_some())) {
+            clips += 1;
+        }
+        for (b, want) in cpu.iter().enumerate() {
+            let got = palette[base as usize + b];
+            // (Translations are tens of units; a hidden bone's rotation
+            // part is a millionth.)
+            let size = want.iter().flatten().fold(1e-3f32, |m, v| m.max(v.abs()));
+            for r in 0..3 {
+                for c in 0..4 {
+                    let d = (got[r][c] - want[c][r]).abs() / size.max(1.0);
+                    assert!(d < 2e-3, "entity {} (mesh {}) bone {b} of {}: row {r} is {:?}, the CPU's column entries {:?}; ops {ops:?}", e.id, e.mesh, cpu.len(), got[r], [want[0][r], want[1][r], want[2][r], want[3][r]]);
+                    worst = worst.max(d);
+                }
+            }
+        }
+        entities += 1;
+        bones += cpu.len();
+        longest = longest.max(cpu.len());
+    }
+    (worst, entities, bones, clips, longest)
+}
+
+/// The GPU poses bones as the CPU does: turrets aimed off to the side (aim
+/// manipulators), walkers mid-stride (walk clips, blended between two ticks
+/// and across the loop's end), radars spinning (rotators), partway between
+/// two ticks.
+#[test]
+fn gpu_poses_match_the_cpu_evaluator() {
+    let Some(mut h) = Harness::new(Some("dev/scenes/visual/animation.lua"), false, None) else { return };
+    h.ticks(20);
+    h.settle();
+    let mut most_clips = 0;
+    for alpha in [1.0, 0.35, 0.0, 0.7] {
+        h.scene.fixed_alpha = Some(alpha);
+        h.world.fixed_blend = Some(alpha);
+        h.ticks(7);
+        h.settle();
+        let (worst, entities, bones, clips, _) = gpu_vs_cpu_poses(&h);
+        eprintln!("gpu poses at alpha {alpha}: {entities} entities, {bones} bones, {clips} playing clips, worst difference {worst:.2e}");
+        assert!(entities >= 8, "the scene's tanks, walkers and radars are posed: {entities}");
+        most_clips = most_clips.max(clips);
+    }
+    assert!(most_clips >= 2, "the walkers' clips are loaded and bound: {most_clips}");
+    // (A turning dish or a walking leg changes a record or two of its
+    // block a tick: those went up through the scatter pass.)
+    let scattered = h.scene.table.as_ref().expect("no job running").scattered_uploads();
+    assert!(scattered > 0, "changed op records were scattered into place");
+}
+
+/// Every unit in the game, posed by the GPU as the CPU poses it: every
+/// skeleton (the longest, the Continental's 120 bones, among them) and
+/// whatever each blueprint's script does to its bones at rest (hidden
+/// bones, idle animations, spinning dishes).
+#[test]
+fn gpu_poses_match_the_cpu_evaluator_for_every_unit() {
+    let Some(mut h) = Harness::heavy(Some("dev/scenes/visual/all_units.lua"), false, Some("/maps/SCMP_040/SCMP_040_scenario.lua")) else { return };
+    h.scene.fixed_alpha = Some(0.5);
+    h.world.fixed_blend = Some(0.5);
+    h.ticks(30);
+    h.settle();
+    h.ticks(3);
+    h.settle();
+    let unloaded = h.scene.unloaded_meshes();
+    assert!(unloaded.len() < 20, "{} meshes never loaded: {:?}", unloaded.len(), &unloaded[..unloaded.len().min(10)]);
+    let (worst, entities, bones, clips, longest) = gpu_vs_cpu_poses(&h);
+    eprintln!("gpu poses, every unit: {entities} entities, {bones} bones, {clips} playing clips, the longest skeleton {longest} bones, worst difference {worst:.2e}");
+    assert!(entities >= 300, "every unit with pose ops: {entities}");
+    assert!(longest >= 100, "the longest skeleton is posed: {longest}");
+}
+
+/// The mesh passes' indirect arguments stay inside the family's run of the
+/// list whatever the counts they are made from say (`mesh_compute.wesl`
+/// `bucket_args`): an end before the start draws nothing (the subtraction
+/// would wrap to ~4e9 instances, a draw no GPU finishes: the hang seen on
+/// an Adreno X1-45), an end past the run draws the run, a run outside the
+/// order draws nothing, and a level placed after a garbled one starts at
+/// the run's end at most.
+#[test]
+fn gpu_mesh_args_are_clamped_to_their_run() {
+    use super::frame_compute::{asset, AssetRow, FamilyRow, FrameCompute, LEVELS, MESH_LISTS, NONE};
+    let Some((device, queue, errors)) = device() else { return };
+    let compute = FrameCompute::new(&device);
+    // 128 entries (5 words: one spare), one world view.
+    let (entries, words) = (128u32, 5u32);
+    // (run start, run length) per family; family 4 has two levels.
+    let runs = [[0, 10], [10, 30], [120, 20], [40, 30], [80, 40]];
+    let family = |assets: &[u32]| FamilyRow { cutoffs: [1e9; 4], assets: std::array::from_fn(|l| assets.get(l).copied().unwrap_or(assets[0])), meta: [assets.len() as u32, NONE, 0, 0], past: [1e9; 4] };
+    let families = [family(&[0]), family(&[1]), family(&[2]), family(&[3]), family(&[4, 5])];
+    let ticks: Vec<[u32; 4]> = runs.iter().map(|r| [r[0], r[1], NONE, 0]).collect();
+    let row = |family: u32, level: u32| AssetRow { index_count: 36, flags: asset::READY | level << 16, radius: 1.0, family, ..Default::default() };
+    let assets = [row(0, 0), row(1, 0), row(2, 0), row(3, 0), row(4, 0), row(4, 1)];
+    let lists = MESH_LISTS as u32 * LEVELS as u32;
+    let mut bits = vec![0u32; ((lists + 1) * words) as usize];
+    let mut counts = vec![0u32; (lists * words) as usize];
+    // List 0, level 0: the first 10 entries (family 0's run) in.
+    bits[0] = 0x3ff;
+    // Garbage counts: list 0 level 0 says 0 before word 1 (an end before
+    // family 1's start) and 5000 before word 3 (past family 4's run);
+    // list 1 level 0 says 1000 before word 2 (past family 3's run).
+    counts[3] = 5000;
+    counts[(LEVELS as u32 * words + 2) as usize] = 1000;
+    let args = compute.run_mesh_args(&device, &queue, [entries, words, 1, assets.len() as u32], &families, &ticks, &assets, &bits, &counts);
+    errors.check();
+    // (first instance, instance count) of an asset in a list.
+    let at = |list: u32, a: usize| {
+        let i = (list as usize * assets.len() + a) * 5;
+        (args[i + 4], args[i + 1])
+    };
+    assert_eq!(at(0, 0), (0, 10), "family 0, list 0: its run's 10 entries");
+    assert_eq!(at(0, 1), (10, 0), "family 1, list 0: an end before the start draws nothing");
+    assert_eq!(at(0, 2), (0, 0), "family 2: a run past the order draws nothing");
+    assert_eq!(at(1, 3), (entries + 40, 30), "family 3, list 1: an end past the run draws the run");
+    assert_eq!(at(0, 4), (80, 40), "family 4 level 0, list 0: an end past the run draws the run");
+    assert_eq!(at(0, 5), (120, 0), "family 4 level 1, list 0: placed after a garbled level, at the run's end");
+    for list in 0..MESH_LISTS as u32 {
+        for (a, row) in assets.iter().enumerate() {
+            let [start, len] = runs[row.family as usize];
+            let (first, n) = at(list, a);
+            assert!(n <= len, "list {list} asset {a}: {n} instances, the run has {len}");
+            if n > 0 {
+                assert!(first >= list * entries + start && first + n <= list * entries + start + len, "list {list} asset {a}: {first}+{n} outside the run");
+            }
+        }
+    }
+}
+
+/// What the GPU's mesh passes list for a view is what the CPU's rule says
+/// the view draws (`scene::mesh_shown`: sighting, the family's levels of
+/// detail, the frustum), each bucket in entity order; the props are among
+/// them (their rows are written when they change); and a sun shadow
+/// cascade's casters are in its column, on screen or not.
+#[test]
+fn gpu_mesh_lists_match_the_cpu_rule() {
+    use super::frame_compute::MAIN_LIST;
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    // Units of two armies, some on the move, among the map's trees.
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local ids = {'uel0201', 'uea0102', 'ueb1101', 'uel0105', 'uel0001', 'uea0203'}
+            for i = 0, 29 do
+                local x, z = 600 + math.mod(i, 6) * 25, 330 + math.floor(i / 6) * 20
+                local u = CreateUnitHPR(ids[math.mod(i, 6) + 1], i < 18 and 'ARMY_1' or 'ARMY_2', x, GetTerrainHeight(x, z), z, 0, 0.3 * i, 0)
+                u:SetFireState(1)
+                if math.mod(i, 4) == 0 then IssueMove({ u }, Vector(x + 40, GetTerrainHeight(x + 40, z), z + 10)) end
+            end
+            -- (Enough that the lists' counts span several blocks of words.)
+            for i = 0, 699 do
+                local x, z = 560 + math.mod(i, 40) * 5, 420 + math.floor(i / 40) * 5
+                local u = CreateUnitHPR(ids[math.mod(i, 4) + 1], math.mod(i, 2) == 0 and 'ARMY_2' or 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0)
+                u:SetFireState(1)
+            end
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(3);
+    h.settle();
+    h.scene.record_all_bones = false;
+    h.scene.fixed_alpha = Some(0.4);
+    h.world.fixed_blend = Some(0.4);
+    h.settings.shadows = true;
+    let mut most = (0, 0, 0);
+    for zoom in [30.0f32, 80.0, 200.0, 420.0, 1200.0] {
+        if let Some(c) = h.world.camera_mut() {
+            c.target = Vec3::new(660.0, 18.0, 370.0);
+            c.zoom = zoom;
+        }
+        h.ticks(2);
+        h.settle();
+        let lists = h.scene.compute.read_meshes(&h.device, &h.queue);
+        let drawn = h.scene.drawn().expect("a tick");
+        let models = h.scene.stage.models.view();
+        let sights = h.scene.sights();
+        // (Slot -> entity; a prop's slot is no entity's.)
+        let slot_of: std::collections::HashMap<u32, u32> = drawn.latest.entities.iter().map(|e| (h.scene.compute.slot_of(e.id).expect("a slot"), e.id)).collect();
+        let main = &lists[0][MAIN_LIST];
+        // Each bucket in entity order, each entity drawn once.
+        let mut last: Option<(u32, u32)> = None;
+        for &(slot, asset) in main {
+            let Some(&id) = slot_of.get(&slot) else { continue };
+            if let Some((a, before)) = last.filter(|l| l.0 == asset) {
+                assert!(before < id, "zoom {zoom}: mesh {a}'s instances are in entity order ({before} before {id})");
+            }
+            last = Some((asset, id));
+        }
+        let mut gpu: Vec<u32> = main.iter().filter_map(|(slot, _)| slot_of.get(slot).copied()).collect();
+        gpu.sort_unstable();
+        assert!(gpu.windows(2).all(|w| w[0] != w[1]), "zoom {zoom}: an entity is listed twice");
+        // The CPU's rule, with slack either way at the frustum's edge and
+        // the LOD cutoffs.
+        let (mut must, mut may) = (Vec::new(), Vec::new());
+        for (e, before) in drawn.pairs() {
+            let blended = drawn.blend(e, before);
+            if super::scene::mesh_shown(&blended, e.position, &models, &sights, false, -0.5) {
+                must.push(e.id);
+            }
+            if super::scene::mesh_shown(&blended, e.position, &models, &sights, false, 0.5) {
+                may.push(e.id);
+            }
+        }
+        for id in &must {
+            assert!(gpu.binary_search(id).is_ok(), "zoom {zoom}: entity {id}'s mesh draws by the CPU's rule, and isn't in the GPU's list");
+        }
+        for id in &gpu {
+            assert!(may.binary_search(id).is_ok(), "zoom {zoom}: entity {id} is in the GPU's list, and doesn't draw by the CPU's rule");
+        }
+        // The props: as many as the rule says, give or take its slack.
+        let props = main.iter().filter(|(slot, _)| !slot_of.contains_key(slot)).count();
+        let frame = h.scene.frame_entities();
+        let count = |grow: f32| frame.iter().filter(|p| p.kind == crate::engine::snapshot::ViewKind::Prop && drawn.latest.entities.binary_search_by_key(&p.id, |e| e.id).is_err() && super::scene::mesh_shown(p, p.position, &models, &sights, false, grow)).count();
+        assert!(count(-0.5) <= props && props <= count(0.5), "zoom {zoom}: {props} props drawn, the rule says {} to {}", count(-0.5), count(0.5));
+        // Shadow casters: each within its cascade's column.
+        let casters = h.scene.shadow_caster_counts(&h.device, &h.queue);
+        eprintln!("gpu mesh lists at zoom {zoom}: {} entities and {props} props drawn ({} to {} by the rule), casters per cascade {casters:?}", gpu.len(), must.len(), may.len());
+        most = (most.0.max(gpu.len()), most.1.max(props), most.2.max(casters.iter().sum::<u32>()));
+        if zoom == 1200.0 {
+            assert!(gpu.is_empty(), "zoomed out past every unit's last cutoff none draws: {}", gpu.len());
+        }
+    }
+    assert!(most.0 >= 5 && most.1 >= 20 && most.2 > 0, "units, props and shadow casters were drawn at some zoom: {most:?}");
+}
+
+/// Projectiles show as strategic icons zoomed out past moho's
+/// `UI_StrategicProjectileLOD`, under the units' icons, from the entity
+/// table's icon lists; nearer than that they don't.
+#[test]
+fn projectile_icons_are_listed_zoomed_out() {
+    let Some(mut h) = Harness::new(Some("tests/scenarios/fatboy.lua"), false, None) else { return };
+    h.scene.record_all_bones = false;
+    let icon = |h: &Harness, e: &crate::engine::snapshot::EntityView| e.kind == crate::engine::snapshot::ViewKind::Projectile && h.input.overlays.projectile_icons.get(e.blueprint as usize).cloned().flatten().is_some_and(|i| i.texture.is_some() || i.size > 0.0);
+    // Until shots with an icon are in the air.
+    let mut flying = Vec::new();
+    for _ in 0..400 {
+        h.ticks(1);
+        flying = h.scene.latest.as_ref().expect("a tick").entities.iter().filter(|e| icon(&h, e)).map(|e| (e.id, e.position)).collect();
+        if flying.len() >= 2 {
+            break;
+        }
+    }
+    assert!(flying.len() >= 2, "the Fatboy's shells are in the air");
+    for (zoom, shown) in [(300.0f32, true), (100.0, false)] {
+        if let Some(c) = h.world.camera_mut() {
+            c.target = Vec3::from_array(flying[0].1);
+            c.zoom = zoom;
+        }
+        h.frame();
+        let icons = h.shown_icons();
+        let first = icons[0].first().copied();
+        let listed = flying.iter().filter(|(id, _)| icons[0].contains(id)).count();
+        if shown {
+            assert!(listed >= 1, "zoom {zoom}: the shells' icons are listed: {:?}", icons[0]);
+            assert!(flying.iter().any(|(id, _)| Some(*id) == first), "zoom {zoom}: under the units' icons (first in draw order): {:?}", icons[0]);
+        } else {
+            assert_eq!(listed, 0, "zoom {zoom}: nearer than the projectiles' icon zoom");
+        }
+    }
+}
+
+/// The particle pool and its order, on the GPU (`Particles::check_pool`).
+#[test]
+fn particles_are_pooled_in_runs_freed_together() {
+    let Some((device, queue, _errors)) = device() else { return };
+    super::particles::Particles::check_pool(&device, &queue);
+}
+
+/// A device of the test's own to lose: its errors are counted, not a
+/// failure (every call on a lost device is one).
+fn device_to_lose() -> Option<(wgpu::Device, wgpu::Queue, Arc<std::sync::atomic::AtomicU32>)> {
+    let (_, adapter) = pollster::block_on(rts_core_engine::hardware::windowless_adapter()).ok()?;
+    let descriptor = wgpu::DeviceDescriptor {
+        label: Some("render tests: a device to lose"),
+        required_features: super::required_features(&adapter) | super::gpu_prof::features(&adapter, false),
+        required_limits: super::required_limits(&adapter),
+        ..Default::default()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).ok()?;
+    let errors = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = errors.clone();
+    device.on_uncaptured_error(Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+    }));
+    Some((device, queue, errors))
+}
+
+/// Loses `device` as a driver reset does, for this test's thread: wgpu
+/// destroys its buffers once its queue is empty.
+fn lose(device: &wgpu::Device) {
+    device.destroy();
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    super::LOST_HERE.set(true);
+}
+
+/// The crash of the report (a Windows driver reset mid-game): the GPU
+/// timing's readback was mapped when the device went, and reading it
+/// panicked ("Buffer with 'GPU timing: readback' label has been
+/// destroyed"). A lost device's readbacks are skipped.
+#[test]
+fn a_lost_devices_readbacks_are_skipped() {
+    let Some((device, queue, _errors)) = device_to_lose() else { return };
+    // A timed frame, its readback mapped.
+    let mut prof = super::gpu_prof::GpuProfiler::new(&device, &queue, false);
+    if let Some(prof) = prof.as_mut() {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        prof.begin_frame();
+        prof.start_bracket(&mut encoder);
+        prof.end_bracket(&mut encoder);
+        prof.resolve(&mut encoder);
+        queue.submit([encoder.finish()]);
+        prof.after_submit();
+    }
+    // And a plain readback, as a saved frame's.
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("test: readback"), size: 256, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("mapped"));
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    assert!(super::mapped(&buffer).is_some(), "a live device's readback is read");
+    lose(&device);
+    // wgpu's own call panics now; ours reads nothing.
+    assert!(super::guarded(|| drop(buffer.slice(..).get_mapped_range())).is_none(), "wgpu no longer panics on a lost device's mapped range: `render::mapped` may be simpler now");
+    assert!(super::mapped(&buffer).is_none());
+    if let Some(prof) = prof.as_mut() {
+        prof.collect(&device);
+        // (And the frames after it.)
+        prof.begin_frame();
+        prof.collect(&device);
+    }
+    // A background load on it gives up instead of ending the process.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let lost_device = device.clone();
+    rayon::spawn(move || {
+        super::LOST_HERE.set(true);
+        let made = super::guarded(|| {
+            use wgpu::util::DeviceExt;
+            lost_device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("test: made on a lost device"), contents: &[0; 64], usage: wgpu::BufferUsages::VERTEX })
+        });
+        super::LOST_HERE.set(false);
+        let _ = tx.send(made.is_some());
+    });
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the load came back");
+    super::LOST_HERE.set(false);
+}
+
+/// A lost device's scene is made again from nothing (`recovery.rs`): a
+/// device, an empty scene, and the sim asked to send again what it sends a
+/// scene once (`DebugRequest::resync`). The new scene draws what the lost
+/// one drew: the terrain and its textures, the props, the units.
+#[test]
+fn a_scene_made_again_draws_what_the_lost_one_drew() {
+    let Some(mut h) = Harness::new(None, false, None) else { return };
+    h.engine
+        .sim_lua()
+        .load(
+            r#"
+            local ids = {'uel0201', 'uel0202', 'uel0303', 'uel0105', 'uel0101'}
+            for i = 0, 9 do
+                local x, z = 660 + math.mod(i, 5) * 4, 360 + math.floor(i / 5) * 5
+                local u = CreateUnitHPR(ids[math.mod(i, 5) + 1], 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0.3 * i, 0)
+                u:SetFireState(1)
+            end
+            "#,
+        )
+        .exec()
+        .expect("spawn");
+    h.ticks(3);
+    h.settle();
+    h.ticks(1);
+    h.scene.record_all_bones = false;
+    h.scene.frozen_time = Some(0.0);
+    if let Some(c) = h.world.camera_mut() {
+        c.target = Vec3::new(668.0, 18.0, 366.0);
+        c.zoom = 55.0;
+    }
+    h.frame();
+    h.settle();
+    let (w, ht) = (480, 270);
+    let before = render_rgba(&mut h, w, ht);
+    // The device goes, and everything made on it: another, with a scene
+    // that has nothing in it.
+    let (device, queue, errors) = device().expect("a second device");
+    let mut scene = Scene::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm, 640, 480);
+    scene.fixed_alpha = Some(1.0);
+    scene.frozen_time = Some(0.0);
+    scene.set_mip_skip(TEST_MIP_SKIP);
+    drop(std::mem::replace(&mut h.scene, scene));
+    drop((std::mem::replace(&mut h.device, device), std::mem::replace(&mut h.queue, queue)));
+    drop(std::mem::replace(&mut h.gpu_errors, errors));
+    h.world.scene_started_over();
+    // A snapshot made before the sim hears of it brings only changes,
+    // which the new scene couldn't place: it isn't handed on.
+    h.ticks(1);
+    assert!(h.scene.vfs().is_none(), "the new scene was handed a snapshot of changes");
+    // The sim's next one brings everything again.
+    h.request.lock().expect("request").resync = true;
+    h.ticks(2);
+    assert!(h.scene.vfs().is_some(), "the snapshot after a resync request carries the file system");
+    assert!(!h.request.lock().expect("request").resync, "the request is taken once");
+    h.settle();
+    let after = render_rgba(&mut h, w, ht);
+    let tolerance = super::golden::Tolerance::SCENE;
+    let d = super::golden::difference(&after, &before, tolerance.off_by);
+    assert!(d.within(tolerance), "the scene made again draws another picture: {d:?}");
+    // (And it is a picture: not the empty scene's clear colour.)
+    let first = &after[..4];
+    let varied = after.chunks_exact(4).filter(|p| *p != first).count() as f64 / (after.len() / 4) as f64;
+    assert!(varied > 0.5, "the scene made again draws nothing ({varied:.2} of its pixels differ from the first)");
 }

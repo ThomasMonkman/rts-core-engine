@@ -10,15 +10,28 @@
 //! controls become a draw list the renderer batches into one draw call,
 //! as SupCom does (one texture atlas for the whole interface).
 
+pub mod armies;
+pub mod build_template;
+pub mod callbacks;
 pub mod clipboard;
 pub mod controls;
 pub mod cursor;
+pub mod decals;
 mod engine_stats;
 pub mod fonts;
+pub mod gc_handle;
+pub mod input;
+pub mod keymap;
 pub mod movie;
 pub mod net_lobby;
+pub mod orders;
+pub mod overlays;
+pub mod player_bot;
+mod predicted;
 pub mod prefs;
 pub mod replay;
+pub mod selection;
+pub mod session;
 pub mod shapes;
 pub mod signatures;
 pub mod sound;
@@ -27,6 +40,9 @@ pub mod user_api;
 pub mod world_draw;
 pub mod world_mesh;
 pub mod world_pick;
+mod world_units;
+
+pub use world_units::UiWorld;
 
 use std::sync::{Arc, RwLock};
 
@@ -36,6 +52,7 @@ use crate::engine::api;
 use crate::lua_api::lua_fn;
 use crate::engine::lua::script_cache::ScriptCache;
 use crate::engine::vfs::Vfs;
+use predicted::PredictedOrders;
 
 /// User-layer moho classes and their bases (FAF's `/engine/User/*.lua`).
 pub const USER_CLASSES: &[(&str, &[&str])] = &[
@@ -93,6 +110,10 @@ pub struct UnitInfo {
     pub work: f32,
     /// Its shield's health, 0..1 (0: none): `GetShieldRatio`.
     pub shield: f32,
+    /// Its economy a second (`GetEconData`, the snapshot's
+    /// `DebugData::econ`): zeros for none, or for a unit whose economy the
+    /// player doesn't see.
+    pub econ: [f32; 6],
     /// Selected units' details (`None`: not known).
     pub detail: Option<crate::engine::snapshot::UnitDetail>,
 }
@@ -112,6 +133,7 @@ impl UnitInfo {
             work: e.work,
             // (The view's -1 for none: the getter's 0.)
             shield: e.shield.max(0.0),
+            econ: [0.0; 6],
             detail: None,
         }
     }
@@ -130,10 +152,30 @@ pub struct UiOrder {
     pub clear: bool,
     /// A setting rather than an order.
     pub toggle: Option<crate::engine::sim::input::Toggle>,
-    /// Script orders: the order table's string fields, by key.
-    pub script: Vec<(String, String)>,
+    /// Script orders: the order table.
+    pub script: Option<crate::engine::sim::lua_data::LuaData>,
     /// A `SimCallback` (and the selection it carries in `units`).
     pub callback: Option<crate::engine::sim::input::SimCallback>,
+    /// The `CreateUnit` console command: a unit to make.
+    pub spawn: Option<UiSpawn>,
+    /// A ground order's point (`IssueCommand`'s position): its target.
+    pub position: Option<[f32; 3]>,
+}
+
+/// [`UiOrder::command`] of a build mode click at a ground point
+/// (`__engine_build_click`, the player bot's): its `blueprint` at
+/// `position`, snapped as build mode's ghost is, for `units`.
+pub const BUILD_CLICK: &str = "BuildClick";
+
+/// A unit the `CreateUnit` console command asks the sim to make (with
+/// cheats on).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiSpawn {
+    pub blueprint: String,
+    /// The army, 1-based.
+    pub army: u32,
+    /// The ground point.
+    pub position: [f32; 3],
 }
 
 /// The command kind of a `UNITCOMMAND_*` / `RULEUCC_*` / bare order name.
@@ -178,23 +220,42 @@ pub fn command_kind(name: &str) -> Option<crate::engine::sim::command::CommandKi
     })
 }
 
-/// The units the interface can look up but hasn't been sent (moho's
-/// `GetUnitById` answers for any unit the player knows): the latest frame's,
-/// sorted by id, refreshed each beat.
-#[derive(Default)]
-struct UiWorld(Vec<UnitInfo>);
-
 /// The map's deposits, for `GetDepositsAroundPoint`.
 struct UiDeposits(Arc<Vec<(u8, f64, f64, f64)>>);
 
-/// Units with orders (sorted), for `GetIdleEngineers` / `GetIdleFactories`.
+/// The player bot's build ghosts (`__engine_placement`), by the focus army
+/// that asked (each seat of `--player-bot-seats all` has its own): the
+/// spots it asked about since the driver last took them, and the sim's
+/// answers to the last spots taken (blueprint, the spot as asked, allowed).
 #[derive(Default)]
-struct UiBusy(Vec<u32>);
+struct GhostChecks(std::collections::BTreeMap<i64, ArmyGhostChecks>);
 
-/// Units that can't be selected (sorted): cargo in a transport, units still
-/// being built inside their factory. `UISelectionByCategory` skips them.
 #[derive(Default)]
-struct UiUnselectable(Vec<u32>);
+struct ArmyGhostChecks {
+    asked: Vec<(String, [f32; 3])>,
+    answers: Vec<(String, [f32; 3], bool)>,
+}
+
+/// `--player-bot-seats all`: each seat army's view of the other armies'
+/// units, from the sim (`Snapshot::sightings`), for `__engine_sightings`
+/// while the interface acts as that army. Present only in that mode: the
+/// interface is then an observer, and its world shows every unit.
+#[derive(Default)]
+struct SeatSightings(std::collections::BTreeMap<u32, Arc<Vec<crate::engine::snapshot::SeatSighting>>>);
+
+/// Spots `__engine_placement` asks about at once (the sim checks each one
+/// with each snapshot until asked others).
+const GHOST_CHECKS_MAX: usize = 16;
+
+/// The units the interface holds a data table for (`__engine_unit_data`:
+/// selected, or looked up), and the beat their basics were last written
+/// for. A held unit's basics are written again when Lua next reads them
+/// in a later beat (`units.lua`'s `d`), not every beat for every unit.
+#[derive(Default)]
+struct HeldUnits {
+    ids: std::collections::BTreeSet<u32>,
+    beat: u64,
+}
 
 /// What `UISelectionByCategory` needs of the renderer's view this frame
 /// ([`UserVm::set_select_scope`]): whether a point is on screen
@@ -240,6 +301,8 @@ fn avatar_priority(lua: &Lua, blueprint: &str) -> LuaResult<Option<i64>> {
 #[derive(crate::lua_api::LuaTable)]
 #[lua(name = "EngineUnitData", write_only)]
 struct UnitBasics<'a> {
+    /// The beat these were written for ([`HeldUnits`]).
+    stamp: u64,
     bp: &'a str,
     army: u32,
     /// 0..1.
@@ -266,20 +329,74 @@ fn write_unit_basics(lua: &Lua, data: &LuaTable, u: &UnitInfo) -> LuaResult<(Lua
     let (t, fresh) = match data.raw_get::<Option<LuaTable>>(u.id)? {
         Some(t) => (t, false),
         None => {
-            let t = lua.create_table_with_capacity(0, 11)?;
+            let t = lua.create_table_with_capacity(0, 12)?;
             data.raw_set(u.id, t.clone())?;
             (t, true)
         }
     };
+    let stamp = {
+        let mut held = lua.app_data_mut::<HeldUnits>();
+        let held = held.as_mut().ok_or_else(|| LuaError::runtime("no held units"))?;
+        held.ids.insert(u.id);
+        held.beat
+    };
     let [x, y, z] = u.position;
-    UnitBasics { bp: &u.blueprint, army: u.army, health: u.health, max_health: u.max_health, build_rate: u.build_rate, build: u.build, x, y, z, work: u.work, shield: u.shield }.write_into(lua, &t)?;
+    UnitBasics { stamp, bp: &u.blueprint, army: u.army, health: u.health, max_health: u.max_health, build_rate: u.build_rate, build: u.build, x, y, z, work: u.work, shield: u.shield }.write_into(lua, &t)?;
+    write_unit_econ(lua, &t, u.econ)?;
     Ok((t, fresh))
+}
+
+/// `GetEconData`'s names, in [`UnitInfo::econ`]'s order.
+const ECON_KEYS: [&str; 6] = ["massConsumed", "energyConsumed", "massProduced", "energyProduced", "massRequested", "energyRequested"];
+
+/// A unit's economy into its data table's `econ` (units.lua's
+/// `GetEconData`): none for zeros (the getter's default), a new table only
+/// when it changed (Lua may hold the old one), so most units cost one read.
+fn write_unit_econ(lua: &Lua, t: &LuaTable, econ: [f32; 6]) -> LuaResult<()> {
+    let old = t.raw_get::<Option<LuaTable>>("econ")?;
+    if econ == [0.0; 6] {
+        if old.is_some() {
+            t.raw_set("econ", LuaNil)?;
+        }
+        return Ok(());
+    }
+    if let Some(old) = old {
+        let mut same = true;
+        for (k, v) in ECON_KEYS.iter().zip(econ) {
+            if old.raw_get::<Option<f32>>(*k)? != Some(v) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return Ok(());
+        }
+    }
+    let e = lua.create_table_with_capacity(0, 6)?;
+    for (k, v) in ECON_KEYS.iter().zip(econ) {
+        e.raw_set(*k, v)?;
+    }
+    t.raw_set("econ", e)
 }
 
 /// The details last written into each unit's data table
 /// ([`UserVm::update_units`]): a part's Lua tables (its queue, economy,
 /// stats, ...) are only made again when that part changed. A big selection
 /// is thousands of units whose details mostly stay put from beat to beat.
+/// A selection announced before the sim's details of its units came (they
+/// come a snapshot after the selection; moho has them at once): the
+/// selection it replaced, and which of its units' details have come since.
+/// Once all have, a change they bring to the command data is announced as
+/// the new selection again, not as a refresh of it, so FAF picks the
+/// construction panel's tab from the real data (an upgrading extractor:
+/// its selection tab, `probe_rf_visual2` `mex-sel-m2-live`) rather than
+/// keeping the tab the guess opened.
+struct AwaitingDetails {
+    old: Vec<u32>,
+    ids: Vec<u32>,
+    seen: std::collections::BTreeSet<u32>,
+}
+
 #[derive(Default)]
 struct WrittenDetails(std::collections::BTreeMap<u32, crate::engine::snapshot::UnitDetail>);
 
@@ -291,14 +408,58 @@ struct FrameRate {
     elapsed: f32,
 }
 
-/// Units whose queue holds an order predicted at issue
-/// ([`UserVm::command_issued`]), by when (interface seconds): the sim's
-/// queue replaces it when it changes, or after 2 s if it never does.
+/// Writes `queue` as unit data `t`'s command queue; whether its upgrades
+/// changed.
+fn write_queue(lua: &Lua, t: &LuaTable, queue: &[predicted::Order]) -> LuaResult<bool> {
+    let q = lua.create_table_with_capacity(queue.len(), 0)?;
+    for (i, (kind, bp, count, at)) in queue.iter().enumerate() {
+        let c = lua.create_table_with_capacity(0, 6)?;
+        let name = crate::engine::sim::command::CommandKind::from_u8(*kind).map_or("None".to_string(), |k| format!("{k:?}"));
+        c.raw_set("type", name)?;
+        c.raw_set("ID", i + 1)?;
+        if let Some(bp) = bp {
+            c.raw_set("blueprintId", bp.as_str())?;
+        }
+        c.raw_set("count", *count)?;
+        c.raw_set("x", at[0])?;
+        c.raw_set("y", at[1])?;
+        c.raw_set("z", at[2])?;
+        q.raw_set(i + 1, c)?;
+    }
+    t.raw_set("queue", q)?;
+    let upgrade = crate::engine::sim::command::CommandKind::Upgrade as u8;
+    let upgrades: Vec<String> = queue.iter().filter(|(k, ..)| *k == upgrade).filter_map(|(_, bp, ..)| bp.clone()).collect();
+    let old: Option<Vec<String>> = t.raw_get("upgrades")?;
+    let changed = old.unwrap_or_default() != upgrades;
+    if changed {
+        t.raw_set("upgrades", upgrades)?;
+    }
+    Ok(changed)
+}
+
+/// The local commands the sim has run as of the snapshot the units' data
+/// comes from (`Snapshot::local_acked`).
 #[derive(Default)]
-struct PredictedOrders(std::collections::BTreeMap<u32, f64>);
+struct OrdersAcked(u64);
+
+/// How the economy overlay looks (the game's `EconOverlayParams`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EconOverlay {
+    /// Text colours for a gain and a drain.
+    pub positive: [f32; 4],
+    pub negative: [f32; 4],
+    /// The backing's left, middle (stretched) and right pieces.
+    pub textures: [Option<String>; 3],
+    pub font: String,
+    /// Interface pixels.
+    pub font_size: f32,
+    /// The mass and energy lines' tops, from the backing's top.
+    pub mass_top: f32,
+    pub energy_top: f32,
+}
 
 /// A camera move the interface asked for.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CameraRequest {
     /// The camera it is for (`None`: the main one, `WorldCamera`).
     pub camera: Option<String>,
@@ -323,6 +484,13 @@ pub struct CameraRequest {
     /// `SnapTo` / `MoveTo` / `RestoreSettings`' orientation: heading and
     /// pitch, radians (moho's camera holds them from then on).
     pub rotation: Option<(f32, f32)>,
+    /// `UseGameClock` (true) / `UseSystemClock` (false): the clock the
+    /// camera times its moves and spin on.
+    pub game_clock: Option<bool>,
+    /// `EnableEaseInOut` (true) / `DisableEaseInOut` (false).
+    pub ease: Option<bool>,
+    /// `Spin(headingRate, zoomRate)`: turns a second, zoom a second.
+    pub spin: Option<(f32, f32)>,
 }
 
 /// A world camera as the interface reads it (`GetCamera(name)`'s zoom,
@@ -338,6 +506,9 @@ pub struct CameraState {
     pub pitch: f32,
     /// Radians about the vertical: pi faces north (moho's `Heading`).
     pub heading: f32,
+    /// A timed move is under way or waiting to start (`WaitFor(camera)`
+    /// waits for it to end).
+    pub moving: bool,
 }
 
 /// An active range overlay filter (`SetOverlayFilter` / `SetOverlayFilters`,
@@ -400,6 +571,7 @@ impl UserVm {
     /// load without compiling again.
     pub fn with_cache(vfs: Arc<RwLock<Vfs>>, cache: Arc<ScriptCache>) -> LuaResult<Self> {
         let lua = Lua::new();
+        crate::engine::lua::fast_builtins::enable(&lua);
         lua.set_compiler(crate::engine::lua::script_cache::compiler());
         lua.set_app_data(fonts::Fonts::new(vfs.clone()));
         // The process's audio (windowed runs install one), else silence.
@@ -441,6 +613,16 @@ impl UserVm {
         api::spec_footprints::register_safe(&lua)?;
         api::categories::register(&lua)?;
         user_api::register(&lua)?;
+        session::register(&lua)?;
+        orders::register(&lua)?;
+        overlays::register(&lua)?;
+        decals::register(&lua)?;
+        keymap::register(&lua)?;
+        build_template::register(&lua)?;
+        selection::register(&lua)?;
+        armies::register(&lua)?;
+        input::register(&lua)?;
+        engine_stats::register(&lua)?;
         api::core::register(&lua)?;
         world_pick::register(&lua)?;
         world_draw::register(&lua)?;
@@ -460,17 +642,40 @@ impl UserVm {
         replay::register(&lua)?;
         user_api::register_method_stubs(&lua)?;
         lua.set_app_data(UiWorld::default());
+        lua.set_app_data(HeldUnits::default());
         lua.set_app_data(DamagedUnits::default());
+        lua.set_app_data(GhostChecks::default());
         lua_fn!(&lua, global_raw,
-            /// `GetUnitById`'s fallback (units.lua): a unit of the latest frame
-            /// the interface has no data for yet.
+            /// `GetUnitById`'s fallback (units.lua): a unit of the latest
+            /// snapshot the interface has no data for yet, its data made now.
             #[lua(internal)]
             __engine_find_unit = |lua, id: u32| {
-                let found = lua.app_data_ref::<UiWorld>().and_then(|w| w.0.binary_search_by_key(&id, |u| u.id).ok().map(|i| w.0[i].clone()));
+                let found = lua.app_data_ref::<UiWorld>().and_then(|w| w.unit(id));
                 let Some(u) = found else { return Ok(false) };
                 let data: LuaTable = lua.globals().raw_get("__engine_unit_data")?;
                 write_unit_basics(lua, &data, &u)?;
                 Ok(true)
+            })?;
+        lua_fn!(&lua, global_raw,
+            /// A held unit's basics, written in an earlier beat, are read
+            /// (units.lua's `d`): written again from this beat's snapshot
+            /// while it is still an interface unit. A selected unit that is
+            /// gone keeps its last (the beat drops held units once they're
+            /// neither selected nor interface units).
+            #[lua(internal)]
+            __engine_refresh_unit = |lua, id: u32| {
+                let data: LuaTable = lua.globals().raw_get("__engine_unit_data")?;
+                let found = lua.app_data_ref::<UiWorld>().and_then(|w| w.held(id));
+                match found {
+                    Some(u) => drop(write_unit_basics(lua, &data, &u)?),
+                    None => {
+                        let beat = lua.app_data_ref::<HeldUnits>().map_or(0, |h| h.beat);
+                        if let Some(t) = data.raw_get::<Option<LuaTable>>(id)? {
+                            t.raw_set("stamp", beat)?;
+                        }
+                    }
+                }
+                Ok(())
             })?;
         lua.set_app_data(AvatarPriorities::default());
         lua_fn!(&lua, global_raw,
@@ -481,7 +686,7 @@ impl UserVm {
             __engine_avatars = |lua, ()| {
                 let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
                 let units: Vec<(u32, std::sync::Arc<str>)> = match lua.app_data_ref::<UiWorld>() {
-                    Some(w) if focus >= 1 => w.0.iter().filter(|u| i64::from(u.army) == focus).map(|u| (u.id, u.blueprint.clone())).collect(),
+                    Some(w) if focus >= 1 => w.units().filter(|u| i64::from(u.army) == focus).map(|u| (u.id, w.name(u.blueprint))).collect(),
                     _ => Vec::new(),
                 };
                 let mut avatars = Vec::new();
@@ -493,6 +698,94 @@ impl UserVm {
                 avatars.sort();
                 Ok(avatars.into_iter().map(|(_, id)| id).collect::<Vec<u32>>())
             })?;
+        lua_fn!(&lua, global_raw,
+            /// Build mode's ghost for `bp` at `position`, snapped as a build
+            /// click snaps it: whether it shows green (the sim allows the
+            /// structure there) or red (engine extension for the player bot,
+            /// `ui/player_bot/core.lua`; a player sees the ghost's colour
+            /// before clicking). The answer arrives with a later snapshot:
+            /// nil until then, true / false once the sim has checked the
+            /// spot (until other spots are asked about).
+            #[lua(internal)]
+            __engine_placement = |lua, (bp, position): (String, LuaValue)| {
+                let Some(at) = orders::point(&position) else { return Err(LuaError::runtime("__engine_placement: expected a position {x, y, z}")) };
+                let bp = bp.to_lowercase();
+                let same = |b: &str, p: &[f32; 3]| b == bp && (p[0] - at[0]).abs() < 1e-3 && (p[2] - at[2]).abs() < 1e-3;
+                let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
+                let mut all = lua.app_data_mut::<GhostChecks>().ok_or_else(|| LuaError::runtime("no ghost checks"))?;
+                let checks = all.0.entry(focus).or_default();
+                if let Some(a) = checks.answers.iter().find(|a| same(&a.0, &a.1)) {
+                    return Ok(Some(a.2));
+                }
+                if checks.asked.len() < GHOST_CHECKS_MAX && !checks.asked.iter().any(|a| same(&a.0, &a.1)) {
+                    checks.asked.push((bp, at));
+                }
+                Ok(None)
+            })?;
+        lua_fn!(&lua, global_raw,
+            /// Other armies' units as the focus army's player sees them on the
+            /// map and the minimap, fog of war and all (engine extension for the
+            /// player bot, `ui/player_bot/core.lua`; moho's interface shows them
+            /// only as pictures): `{id, army, bp, x, z, sighting}` for a unit
+            /// seen now (`'seen'`), one seen before and on radar now
+            /// (`'identified'`) and a structure as last seen (`'remembered'`);
+            /// a radar contact or a jammer's fake is `{x, z, sighting = 'blip'}`
+            /// only. In id order, then the fakes; empty for an observer.
+            #[lua(internal)]
+            __engine_sightings = |lua, ()| {
+                use crate::engine::snapshot::Sighting;
+                let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
+                let world = lua.app_data_ref::<UiWorld>().map(|w| w.clone()).unwrap_or_default();
+                let out = lua.create_table()?;
+                if focus < 1 {
+                    return Ok(out);
+                }
+                let name = |s: Sighting| match s {
+                    Sighting::Blip => "blip",
+                    Sighting::Seen => "seen",
+                    Sighting::Remembered => "remembered",
+                    Sighting::Identified => "identified",
+                };
+                // All seats: the army's own view from the sim (none yet:
+                // nothing), never the observer's world.
+                let seat = lua.app_data_ref::<SeatSightings>().map(|s| s.0.get(&(focus as u32)).cloned().unwrap_or_default());
+                if let Some(seen) = seat {
+                    for v in seen.iter() {
+                        let t = lua.create_table_with_capacity(0, 6)?;
+                        t.raw_set("x", v.position[0])?;
+                        t.raw_set("z", v.position[2])?;
+                        t.raw_set("sighting", name(v.sighting))?;
+                        if v.sighting != Sighting::Blip {
+                            t.raw_set("id", v.id.to_string())?;
+                            t.raw_set("army", v.army)?;
+                            t.raw_set("bp", &*world.name(v.blueprint))?;
+                        }
+                        out.raw_push(t)?;
+                    }
+                    return Ok(out);
+                }
+                for e in world.entities().iter().filter(|e| e.kind.is_unit() && e.army != 0 && i64::from(e.army) != focus) {
+                    let p = world.position(e);
+                    let t = lua.create_table_with_capacity(0, 6)?;
+                    t.raw_set("x", p[0])?;
+                    t.raw_set("z", p[2])?;
+                    t.raw_set("sighting", name(e.sighting))?;
+                    if e.sighting != Sighting::Blip {
+                        t.raw_set("id", e.id.to_string())?;
+                        t.raw_set("army", e.army)?;
+                        t.raw_set("bp", &*world.name(e.blueprint))?;
+                    }
+                    out.raw_push(t)?;
+                }
+                for f in world.latest.as_ref().map_or(&[][..], |s| s.fake_blips.as_slice()) {
+                    let t = lua.create_table_with_capacity(0, 3)?;
+                    t.raw_set("x", f.position[0])?;
+                    t.raw_set("z", f.position[2])?;
+                    t.raw_set("sighting", "blip")?;
+                    out.raw_push(t)?;
+                }
+                Ok(out)
+            })?;
         lua_fn!(&lua, global,
             /// As the sim's (`api::deposits::around`), over the deposits the
             /// engine handed over.
@@ -501,6 +794,12 @@ impl UserVm {
                 crate::engine::api::deposits::around(lua, &all, x, z, radius, kind.unwrap_or(0))
             })?;
         lua_fn!(&lua, global_raw,
+            /// Whether unit `id` has orders in the latest snapshot, nil before
+            /// the first (`UserUnit:IsIdle`, units.lua: any unit, selected or
+            /// not).
+            #[lua(internal)]
+            __engine_unit_busy = |lua, id: u32| Ok(lua.app_data_ref::<UiWorld>().and_then(|w| w.latest.is_some().then(|| w.busy().binary_search(&id).is_ok()))))?;
+        lua_fn!(&lua, global_raw,
             /// The focus army's idle, finished units (no orders) whose blueprint
             /// is in `category` (`GetIdleEngineers` / `GetIdleFactories`, user_api.rs).
             #[lua(internal)]
@@ -508,11 +807,11 @@ impl UserVm {
                 let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
                 let units: Vec<(u32, std::sync::Arc<str>)> = match lua.app_data_ref::<UiWorld>() {
                     Some(w) if focus >= 1 => {
-                        let busy = lua.app_data_ref::<UiBusy>();
-                        w.0.iter()
+                        let busy = w.busy();
+                        w.units()
                             .filter(|u| i64::from(u.army) == focus && u.build >= 1.0)
-                            .filter(|u| busy.as_ref().is_none_or(|b| b.0.binary_search(&u.id).is_err()))
-                            .map(|u| (u.id, u.blueprint.clone()))
+                            .filter(|u| busy.binary_search(&u.id).is_err())
+                            .map(|u| (u.id, w.name(u.blueprint)))
                             .collect()
                     }
                     _ => Vec::new(),
@@ -528,36 +827,45 @@ impl UserVm {
         lua_fn!(&lua, global_raw,
             /// `UISelectionByCategory`'s units (user_api.rs), worked out at once
             /// as moho does, so `GetSelectedUnits()` on the next line sees them:
-            /// the focus army's units (any army's with none) in the category
-            /// expression, idle / on screen / the one nearest the cursor when
-            /// asked, plus the selection when adding. Structures still being
-            /// built count; cargo and units inside their factory don't (as the
-            /// real game's `UISelectionByCategory('ALLUNITS')`). Nil when none,
+            /// the focus army's units in the category expression (an observer,
+            /// focus -1, gets none, as in the real game: `probe_selcat_focus`), idle / on screen / the one nearest the cursor when
+            /// asked, without engineers when `no_engineers` (the console's
+            /// `+excludeengineers`), plus the selection when adding. Structures still being
+            /// built count; cargo, units inside their factory and upgrades'
+            /// unfinished structures don't (as the real game's
+            /// `UISelectionByCategory`: `probe_ui_units`, `probe_rf_visual3`). Nil when none,
             /// leaving the selection as it is.
             #[lua(internal)]
-            __engine_select_by_category = |lua, (expr, add, in_view, nearest, idle): (String, bool, bool, bool, bool)| {
+            __engine_select_by_category = |lua, (expr, add, in_view, nearest, idle, no_engineers): (String, bool, bool, bool, bool, Option<bool>)| {
                 let focus = lua.named_registry_value::<Option<i64>>("user.focus_army")?.unwrap_or(-1);
-                let units: Vec<(u32, std::sync::Arc<str>, [f32; 3])> = match lua.app_data_ref::<UiWorld>() {
-                    Some(w) => {
-                        let skip = lua.app_data_ref::<UiUnselectable>();
-                        w.0.iter()
-                            .filter(|u| focus < 1 || i64::from(u.army) == focus)
-                            .filter(|u| skip.as_ref().is_none_or(|s| s.0.binary_search(&u.id).is_err()))
-                            .map(|u| (u.id, u.blueprint.clone(), u.position))
-                            .collect()
-                    }
-                    None => Vec::new(),
+                // (The world's handles, so no app data is borrowed while
+                // the category filter's Lua runs.)
+                let world = lua.app_data_ref::<UiWorld>().map(|w| w.clone()).unwrap_or_default();
+                let units: Vec<(u32, std::sync::Arc<str>)> = if focus >= 1 {
+                    world.units().filter(|u| i64::from(u.army) == focus && !world.unselectable(u)).map(|u| (u.id, world.name(u.blueprint))).collect()
+                } else {
+                    Vec::new()
                 };
                 let list = lua.create_table_with_capacity(units.len() * 2, 0)?;
-                for (id, bp, _) in &units {
+                for (id, bp) in &units {
                     list.push(*id)?;
                     list.push(&**bp)?;
                 }
                 let f: LuaFunction = lua.globals().get("__engine_filter_category")?;
-                let mut ids: Vec<u32> = f.call((list, expr))?;
-                let position = |id: u32| units.binary_search_by_key(&id, |u| u.0).ok().map(|i| units[i].2);
-                if idle && let Some(busy) = lua.app_data_ref::<UiBusy>() {
-                    ids.retain(|id| busy.0.binary_search(id).is_err());
+                let mut ids: Vec<u32> = f.call((&list, expr))?;
+                // (`UI_SelectByCategory +excludeengineers`.)
+                if no_engineers == Some(true) {
+                    let mut engineers: Vec<u32> = f.call((&list, "ENGINEER"))?;
+                    engineers.sort_unstable();
+                    ids.retain(|id| engineers.binary_search(id).is_err());
+                }
+                let position = |id: u32| {
+                    let e = world.entities();
+                    e.binary_search_by_key(&id, |e| e.id).ok().map(|i| world.position(&e[i]))
+                };
+                if idle {
+                    let busy = world.busy();
+                    ids.retain(|id| busy.binary_search(id).is_err());
                 }
                 let scope = lua.app_data_ref::<SelectScope>();
                 if in_view && let Some(scope) = scope.as_ref() {
@@ -629,8 +937,8 @@ impl UserVm {
         // profile's options with their defaults, which the game reads
         // unguarded (worldview's selection thresholds); we start without it.
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let options: LuaTable = import.call("/lua/options/optionslogic.lua")?;
-        options.get::<LuaFunction>("GetCurrent")?.call::<()>(())?;
+        let options: LuaTable = import.call(callbacks::Optionslogic::PATH)?;
+        callbacks::Optionslogic::get_current(&options)?;
         self.apply_startup_options()
     }
 
@@ -685,16 +993,29 @@ impl UserVm {
     /// the economy bar). The session's sync handling first, unless
     /// `SessionInit.lua` ran it.
     pub fn start_hud(&self) -> LuaResult<()> {
+        self.start_hud_with(false)
+    }
+
+    /// [`start_hud`](Self::start_hud) for a game whose sim has set
+    /// `Sync.CampaignMode` by now (FAF's `ScenarioUtilities.lua` for
+    /// missions; co-op and survival maps in their `OnPopulate`). FAF builds
+    /// the interface by the flag, so it has to be known first: in
+    /// `gamemain.CreateUI` it decides whether the objectives panel is made,
+    /// and in `CreateGameInterface` whether the panels start hidden for the
+    /// opening animation, which a campaign never runs. Set by the first
+    /// `OnSync` afterwards, it left such a game's panels hidden for good.
+    pub fn start_hud_with(&self, campaign_mode: bool) -> LuaResult<()> {
         if self.lua.app_data_ref::<SessionInitRan>().is_none() {
             self.lua.globals().get::<LuaFunction>("doscript")?.call::<()>("/lua/UserSync.lua")?;
         }
-        self.lua.load(include_str!("hud.lua")).set_name("=[engine hud]").exec()
+        self.lua.load(include_str!("hud.lua")).set_name("=[engine hud]").call::<()>(campaign_mode)
     }
 
     /// Starts the main menu, as moho's front end does: `uimain.SetupUI()`
     /// (skin, layout, cursor), then `uimain.StartFrontEndUI()` (FAF's
     /// `menus/main.lua`).
     pub fn start_front_end(&self) -> LuaResult<()> {
+        session::state(&self.lua).ui_state = session::UiState::Frontend;
         self.lua.load(include_str!("front_end.lua")).set_name("=[engine front end]").exec()
     }
 
@@ -703,7 +1024,7 @@ impl UserVm {
     /// (`gamemain.OnBeat`, which updates the economy bar and other panels).
     pub fn beat(&self, tick: u64, economy: &[crate::engine::snapshot::ArmyEconomy]) -> LuaResult<()> {
         let g = self.lua.globals();
-        g.raw_set("__engine_ui_tick", tick)?;
+        session::state(&self.lua).tick = tick;
         let focus: i64 = self.lua.named_registry_value("user.focus_army")?;
         let shown = if focus >= 1 { focus as u32 } else { 1 };
         // Each army's synced overflow flag, for `GetResourceSharing` (which
@@ -720,36 +1041,19 @@ impl UserVm {
             sharing.raw_set(e.army, e.resource_sharing)?;
         }
         if let Some(e) = economy.iter().find(|e| e.army == shown) {
-            let t = self.lua.create_table()?;
-            for (key, i) in [("stored", 0), ("maxStorage", 1), ("income", 2), ("lastUseRequested", 3), ("lastUseActual", 4)] {
-                let v = self.lua.create_table()?;
-                v.raw_set("MASS", e.mass[i])?;
-                v.raw_set("ENERGY", e.energy[i])?;
-                t.raw_set(key, v)?;
-            }
-            // Reclaim: FAF's panel shows the running total and its rate,
-            // and takes the previous beat's rate back out of the income
-            // ("generated" income): moho's income, like the sim's, includes
-            // what was reclaimed, a tick late.
-            let reclaimed = self.lua.create_table()?;
-            reclaimed.raw_set("MASS", e.mass[5])?;
-            reclaimed.raw_set("ENERGY", e.energy[5])?;
-            t.raw_set("reclaimed", reclaimed)?;
-            g.raw_set("__engine_economy", t)?;
+            g.raw_set("__engine_economy", self.economy_table(e)?)?;
         }
         let import: LuaFunction = g.get("import")?;
-        let gamemain: LuaTable = import.call("/lua/ui/game/gamemain.lua")?;
-        if let Some(on_beat) = gamemain.get::<Option<LuaFunction>>("OnBeat")? {
-            on_beat.call::<()>(())?;
-        }
+        let gamemain: LuaTable = import.call(callbacks::Gamemain::PATH)?;
+        callbacks::Gamemain::on_beat(&gamemain)?;
         let damaged = self.lua.app_data_mut::<DamagedUnits>().map(|mut d| std::mem::take(&mut d.0)).unwrap_or_default();
         if !damaged.is_empty()
-            && let Some(on_damaged) = gamemain.get::<Option<LuaFunction>>("OnFocusArmyUnitDamaged")? {
+            && let Some(on_damaged) = gamemain.get::<Option<LuaFunction>>(callbacks::Gamemain::ON_FOCUS_ARMY_UNIT_DAMAGED)? {
             let get_unit: LuaFunction = g.get("GetUnitById")?;
             for id in damaged {
                 let unit: LuaValue = get_unit.call(id.to_string())?;
-                if !unit.is_nil() {
-                    on_damaged.call::<()>(unit)?;
+                if let LuaValue::Table(unit) = unit {
+                    callbacks::Gamemain::call_on_focus_army_unit_damaged(&on_damaged, crate::lua_api::Obj::new(unit))?;
                 }
             }
         }
@@ -847,6 +1151,14 @@ impl UserVm {
         self.lua.globals().raw_set("__engine_alliances", all)
     }
 
+    /// The local commands the sim has run as of the snapshot the next
+    /// [`Self::update_units`] data comes from (`Snapshot::local_acked`):
+    /// orders predicted at issue give way to the sim's queue by it.
+    /// [`Self::set_world`] sets it too.
+    pub fn set_orders_acked(&self, acked: u64) {
+        self.lua.set_app_data(OrdersAcked(acked));
+    }
+
     /// The latest data of units the interface knows (selected ones). True
     /// when what a unit may build changed (its build restrictions arrived or
     /// changed, or an upgrade was queued or done): moho then re-runs the
@@ -862,45 +1174,27 @@ impl UserVm {
         // made once (a `&str` key is made into one per write).
         let key = |k: &str| self.lua.create_string(k);
         let (k_focus, k_fuel, k_fire_state, k_script_bits, k_paused, k_overcharge_paused, k_creator, k_auto_mode, k_auto_surface, k_submerged, k_stunned, k_guarding) = (key("focus")?, key("fuel")?, key("fireState")?, key("scriptBits")?, key("paused")?, key("overchargePaused")?, key("creator")?, key("autoMode")?, key("autoSurface")?, key("submerged")?, key("stunned")?, key("guarding")?);
-        let now = self.time();
+        let acked = self.lua.app_data_ref::<OrdersAcked>().map_or(0, |a| a.0);
         // (Moved out and back, as no Lua runs in between: no allocation.)
-        let mut predicted = self.lua.app_data_mut::<PredictedOrders>().map(|mut p| std::mem::take(&mut p.0)).unwrap_or_default();
+        let mut predicted = self.lua.app_data_mut::<PredictedOrders>().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+        let mut awaiting = self.lua.remove_app_data::<AwaitingDetails>();
         for u in units {
             let (t, fresh) = write_unit_basics(&self.lua, &data, u)?;
             if let Some(d) = &u.detail {
+                if let Some(a) = awaiting.as_mut().filter(|a| a.ids.binary_search(&u.id).is_ok()) {
+                    a.seen.insert(u.id);
+                }
                 // What this table already holds (nothing if it was just made).
                 let p = if fresh { None } else { written.0.get(&u.id) };
                 let changed = |part: &dyn Fn(&crate::engine::snapshot::UnitDetail) -> bool| p.is_none_or(|p| !part(p));
-                // An order predicted at issue (`command_issued`) the sim
-                // hasn't confirmed in 2 s (refused, or never sent): back to
-                // the sim's queue.
-                let stale_prediction = predicted.get(&u.id).is_some_and(|&at| now - at > 2.0);
-                if changed(&|p| p.commands == d.commands) || stale_prediction {
-                    predicted.remove(&u.id);
-                    let q = self.lua.create_table_with_capacity(d.commands.len(), 0)?;
-                    for (i, (kind, bp, count, at)) in d.commands.iter().enumerate() {
-                        let c = self.lua.create_table_with_capacity(0, 6)?;
-                        let name = crate::engine::sim::command::CommandKind::from_u8(*kind).map_or("None".to_string(), |k| format!("{k:?}"));
-                        c.raw_set("type", name)?;
-                        c.raw_set("ID", i + 1)?;
-                        if let Some(bp) = bp {
-                            c.raw_set("blueprintId", bp.as_str())?;
-                        }
-                        c.raw_set("count", *count)?;
-                        c.raw_set("x", at[0])?;
-                        c.raw_set("y", at[1])?;
-                        c.raw_set("z", at[2])?;
-                        q.raw_set(i + 1, c)?;
-                    }
-                    t.raw_set("queue", q)?;
-                    // Its queued upgrades: what it may build includes theirs.
-                    let upgrade = crate::engine::sim::command::CommandKind::Upgrade as u8;
-                    let upgrades: Vec<String> = d.commands.iter().filter(|(k, ..)| *k == upgrade).filter_map(|(_, bp, ..)| bp.clone()).collect();
-                    let old: Option<Vec<String>> = t.raw_get("upgrades")?;
-                    if old.unwrap_or_default() != upgrades {
-                        command_data_changed = true;
-                        t.raw_set("upgrades", upgrades)?;
-                    }
+                // Orders predicted at issue (`command_issued`) the sim has
+                // run by now (or refused): its queue tells.
+                let settled = predicted.settle(u.id, acked);
+                if changed(&|p| p.commands == d.commands) || settled {
+                    // Those still on their way after it; its queued
+                    // upgrades: what it may build includes theirs.
+                    let queue = if predicted.has(u.id) { std::borrow::Cow::Owned(predicted.queue(u.id, &d.commands)) } else { std::borrow::Cow::Borrowed(&d.commands[..]) };
+                    command_data_changed |= write_queue(&self.lua, &t, &queue)?;
                 }
                 // A factory's command queue (its rally orders): what moho's
                 // `UserUnit:GetCommandQueue` gives for a FACTORY (units.lua),
@@ -924,13 +1218,6 @@ impl UserVm {
                     t.raw_set("factoryQueue", q)?;
                 }
                 t.raw_set(&k_focus, d.focus)?;
-                if changed(&|p| p.econ == d.econ) {
-                    let e = self.lua.create_table_with_capacity(0, 6)?;
-                    for (k, v) in ["massConsumed", "energyConsumed", "massProduced", "energyProduced", "massRequested", "energyRequested"].iter().zip(d.econ) {
-                        e.raw_set(*k, v)?;
-                    }
-                    t.raw_set("econ", e)?;
-                }
                 t.raw_set(&k_fuel, d.fuel)?;
                 t.raw_set(&k_fire_state, d.fire_state)?;
                 t.raw_set(&k_script_bits, d.script_bits)?;
@@ -944,6 +1231,11 @@ impl UserVm {
                 t.raw_set(&k_auto_surface, d.auto_surface)?;
                 t.raw_set(&k_submerged, d.submerged)?;
                 if changed(&|p| p.cargo == d.cargo) {
+                    // The construction panel's lower row lists a selected
+                    // transport's cargo (`GetAttachedUnitsList`), built on
+                    // the selection callback: a unit boarding or leaving
+                    // refreshes it, as one does in the real game.
+                    command_data_changed |= p.is_some();
                     t.raw_set("cargo", d.cargo.clone())?;
                 }
                 if changed(&|p| p.assisters == d.assisters) {
@@ -967,15 +1259,26 @@ impl UserVm {
                         t.raw_set("restricted", d.restricted.clone())?;
                     }
                 }
+                // Caps a script changed: the orders panel offers these, not
+                // the blueprint's.
+                if changed(&|p| p.caps == d.caps) {
+                    let old = t.raw_get::<Option<u32>>("commandCaps")?.zip(t.raw_get::<Option<u32>>("toggleCaps")?);
+                    if old != d.caps {
+                        command_data_changed = true;
+                        t.raw_set("commandCaps", d.caps.map(|c| c.0))?;
+                        t.raw_set("toggleCaps", d.caps.map(|c| c.1))?;
+                    }
+                }
                 written.0.insert(u.id, d.clone());
             }
         }
         self.lua.set_app_data(written);
-        match self.lua.app_data_mut::<PredictedOrders>() {
-            Some(mut p) => p.0 = predicted,
-            None if !predicted.is_empty() => drop(self.lua.set_app_data(PredictedOrders(predicted))),
-            None => {}
+        // Still waiting, or every detail came and changed what the
+        // selection may do: [`Self::refresh_selection`] announces it anew.
+        if let Some(a) = awaiting.filter(|a| a.seen.len() < a.ids.len() || command_data_changed) {
+            self.lua.set_app_data(a);
         }
+        self.lua.set_app_data(predicted);
         // A selected factory's rally orders arrived (details come a snapshot
         // after the selection; moho has them at once) or moved: FAF shows
         // rally flags from the selection callback, so run that part again.
@@ -985,12 +1288,79 @@ impl UserVm {
                 tracing::warn!("UI rally points: {e}");
             }
         }
-        // The shown factory's queue changed: FAF's OnQueueChanged.
+        self.check_queue()?;
+        Ok(command_data_changed)
+    }
+
+    /// Tells the interface when the shown build queue changed (FAF's
+    /// `OnQueueChanged`): after new unit data, and after the player's orders
+    /// of a frame have all been told ([`Self::command_issued`]).
+    pub fn check_queue(&self) -> LuaResult<()> {
         if let Some(f) = self.lua.globals().raw_get::<Option<LuaFunction>>("__engine_check_queue")?
             && let Err(e) = f.call::<()>(()) {
             tracing::warn!("UI OnQueueChanged: {e}");
         }
-        Ok(command_data_changed)
+        Ok(())
+    }
+
+    /// Something just done to `units`' queues shows in them at once
+    /// ([`predicted`]; `sent`: `OrderSender::sent` by then). True when what
+    /// one may build changed (an upgrade queued), as [`Self::update_units`].
+    fn predict(&self, units: &[u32], change: &predicted::Change, sent: u64) -> LuaResult<bool> {
+        use crate::engine::sim::command::CommandKind as K;
+        let shown = |k: u8| matches!(K::from_u8(k), Some(K::BuildMobile | K::BuildFactory | K::Upgrade | K::Script));
+        let fresh: LuaFunction = self.lua.globals().raw_get("__engine_unit_fresh")?;
+        if self.lua.app_data_ref::<PredictedOrders>().is_none() {
+            self.lua.set_app_data(PredictedOrders::default());
+        }
+        let mut upgrades_changed = false;
+        for &u in units {
+            // Orders the panels don't show matter only where they replace
+            // some that they do (a big army's moves cost next to nothing).
+            if let predicted::Change::Order { order, .. } = change
+                && !shown(order.0)
+            {
+                let queued = self.lua.app_data_ref::<WrittenDetails>().is_some_and(|w| w.0.get(&u).is_some_and(|d| d.commands.iter().any(|c| shown(c.0))));
+                if !queued && !self.lua.app_data_ref::<PredictedOrders>().is_some_and(|p| p.has(u)) {
+                    continue;
+                }
+                // A structure's ground move is a rally order: it leaves the
+                // builds alone (`player_input`).
+                let rally = matches!(K::from_u8(order.0), Some(K::Move | K::FormMove | K::AggressiveMove | K::FormAggressiveMove | K::Patrol));
+                if rally && self.is_structure(u) {
+                    continue;
+                }
+            }
+            let Some(t) = fresh.call::<Option<LuaTable>>(u)? else { continue };
+            let mut change = change.clone();
+            // (An order with no place of its own is at its unit.)
+            if let predicted::Change::Order { order, .. } = &mut change
+                && order.3 == [0.0; 3]
+            {
+                order.3 = [t.raw_get("x")?, t.raw_get("y")?, t.raw_get("z")?];
+            }
+            let queue = {
+                let mut p = self.lua.app_data_mut::<PredictedOrders>().expect("just set");
+                p.add(u, change, sent);
+                let written = self.lua.app_data_ref::<WrittenDetails>();
+                p.queue(u, written.as_ref().and_then(|w| w.0.get(&u)).map_or(&[], |d| d.commands.as_slice()))
+            };
+            upgrades_changed |= write_queue(&self.lua, &t, &queue)?;
+        }
+        Ok(upgrades_changed)
+    }
+
+    fn is_structure(&self, unit: u32) -> bool {
+        self.lua.app_data_ref::<UiWorld>().is_some_and(|w| {
+            let entities = w.entities();
+            entities.binary_search_by_key(&unit, |e| e.id).is_ok_and(|i| entities[i].kind == crate::engine::snapshot::ViewKind::Structure)
+        })
+    }
+
+    /// The construction panel's edit of `units`' build queues, sent
+    /// (`Toggle::BuildCount`; `sent` as [`Self::command_issued`]'s).
+    pub fn build_count_changed(&self, units: &[u32], index: u16, delta: i32, sent: u64) -> LuaResult<bool> {
+        self.predict(units, &predicted::Change::Count { index: usize::from(index), delta }, sent)
     }
 
     /// The unit whose build queue the construction panel shows
@@ -1001,45 +1371,73 @@ impl UserVm {
         self.lua.globals().raw_get::<Option<u32>>("__engine_queue_factory").ok().flatten()
     }
 
-    /// Units gone from the game (their UserUnits read as dead).
-    /// The latest frame's units, for `GetUnitById` on units the interface
-    /// hasn't been sent (moho answers for any unit the player knows).
-    pub fn set_world(&self, mut units: Vec<UnitInfo>) {
-        units.sort_unstable_by_key(|u| u.id);
-        // The focus army's units that lost health since the last frame:
-        // the next beat tells `gamemain.OnFocusArmyUnitDamaged` (FAF's
-        // battle music counts them).
+    /// The world for this beat ([`UiWorld`]): what `GetUnitById`, the
+    /// selection queries and held units' data are made from when Lua asks
+    /// (moho answers `GetUnitById` for any unit the player knows). Held
+    /// units' basics are written again on their next read.
+    pub fn set_world(&self, world: UiWorld) {
+        self.set_orders_acked(world.latest.as_ref().map_or(0, |s| s.local_acked));
+        // The focus army's units that lost health since the last beat: the
+        // next beat tells `gamemain.OnFocusArmyUnitDamaged` (FAF's battle
+        // music counts them).
         let focus = self.lua.named_registry_value::<Option<i64>>("user.focus_army").ok().flatten().unwrap_or(-1);
         if focus >= 1
             && let Some(old) = self.lua.app_data_ref::<UiWorld>() {
             let mut damaged = self.lua.app_data_mut::<DamagedUnits>();
             // Both lists are in id order: one walk pairs them up.
-            let mut j = 0;
-            for u in units.iter().filter(|u| i64::from(u.army) == focus) {
-                while j < old.0.len() && old.0[j].id < u.id {
-                    j += 1;
-                }
-                let hurt = j < old.0.len() && old.0[j].id == u.id && u.health < old.0[j].health;
+            let mut before = old.units().peekable();
+            for u in world.units().filter(|u| i64::from(u.army) == focus) {
+                while before.next_if(|o| o.id < u.id).is_some() {}
+                let hurt = before.peek().is_some_and(|o| o.id == u.id && u.health < o.health);
                 if let (true, Some(d)) = (hurt, damaged.as_mut())
                     && d.0.len() < MAX_DAMAGE_NOTICES {
                     d.0.push(u.id);
                 }
             }
         }
-        self.lua.set_app_data(UiWorld(units));
+        self.lua.set_app_data(world);
+        if let Err(e) = self.settle_undetailed() {
+            tracing::warn!("UI unit queues: {e}");
+        }
+        let beat = match self.lua.app_data_mut::<HeldUnits>() {
+            Some(mut h) => {
+                h.beat += 1;
+                h.beat
+            }
+            None => return,
+        };
+        if let Ok(f) = self.lua.globals().raw_get::<LuaFunction>("__engine_units_beat")
+            && let Err(e) = f.call::<()>(beat) {
+            tracing::warn!("UI units beat: {e}");
+        }
+    }
+
+    /// Units with predicted orders the snapshot has no details of (not
+    /// selected any more, or the player bot's other seats'): those the sim
+    /// has run leave their queues here, as nothing else will bring them up
+    /// to date ([`Self::update_units`] does the rest).
+    fn settle_undetailed(&self) -> LuaResult<()> {
+        let Some(mut predicted) = self.lua.app_data_mut::<PredictedOrders>().filter(|p| !p.is_empty()) else { return Ok(()) };
+        let acked = self.lua.app_data_ref::<OrdersAcked>().map_or(0, |a| a.0);
+        let detailed: std::collections::BTreeSet<u32> = self.lua.app_data_ref::<UiWorld>().map(|w| w.details().iter().map(|d| d.id).collect()).unwrap_or_default();
+        let data: LuaTable = self.lua.globals().raw_get("__engine_unit_data")?;
+        let written = self.lua.app_data_ref::<WrittenDetails>();
+        for u in predicted.units() {
+            if detailed.contains(&u) || !predicted.settle(u, acked) {
+                continue;
+            }
+            if let Some(t) = data.raw_get::<Option<LuaTable>>(u)? {
+                let sim = written.as_ref().and_then(|w| w.0.get(&u)).map_or(&[][..], |d| d.commands.as_slice());
+                write_queue(&self.lua, &t, &predicted.queue(u, sim))?;
+            }
+        }
+        Ok(())
     }
 
     /// The active build template's structures (blueprint, x / z offset from
     /// the cursor), if one is set (`SetActiveBuildTemplate`).
     pub fn build_template(&self) -> LuaResult<Option<Vec<(String, f32, f32)>>> {
-        let Some(t) = self.lua.globals().raw_get::<Option<LuaTable>>("__engine_build_template")? else { return Ok(None) };
-        let mut out = Vec::new();
-        for i in 3..=t.raw_len() as i64 {
-            let Some(e) = t.raw_get::<Option<LuaTable>>(i)? else { continue };
-            let (Some(bp), Some(x), Some(z)) = (e.raw_get::<Option<String>>(1)?, e.raw_get::<Option<f32>>(3)?, e.raw_get::<Option<f32>>(4)?) else { continue };
-            out.push((bp.to_lowercase(), x, z));
-        }
-        Ok((!out.is_empty()).then_some(out))
+        Ok(build_template::structures(&self.lua))
     }
 
     /// How this client takes part: watching a recording (`SessionIsReplay`),
@@ -1051,28 +1449,17 @@ impl UserVm {
     }
 
     /// The interface's ground decals when they changed since the last call
-    /// (`None`: unchanged): map decals, corner-placed, albedo.
+    /// (`None`: unchanged): map decals, corner-placed, on the water's surface
+    /// where the ground is under it (the cursor's point is there too).
     pub fn user_decals(&self) -> LuaResult<Option<Vec<crate::engine::assets::scmap::Decal>>> {
-        let f: LuaFunction = self.lua.globals().get("__engine_user_decals")?;
-        let (version, list): (i64, LuaTable) = f.call(())?;
-        let seen: Option<i64> = self.lua.named_registry_value("ui.decals_seen")?;
-        if seen == Some(version) {
-            return Ok(None);
-        }
-        self.lua.set_named_registry_value("ui.decals_seen", version)?;
-        let values: Vec<LuaValue> = list.sequence_values::<LuaValue>().collect::<LuaResult<_>>()?;
-        let num = |v: &LuaValue| match v {
-            LuaValue::Integer(i) => *i as f32,
-            LuaValue::Number(n) => *n as f32,
-            _ => 0.0,
-        };
+        let Some(decals) = decals::take_changed(&self.lua) else { return Ok(None) };
         let mut out = Vec::new();
-        for c in values.chunks_exact(7) {
-            let LuaValue::String(tex) = &c[0] else { continue };
-            let (x, y, z, sx, sy, sz) = (num(&c[1]), num(&c[2]), num(&c[3]), num(&c[4]), num(&c[5]), num(&c[6]));
+        for d in decals {
+            let Some(tex) = d.texture else { continue };
+            let ([x, y, z], [sx, sy, sz]) = (d.position, d.scale);
             out.push(crate::engine::assets::scmap::Decal {
-                kind: crate::engine::assets::scmap::decal_kind::ALBEDO,
-                textures: vec![tex.to_str()?.to_lowercase()],
+                kind: crate::engine::assets::scmap::decal_kind::WATER_ALBEDO,
+                textures: vec![tex.to_lowercase()],
                 scale: [sx, sy, sz],
                 position: [x - sx / 2.0, y, z - sz / 2.0],
                 rotation: [0.0; 3],
@@ -1085,6 +1472,79 @@ impl UserVm {
     }
 
     /// The map's resource deposits (`GetDepositsAroundPoint`).
+    /// The build ghosts the interface asked about since the last call
+    /// (`__engine_placement`: blueprint, spot as asked), if any: the
+    /// renderer has the sim check them, in place of the last ones.
+    /// `army`'s (the focus army that asked; -1 an observer).
+    pub fn take_ghost_checks(&self, army: i64) -> Vec<(String, [f32; 3])> {
+        self.lua.app_data_mut::<GhostChecks>().and_then(|mut c| c.0.get_mut(&army).map(|c| std::mem::take(&mut c.asked))).unwrap_or_default()
+    }
+
+    /// The sim's answers to `army`'s build ghosts last taken
+    /// ([`Self::take_ghost_checks`]): blueprint, spot as asked, allowed.
+    pub fn set_ghost_answers(&self, army: i64, answers: Vec<(String, [f32; 3], bool)>) {
+        if let Some(mut c) = self.lua.app_data_mut::<GhostChecks>() {
+            c.0.entry(army).or_default().answers = answers;
+        }
+    }
+
+    /// `--player-bot-seats all`: `__engine_sightings` reads each seat
+    /// army's own view ([`Self::set_seat_sightings`]) from now on, never the
+    /// interface's (an observer's) world.
+    pub fn enable_seat_sightings(&self) {
+        self.lua.set_app_data(SeatSightings::default());
+    }
+
+    /// `army`'s latest view of the other armies' units, from the sim.
+    pub fn set_seat_sightings(&self, army: u32, seen: Arc<Vec<crate::engine::snapshot::SeatSighting>>) {
+        if let Some(mut s) = self.lua.app_data_mut::<SeatSightings>() {
+            s.0.insert(army, seen);
+        }
+    }
+
+    /// `--player-bot-seats all`: the interface acts as `army` (-1: back to
+    /// the observer) for one seat's step: the focus and own army, so
+    /// `GetFocusArmy`, the selection, `GetArmyAvatars`, the ghost checks
+    /// and `__engine_sightings` are that army's, and `GetEconomyTotals`
+    /// its economy (from `economy`). Nothing of FAF's interface is told
+    /// (no focus-change callbacks): only the seat's own script runs
+    /// meanwhile.
+    pub fn act_as(&self, army: i64, economy: &[crate::engine::snapshot::ArmyEconomy]) -> LuaResult<()> {
+        self.set_focus_army(army)?;
+        let shown = if army >= 1 { army as u32 } else { 1 };
+        if let Some(e) = economy.iter().find(|e| e.army == shown) {
+            self.lua.globals().raw_set("__engine_economy", self.economy_table(e)?)?;
+        }
+        Ok(())
+    }
+
+    /// `GetEconomyTotals`' table for one army's economy.
+    fn economy_table(&self, e: &crate::engine::snapshot::ArmyEconomy) -> LuaResult<LuaTable> {
+        let t = self.lua.create_table()?;
+        // To four decimals: the sim's fixed-point numbers are a hair off
+        // the decimals moho's floats hold (a commander's 0.1 mass a tick
+        // is 0.100006), and FAF compares them with exact thresholds: its
+        // economy panel warns of overflow when income x 10 x 100 is over
+        // 100, which the real game's lone commander at full storage
+        // doesn't reach (`probe_ui_blend`: no yellow bar at 650 / 650, +1).
+        let clean = |v: f32| (f64::from(v) * 1e4).round() / 1e4;
+        for (key, i) in [("stored", 0), ("maxStorage", 1), ("income", 2), ("lastUseRequested", 3), ("lastUseActual", 4)] {
+            let v = self.lua.create_table()?;
+            v.raw_set("MASS", clean(e.mass[i]))?;
+            v.raw_set("ENERGY", clean(e.energy[i]))?;
+            t.raw_set(key, v)?;
+        }
+        // Reclaim: FAF's panel shows the running total and its rate,
+        // and takes the previous beat's rate back out of the income
+        // ("generated" income): moho's income, like the sim's, includes
+        // what was reclaimed, a tick late.
+        let reclaimed = self.lua.create_table()?;
+        reclaimed.raw_set("MASS", clean(e.mass[5]))?;
+        reclaimed.raw_set("ENERGY", clean(e.energy[5]))?;
+        t.raw_set("reclaimed", reclaimed)?;
+        Ok(t)
+    }
+
     pub fn set_deposits(&self, deposits: Arc<Vec<(u8, f64, f64, f64)>>) {
         self.lua.set_app_data(UiDeposits(deposits));
     }
@@ -1119,15 +1579,6 @@ impl UserVm {
         controls::over_interface(&self.lua, x, y)
     }
 
-    /// The units with orders this tick (sorted): the rest are idle.
-    pub fn set_busy(&self, busy: &[u32]) {
-        self.lua.set_app_data(UiBusy(busy.to_vec()));
-    }
-
-    /// Units that can't be selected this tick (sorted; see [`UiUnselectable`]).
-    pub fn set_unselectable(&self, ids: Vec<u32>) {
-        self.lua.set_app_data(UiUnselectable(ids));
-    }
 
     /// The renderer's view for this frame's `UISelectionByCategory` calls.
     pub fn set_select_scope(&self, scope: SelectScope) {
@@ -1135,39 +1586,59 @@ impl UserVm {
     }
 
     /// Units the interface holds data for (selected, or looked up), sorted.
-    pub fn known_units(&self) -> LuaResult<Vec<u32>> {
-        let data: LuaTable = self.lua.globals().raw_get("__engine_unit_data")?;
-        let mut ids: Vec<u32> = data.pairs::<u32, LuaValue>().filter_map(|p| p.ok().map(|(k, _)| k)).collect();
-        ids.sort_unstable();
-        Ok(ids)
+    pub fn known_units(&self) -> Vec<u32> {
+        self.lua.app_data_ref::<HeldUnits>().map_or_else(Vec::new, |h| h.ids.iter().copied().collect())
     }
 
     /// The beat's refresh of units the interface holds beyond `selection`
-    /// (sorted): `present` gives the ones still interface units (see
-    /// [`crate::engine::snapshot::EntityView::is_interface_unit`]), which are
-    /// updated; the rest (destroyed, killed and dying, out of sight) are
-    /// dropped, so `UserUnit:IsDead()` is true for them.
-    pub fn refresh_held_units(&self, selection: &[u32], present: impl FnOnce(&[u32]) -> Vec<UnitInfo>) -> LuaResult<()> {
-        let others: Vec<u32> = self.known_units()?.into_iter().filter(|id| selection.binary_search(id).is_err()).collect();
-        let present = present(&others);
-        let gone: Vec<u32> = others.iter().copied().filter(|id| present.binary_search_by_key(id, |u| u.id).is_err()).collect();
-        self.update_units(&present)?;
+    /// (sorted), from this beat's world ([`Self::set_world`]): the ones no
+    /// longer interface units (see
+    /// [`crate::engine::snapshot::EntityView::is_interface_unit`]:
+    /// destroyed, killed and dying, out of sight) are dropped, so
+    /// `UserUnit:IsDead()` is true for them; those the snapshot has details
+    /// for (the construction panel's factory) are updated now; the rest's
+    /// basics when Lua next reads them.
+    pub fn refresh_held_units(&self, selection: &[u32]) -> LuaResult<()> {
+        let world = self.lua.app_data_ref::<UiWorld>().map(|w| w.clone()).unwrap_or_default();
+        let (mut gone, mut detailed) = (Vec::new(), Vec::new());
+        if let Some(held) = self.lua.app_data_ref::<HeldUnits>() {
+            // Both in id order: one walk over the held and the snapshot.
+            let entities = world.entities();
+            let mut j = 0;
+            for &id in held.ids.iter().filter(|id| selection.binary_search(id).is_err()) {
+                while j < entities.len() && entities[j].id < id {
+                    j += 1;
+                }
+                if !entities.get(j).is_some_and(|e| e.id == id && e.is_interface_unit()) {
+                    gone.push(id);
+                }
+            }
+            detailed.extend(world.details().iter().map(|d| d.id).filter(|id| held.ids.contains(id) && selection.binary_search(id).is_err()));
+            detailed.sort_unstable();
+            detailed.dedup();
+        }
+        self.update_units(&world.interface_units(&detailed))?;
         self.remove_units(&gone)
     }
 
     pub fn remove_units(&self, ids: &[u32]) -> LuaResult<()> {
         let data: LuaTable = self.lua.globals().raw_get("__engine_unit_data")?;
         let mut written = self.lua.app_data_mut::<WrittenDetails>();
+        let mut held = self.lua.app_data_mut::<HeldUnits>();
         for &id in ids {
             data.raw_set(id, LuaNil)?;
             if let Some(w) = written.as_mut() {
                 w.0.remove(&id);
             }
+            if let Some(h) = held.as_mut() {
+                h.ids.remove(&id);
+            }
         }
-        drop(written);
+        drop((written, held));
+
         if let Some(mut p) = self.lua.app_data_mut::<PredictedOrders>() {
             for id in ids {
-                p.0.remove(id);
+                p.remove(*id);
             }
         }
         Ok(())
@@ -1177,29 +1648,77 @@ impl UserVm {
     /// `gamemain.OnSelectionChanged(old, new, added, removed)` runs, and
     /// `GetSelectedUnits` returns them.
     pub fn set_selection(&self, ids: &[u32]) -> LuaResult<()> {
-        self.selection_changed(ids, false)
+        self.selection_changed(ids)
+    }
+
+    /// Selected units were lost (killed, gone): the selection becomes `ids`
+    /// (sorted, a subset of it) for `GetSelectedUnits` and the selection's
+    /// orders, without running `OnSelectionChanged` yet (the engine paces
+    /// it; the next [`Self::set_selection`] reports them removed).
+    pub fn trim_selection(&self, ids: &[u32]) -> LuaResult<()> {
+        let g = self.lua.globals();
+        let Some(current) = g.raw_get::<Option<LuaTable>>("__engine_selection")? else { return Ok(()) };
+        let kept = self.lua.create_table_with_capacity(ids.len(), 0)?;
+        for u in current.sequence_values::<LuaTable>() {
+            let u = u?;
+            if u.raw_get::<Option<u32>>("_id")?.is_some_and(|id| ids.binary_search(&id).is_ok()) {
+                kept.raw_push(u)?;
+            }
+        }
+        g.raw_set("__engine_selection", if kept.raw_len() == 0 { LuaValue::Nil } else { LuaValue::Table(kept) })
     }
 
     /// The selection's command data changed (see [`Self::update_units`]):
     /// `OnSelectionChanged(sel, sel, {}, {})`, which FAF reads as the same
-    /// selection refreshed.
+    /// selection refreshed. Unless the selection was announced before its
+    /// units' details came and these are the first ([`AwaitingDetails`]):
+    /// then it is announced again as new, `OnSelectionChanged(old, sel, {},
+    /// {})`, nothing added or removed (no second selection sound).
     pub fn refresh_selection(&self) -> LuaResult<()> {
         let ids: Vec<u32> = self.lua.named_registry_value::<Option<Vec<u32>>>("user.selection")?.unwrap_or_default();
         if ids.is_empty() {
             return Ok(());
         }
-        self.selection_changed(&ids, true)
+        let first = self.lua.remove_app_data::<AwaitingDetails>();
+        match first {
+            Some(a) if a.ids == ids && a.seen.len() == a.ids.len() => self.announce_selection(&ids, Some(&a.old)),
+            Some(a) => {
+                self.lua.set_app_data(a);
+                self.announce_selection(&ids, None)
+            }
+            None => self.announce_selection(&ids, None),
+        }
     }
 
-    fn selection_changed(&self, ids: &[u32], refresh: bool) -> LuaResult<()> {
-        let unit: LuaFunction = self.lua.globals().get("__engine_unit")?;
+    fn selection_changed(&self, ids: &[u32]) -> LuaResult<()> {
+        // The player's selection is newer than any the interface asked for
+        // and the engine hasn't taken: that request is dropped (#279: it
+        // replaced a click's selection a frame later). One made by
+        // `OnSelectionChanged` below stands.
+        self.lua.globals().raw_set("__engine_select_request", LuaNil)?;
         let old: Vec<u32> = self.lua.named_registry_value::<Option<Vec<u32>>>("user.selection")?.unwrap_or_default();
         // The interface may have selected since (`SelectUnits` is
         // synchronous): then the same ids are still a change for it.
         let current: Vec<u32> = self.lua.globals().raw_get::<Option<LuaTable>>("__engine_selection")?.map_or_else(Vec::new, |t| t.sequence_values::<LuaTable>().filter_map(|u| u.ok()?.raw_get::<Option<u32>>("_id").ok().flatten()).collect());
-        if old == ids && current == ids && !refresh {
+        if old == ids && current == ids {
             return Ok(());
         }
+        self.lua.remove_app_data::<AwaitingDetails>();
+        if !ids.is_empty() {
+            self.lua.set_app_data(AwaitingDetails { old: old.clone(), ids: ids.to_vec(), seen: Default::default() });
+        }
+        self.announce_selection(ids, None)
+    }
+
+    /// `OnSelectionChanged` for the selection becoming `ids`: from the
+    /// selection as it was, or (`again_from`) announced anew from the one
+    /// it replaced, with nothing added or removed.
+    fn announce_selection(&self, ids: &[u32], again_from: Option<&[u32]>) -> LuaResult<()> {
+        let unit: LuaFunction = self.lua.globals().get("__engine_unit")?;
+        let old: Vec<u32> = match again_from {
+            Some(old) => old.to_vec(),
+            None => self.lua.named_registry_value::<Option<Vec<u32>>>("user.selection")?.unwrap_or_default(),
+        };
         let list = |ids: &mut dyn Iterator<Item = u32>| -> LuaResult<LuaTable> {
             let t = self.lua.create_table()?;
             for (i, id) in ids.enumerate() {
@@ -1209,91 +1728,35 @@ impl UserVm {
         };
         let new_t = list(&mut ids.iter().copied())?;
         let old_t = list(&mut old.iter().copied())?;
-        let added = list(&mut ids.iter().copied().filter(|i| old.binary_search(i).is_err()))?;
-        let removed = list(&mut old.iter().copied().filter(|i| ids.binary_search(i).is_err()))?;
+        let added = list(&mut ids.iter().copied().filter(|i| again_from.is_none() && old.binary_search(i).is_err()))?;
+        let removed = list(&mut old.iter().copied().filter(|i| again_from.is_none() && ids.binary_search(i).is_err()))?;
         self.lua.set_named_registry_value("user.selection", ids.to_vec())?;
         self.lua.globals().raw_set("__engine_selection", if ids.is_empty() { LuaValue::Nil } else { LuaValue::Table(new_t.clone()) })?;
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let gamemain: LuaTable = import.call("/lua/ui/game/gamemain.lua")?;
-        if let Some(f) = gamemain.get::<Option<LuaFunction>>("OnSelectionChanged")? {
-            f.call::<()>((old_t, new_t, added, removed))?;
-        }
+        let gamemain: LuaTable = import.call(callbacks::Gamemain::PATH)?;
+        use crate::lua_api::shapes::List as L;
+        callbacks::Gamemain::on_selection_changed(&gamemain, L::new(old_t), L::new(new_t), L::new(added), L::new(removed))?;
         Ok(())
     }
 
-    /// Orders the interface gave since the last call (its buttons and
-    /// panels: stop, factory builds, upgrades, ...), oldest first.
     /// Order feedback and world meshes (rally flags) to draw this frame.
     pub fn interface_meshes(&self) -> Vec<world_mesh::InterfaceMesh> {
         world_mesh::meshes(&self.lua)
     }
 
+    /// Orders the interface gave since the last call (its buttons and
+    /// panels: stop, factory builds, upgrades, ...), oldest first.
     pub fn take_orders(&self) -> LuaResult<Vec<UiOrder>> {
-        let list: LuaTable = self.lua.globals().raw_get("__engine_ui_orders")?;
-        let mut callbacks: Vec<Option<_>> = std::mem::take(&mut self.lua.app_data_mut::<user_api::PendingSimCallbacks>().expect("PendingSimCallbacks").0).into_iter().map(Some).collect();
-        let mut out = Vec::new();
-        for o in list.clone().sequence_values::<LuaTable>() {
-            let o = o?;
-            if let Some(index) = o.raw_get::<Option<usize>>("callback")? {
-                if let Some((callback, units)) = index.checked_sub(1).and_then(|i| callbacks.get_mut(i)).and_then(Option::take) {
-                    out.push(UiOrder { command: String::new(), units: Some(units), blueprint: None, count: 0, clear: false, toggle: None, script: Vec::new(), callback: Some(callback) });
-                }
-                continue;
-            }
-            let units = o.raw_get::<Option<LuaTable>>("units")?.map(|t| t.sequence_values::<LuaTable>().filter_map(|u| u.ok()?.raw_get::<Option<u32>>("_id").ok().flatten()).collect());
-            out.push(UiOrder {
-                command: o.raw_get::<Option<String>>("command")?.unwrap_or_default(),
-                units,
-                blueprint: o.raw_get::<Option<String>>("bp")?,
-                count: o.raw_get::<Option<f64>>("count")?.map_or(1, |c| c.max(1.0) as u32),
-                clear: o.raw_get::<Option<bool>>("clear")?.unwrap_or(false),
-                script: match o.raw_get::<LuaValue>("arg")? {
-                    LuaValue::Table(t) => {
-                        let mut kv: Vec<(String, String)> = t
-                            .pairs::<String, LuaValue>()
-                            .filter_map(|p| p.ok())
-                            .filter_map(|(k, v)| match v {
-                                LuaValue::String(s) => Some((k, s.to_str().ok()?.to_string())),
-                                _ => None,
-                            })
-                            .collect();
-                        kv.sort();
-                        kv
-                    }
-                    _ => Vec::new(),
-                },
-                toggle: {
-                    use crate::engine::sim::input::Toggle;
-                    let v = o.raw_get::<Option<f64>>("value")?.unwrap_or(0.0) as i32;
-                    match o.raw_get::<Option<String>>("toggle")?.as_deref() {
-                        Some("fire") => Some(Toggle::FireState(v)),
-                        Some("pause") => Some(Toggle::Paused(v != 0)),
-                        Some("repeat") => Some(Toggle::RepeatQueue(v != 0)),
-                        Some("vo") => Some(Toggle::StagingVo(v != 0)),
-                        Some("bit") => Some(Toggle::ScriptBit(o.raw_get::<Option<f64>>("bit")?.unwrap_or(0.0) as u8, v != 0)),
-                        Some("count") => Some(Toggle::BuildCount(o.raw_get::<Option<f64>>("index")?.unwrap_or(0.0) as u16, v)),
-                        Some("auto") => Some(Toggle::AutoMode(v != 0)),
-                        Some("autosurface") => Some(Toggle::AutoSurfaceMode(v != 0)),
-                        _ => None,
-                    }
-                },
-                callback: None,
-            });
-        }
-        list.clear()?;
-        Ok(out)
+        Ok(orders::take(&self.lua))
     }
 
     /// FAF's current command mode (`commandmode.GetCommandMode`): `("order",
     /// "RULEUCC_Attack")`, `("build", "ueb0101")`, ... or `None`.
     pub fn command_mode(&self) -> LuaResult<Option<(String, String)>> {
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let cm: LuaTable = import.call("/lua/ui/game/commandmode.lua")?;
-        let (mode, data): (LuaValue, LuaValue) = match cm.get::<Option<LuaFunction>>("GetCommandMode")? {
-            Some(f) => {
-                let t: LuaTable = f.call(())?;
-                (t.raw_get(1)?, t.raw_get(2)?)
-            }
+        let cm: LuaTable = import.call(callbacks::Commandmode::PATH)?;
+        let (mode, data): (LuaValue, LuaValue) = match callbacks::Commandmode::get_command_mode(&cm)? {
+            Some(t) => (t.raw_get(1)?, t.raw_get(2)?),
             None => return Ok(None),
         };
         let LuaValue::String(mode) = mode else { return Ok(None) };
@@ -1312,6 +1775,50 @@ impl UserVm {
         Ok((size("SizeX"), size("SizeZ")))
     }
 
+    /// Formation `name` laid out for `units` (entity id, position, heading
+    /// in radians: which way it faces, 0 = +z) by FAF's
+    /// `formations.lua` in this state, for the held right button's preview
+    /// (moho runs the script in the user state for it, MohoEngine.dll
+    /// 0x10400200). The sim's own step (`api::formation::lay_out`) with this
+    /// state's `UserUnit`s; place it with `api::formation::place`. Units the
+    /// interface doesn't know, and structures, are left out, as the sim
+    /// leaves out units that can't move. `None` without a formation (none,
+    /// an unknown one, a failing script).
+    pub fn formation_layout(&self, name: &str, units: &[(u32, [f32; 3], f32)]) -> LuaResult<Option<Vec<crate::engine::api::formation::RawGroup>>> {
+        use crate::engine::api::formation::{footprint_size, lay_out, layout_function, LayoutUnit};
+        use crate::engine::sim::formation::Member;
+        use crate::engine::sim::movement::MotionKind;
+        let lua = &self.lua;
+        let Some(layout) = layout_function(lua, Some(name))? else { return Ok(None) };
+        let get: LuaFunction = lua.globals().get("GetUnitById")?;
+        let data: Option<LuaTable> = lua.globals().raw_get("__engine_unit_data")?;
+        let bps: Option<LuaTable> = lua.globals().raw_get("__blueprints")?;
+        let domain = crate::engine::api::categories::domain(lua)?;
+        let (mut surface, mut air) = (Vec::new(), Vec::new());
+        for &(id, [x, y, z], facing) in units {
+            let Some(bp) = data.as_ref().and_then(|d| d.raw_get::<Option<LuaTable>>(id).ok().flatten()).and_then(|u| u.raw_get::<Option<String>>("bp").ok().flatten()) else { continue };
+            let object: LuaValue = get.call(id.to_string())?;
+            if !crate::ui::shapes::truthy(&object) {
+                continue;
+            }
+            let motion = bps
+                .as_ref()
+                .and_then(|b| b.raw_get::<Option<LuaTable>>(bp.as_str()).ok().flatten())
+                .and_then(|b| b.raw_get::<Option<LuaTable>>("Physics").ok().flatten())
+                .and_then(|p| p.raw_get::<Option<String>>("MotionType").ok().flatten())
+                .map_or(MotionKind::None, |m| MotionKind::parse(&m));
+            let member = Member { id, position: crate::engine::sim::math::FxVec3::from_f64(x as f64, y as f64, z as f64), category: domain.index_of(&bp), max_speed: crate::engine::sim::math::Fx::ZERO, facing: crate::engine::sim::math::from_lua(f64::from(facing)) };
+            // (FAF sets `SizeMax` on every unit blueprint.)
+            let unit = LayoutUnit { member, footprint: footprint_size(lua, &bp)?.unwrap_or(crate::engine::sim::math::Fx::ONE), object };
+            match motion {
+                MotionKind::None => {}
+                MotionKind::Air => air.push(unit),
+                _ => surface.push(unit),
+            }
+        }
+        lay_out(lua, &layout, name, surface, air)
+    }
+
     /// How far apart drag building lays a blueprint's structures: its skirt
     /// (`Physics.SkirtSizeX/Z`: structures' skirts may not overlap), at least
     /// its footprint.
@@ -1321,6 +1828,13 @@ impl UserVm {
         let physics = bps.raw_get::<Option<LuaTable>>(bp.to_lowercase())?.and_then(|b| b.raw_get::<Option<LuaTable>>("Physics").ok().flatten());
         let skirt = |k: &str| physics.as_ref().and_then(|p| p.raw_get::<Option<f64>>(k).ok().flatten()).unwrap_or(0.0) as f32;
         Ok((skirt("SkirtSizeX").max(fx), skirt("SkirtSizeZ").max(fz)))
+    }
+
+    /// The units FAF's construction panel picked from a transport's cargo
+    /// (`AddToSessionExtraSelectList`), id order: an unload given now lets
+    /// off just those.
+    pub fn session_extra_selection(&self) -> Vec<u32> {
+        selection::session_extra_selection(&self.lua)
     }
 
     /// The deposit a blueprint must sit on (`Physics.BuildRestriction`): 1
@@ -1376,6 +1890,7 @@ impl UserVm {
             t.raw_set("max", c.max)?;
             t.raw_set("pitch", c.pitch)?;
             t.raw_set("heading", c.heading)?;
+            t.raw_set("moving", c.moving)?;
             all.raw_set(c.name.as_str(), t)?;
         }
         self.lua.globals().raw_set("__engine_cameras", all)
@@ -1409,6 +1924,9 @@ impl UserVm {
                     (Some(h), Some(p)) => Some((h, p)),
                     _ => None,
                 },
+                game_clock: r.raw_get("game_clock")?,
+                ease: r.raw_get("ease")?,
+                spin: r.raw_get::<Option<f32>>("spin_heading")?.map(|h| Ok::<_, LuaError>((h, r.raw_get::<Option<f32>>("spin_zoom")?.unwrap_or(0.0)))).transpose()?,
             });
         }
         Ok(out)
@@ -1433,6 +1951,70 @@ impl UserVm {
         let request: Option<String> = g.raw_get("__engine_launch_replay")?;
         g.raw_set("__engine_launch_replay", LuaNil)?;
         Ok(request.map(std::path::PathBuf::from))
+    }
+
+    /// A save game the Load dialog picked (`LoadSavedGame`): its file,
+    /// taken once.
+    pub fn take_load_request(&self) -> LuaResult<Option<std::path::PathBuf>> {
+        let g = self.lua.globals();
+        let request: Option<String> = g.raw_get("__engine_load_save")?;
+        if request.is_some() {
+            g.raw_set("__engine_load_save", LuaNil)?;
+        }
+        Ok(request.map(std::path::PathBuf::from))
+    }
+
+    /// The main menu asked for the model viewer (`LaunchModelViewer`),
+    /// taken once: the profile's selected sim mods then, which its session
+    /// runs (as a lobby game with them would).
+    pub fn take_viewer_request(&self) -> LuaResult<Option<Vec<String>>> {
+        let g = self.lua.globals();
+        let request: Option<bool> = g.raw_get("__engine_launch_viewer")?;
+        g.raw_set("__engine_launch_viewer", LuaNil)?;
+        if request != Some(true) {
+            return Ok(None);
+        }
+        Ok(Some(self.selected_sim_mods().unwrap_or_else(|e| {
+            tracing::warn!("selected mods: {e}");
+            Vec::new()
+        })))
+    }
+
+    /// The sim mods the player selected (the `active_mods` preference, as
+    /// FAF's Mods Manager sets it; `mods.lua` `GetSelectedSimMods`): the
+    /// installed ones, UI-only ones left out (the game's interface adds
+    /// those itself, `SessionInit.lua`). Read afresh at each call, so a
+    /// change of selection counts from the next session.
+    pub fn selected_sim_mods(&self) -> LuaResult<Vec<String>> {
+        let selected: Option<LuaTable> = self.lua.load("return GetPreference('active_mods')").set_name("=[engine active mods]").eval()?;
+        let Some(selected) = selected else { return Ok(Vec::new()) };
+        // A set of uids (FAF's `uidSet`), or a list of them.
+        let mut uids = Vec::new();
+        for pair in selected.pairs::<LuaValue, LuaValue>() {
+            match pair? {
+                (LuaValue::String(uid), v) if v.as_boolean() != Some(false) && !v.is_nil() => uids.push(uid.to_str()?.to_owned()),
+                (LuaValue::Integer(_) | LuaValue::Number(_), LuaValue::String(uid)) => uids.push(uid.to_str()?.to_owned()),
+                _ => {}
+            }
+        }
+        if uids.is_empty() {
+            return Ok(uids);
+        }
+        let vfs = self.lua.app_data_ref::<Arc<RwLock<Vfs>>>().map(|v| v.clone()).ok_or_else(|| LuaError::runtime("no VFS"))?;
+        let all = crate::engine::mods::discover(&*vfs.read().map_err(|_| LuaError::runtime("VFS poisoned"))?);
+        let mut sim: Vec<String> = uids
+            .into_iter()
+            .filter(|uid| match all.get(uid) {
+                Some(m) => !m.ui_only,
+                None => {
+                    tracing::warn!(uid, "selected mod not installed, left out");
+                    false
+                }
+            })
+            .collect();
+        sim.sort_unstable();
+        sim.dedup();
+        Ok(sim)
     }
 
     /// The current profile's name (FAF's `Prefs.GetCurrentProfile().Name`),
@@ -1464,7 +2046,7 @@ impl UserVm {
     /// The interface asked to quit (FAF's `ExitApplication`: the main
     /// menu's Exit).
     pub fn exit_requested(&self) -> LuaResult<bool> {
-        Ok(self.lua.globals().raw_get::<Option<bool>>("__engine_exit_request")?.unwrap_or(false))
+        Ok(session::state(&self.lua).exit_request)
     }
 
     /// A pause / resume the interface asked for (FAF's pause button:
@@ -1475,16 +2057,18 @@ impl UserVm {
     /// session client who changed it, 1-based).
     pub fn set_game_speed(&self, step: i32, rate: f32, by: u32) -> LuaResult<()> {
         let g = self.lua.globals();
-        let old: Option<i32> = g.raw_get("__engine_game_speed")?;
-        g.raw_set("__engine_game_speed", step)?;
-        g.raw_set("__engine_sim_rate", rate)?;
+        let old = {
+            let mut s = session::state(&self.lua);
+            s.sim_rate = rate;
+            s.game_speed.replace(step)
+        };
         // A change, or a game that starts away from normal speed (FAF's
         // clock starts at +0 and only hears changes).
         if old.map_or(step != 0, |o| o != step) {
             let import: LuaFunction = g.get("import")?;
-            let uimain: LuaTable = import.call("/lua/ui/uimain.lua")?;
-            if let Some(f) = uimain.get::<Option<LuaFunction>>("NoteGameSpeedChanged")?
-                && let Err(e) = f.call::<()>((by, step)) {
+            let uimain: LuaTable = import.call(callbacks::Uimain::PATH)?;
+            if let Some(f) = uimain.get::<Option<LuaFunction>>(callbacks::Uimain::NOTE_GAME_SPEED_CHANGED)?
+                && let Err(e) = callbacks::Uimain::call_note_game_speed_changed(&f, by, step) {
                 tracing::warn!(target: "lua", "NoteGameSpeedChanged failed: {e}");
             }
         }
@@ -1493,21 +2077,11 @@ impl UserVm {
 
     /// A game speed the interface asked for (`SetGameSpeed`), as a step.
     pub fn take_speed_request(&self) -> LuaResult<Option<i32>> {
-        let g = self.lua.globals();
-        let v: Option<i32> = g.raw_get("__engine_speed_request")?;
-        if v.is_some() {
-            g.raw_set("__engine_speed_request", LuaNil)?;
-        }
-        Ok(v)
+        Ok(session::state(&self.lua).speed_request.take())
     }
 
     pub fn take_pause_request(&self) -> LuaResult<Option<bool>> {
-        let g = self.lua.globals();
-        let v: Option<bool> = g.raw_get("__engine_pause_request")?;
-        if v.is_some() {
-            g.raw_set("__engine_pause_request", LuaNil)?;
-        }
-        Ok(v)
+        Ok(session::state(&self.lua).pause_request.take())
     }
 
     /// The sim ended the game (`EndGame`): `SessionIsGameOver` turns true
@@ -1515,15 +2089,17 @@ impl UserVm {
     /// `CWldSession::DoBeat` 0x10457bda, after the beat's Sync).
     pub fn set_game_over(&self) -> LuaResult<()> {
         let g = self.lua.globals();
-        if g.raw_get::<Option<bool>>("__engine_game_over_noted")?.unwrap_or(false) {
-            return Ok(());
+        {
+            let mut s = session::state(&self.lua);
+            if std::mem::replace(&mut s.game_over_noted, true) {
+                return Ok(());
+            }
+            s.game_over = true;
         }
-        g.raw_set("__engine_game_over_noted", true)?;
-        g.raw_set("__engine_game_over", true)?;
         let import: LuaFunction = g.get("import")?;
-        let uimain: LuaTable = import.call("/lua/ui/uimain.lua")?;
-        if let Some(f) = uimain.get::<Option<LuaFunction>>("NoteGameOver")?
-            && let Err(e) = f.call::<()>(()) {
+        let uimain: LuaTable = import.call(callbacks::Uimain::PATH)?;
+        if let Some(f) = uimain.get::<Option<LuaFunction>>(callbacks::Uimain::NOTE_GAME_OVER)?
+            && let Err(e) = callbacks::Uimain::call_note_game_over(&f) {
             tracing::error!(target: "lua", "Error running '/lua/ui/uimain.lua:NoteGameOver': {e}");
         }
         Ok(())
@@ -1531,12 +2107,7 @@ impl UserVm {
 
     /// The player left the session (`SessionEndGame`), taken once.
     pub fn take_session_left(&self) -> LuaResult<bool> {
-        let g = self.lua.globals();
-        let left = g.raw_get::<Option<bool>>("__engine_session_left")?.unwrap_or(false);
-        if left {
-            g.raw_set("__engine_session_left", LuaNil)?;
-        }
-        Ok(left)
+        Ok(std::mem::take(&mut session::state(&self.lua).session_left))
     }
 
     /// The interface asked for its preferences to be written
@@ -1609,12 +2180,7 @@ impl UserVm {
     /// The interface asked to return to the main menu (FAF's `ExitGame`:
     /// the score screen's Continue), taken once.
     pub fn take_menu_request(&self) -> LuaResult<bool> {
-        let g = self.lua.globals();
-        let asked = g.raw_get::<Option<bool>>("__engine_menu_request")?.unwrap_or(false);
-        if asked {
-            g.raw_set("__engine_menu_request", LuaNil)?;
-        }
-        Ok(asked)
+        Ok(std::mem::take(&mut session::state(&self.lua).menu_request))
     }
 
     /// The engine paused or resumed (whoever asked): FAF's `OnPause(by,
@@ -1622,22 +2188,17 @@ impl UserVm {
     /// `OnUserPause(pause)` (`/lua/ui/game/gamemain.lua`).
     pub fn set_paused(&self, paused: bool) -> LuaResult<()> {
         let g = self.lua.globals();
-        if g.raw_get::<Option<bool>>("__engine_paused")? == Some(paused) {
+        if std::mem::replace(&mut session::state(&self.lua).paused, paused) == paused {
             return Ok(());
         }
-        g.raw_set("__engine_paused", paused)?;
         let import: LuaFunction = g.get("import")?;
-        let main: LuaTable = import.call("/lua/ui/game/gamemain.lua")?;
+        let main: LuaTable = import.call(callbacks::Gamemain::PATH)?;
         if paused {
-            if let Some(f) = main.get::<Option<LuaFunction>>("OnPause")? {
-                f.call::<()>((0, 3))?;
-            }
-        } else if let Some(f) = main.get::<Option<LuaFunction>>("OnResume")? {
-            f.call::<()>(())?;
+            callbacks::Gamemain::on_pause(&main, 0, 3)?;
+        } else {
+            callbacks::Gamemain::on_resume(&main)?;
         }
-        if let Some(f) = main.get::<Option<LuaFunction>>("OnUserPause")? {
-            f.call::<()>(paused)?;
-        }
+        callbacks::Gamemain::on_user_pause(&main, paused)?;
         Ok(())
     }
 
@@ -1645,10 +2206,8 @@ impl UserVm {
     /// reclaim labels and pings while it's held (`OnCommandGraphShow`).
     pub fn command_graph_show(&self, show: bool) -> LuaResult<()> {
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let graph: LuaTable = import.call("/lua/ui/game/commandgraph.lua")?;
-        if let Some(f) = graph.get::<Option<LuaFunction>>("OnCommandGraphShow")? {
-            f.call::<()>(show)?;
-        }
+        let graph: LuaTable = import.call(callbacks::Commandgraph::PATH)?;
+        callbacks::Commandgraph::on_command_graph_show(&graph, show)?;
         Ok(())
     }
 
@@ -1656,10 +2215,8 @@ impl UserVm {
     /// `commandgraph.OnCommandDragBegin()`.
     pub fn command_drag_begin(&self) -> LuaResult<()> {
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let graph: LuaTable = import.call("/lua/ui/game/commandgraph.lua")?;
-        if let Some(f) = graph.get::<Option<LuaFunction>>("OnCommandDragBegin")? {
-            f.call::<()>(())?;
-        }
+        let graph: LuaTable = import.call(callbacks::Commandgraph::PATH)?;
+        callbacks::Commandgraph::on_command_drag_begin(&graph)?;
         Ok(())
     }
 
@@ -1668,13 +2225,13 @@ impl UserVm {
     /// `MouseX` / `MouseY`, which its disabled trash button reads).
     pub fn command_drag_end(&self, x: f32, y: f32, command: u32) -> LuaResult<()> {
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let graph: LuaTable = import.call("/lua/ui/game/commandgraph.lua")?;
-        if let Some(f) = graph.get::<Option<LuaFunction>>("OnCommandDragEnd")? {
+        let graph: LuaTable = import.call(callbacks::Commandgraph::PATH)?;
+        if let Some(f) = graph.get::<Option<LuaFunction>>(callbacks::Commandgraph::ON_COMMAND_DRAG_END)? {
             let event = self.lua.create_table_with_capacity(0, 3)?;
             event.raw_set("Type", "ButtonRelease")?;
             event.raw_set("MouseX", x)?;
             event.raw_set("MouseY", y)?;
-            f.call::<()>((event, command))?;
+            callbacks::Commandgraph::call_on_command_drag_end(&f, event, command)?;
         }
         Ok(())
     }
@@ -1684,10 +2241,8 @@ impl UserVm {
     /// panel's sake).
     pub fn application_resized(&self, width: f32, height: f32) -> LuaResult<()> {
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let main: LuaTable = import.call("/lua/ui/uimain.lua")?;
-        if let Some(f) = main.get::<Option<LuaFunction>>("OnApplicationResize")? {
-            f.call::<()>((1, width, height))?;
-        }
+        let main: LuaTable = import.call(callbacks::Uimain::PATH)?;
+        callbacks::Uimain::on_application_resize(&main, 1, width, height)?;
         Ok(())
     }
 
@@ -1733,7 +2288,54 @@ impl UserVm {
     /// Tells the interface about an order the player gave (moho's
     /// `OnCommandIssued(command)`, FAF's `commandmode.lua`: ends command
     /// mode unless shift-queued, per-type follow-ups, command feedback).
-    pub fn command_issued(&self, kind: crate::engine::sim::command::CommandKind, target: crate::engine::sim::command::CommandTarget, queue: bool, blueprint: Option<&str>, units: &[u32], script: &[(String, String)]) -> LuaResult<()> {
+    /// `sent`: commands sent by then, this one's included
+    /// (`OrderSender::sent`). True when what a unit may build changed, as
+    /// [`Self::update_units`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn command_issued(&self, kind: crate::engine::sim::command::CommandKind, target: crate::engine::sim::command::CommandTarget, queue: bool, blueprint: Option<&str>, count: u32, units: &[u32], script: Option<&crate::engine::sim::lua_data::LuaData>, sent: u64) -> LuaResult<bool> {
+        let cmd = self.user_command(kind, target, queue, blueprint, units, script)?;
+        // It is in its units' queues before FAF hears of it, as moho's are:
+        // an enhancement order's `IntegrateEnhancements` counts the queue's
+        // Script commands against its enhancement queue and drops the ones
+        // it can't find.
+        let at = match target {
+            crate::engine::sim::command::CommandTarget::Ground(p) => {
+                let (x, y, z) = p.to_f64();
+                [x as f32, y as f32, z as f32]
+            }
+            _ => [0.0; 3],
+        };
+        let order = (kind as u8, blueprint.map(str::to_lowercase), count, at);
+        let clear = !queue || kind == crate::engine::sim::command::CommandKind::Stop;
+        let upgrades_changed = self.predict(units, &predicted::Change::Order { order, clear }, sent)?;
+        let import: LuaFunction = self.lua.globals().get("import")?;
+        let cm: LuaTable = import.call(callbacks::Commandmode::PATH)?;
+        callbacks::Commandmode::on_command_issued(&cm, cmd)?;
+        Ok(upgrades_changed)
+    }
+
+    /// A click on the world at `at` in the script command mode
+    /// (`RULEUCC_Script`: a unit ability aimed at a spot). FAF's
+    /// `VerifyScriptCommand` (`/lua/user/UserScriptCommand.lua`) is asked
+    /// about it, as moho asks: its table is the order's (the task's
+    /// `commandData`), but for `AuthorizedUnits`, the units the order goes
+    /// to. `None` when it leaves `UserValidated` unset: no order.
+    pub fn verify_script_command(&self, at: crate::engine::sim::math::FxVec3, queue: bool, selection: &[u32]) -> LuaResult<Option<(Vec<u32>, crate::engine::sim::lua_data::LuaData)>> {
+        use crate::engine::sim::command::{CommandKind, CommandTarget};
+        let cmd = self.user_command(CommandKind::Script, CommandTarget::Ground(at), queue, None, selection, None)?;
+        let import: LuaFunction = self.lua.globals().get("import")?;
+        let module: LuaTable = import.call(callbacks::UserScriptCommand::PATH)?;
+        let Some(LuaValue::Table(result)) = callbacks::UserScriptCommand::verify_script_command(&module, cmd)? else { return Ok(None) };
+        if !matches!(result.raw_get::<LuaValue>("UserValidated")?, LuaValue::Boolean(true)) {
+            return Ok(None);
+        }
+        let units = result.raw_get::<Option<LuaTable>>("AuthorizedUnits")?.map(|t| orders::ids(&t)).unwrap_or_default();
+        result.raw_set("AuthorizedUnits", LuaNil)?;
+        Ok(Some((units, crate::engine::sim::lua_data::LuaData::from_lua(&LuaValue::Table(result)))))
+    }
+
+    /// An order as FAF's interface is handed it (moho's `UserCommand`).
+    fn user_command(&self, kind: crate::engine::sim::command::CommandKind, target: crate::engine::sim::command::CommandTarget, queue: bool, blueprint: Option<&str>, units: &[u32], script: Option<&crate::engine::sim::lua_data::LuaData>) -> LuaResult<LuaTable> {
         use crate::engine::sim::command::CommandTarget as T;
         let cmd = self.lua.create_table()?;
         cmd.set("CommandType", Self::command_type_name(kind))?;
@@ -1756,12 +2358,8 @@ impl UserVm {
             }
             _ => cmd.set("Blueprint", "")?,
         }
-        if !script.is_empty() {
-            let params = self.lua.create_table_with_capacity(0, script.len())?;
-            for (k, v) in script {
-                params.set(k.as_str(), v.as_str())?;
-            }
-            cmd.set("LuaParams", params)?;
+        if let Some(script) = script {
+            cmd.set("LuaParams", script.to_lua(&self.lua)?)?;
         }
         let t = self.lua.create_table()?;
         match target {
@@ -1789,32 +2387,14 @@ impl UserVm {
             }
         }
         cmd.set("Units", list)?;
-        // A script order (an enhancement) is in its units' queues before
-        // FAF hears of it, as moho's are (units.lua).
-        if kind == crate::engine::sim::command::CommandKind::Script {
-            if let Some(f) = self.lua.globals().raw_get::<Option<LuaFunction>>("__engine_predict_command")? {
-                f.call::<()>((units, "Script", !queue))?;
-            }
-            let now = self.time();
-            let mut predicted = self.lua.remove_app_data::<PredictedOrders>().unwrap_or_default();
-            predicted.0.extend(units.iter().map(|&u| (u, now)));
-            self.lua.set_app_data(predicted);
-        }
-        let import: LuaFunction = self.lua.globals().get("import")?;
-        let cm: LuaTable = import.call("/lua/ui/game/commandmode.lua")?;
-        if let Some(f) = cm.get::<Option<LuaFunction>>("OnCommandIssued")? {
-            f.call::<()>(cmd)?;
-        }
-        Ok(())
+        Ok(cmd)
     }
 
     /// Ends FAF's command mode (`isCancel`: the player cancelled it).
     pub fn end_command_mode(&self, cancel: bool) -> LuaResult<()> {
         let import: LuaFunction = self.lua.globals().get("import")?;
-        let cm: LuaTable = import.call("/lua/ui/game/commandmode.lua")?;
-        if let Some(f) = cm.get::<Option<LuaFunction>>("EndCommandMode")? {
-            f.call::<()>(cancel)?;
-        }
+        let cm: LuaTable = import.call(callbacks::Commandmode::PATH)?;
+        callbacks::Commandmode::end_command_mode(&cm, cancel)?;
         Ok(())
     }
 
@@ -1836,8 +2416,8 @@ impl UserVm {
             }
         }
         g.raw_set("Sync", sync)?;
-        if let Some(f) = g.raw_get::<Option<LuaFunction>>("OnSync")? {
-            f.call::<()>(())?;
+        if let Some(f) = g.raw_get::<Option<LuaFunction>>(callbacks::UserGlobals::ON_SYNC)? {
+            callbacks::UserGlobals::call_on_sync(&f)?;
         }
         Ok(())
     }
@@ -1857,11 +2437,49 @@ impl UserVm {
         user_api::request_focus_army(&self.lua, index)
     }
 
+    /// The economy overlay's look while it is on (`RenderOverlayEconomy`),
+    /// from the game's `EconOverlayParams`; `None` while it is off.
+    pub fn econ_overlay(&self) -> Option<EconOverlay> {
+        if !self.lua.named_registry_value::<Option<bool>>("user.econ_overlay").ok().flatten().unwrap_or(false) {
+            return None;
+        }
+        let p = self.lua.named_registry_value::<Option<LuaTable>>("user.econ_params").ok().flatten();
+        let text = |k: &str| p.as_ref().and_then(|p| p.get::<Option<String>>(k).ok().flatten());
+        let num = |k: &str, d: f32| p.as_ref().and_then(|p| p.get::<Option<f32>>(k).ok().flatten()).unwrap_or(d);
+        let color = |k: &str, d: [f32; 4]| text(k).as_deref().and_then(controls::parse_color).unwrap_or(d);
+        Some(EconOverlay {
+            positive: color("positiveColor", [0.0, 0.816, 0.0, 1.0]),
+            negative: color("negativeColor", [1.0, 0.0, 0.0, 1.0]),
+            textures: [text("leftTexture"), text("midTexture"), text("rightTexture")],
+            font: text("fontName").unwrap_or_else(|| "Arial".into()),
+            font_size: num("fontSize", 9.0),
+            mass_top: num("massTopOffset", 1.0),
+            energy_top: num("energyTopOffset", 13.0),
+        })
+    }
+
+    /// The playable area the sim last synced (`SyncPlayableRect`) as
+    /// `[x0, z0, x1, z1]`, if any: the cameras keep over it.
+    pub fn playable_rect(&self) -> Option<[f32; 4]> {
+        let t = self.lua.named_registry_value::<Option<LuaTable>>("user.playable_rect").ok().flatten()?;
+        let v: Vec<f32> = t.sequence_values::<f32>().collect::<LuaResult<_>>().ok()?;
+        let [x0, z0, x1, z1] = v[..] else { return None };
+        Some([x0.min(x1), z0.min(z1), x0.max(x1), z0.max(z1)])
+    }
+
     /// The army the UI shows as, if any (observers: `None`): moho's sound
     /// listener army.
     pub fn focus_army(&self) -> Option<u32> {
         let army = self.lua.named_registry_value::<Option<i64>>("user.focus_army").ok().flatten()?;
         u32::try_from(army).ok().filter(|&a| a > 0)
+    }
+
+    /// What the sim's snapshots should show this interface
+    /// ([`crate::engine::snapshot::DebugRequest::view`]): its focus army's
+    /// side under fog of war, everything for an observer. Every interface
+    /// driver hands it over each frame (a window, `--headless-with-ui`).
+    pub fn view(&self) -> crate::engine::snapshot::View {
+        crate::engine::snapshot::View::of_focus_army(self.focus_army())
     }
 
     /// Head 0's screen size in pixels (its root frame spans it).
@@ -1898,6 +2516,7 @@ impl UserVm {
         self.lua.set_app_data(world_draw::FrameDelta(dt));
         controls::on_frame(&self.lua, dt)?;
         movie::tick(&self.lua, dt)?;
+        user_api::deliver_save_results(&self.lua)?;
         self.update_frame_rate(dt)?;
         engine_stats::update_cursor(&self.lua)?;
         engine_stats::update_lua_tasks(&self.lua)?;
@@ -1982,33 +2601,7 @@ impl UserVm {
     /// The active range overlay filters when they've changed since the last
     /// call (`None`: unchanged), for the renderer's `blueprints` order.
     pub fn take_overlay_filters(&self, blueprints: &[String]) -> LuaResult<Option<Vec<OverlayFilter>>> {
-        let g = self.lua.globals();
-        let version: i64 = g.get::<LuaFunction>("__engine_overlay_version")?.call(())?;
-        let key = (version, blueprints.len() as i64);
-        let last: Option<(i64, i64)> = self.lua.named_registry_value::<Option<LuaTable>>("ui.overlay_seen")?.map(|t| (t.raw_get(1).unwrap_or(-1), t.raw_get(2).unwrap_or(-1)));
-        if last == Some(key) {
-            return Ok(None);
-        }
-        self.lua.set_named_registry_value("ui.overlay_seen", self.lua.create_sequence_from([key.0, key.1])?)?;
-        let ids = self.lua.create_sequence_from(blueprints.iter().map(String::as_str))?;
-        let kinds = self.lua.create_sequence_from(crate::engine::snapshot::RANGE_KINDS)?;
-        let list: LuaTable = g.get::<LuaFunction>("__engine_overlay_filters")?.call((ids, kinds))?;
-        let color = |v: Option<String>| overlay_color(&v.unwrap_or_default());
-        let pair = |t: Option<LuaTable>| -> [f32; 2] { t.map_or([0.0; 2], |t| [t.raw_get::<Option<f32>>(1).ok().flatten().unwrap_or(0.0), t.raw_get::<Option<f32>>(2).ok().flatten().unwrap_or(0.0)]) };
-        let mut out = Vec::new();
-        for f in list.sequence_values::<LuaTable>() {
-            let f = f?;
-            let members: LuaTable = f.raw_get("members")?;
-            out.push(OverlayFilter {
-                name: f.raw_get("name")?,
-                colors: [color(f.raw_get("normal")?), color(f.raw_get("select")?), color(f.raw_get("rollover")?)],
-                inner: pair(f.raw_get("inner")?),
-                outer: pair(f.raw_get("outer")?),
-                kinds: f.raw_get::<f64>("kinds")? as u16,
-                members: (1..=blueprints.len()).map(|i| members.raw_get::<Option<bool>>(i).ok().flatten().unwrap_or(false)).collect(),
-            });
-        }
-        Ok(Some(out))
+        overlays::take_changed(&self.lua, blueprints)
     }
 
     /// Each range kind's style (by `snapshot::RANGE_KINDS`), from FAF's
@@ -2095,8 +2688,7 @@ impl UserVm {
                 }
             }
         }
-        let find: LuaFunction = self.lua.globals().get("__engine_key_action")?;
-        let Some(action) = find.call::<Option<String>>(names.clone())? else { return Ok(false) };
+        let Some(action) = keymap::action(&self.lua, &names)? else { return Ok(false) };
         if let Err(e) = self.console(&action) {
             tracing::warn!(target: "lua", key = %names[0], action, "key action failed: {e}");
         }
@@ -2127,11 +2719,22 @@ impl UserVm {
     }
 
     /// Runs a console command (a key map action, `ConExecute`): the
-    /// interface's own here; the engine's (`UI_SelectByCategory`,
-    /// `UI_TrackUnit`, sim rate, ...) are queued for the renderer
+    /// interface's own here (`UI_SelectByCategory` too); the engine's
+    /// (`UI_TrackUnit`, sim rate, ...) are queued for the renderer
     /// ([`UserVm::take_console`]).
     pub fn console(&self, line: &str) -> LuaResult<()> {
         console(&self.lua, line)
+    }
+
+    /// A `Dump_Frame` (Ctrl-F) finished (`Ok`: the file written): a local
+    /// line in the chat feed (`/lua/ui/game/screenshot.lua`).
+    pub fn screenshot_done(&self, written: &Result<std::path::PathBuf, String>) -> LuaResult<()> {
+        let import: LuaFunction = self.lua.globals().get("import")?;
+        let module: LuaTable = import.call(callbacks::Screenshot::PATH)?;
+        match written {
+            Ok(path) => callbacks::Screenshot::saved(&module, &path.file_name().unwrap_or_default().to_string_lossy()),
+            Err(reason) => callbacks::Screenshot::failed(&module, reason),
+        }
     }
 
     /// Console commands for the engine (renderer) since the last call.
@@ -2140,18 +2743,6 @@ impl UserVm {
         let Some(q) = g.raw_get::<Option<LuaTable>>("__engine_console")? else { return Ok(Vec::new()) };
         g.raw_set("__engine_console", LuaNil)?;
         q.sequence_values::<String>().collect()
-    }
-
-    /// Of `units` (entity id, blueprint id), those in the category
-    /// expression (space-separated names, intersected; `ALLUNITS` any).
-    pub fn filter_category(&self, units: &[(u32, &str)], expr: &str) -> LuaResult<Vec<u32>> {
-        let list = self.lua.create_table_with_capacity(units.len() * 2, 0)?;
-        for &(id, bp) in units {
-            list.push(id)?;
-            list.push(bp)?;
-        }
-        let f: LuaFunction = self.lua.globals().get("__engine_filter_category")?;
-        f.call::<Vec<u32>>((list, expr))
     }
 
     /// Units the interface selected (`SelectUnits`) since the last call.
@@ -2206,8 +2797,54 @@ impl UserVm {
 /// `--ui-lua`): translated from SupCom Lua first, as every game script is
 /// (docs/architecture/lua-bridge.md), so it sees the same dialect as FAF's.
 pub fn run_source(lua: &Lua, code: &str, name: &str) -> LuaResult<()> {
+    load_source(lua, code, name)?.call(())
+}
+
+/// [`run_source`]'s chunk, translated and loaded but not run, to be called
+/// with arguments (its `...`): the player bot's mode gets its core.
+pub fn load_source(lua: &Lua, code: &str, name: &str) -> LuaResult<LuaFunction> {
     let code = crate::engine::lua_translation::translate(code);
-    lua.load(code).set_name(name).exec()
+    lua.load(code).set_name(name).into_function()
+}
+
+/// The `CreateUnit` console command (see [`console`]).
+fn create_unit(lua: &Lua, args: &str) -> LuaResult<()> {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    let Some(&blueprint) = words.first() else {
+        tracing::warn!(target: "lua", "CreateUnit: no blueprint id");
+        return Ok(());
+    };
+    // Moho reads the numbers as whole ones (`atoi`): LOUD's dialog passes
+    // the mouse position as it got it.
+    let whole = |s: &str| s.parse::<f64>().ok().map(|v| v.trunc());
+    let army = match words.get(1).and_then(|s| whole(s)) {
+        Some(a) if a >= 0.0 => a as u32 + 1,
+        // An observer's dialog sends -2 (its focus army -1, less one).
+        Some(a) => {
+            tracing::warn!(target: "lua", "CreateUnit: invalid army index ({a})");
+            return Ok(());
+        }
+        None => match lua.named_registry_value::<i64>("user.focus_army") {
+            Ok(a) if a >= 1 => a as u32,
+            _ => return Ok(()),
+        },
+    };
+    let at = match (words.get(2).and_then(|s| whole(s)), words.get(3).and_then(|s| whole(s))) {
+        (Some(x), Some(y)) => Some((x as f32, y as f32)),
+        _ => None,
+    };
+    let ground = match world_pick::ground_at(lua, "WorldCamera", at)? {
+        None if at.is_some() => world_pick::ground_at(lua, "WorldCamera", None)?,
+        p => p,
+    };
+    let Some(p) = ground else { return Ok(()) };
+    let known = lua.globals().raw_get::<Option<LuaTable>>("__blueprints")?.and_then(|b| b.raw_get::<Option<LuaTable>>(blueprint.to_lowercase()).ok().flatten()).is_some();
+    if !known {
+        tracing::warn!(target: "lua", blueprint, "CreateUnit: no such unit");
+        return Ok(());
+    }
+    orders::push(lua, UiOrder { spawn: Some(UiSpawn { blueprint: blueprint.to_string(), army, position: [p.x, p.y, p.z] }), ..Default::default() });
+    Ok(())
 }
 
 /// Runs a console command line in the user layer (see [`UserVm::console`]);
@@ -2218,21 +2855,33 @@ pub fn console(lua: &Lua, line: &str) -> LuaResult<()> {
     let import = || -> LuaResult<LuaFunction> { lua.globals().get("import") };
     match cmd.to_ascii_lowercase().as_str() {
         "ui_lua" => run_source(lua, rest, "=[console]")?,
-        // Alt-F2 (`debug_create_unit`): FAF's spawn menu, opened or closed
-        // (MohoEngine.dll imports `/lua/ui/dialogs/createunit.lua`; the sim
-        // checks cheats when a spawn arrives).
+        // Alt-F2 (`debug_create_unit`): the spawn menu, opened or closed.
+        // MohoEngine.dll (0x1037e4d0) imports `/lua/ui/dialogs/createunit.lua`
+        // and calls `CreateDialog(x, y)` with the mouse's screen position:
+        // the base game's and LOUD's dialog opens there (and spawns there
+        // through `CreateUnit`), FAF's takes no arguments. The sim checks
+        // cheats when a spawn arrives.
         "popupcreateunitmenu" => {
-            let dialog: LuaTable = import()?.call("/lua/ui/dialogs/createunit.lua")?;
-            dialog.get::<LuaFunction>("CreateDialog")?.call::<()>(())?;
+            let dialog: LuaTable = import()?.call(callbacks::CreateUnitDialog::PATH)?;
+            let g = lua.globals();
+            let (x, y) = (g.raw_get::<Option<f32>>("__engine_mouse_x")?.unwrap_or(0.0), g.raw_get::<Option<f32>>("__engine_mouse_y")?.unwrap_or(0.0));
+            callbacks::CreateUnitDialog::create_dialog(&dialog, x, y)?;
         }
+        // `CreateUnit <id> [army] [x y]` ("spawn a unit by id at the mouse
+        // cursor or specified location"; the base game's and LOUD's spawn
+        // menu): MohoEngine.dll 0x103fb040. The army is 0-based (else the
+        // focus army); x, y are whole screen pixels, put on the ground
+        // through `WorldCamera` (else, or when that misses, the ground under
+        // the mouse). An unknown blueprint sends nothing.
+        "createunit" => create_unit(lua, rest)?,
         // `StartCommandMode order RULEUCC_Attack` / `build ueb0101`.
         "startcommandmode" => {
             let mut words = rest.split_whitespace();
             let (mode, name) = (words.next().unwrap_or("order"), words.next().unwrap_or(""));
-            let cm: LuaTable = import()?.call("/lua/ui/game/commandmode.lua")?;
+            let cm: LuaTable = import()?.call(callbacks::Commandmode::PATH)?;
             let data = lua.create_table()?;
             data.set("name", name)?;
-            cm.get::<LuaFunction>("StartCommandMode")?.call::<()>((mode, data))?;
+            callbacks::Commandmode::start_command_mode(&cm, mode, data)?;
         }
         // FAF's score board: an army's line, or the Observer line (-1).
         "setfocusarmy" => match rest.parse::<i64>() {
@@ -2244,12 +2893,15 @@ pub fn console(lua: &Lua, line: &str) -> LuaResult<()> {
         // Control groups live in FAF's selection.lua.
         "ui_makeselectionset" => {
             let sel: LuaTable = import()?.call("/lua/ui/game/selection.lua")?;
-            sel.get::<LuaFunction>("AddCurrentSelectionSet")?.call::<()>(rest)?;
+            callbacks::SelectionSets::add_current_selection_set(&sel, rest)?;
         }
         "ui_applyselectionset" => {
             let sel: LuaTable = import()?.call("/lua/ui/game/selection.lua")?;
-            sel.get::<LuaFunction>("ApplySelectionSet")?.call::<()>(rest)?;
+            callbacks::SelectionSets::apply_selection_set(&sel, rest)?;
         }
+        // Selected at once, as `UISelectionByCategory`: FAF's smart select
+        // reads `GetSelectedUnits()` on the next line.
+        "ui_selectbycategory" => selection::select_by_category_command(lua, rest)?,
         _ => {
             let queue: LuaTable = match lua.globals().raw_get::<Option<LuaTable>>("__engine_console")? {
                 Some(q) => q,
@@ -2276,6 +2928,7 @@ mod tests {
     #[test]
     fn run_source_translates_supcom_lua() {
         let lua = Lua::new();
+        crate::engine::api::shims::register(&lua).unwrap();
         run_source(&lua, "# comment\nr = (1 != 2) and (6 & 3)", "=test").unwrap();
         assert_eq!(lua.globals().get::<i64>("r").unwrap(), 2);
     }

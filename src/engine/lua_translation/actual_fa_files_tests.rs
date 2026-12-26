@@ -1,13 +1,13 @@
 //! Regression over the actual FAF Lua files: run the full `translate()`
-//! pipeline over every `*.lua` in `../fa` and assert the bitwise rewrite never
-//! turns *parseable* input into *unparseable* output (Lua 5.3 + Luau grammar),
-//! and never panics.
+//! pipeline over every `*.lua` in FAF's Lua (`test_data::require_fa_dir`) and
+//! assert the bitwise rewrite never turns *parseable* input into *unparseable*
+//! output (Lua 5.3 + Luau grammar), and never panics.
 //!
 //! We compare parseability before vs. after the bitwise pass rather than
 //! requiring every output to parse, so that any file which is already invalid
 //! Lua before translation (an unrelated quirk) doesn't mask a real regression.
 //!
-//! Requires the sibling `../fa` checkout, so it is `#[ignore]` by default.
+//! Scans the full FAF tree, so it is `#[ignore]` by default.
 //!
 //! Run with:  cargo test -p rts-core-engine actual_fa_files -- --ignored --nocapture
 
@@ -55,8 +55,8 @@ fn repo_scripts_are_game_lua() {
             if own {
                 assert_eq!(hash_comment::rewrite(&source), source, "{}: `#` is a comment in game Lua (table.getn)", f.display());
                 assert_eq!(
-                    translated.matches("bit32.bxor").count(),
-                    source.matches("bit32.bxor").count(),
+                    translated.matches("__bit_xor").count(),
+                    source.matches("__bit_xor").count(),
                     "{}: `^` is XOR in game Lua (math.pow)",
                     f.display()
                 );
@@ -67,7 +67,7 @@ fn repo_scripts_are_game_lua() {
 }
 
 #[test]
-#[ignore = "requires ../fa checkout, run explicitly"]
+#[ignore = "scans every FAF Lua file; run explicitly"]
 fn actual_fa_files_translate_preserves_parseability() {
     // full_moon is recursive-descent; deeply-nested generated files need a big stack.
     std::thread::Builder::new()
@@ -79,8 +79,9 @@ fn actual_fa_files_translate_preserves_parseability() {
 }
 
 fn run() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fa");
-    assert!(root.exists(), "../fa checkout not found at {}", root.display());
+    let Some(root) = crate::test_data::require_fa_dir("actual_fa_files") else {
+        return;
+    };
 
     let mut files = Vec::new();
     lua_files(&root, &mut files);
@@ -140,24 +141,38 @@ fn run() {
 /// byte-identical output over every script FAF and the base game ship (each
 /// as the pass sees it, after the passes before it).
 #[test]
-#[ignore = "requires ../fa and the unpacked base game, run explicitly"]
+#[ignore = "scans every FAF and base-game Lua file; run explicitly"]
 fn forin_token_scan_matches_full_parse() {
     std::thread::Builder::new()
         .stack_size(512 * 1024 * 1024)
         .spawn(|| {
             use super::{bitwise, forin, vararg};
-            let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let mut files = Vec::new();
-            for dir in ["../fa", "../original supreme commander unpacked"] {
-                let root = base.join(dir);
-                assert!(root.exists(), "{} not found", root.display());
-                lua_files(&root, &mut files);
+            use crate::engine::vfs::{MountPoint, Vfs};
+            let Some(game) = crate::test_data::require_game_dir("forin_token_scan_matches_full_parse") else {
+                return;
+            };
+            let Some(fa_root) = crate::test_data::require_fa_dir("forin_token_scan_matches_full_parse") else {
+                return;
+            };
+            // Each archive at its own mount point, so none hides another's files.
+            let mut mounts = vec![
+                MountPoint { source: fa_root, mountpoint: "/fa/".into() },
+                MountPoint { source: game.join("maps"), mountpoint: "/maps/".into() },
+                MountPoint { source: game.join("bin"), mountpoint: "/bin/".into() },
+            ];
+            for entry in std::fs::read_dir(game.join("gamedata")).expect("read gamedata").flatten() {
+                let source = entry.path();
+                if source.extension().is_some_and(|e| e.eq_ignore_ascii_case("scd")) {
+                    mounts.push(MountPoint { mountpoint: format!("/{}/", entry.file_name().display()), source });
+                }
             }
-            files.sort();
+            let vfs = Vfs::new(mounts, vec![]).expect("vfs");
+            let mut files: Vec<&str> = vfs.paths_by_patterns(&["**/*.lua"]).expect("pattern").collect();
+            files.sort_unstable();
             let (mut wrapped, mut fallback, mut unparseable, mut mismatches) = (0, 0, 0, Vec::new());
             let version = LuaVersion::lua53().with_luau();
-            for f in &files {
-                let Ok(raw) = std::fs::read(f) else { continue };
+            for &f in &files {
+                let raw = vfs.read(f).unwrap_or_else(|e| panic!("{f}: {e}"));
                 let raw = String::from_utf8_lossy(&raw);
                 let pre = vararg::rewrite(&bitwise::rewrite(&prealloc::strip(&neq::rewrite(&hash_comment::rewrite(strip_bom(&raw))))));
                 // No reference for a file the full parse rejects (it leaves
@@ -171,7 +186,7 @@ fn forin_token_scan_matches_full_parse() {
                     None => fallback += 1,
                     Some(spans) => {
                         if forin::splice(&pre, spans) != reference {
-                            mismatches.push(f.clone());
+                            mismatches.push(f);
                         }
                     }
                 }
@@ -188,7 +203,7 @@ fn forin_token_scan_matches_full_parse() {
                 mismatches.len()
             );
             for f in mismatches.iter().take(20) {
-                println!("MISMATCH {}", f.display());
+                println!("MISMATCH {f}");
             }
             assert!(mismatches.is_empty());
         })
@@ -201,13 +216,14 @@ fn forin_token_scan_matches_full_parse() {
 /// chunk's lines straight back to the file's (`engine::lua::debugger`), as
 /// do error messages and tracebacks.
 #[test]
-#[ignore = "requires ../fa checkout, run explicitly"]
+#[ignore = "scans every FAF Lua file; run explicitly"]
 fn actual_fa_files_translate_preserves_line_numbers() {
     std::thread::Builder::new()
         .stack_size(512 * 1024 * 1024)
         .spawn(|| {
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fa");
-            assert!(root.exists(), "../fa checkout not found at {}", root.display());
+            let Some(root) = crate::test_data::require_fa_dir("actual_fa_files_translate_preserves_line_numbers") else {
+                return;
+            };
             let mut files = Vec::new();
             lua_files(&root, &mut files);
             files.sort();
@@ -227,4 +243,31 @@ fn actual_fa_files_translate_preserves_line_numbers() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Where FAF uses `ipairs` as a value, which the ipairs pass points at the
+/// slower Lua 5.0 shim: it should be nowhere in the sim's hot paths, and no
+/// file should lose a direct `ipairs(t)` call.
+#[test]
+#[ignore = "scans every FAF Lua file; run explicitly"]
+fn ipairs_value_uses_in_fa() {
+    let Some(root) = crate::test_data::require_fa_dir("ipairs_value_uses_in_fa") else {
+        return;
+    };
+    let mut files = Vec::new();
+    lua_files(&root, &mut files);
+    files.sort();
+    assert!(!files.is_empty(), "no .lua files found");
+    let mut sites = 0;
+    for f in &files {
+        let Ok(raw) = std::fs::read_to_string(f) else { continue };
+        let out = super::ipairs50::rewrite(&raw);
+        let n = out.matches("__ipairs50").count() - raw.matches("__ipairs50").count();
+        if n > 0 {
+            println!("{}: {n}", f.strip_prefix(&root).unwrap_or(f).display());
+            sites += n;
+        }
+        assert_eq!(out.matches("ipairs(").count(), raw.matches("ipairs(").count(), "{}", f.display());
+    }
+    println!("=== ipairs value uses rewritten in FAF: {sites} ===");
 }

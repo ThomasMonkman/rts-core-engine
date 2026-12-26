@@ -145,10 +145,30 @@ pub(crate) fn issue(lua: &Lua, units: &[EntityId], kind: CommandKind, target: Co
     // game's `AIBrain:BuildStructure` returns false for one and the game
     // carries on (dev/probes probe_ai_misc); queued, it would only fail when
     // the builder got there.
+    let buildable: Vec<EntityId>;
     let units = match (&blueprint, kind) {
         (Some(bp), CommandKind::BuildMobile | CommandKind::BuildFactory | CommandKind::Upgrade) if !unit_blueprint_known(lua, bp) => {
             tracing::warn!(target: "lua", blueprint = %bp, ?kind, "build order for an unknown unit blueprint; not queued");
             &[][..]
+        }
+        // A mobile build of something the builder can't build (a T1
+        // engineer told to build a T3 generator) is queued to nobody: the
+        // real game's queue stays empty (dev/probes probe_rf_place, `Extra`);
+        // queued, the builder walked to the site and failed there.
+        (Some(bp), CommandKind::BuildMobile) => {
+            buildable = units.iter().copied().filter(|&u| crate::engine::api::build::can_build(lua, u, bp).unwrap_or(false)).collect();
+            &buildable[..]
+        }
+        // An upgrade to something that isn't the unit's upgrade, or that it
+        // can't build, is queued to nobody (`build::can_upgrade`; moho's
+        // order check refuses one that isn't an upgrade, 0x102caac7):
+        // started, it was built in place on top of the unit, which stayed.
+        (Some(bp), CommandKind::Upgrade) => {
+            buildable = units.iter().copied().filter(|&u| crate::engine::api::build::can_upgrade(lua, u, bp).unwrap_or(false)).collect();
+            if buildable.len() < units.len() {
+                tracing::debug!(target: "lua", blueprint = %bp, refused = units.len() - buildable.len(), "upgrade order to a blueprint that isn't the unit's upgrade; not queued");
+            }
+            &buildable[..]
         }
         _ => units,
     };
@@ -210,9 +230,16 @@ fn targeted(lua: &Lua, name: &'static str, kind: CommandKind) -> LuaResult<()> {
             // order don't apply.)
             let all = sorted_unique(&units);
             units.retain(|&u| !refuses(lua, u, kind, target, false, &all));
+            // A plain move for a unit still on its factory's pad rolls it
+            // off ([`on_factory_pad`]).
+            let rolls_off = kind == CommandKind::Move && on_factory_pad(lua, &units)?;
+            let target = if rolls_off { roll_off_target(lua, &units, target)? } else { target };
             // (A ferry order's `OnFerryPointSet` comes as a transport starts
             // it: `transport::ferry_tasks`.)
             let handle = issue(lua, &units, kind, target, None, 0);
+            if rolls_off && let Some(c) = commands(lua).get_mut(handle.0) {
+                c.off_factory = true;
+            }
             // An air transport comes for the units ordered aboard it.
             if kind == CommandKind::TransportLoadUnits {
                 crate::engine::api::transport::join_pickup(lua, handle.0, false);
@@ -269,7 +296,11 @@ fn repeats_skip(kind: CommandKind) -> bool {
 /// (0x102ca420) before it clears the unit's queue, for the interface's
 /// orders and scripts' `Issue*` alike: a refused unit is left out and keeps
 /// its orders. The checks, in moho's order:
-/// - any order: a unit being built that isn't a `FACTORY`;
+/// - any order: a unit being built that isn't a `FACTORY`, nor `CQUEMOV`
+///   (FAF's exe patch, FA-Binary-Patches `section/BuildUnit.cpp`; its
+///   blueprints name what takes orders while it goes up: extractors and
+///   radars for their upgrade, defences, experimentals). They wait until it
+///   is finished (`orders::held`);
 /// - a clearing order the unit is already carrying out alone (the same
 ///   type, target and units: [`repeats_skip`]);
 /// - a clearing order other than Stop to a unit `Enhancing` (state 38);
@@ -308,7 +339,7 @@ pub(crate) fn refuses(lua: &Lua, unit: EntityId, kind: CommandKind, target: Comm
         d.named.get(name).zip(index).is_some_and(|(s, i)| s.contains(i))
     };
     let mobile = u.motion_params.kind != crate::engine::sim::movement::MotionKind::None;
-    if e.fraction_complete < Fx::ONE && !is(unit, "FACTORY") {
+    if e.fraction_complete < Fx::ONE && !is(unit, "FACTORY") && !is(unit, "CQUEMOV") {
         return true;
     }
     if clear && repeats_skip(kind) {
@@ -344,8 +375,12 @@ pub(crate) fn refuses(lua: &Lua, unit: EntityId, kind: CommandKind, target: Comm
     if clear && kind != K::Stop && enhancing {
         return true;
     }
-    // Carried by a transport (moho's `GetTransportedBy`): attached, finished.
-    let carrier = e.attachment.as_ref().map(|a| a.parent).filter(|&p| world.get(p).is_some_and(|p| p.kind == EntityKind::Unit));
+    // Carried by a transport (moho's `GetTransportedBy`, which is all the
+    // check reads: 0x102ca906 for the moves): on one of its attach points
+    // or in its storage. A unit attached by script (on its factory's build
+    // bone) isn't: the base game's factories roll their unit off with an
+    // `IssueMove` while it's still attached.
+    let carrier = crate::engine::api::transport::transported_by(&world, unit);
     let carried_not_pod = carrier.is_some() && !is(unit, "POD");
     let carried_move = carried_not_pod && !carrier.is_some_and(|c| is(c, "CARRIER"));
     let alliance = |t: EntityId| -> Option<Alliance> {
@@ -447,25 +482,70 @@ fn move_off_factory(lua: &Lua) -> LuaResult<()> {
         /// factory.
         IssueMoveOffFactory = |lua, (units, target): (shapes::Units, shapes::OrderTarget)| {
             let units = capable(lua, "IssueMoveOffFactory", units_of(lua, &units)?);
-            let mut target = target_of(&target)?;
-            if let (CommandTarget::Ground(p), Some(&unit)) = (target, units.first()) {
-                match roll_off_goal(lua, unit, p) {
-                    Some(spot) => target = CommandTarget::Ground(spot),
-                    // No open ground near (a factory a script put on a
-                    // slope or in the water): out past its skirt instead.
-                    None => {
-                        if let Some(out) = clear_of_factory(lua, unit, p)? {
-                            target = CommandTarget::Ground(out);
-                        }
-                    }
-                }
-            }
+            let target = roll_off_target(lua, &units, target_of(&target)?)?;
             let handle = issue(lua, &units, CommandKind::Move, target, None, 0);
             if let Some(c) = commands(lua).get_mut(handle.0) {
                 c.off_factory = true;
             }
             Ok(handle)
         })
+}
+
+/// Where a roll-off order for `target` sends its units: the open cell at
+/// (or nearest round) the point ([`roll_off_goal`]).
+fn roll_off_target(lua: &Lua, units: &[EntityId], target: CommandTarget) -> LuaResult<CommandTarget> {
+    let (CommandTarget::Ground(p), Some(&unit)) = (target, units.first()) else { return Ok(target) };
+    Ok(match roll_off_goal(lua, unit, p) {
+        Some(spot) => CommandTarget::Ground(spot),
+        // No open ground near (a factory a script put on a slope or in
+        // the water): out past its skirt instead.
+        None => clear_of_factory(lua, unit, p)?.map_or(target, CommandTarget::Ground),
+    })
+}
+
+/// Whether a plain `IssueMove` on `units` is their roll-off: every one is a
+/// surface unit with no orders yet, still attached to a `FACTORY` structure
+/// (the one that built it). The base game's scripts roll a unit off that
+/// way (`FactoryUnit.RollOffUnit`: `IssueMove({unit}, rollOffPoint)` from
+/// `OnStopBuild`, before it's detached; LOUD's still do), where FAF calls
+/// `IssueMoveOffFactory`. In the real game the two leave the factory alike:
+/// straight out through it to the same spot (dev/probes
+/// probe_plainrolloff: both tanks stop 3.4 east of the centre).
+///
+/// Moho's two orders differ only in the factory flag
+/// (`CUnitCommand::IsFactoryOrder`, +0x142), whose one reader is the move
+/// task's constructor (MohoEngine.dll 0x10203227: for a unit's only order
+/// it rounds the goal, searches for a free spot, 0x102154c0, and reserves
+/// it); its pathfinder doesn't read it. Ours finds the way out through the
+/// factory's own cells only for a flagged order (`sim::movement`), so the
+/// plain move gets the flag too. (Orders behind the first, FAF's rally
+/// point moves, stay plain; aircraft leave a factory their own way:
+/// [`hover_off_factory`].)
+fn on_factory_pad(lua: &Lua, units: &[EntityId]) -> LuaResult<bool> {
+    if units.is_empty() {
+        return Ok(false);
+    }
+    let mut factories = Vec::new();
+    {
+        let w = entity::world(lua);
+        let c = commands(lua);
+        for &unit in units {
+            let Some(e) = w.get(unit).filter(|e| !e.destroyed) else { return Ok(false) };
+            let surface = e.unit.as_deref().is_some_and(|u| !matches!(u.motion_params.kind, crate::engine::sim::movement::MotionKind::Air | crate::engine::sim::movement::MotionKind::None));
+            let Some(parent) = e.attachment.map(|a| a.parent).filter(|_| surface && c.is_idle(unit)) else { return Ok(false) };
+            let structure = w.get(parent).is_some_and(|f| !f.destroyed && f.unit.as_deref().is_some_and(|u| u.motion_params.kind == crate::engine::sim::movement::MotionKind::None));
+            if !structure {
+                return Ok(false);
+            }
+            factories.push(parent);
+        }
+    }
+    for factory in factories {
+        if !crate::engine::api::construction::has_category(lua, factory, "FACTORY")? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The goal a unit rolling off a factory heads for: moho's move goal for
@@ -638,8 +718,15 @@ fn formation(lua: &Lua, name: &'static str, kind: CommandKind) -> LuaResult<()> 
         Status::Implemented,
         false,
         move |lua, (units, target, formation, degrees): (shapes::Units, shapes::OrderTarget, Option<String>, Option<f64>)| {
-            let units = capable(lua, name, units_of(lua, &units)?);
-            issue_formation(lua, &units, kind, target_of(&target)?, formation.as_deref(), degrees)
+            let mut units = capable(lua, name, units_of(lua, &units)?);
+            let target = target_of(&target)?;
+            // The per-unit order check as for `targeted`: a formation order to
+            // a point off the map is refused too (dev/probes
+            // probe_offmappatrol `D`; LOUD's perimeter patrols give such
+            // points, and the scouts used to sit on the map's edge).
+            let all = sorted_unique(&units);
+            units.retain(|&u| !refuses(lua, u, kind, target, false, &all));
+            issue_formation(lua, &units, kind, target, formation.as_deref(), degrees)
         },
     )
 }
@@ -878,7 +965,9 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             Ok(issue(lua, &units, K::BuildFactory, CommandTarget::None, Some(bp), count.unwrap_or(1.0).max(1.0) as u32))
         })?;
     lua_fn!(lua, global,
-        /// Upgrades each unit into blueprint `bp`.
+        /// Upgrades each unit into blueprint `bp`. A unit `bp` isn't an
+        /// upgrade of, or that can't build it, doesn't take the order
+        /// (`build::can_upgrade`).
         IssueUpgrade = |lua, (units, bp): (shapes::Units, String)| {
             let units = units_of(lua, &units)?;
             Ok(issue(lua, &units, K::Upgrade, CommandTarget::None, Some(bp.to_lowercase()), 1))
@@ -898,8 +987,12 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
             }
             let builder = match target {
                 CommandTarget::Ground(p) => {
+                    // (Among the units that can build it: `issue` drops the
+                    // rest. Which one moho picks from a mixed group isn't
+                    // probed.)
+                    let able: Vec<EntityId> = units.iter().copied().filter(|&u| crate::engine::api::build::can_build(lua, u, &bp).unwrap_or(false)).collect();
                     let w = entity::world(lua);
-                    units.iter().copied().min_by_key(|&u| {
+                    able.into_iter().min_by_key(|&u| {
                         let q = w.get(u).map(|e| e.position()).unwrap_or_default();
                         let (dx, dz) = (q.x - p.x, q.z - p.z);
                         (dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)), u)
@@ -1031,6 +1124,10 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     // A platoon with a formation moves in it: `kind` becomes its `Form*`
     // variant (`formed`), laid out by `formations.lua`.
     fn platoon_issue(lua: &Lua, this: &Obj<moho::Platoon>, units: &[EntityId], kind: CommandKind, formed: Option<CommandKind>, target: CommandTarget) -> LuaResult<CommandHandle> {
+        // The per-unit order check, as for the `Issue*` calls (a point off
+        // the map refused: probe_offmappatrol).
+        let all = sorted_unique(units);
+        let units: &[EntityId] = &units.iter().copied().filter(|&u| !refuses(lua, u, formed.unwrap_or(kind), target, false, &all)).collect::<Vec<_>>();
         let id = crate::engine::api::platoon::live_id(lua, this)?;
         let formation = lua.app_data_ref::<crate::engine::sim::platoon::Platoons>().and_then(|p| p.get(id).and_then(|p| p.formation.clone()));
         match (formed, formation) {

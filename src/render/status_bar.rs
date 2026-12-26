@@ -27,6 +27,8 @@ pub struct Stats {
     pub render_ms: f32,
     /// 0 when the GPU timer isn't available.
     pub gpu_ms: f32,
+    /// The time frames are held for the GPU to finish earlier ones (eased).
+    pub gpu_wait_ms: f32,
     pub ram: Option<u64>,
     pub vram: Option<u64>,
     pub model_draws: usize,
@@ -43,6 +45,8 @@ pub struct Stats {
     pub entity_counts: [usize; 4],
     pub effects: usize,
     pub particles: usize,
+    /// How hard the emitters are thinning (`particles::Thin`: 0 to 1).
+    pub particle_pressure: f32,
     pub log_lines: usize,
     /// Recent frame intervals and tick costs (ms), oldest first.
     pub frame_history: Vec<f32>,
@@ -55,6 +59,48 @@ pub struct BarUi {
     /// The network panel is open.
     pub net_open: bool,
     pub net: NetView,
+    /// The room kept for the bar under FAF's interface.
+    pub reserve: Reserve,
+}
+
+/// How much of the window's bottom the bar takes from FAF's interface,
+/// which is laid out above it (#302: the bar covered the construction
+/// panel's pause button, at the bottom of the screen). The interface is laid
+/// out again whenever this changes, so the room follows the bar at once
+/// when it grows, but shrinks only once the bar has been lower for
+/// [`Self::SHRINK_FRAMES`] frames: the bar wraps to a second line as its
+/// readouts' widths change, and a readout near the edge mustn't re-lay out
+/// the interface every frame.
+#[derive(Default)]
+pub struct Reserve {
+    /// Physical pixels kept.
+    pub height: f32,
+    lower_frames: u32,
+}
+
+impl Reserve {
+    const SHRINK_FRAMES: u32 = 60;
+
+    /// The bar was `height` physical pixels tall this frame (0 hidden):
+    /// the room to keep.
+    pub fn update(&mut self, height: f32) -> f32 {
+        let height = height.max(0.0).ceil();
+        if height >= self.height {
+            self.height = height;
+            self.lower_frames = 0;
+        } else if height == 0.0 {
+            // Hidden: the room is given back at once.
+            self.height = 0.0;
+            self.lower_frames = 0;
+        } else {
+            self.lower_frames += 1;
+            if self.lower_frames >= Self::SHRINK_FRAMES {
+                self.height = height;
+                self.lower_frames = 0;
+            }
+        }
+        self.height
+    }
 }
 
 /// What the bar shows of the network, refreshed a few times a second (the
@@ -145,10 +191,14 @@ impl NetView {
 
 /// What limits the frame rate: the CPU's or GPU's work per frame when it
 /// fills the frame interval, else vsync (both finish with time to spare).
-pub fn frame_bound(interval_ms: f32, cpu_ms: f32, gpu_ms: f32) -> &'static str {
+/// `gpu_wait_ms`: how long the frame was held for the GPU to finish an
+/// earlier one (`PresentOut::gpu_wait_ms`): a good part of the interval
+/// spent so is the GPU's limit too, where its timer reads low (Apple's:
+/// 0.8 ms for frames it finished one every 5).
+pub fn frame_bound(interval_ms: f32, cpu_ms: f32, gpu_ms: f32, gpu_wait_ms: f32) -> &'static str {
     let work = cpu_ms.max(gpu_ms);
     if work < interval_ms * 0.85 {
-        "vsync"
+        if gpu_wait_ms >= interval_ms * 0.25 { "gpu" } else { "vsync" }
     } else if gpu_ms > cpu_ms {
         "gpu"
     } else {
@@ -224,7 +274,7 @@ struct Readouts {
 fn readouts(b: &Stats, net: &NetView) -> Readouts {
     let ms = b.frame_interval.max(1e-4);
     let fps = 1.0 / ms;
-    let bound = frame_bound(ms * 1000.0, b.cpu_ms.max(b.render_ms), b.gpu_ms);
+    let bound = frame_bound(ms * 1000.0, b.cpu_ms.max(b.render_ms), b.gpu_ms, b.gpu_wait_ms);
     let took = frame_work_ms(b);
     let cap = capacity(b.tick_p50).map_or("   -".to_owned(), |c| format!("{:>4}", compact(c as usize)));
     let [units, structures, projectiles, props] = b.entity_counts;
@@ -350,7 +400,8 @@ fn sparkline(ui: &mut Ui, samples: &[f32], what: &str) {
 }
 
 /// The bar. `show_status` false: just the button that brings it back.
-pub fn show(ui: &mut Ui, b: &Stats, control: &SimControl, bar: &mut BarUi, show_status: &mut bool) {
+/// Returns its height (egui points; 0 hidden).
+pub fn show(ui: &mut Ui, b: &Stats, control: &SimControl, bar: &mut BarUi, show_status: &mut bool) -> f32 {
     if !*show_status {
         egui::Area::new(egui::Id::new("status toggle")).anchor(egui::Align2::RIGHT_BOTTOM, [-4.0, -4.0]).show(ui.ctx(), |ui| {
             if ui.small_button("⏶").on_hover_text("show the stats bar").clicked() {
@@ -358,13 +409,13 @@ pub fn show(ui: &mut Ui, b: &Stats, control: &SimControl, bar: &mut BarUi, show_
             }
         });
         net_window(ui.ctx(), bar);
-        return;
+        return 0.0;
     }
     let r = readouts(b, &bar.net);
     // Shown in this order; entities last (unpadded: its width moves nothing).
     const ORDER: [usize; 5] = [0, 1, 2, 4, 3];
     let mut overflow = Vec::new();
-    egui::Panel::bottom("status").show_inside(ui, |ui| {
+    let panel = egui::Panel::bottom("status").show_inside(ui, |ui| {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("⏷").on_hover_text("hide the stats bar").clicked() {
@@ -406,6 +457,7 @@ pub fn show(ui: &mut Ui, b: &Stats, control: &SimControl, bar: &mut BarUi, show_
         }
     });
     net_window(ui.ctx(), bar);
+    panel.response.rect.height()
 }
 
 /// Readout `i` (fps, sim, time, entities, net) with its tooltip.
@@ -425,7 +477,8 @@ fn readout(ui: &mut Ui, i: usize, r: &Readouts, b: &Stats, control: &SimControl,
             ui.label(mono(&r.entities, weak)).on_hover_ui(|ui| {
                 let [u, s, p, pr] = b.entity_counts;
                 ui.label(format!("{u} units, {s} structures, {p} projectiles, {pr} props"));
-                ui.label(format!("{} effects ({} particles)", b.effects, b.particles));
+                let thinning = if b.particle_pressure > 0.0 { format!(", thinning {:.0}%", b.particle_pressure * 100.0) } else { String::new() };
+                ui.label(format!("{} effects ({} particles{thinning})", b.effects, b.particles));
                 ui.weak("Ctrl+` opens the debug windows.");
             });
         }
@@ -468,7 +521,10 @@ fn fps_tooltip(ui: &mut Ui, b: &Stats) {
     if b.gpu_ms > 0.0 {
         ui.label(format!("gpu {:.1} ms: time the GPU spent drawing", b.gpu_ms));
     }
-    ui.label(format!("bound: {}", frame_bound(ms, b.cpu_ms.max(b.render_ms), b.gpu_ms)));
+    if b.gpu_wait_ms >= 0.05 {
+        ui.label(format!("{:.1} ms waiting for the GPU to finish earlier frames", b.gpu_wait_ms));
+    }
+    ui.label(format!("bound: {}", frame_bound(ms, b.cpu_ms.max(b.render_ms), b.gpu_ms, b.gpu_wait_ms)));
     let mem: Vec<String> = [b.ram.map(|v| format!("ram {}", super::memory::format_bytes(v))), b.vram.map(|v| format!("vram {}", super::memory::format_bytes(v)))].into_iter().flatten().collect();
     if !mem.is_empty() {
         ui.label(mem.join("  "));
@@ -596,13 +652,34 @@ fn net_window(ctx: &egui::Context, bar: &mut BarUi) {
 
 #[cfg(test)]
 mod tests {
+    /// The room under the interface follows the bar up at once, back down
+    /// only once it has stayed lower (no relayout each frame while a
+    /// readout flips the second line on and off), and all of it when the
+    /// bar is hidden.
+    #[test]
+    fn room_for_the_bar_grows_at_once_and_shrinks_when_settled() {
+        let mut r = super::Reserve::default();
+        assert_eq!(r.update(24.2), 25.0);
+        assert_eq!(r.update(48.0), 48.0, "wrapped to two lines");
+        assert_eq!(r.update(24.0), 48.0, "one frame lower: kept");
+        assert_eq!(r.update(48.0), 48.0);
+        for _ in 0..super::Reserve::SHRINK_FRAMES - 1 {
+            assert_eq!(r.update(24.0), 48.0);
+        }
+        assert_eq!(r.update(24.0), 24.0, "settled on one line");
+        assert_eq!(r.update(0.0), 0.0, "hidden");
+    }
+
     use super::*;
 
     #[test]
     fn frame_bound_names_the_limit() {
-        assert_eq!(frame_bound(16.7, 6.0, 9.0), "vsync");
-        assert_eq!(frame_bound(33.0, 31.0, 12.0), "cpu");
-        assert_eq!(frame_bound(33.0, 12.0, 31.0), "gpu");
+        assert_eq!(frame_bound(16.7, 6.0, 9.0, 0.0), "vsync");
+        assert_eq!(frame_bound(33.0, 31.0, 12.0, 0.0), "cpu");
+        assert_eq!(frame_bound(33.0, 12.0, 31.0, 0.0), "gpu");
+        // Held for the GPU, whose timer read low.
+        assert_eq!(frame_bound(6.4, 1.4, 0.8, 3.6), "gpu");
+        assert_eq!(frame_bound(8.3, 1.4, 0.8, 0.3), "vsync");
     }
 
     #[test]
@@ -650,6 +727,7 @@ mod tests {
             cpu_p99: 4.0,
             render_ms: 2.0,
             gpu_ms: 0.0,
+            gpu_wait_ms: 0.0,
             ram: None,
             vram: None,
             model_draws: 0,
@@ -663,6 +741,7 @@ mod tests {
             entity_counts: [units, 0, 0, 0],
             effects: 0,
             particles: 0,
+            particle_pressure: 0.0,
             log_lines: 0,
             frame_history: Vec::new(),
             tick_history: Vec::new(),

@@ -66,6 +66,9 @@ pub struct EntityView {
     pub work: f32,
     /// Its shield's strength, 0..1 (`SetShieldRatio`); -1 = no shield.
     pub shield: f32,
+    /// Its fuel, 0..1 (`GetFuelRatio`); -1 = it uses none (no
+    /// `FuelUseTime`). Render-side: the lifebars' second bar.
+    pub fuel: f32,
     /// Index into [`Snapshot::blueprints`] (`u32::MAX` = unknown); for a
     /// projectile, its strategic icon (`Snapshot::new_projectile_icons`).
     pub blueprint: u32,
@@ -79,8 +82,9 @@ pub struct EntityView {
     /// What the viewing army knows of it (fog of war).
     pub sighting: Sighting,
     /// Not selectable: a unit still being built attached to its builder (a
-    /// factory's, a carrier's), as moho's interface won't pick or select it
-    /// until it's finished.
+    /// factory's, a carrier's), or an upgrade's unfinished structure
+    /// (`BeingUpgraded`), as moho's interface won't pick or select either
+    /// until it's finished; a click goes to the factory or old structure.
     pub in_builder: bool,
     /// A finished unit attached to another (carried by a transport, on a
     /// carrier): moho's lifebars skip it unless the profile's
@@ -104,6 +108,23 @@ pub mod order_flags {
     /// it an attack on the ground, not an attack-move (MohoEngine.dll
     /// 0x103e7960 reads UserUnit +0x1b8).
     pub const GROUND_FIRE: u8 = 4;
+    /// Paused, or with an ability switched off: what moho draws its pause
+    /// badge for (`switched_off`).
+    pub const PAUSED: u8 = 8;
+    /// Stunned now.
+    pub const STUNNED: u8 = 16;
+}
+
+/// Is `u` paused, or one of its toggles off? Moho's pause badge
+/// (MohoEngine.dll 0x104206e6..0x104207a3): the shield's script bit clear,
+/// or the jamming, intel, production, stealth, generic or cloak one set
+/// (those bits switch theirs off), each only with its toggle cap. The weapon
+/// and special toggles don't count.
+fn switched_off(u: &crate::engine::sim::entity::UnitData) -> bool {
+    const SHIELD: u32 = 1;
+    const OFF_WHEN_SET: u32 = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 8;
+    let bits = u.script_bits as u32;
+    u.paused || u.toggle_caps & SHIELD & !bits != 0 || u.toggle_caps & bits & OFF_WHEN_SET != 0
 }
 
 /// [`Snapshot::blueprint_order_categories`] bits: the categories moho's
@@ -133,6 +154,69 @@ impl EntityView {
     pub fn is_interface_unit(&self) -> bool {
         self.kind.is_unit() && self.sighting != Sighting::Blip
     }
+
+    /// This view (the latest snapshot's) as a frame `alpha` (0..1) of the
+    /// way from the last snapshot draws it: from `before` (its view then),
+    /// or, launched since, from `launched` (where it was fired from).
+    /// Position and rotation; the rest is the latest's.
+    pub fn blended(mut self, before: Option<&EntityView>, launched: Option<[f32; 3]>, alpha: f32) -> EntityView {
+        let lerp = |a: [f32; 3], b: [f32; 3]| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * alpha);
+        if let Some(p) = before {
+            self.position = lerp(p.position, self.position);
+            self.rotation = glam::Quat::from_array(p.rotation).slerp(glam::Quat::from_array(self.rotation), alpha).to_array();
+        } else if let Some(from) = launched {
+            // Launched this tick: it already flew a tick, so lerp it from
+            // its muzzle.
+            self.position = lerp(from, self.position);
+        }
+        self
+    }
+}
+
+/// The views of `latest` (id order) each with its view in `previous` (id
+/// order), if it had one: one walk over both.
+pub fn paired<'a>(latest: &'a [EntityView], previous: &'a [EntityView]) -> impl Iterator<Item = (&'a EntityView, Option<&'a EntityView>)> + 'a {
+    let mut j = 0;
+    latest.iter().map(move |e| {
+        while j < previous.len() && previous[j].id < e.id {
+            j += 1;
+        }
+        (e, previous.get(j).filter(|p| p.id == e.id))
+    })
+}
+
+/// A copy of the props by id ([`apply_props`]): changes are many a tick in
+/// a battle (wrecks, crushed trees) to tens of thousands of props, which a
+/// sorted list would shift its tail for, each.
+pub type Props = std::collections::BTreeMap<u32, EntityView>;
+
+/// Brings a copy of the props up to date with `snap`: every prop in a
+/// session's first snapshot, then the changes. Each side of the renderer
+/// keeps its own copy, so a snapshot carries props only as they change
+/// (see [`Snapshot::props`]).
+pub fn apply_props(props: &mut Props, snap: &Snapshot) {
+    if let Some(all) = &snap.props {
+        *props = all.iter().map(|e| (e.id, *e)).collect();
+    }
+    for &(id, view) in &snap.prop_changes {
+        match view {
+            Some(v) => drop(props.insert(id, v)),
+            None => drop(props.remove(&id)),
+        }
+    }
+}
+
+/// Another army's unit as one army's player sees it (see
+/// [`Snapshot::sightings`]). A blip has no army or blueprint (`0`,
+/// `u32::MAX`); a jammer's fake is a blip with id 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatSighting {
+    pub id: u32,
+    pub army: u32,
+    /// Blueprint index (as [`EntityView::blueprint`]).
+    pub blueprint: u32,
+    pub position: [f32; 3],
+    pub sighting: Sighting,
 }
 
 /// A jammer's fake radar contact as the view army sees it.
@@ -145,7 +229,7 @@ pub struct FakeBlip {
 }
 
 /// How the viewing army knows an entity it is shown (fog of war; see
-/// [`DebugRequest::view_army`]).
+/// [`DebugRequest::view`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sighting {
     /// Seen now (or its own side's, or no fog): drawn as it is.
@@ -186,37 +270,11 @@ pub struct VisionSource {
     pub radius: f32,
 }
 
-/// The vision circles a frame draws (presentation only): each of `latest`'s
-/// sources as `[x, z, radius]`, blended from its place and radius in
-/// `previous` (the same id) by `alpha`, as the units are, so the circles
-/// move with them (moho lerps its circles' previous and current position
-/// and radius by the frame's interpolant, MohoEngine.dll 0x103e4350). Those
-/// `keep` passes go into `out` (cleared first). Both lists are in id order:
-/// one walk.
-pub fn blend_vision(latest: &[VisionSource], previous: &[VisionSource], alpha: f32, mut keep: impl FnMut([f32; 3]) -> bool, out: &mut Vec<[f32; 3]>) {
-    out.clear();
-    out.reserve(latest.len());
-    let mut before = previous.iter().peekable();
-    for s in latest {
-        while before.next_if(|p| p.id < s.id).is_some() {}
-        let circle = match before.peek() {
-            Some(p) if p.id == s.id => {
-                let lerp = |a: f32, b: f32| a + (b - a) * alpha;
-                [lerp(p.position[0], s.position[0]), lerp(p.position[1], s.position[1]), lerp(p.radius, s.radius)]
-            }
-            _ => [s.position[0], s.position[1], s.radius],
-        };
-        if keep(circle) {
-            out.push(circle);
-        }
-    }
-}
-
 /// A timed splat for the renderer (see [`Snapshot::splats`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroundSplat {
-    /// Full texture path.
-    pub texture: String,
+    /// Full texture path (shared: one per texture, not per splat).
+    pub texture: Arc<str>,
     pub centre: [f32; 3],
     pub heading: f32,
     pub size: [f32; 2],
@@ -652,7 +710,7 @@ impl Pacer {
 
 /// What the renderer wants beyond the basics (written by the renderer,
 /// read at publish time; it only shapes the snapshot, never the sim).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DebugRequest {
     /// The entity shown in the inspector.
     pub selected: Option<u32>,
@@ -667,7 +725,7 @@ pub struct DebugRequest {
     /// Shift is held: the command graph shows every unit's orders, not just
     /// the selection's (moho draws the whole army's queues while Shift is
     /// down). [`DebugData::orders`] then also carries every unit of
-    /// [`Self::view_army`] with orders (every army's for observers).
+    /// [`Self::view`]'s army with orders (every army's for observers).
     pub all_orders: bool,
     pub paths: bool,
     pub weapon_ranges: bool,
@@ -675,24 +733,61 @@ pub struct DebugRequest {
     pub nav_layer: Option<u8>,
     /// Show the threat map as seen by this army (Overall threat of enemies).
     pub threat_army: Option<u32>,
-    /// The army the player sees and hears as: the UI's focus army (`None`
-    /// for observers, who see everything). While fog of war is on (the
-    /// game's `FogOfWar` option isn't `'none'`) snapshots carry only what
-    /// its side knows (see [`Sighting`], [`Snapshot::fog`]) and world
-    /// sounds it can't see are dropped, as moho's `FilterSound`.
-    pub view_army: Option<u32>,
+    /// Who the player sees and hears as: every interface driver hands over
+    /// its focus army each frame ([`View::of_focus_army`]). While fog of
+    /// war is on (the game's `FogOfWar` option isn't `'none'`) snapshots
+    /// for an army carry only what its side knows (see [`Sighting`],
+    /// [`Snapshot::fog`]) and world sounds it can't see are dropped, as
+    /// moho's `FilterSound`. Left [`View::Unset`] it fails safe: fogged for
+    /// the army this client plays.
+    pub view: View,
     /// Debug: fog of war as this army sees it, whatever the game's option
     /// and the view army: its vision / radar coverage as the grid overlay,
     /// the snapshot filtered for it, its fake jammer blips ringed.
     pub fog_army: Option<u32>,
+    /// Armies whose players' view of the other armies' units the snapshot
+    /// carries ([`Snapshot::sightings`]): each army's own fog of war, kept
+    /// apart from [`Self::view_army`]'s. The player bot's all-seats mode
+    /// (`--player-bot-seats all`), where one interface plays every army.
+    pub sightings: Vec<u32>,
     /// Build placement under the cursor (one ghost, or a drag build's line /
     /// a template's structures): may blueprint `.0` be built at `.1`?
     /// Answered in [`Snapshot::placement`], in order (a read-only query: the
     /// sim's `CanBuildStructureAt` rules). Empty: no query.
     pub placement: Vec<(String, [f32; 3])>,
+    /// The interface's economy overlay is on (`RenderOverlayEconomy`): each
+    /// unit's net economy comes back in [`DebugData::unit_econ`].
+    pub econ_overlay: bool,
+    /// The renderer's GPU side started over (its graphics device was lost
+    /// and made again): the next snapshot carries what only a session's
+    /// first ones do ([`Snapshot::resync`]). Taken by the sink.
+    pub resync: bool,
 }
 
 pub type SharedDebugRequest = Arc<std::sync::Mutex<DebugRequest>>;
+
+/// Who a snapshot is for ([`DebugRequest::view`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    /// No one said: the army this client plays (the sim's `SetFocusArmy`
+    /// army, else its command source's), fogged like any army's view; a
+    /// client with no army (a replay, an observer seat) sees everything. A
+    /// driver that forgets to hand over its interface's view shows no more
+    /// than the player's own army knows, never the whole world.
+    #[default]
+    Unset,
+    /// Sees everything: an observer, or a debug view / test that asks to.
+    Observer,
+    /// Sees as this army (1-based).
+    Army(u32),
+}
+
+impl View {
+    /// The view of an interface focused on `army` (`None`: an observer).
+    pub fn of_focus_army(army: Option<u32>) -> Self {
+        army.map_or(View::Observer, View::Army)
+    }
+}
 
 /// Details of the selected entity.
 #[derive(Clone, Debug, Default)]
@@ -706,6 +801,7 @@ pub struct Selected {
     pub orders: Vec<String>,
     pub weapons: Vec<String>,
     pub focus: Option<u32>,
+    /// Its remaining path; filled only with the paths overlay on.
     pub path: Vec<[f32; 3]>,
     pub speed: f32,
 }
@@ -754,9 +850,6 @@ pub struct UnitDetail {
     /// (`CommandKind` number, where).
     pub factory_commands: Vec<(u8, [f32; 3])>,
     pub focus: Option<u32>,
-    /// Per second: mass consumed, energy consumed, mass produced, energy
-    /// produced, mass requested, energy requested.
-    pub econ: [f32; 6],
     pub fuel: f32,
     pub fire_state: i32,
     pub script_bits: u16,
@@ -787,6 +880,9 @@ pub struct UnitDetail {
     /// Blueprints its `BuildableCategory` allows but build restrictions
     /// forbid now (sorted ids).
     pub restricted: Vec<String>,
+    /// Its command and toggle caps now, when a script has changed them from
+    /// the blueprint's (`AddCommandCap`, `RemoveToggleCap`, ...).
+    pub caps: Option<(u32, u32)>,
     /// Unit statistics (`SetStat` / `UpdateStat`: veterancy level and
     /// experience, mass reclaimed, ...), name order, for the interface's
     /// `UserUnit:GetStat`.
@@ -819,13 +915,53 @@ pub struct OrderMarker {
     pub movable: bool,
 }
 
+/// What a blueprint's build ghost draws ([`Snapshot::blueprint_meshes`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GhostMesh {
+    /// The mesh's render index (`u32::MAX`: none, or not a buildable
+    /// blueprint).
+    pub mesh: u32,
+    pub scale: f32,
+    /// Over water it's built on the seabed, not the surface
+    /// (`layer::stands_under_water`).
+    pub under_water: bool,
+}
+
+impl GhostMesh {
+    const NONE: Self = Self { mesh: u32::MAX, scale: 1.0, under_water: false };
+}
+
+/// A queued mobile build whose structure isn't started ([`DebugData::queued_builds`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QueuedBuild {
+    /// The build command (several units may share it).
+    pub command: u32,
+    /// The structure's blueprint index ([`Snapshot::blueprints`]).
+    pub blueprint: u32,
+    /// The site (the command's target).
+    pub position: [f32; 3],
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DebugData {
     pub selected: Option<Selected>,
     /// Queued orders of the selected units (`DebugRequest::selection`).
     pub orders: Vec<(u32, Vec<OrderMarker>)>,
+    /// Every queued mobile build of the view army's units (every army's for
+    /// observers) not started yet, by command: the base game draws each as a
+    /// ghost, selected or not, Shift or not.
+    pub queued_builds: Vec<QueuedBuild>,
     /// The selected units' state for the interface.
     pub units: Vec<UnitDetail>,
+    /// With [`DebugRequest::econ_overlay`]: (unit, net mass a second, net
+    /// energy a second) of every unit whose orders the player sees (moho's
+    /// economy overlay shows them), produced less consumed; units with
+    /// neither left out.
+    pub unit_econ: Vec<(u32, [f32; 2])>,
+    /// (unit, its economy a second: [`unit_econ`]) of every unit whose
+    /// orders the player sees, and of the selected ones, in id order; units
+    /// with none left out. The interface's `GetEconData`.
+    pub econ: Vec<(u32, [f32; 6])>,
     /// (unit, remaining waypoints from its position).
     pub paths: Vec<(u32, Vec<[f32; 3]>)>,
     /// (unit, max range) per weapon.
@@ -840,9 +976,13 @@ pub struct Snapshot {
     pub tick: u64,
     /// The sim's own tick (`GetGameTick`), the clock effects are timed in.
     pub sim_tick: u64,
+    /// How many of the commands the local renderer sent (`OrderSender::sent`)
+    /// have had their tick run by this snapshot: applied, refused or dropped.
+    /// The renderer stops drawing an order ahead of the sim from here.
+    pub local_acked: u64,
     /// Wall time the sim spent on this tick, ms, up to sending this
-    /// snapshot (display only: measured outside sim state, never fed back
-    /// into it).
+    /// snapshot, and on the last one after sending its own (display only:
+    /// measured outside sim state, never fed back into it).
     pub tick_ms: f32,
     pub entities: Vec<EntityView>,
     /// Present when the terrain changed since the last snapshot (and in the
@@ -880,10 +1020,8 @@ pub struct Snapshot {
     /// Timed splats made since the last delivered snapshot (FAF's tread
     /// marks and footprints): the renderer lays and fades them.
     pub splats: Vec<GroundSplat>,
-    /// Each structure blueprint's mesh render index and scale (same index;
-    /// `u32::MAX` for none and for other blueprints): the build placement
-    /// ghost.
-    pub blueprint_meshes: Option<Arc<Vec<(u32, f32)>>>,
+    /// Each buildable blueprint's [`GhostMesh`] (same index).
+    pub blueprint_meshes: Option<Arc<Vec<GhostMesh>>>,
     /// Each blueprint's selection bracket: `SelectionSizeX`, `SelectionSizeZ`,
     /// `SelectionThickness`, `SelectionCenterOffsetX/Y/Z` (same index; zeros
     /// without them).
@@ -894,8 +1032,8 @@ pub struct Snapshot {
     /// 0x10100840).
     pub blueprint_pick: Option<Arc<Vec<[f32; 5]>>>,
     /// Each blueprint's lifebar: `LifeBarSize` (width), `LifeBarHeight`,
-    /// `LifeBarOffset` (towards the bottom of the screen), in world units
-    /// (same index; zeros without them, width -1 for `LifeBarRender =
+    /// `LifeBarOffset` (towards the bottom of the screen), in world units,
+    /// moho's defaults filled in (same index; width -1 for `LifeBarRender =
     /// false`).
     pub blueprint_lifebars: Option<Arc<Vec<[f32; 3]>>>,
     /// Each blueprint's build skirt about its position (`x0, z0, x1, z1`,
@@ -908,6 +1046,9 @@ pub struct Snapshot {
     /// Each blueprint's assist range for its placement ghost:
     /// `AI.GuardScanRadius` when `AI.ShowAssistRangeOnSelect`, else 0.
     pub blueprint_assist_range: Option<Arc<Vec<f32>>>,
+    /// Each blueprint's `Physics.Elevation` (same index; 0 when unset):
+    /// how high above the surface the formation preview shows it.
+    pub blueprint_elevation: Option<Arc<Vec<f32>>>,
     /// The answers to [`DebugRequest::placement`], in its order: each query,
     /// the skirt there (world XZ `x0, z0, x1, z1`, if the blueprint has one)
     /// and whether the structure may be built there.
@@ -918,8 +1059,9 @@ pub struct Snapshot {
     pub decals: Option<Arc<Vec<crate::engine::assets::scmap::Decal>>>,
     /// Every live prop's view (id order), in the first snapshot: ~85% of a
     /// map's entities are static props, so `entities` leaves them out
-    /// (except props with pose ops or hidden bones) and the renderer keeps
-    /// its own copy, merged back in by id.
+    /// (except props with pose ops or hidden bones) and each side of the
+    /// renderer keeps its own copy ([`apply_props`]), apart from the
+    /// entities (a posed prop is in both: the snapshot's view is drawn).
     pub props: Option<Arc<Vec<EntityView>>>,
     /// Props changed since the last snapshot (id order): the new view, or
     /// `None` for one gone. Applied to the renderer's copy.
@@ -932,6 +1074,10 @@ pub struct Snapshot {
     /// Units with orders, ascending (the rest are idle: the interface's
     /// `+idle` selections).
     pub busy: Vec<u32>,
+    /// Units carried by a transport or held by a carrier / air staging
+    /// (moho's `GetTransportedBy`), with what carries them, by unit id: the
+    /// interface selects the carrier instead (`SelectUnits`).
+    pub carriers: Vec<(u32, u32)>,
     /// Upgrades completed since the last snapshot (old structure, new one):
     /// the interface moves its selection and control groups to the new one.
     pub upgrades: Vec<(u32, u32)>,
@@ -948,6 +1094,9 @@ pub struct Snapshot {
     /// Effect blueprint / texture paths first used since the last delivered
     /// snapshot, by index.
     pub new_effect_assets: Vec<(u32, String)>,
+    /// The blueprint text of those with no file behind them
+    /// (`Presentation::asset_sources`), by index.
+    pub new_effect_sources: Vec<(u32, String)>,
     /// Animation clips (VFS paths) first played since the last delivered
     /// snapshot, by index.
     pub new_clips: Vec<(u32, String)>,
@@ -964,6 +1113,12 @@ pub struct Snapshot {
     /// effects) before taking it. Every engine numbers its meshes, clips
     /// and effect assets from 0 again.
     pub new_session: bool,
+    /// Asked for by [`DebugRequest::resync`]: this snapshot carries again
+    /// what the scene is otherwise sent once or as changes (the file
+    /// system, every mesh, clip and effect asset so far, the terrain, the
+    /// whole prop list, the decals, the whole fog texture), for a scene
+    /// that starts from nothing. Not a new session: the numbering goes on.
+    pub resync: bool,
     /// The sim's compiled-script cache (prewarmed), sent with `vfs`: the
     /// interface's VM shares it instead of compiling every script again.
     pub script_cache: Option<Arc<crate::engine::lua::script_cache::ScriptCache>>,
@@ -975,6 +1130,9 @@ pub struct Snapshot {
     /// The army this client plays (its command source's), if any; with
     /// `armies`.
     pub local_army: Option<u32>,
+    /// The session's `CheatsEnabled`; with `armies`. Without it an observer
+    /// commands nothing: the sim refuses its commands (`OkayToMessWith`).
+    pub cheats: bool,
     /// The army this client now views as (1-based; -1: observer) when the
     /// sim's `SetFocusArmy` changed it.
     pub focus_army: Option<i32>,
@@ -1006,6 +1164,11 @@ pub struct Snapshot {
     /// Fake radar contacts (enemy jammers) the view army believes in now:
     /// on its radar, not known fakes.
     pub fake_blips: Vec<FakeBlip>,
+    /// For each army in [`DebugRequest::sightings`]: the other armies'
+    /// units as its side knows them (fog of war, remembered structures,
+    /// radar contacts, its jammer fakes), as [`Self::entities`] would carry
+    /// them with that army as the view army.
+    pub sightings: Vec<(u32, Arc<Vec<SeatSighting>>)>,
     /// While fog of war is on: the view army's side's vision sources, in
     /// entity order. The renderer draws the clear ground as their circles,
     /// blended between snapshots as the units are (moho's vision pass), while
@@ -1014,6 +1177,9 @@ pub struct Snapshot {
     /// The game is over (`EndGame` in an earlier tick): the sim no longer
     /// advances. The user layer's `SessionIsGameOver`, `NoteGameOver`.
     pub game_over: bool,
+    /// The sim has set `Sync.CampaignMode` (`sync::CampaignMode`): the game
+    /// interface is built by it.
+    pub campaign_mode: bool,
     /// The sim's counts for the interface's `__EngineStats`.
     pub engine_counts: EngineCounts,
 }
@@ -1079,6 +1245,9 @@ pub struct ArmyDisplay {
     pub player_color: u32,
     /// The interface's `showScore`.
     pub show_score: bool,
+    /// The Seraphim falloff ramp's band ([`crate::engine::sim::army::Armies::ramp_band`]),
+    /// `None` past the lobby's colours.
+    pub ramp_band: Option<u32>,
 }
 
 /// One army's resources this tick, per tick: `[stored, capacity, income,
@@ -1099,6 +1268,8 @@ pub struct SnapshotSink {
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
     tx: SyncSender<Snapshot>,
     tick: u64,
+    /// The last tick's time after its snapshot went ([`spent_after`]).
+    after: std::time::Duration,
     terrain_version: Option<u32>,
     sent_blueprints: bool,
     /// `Armies::alliance_version` last sent.
@@ -1125,21 +1296,58 @@ pub struct SnapshotSink {
     clips: Vec<String>,
     sent_clips: usize,
     sent_effect_assets: usize,
+    /// Splat textures as scripts named them -> their full paths (render
+    /// bookkeeping), by the name's `Arc` (a handful: one per tread
+    /// texture), so ~20k tread marks a tick share a few paths.
+    splat_paths: Vec<(Arc<str>, Arc<str>)>,
     /// Scratch: manipulator pose ops sorted by owner.
     pose_ops: Vec<(u32, Pose)>,
     hidden: Vec<(u32, u32)>,
     request: SharedDebugRequest,
+    /// The request the last snapshot sent answered ([`request_changed`]).
+    answered: DebugRequest,
     /// Last grid overlay sent (key: what it shows + source version).
     grid_key: Option<(u8, u32, u32)>,
     grid: Option<Arc<GridOverlay>>,
     /// The view army's fog of war (texture rows delivered, structures seen).
     fog: fog::FogSink,
+    /// Each [`DebugRequest::sightings`] army's own fog memory.
+    seat_fog: std::collections::BTreeMap<u32, fog::FogSink>,
     /// A snapshot saying the game is over was delivered.
     sent_game_over: bool,
+    /// [`DebugRequest::resync`] was taken, and no snapshot has gone out
+    /// since: the next is a [`Snapshot::resync`].
+    resyncing: bool,
     /// Lockstep with the consumer (`--headless-with-ui`): every snapshot is
     /// delivered (none dropped), and after each tick the sim waits for the
-    /// consumer to say it has handled it ([`await_consumer`]).
-    consumer: Option<Receiver<u64>>,
+    /// consumer to have handled all but the latest ([`await_consumer`]).
+    consumer: Option<Consumer>,
+}
+
+/// A consumer in lockstep with the sim ([`SnapshotSink::lockstep`]) has
+/// handled a snapshot.
+pub struct Handled {
+    /// The player commands it has sent so far (those in reply to this
+    /// snapshot last).
+    pub commands: u64,
+    /// How long it took (wall time, for `--bench`).
+    pub took: std::time::Duration,
+}
+
+/// A consumer in lockstep with the sim ([`SnapshotSink::lockstep`]).
+struct Consumer {
+    /// One message per snapshot handled.
+    rx: Receiver<Handled>,
+    /// Snapshots delivered to it.
+    sent: u64,
+    /// Snapshots it has said it handled.
+    handled: u64,
+    /// The commands it had sent by the last of those: what the sim may take
+    /// from it ([`consumer_commands`]).
+    commands: u64,
+    /// Its time on the snapshots it has handled since the last
+    /// [`take_consumer_time`].
+    took: std::time::Duration,
 }
 
 /// A connected sink/receiver pair (capacity: a few snapshots) and the
@@ -1166,7 +1374,7 @@ pub fn channel() -> (SnapshotSink, Receiver<Snapshot>, SharedDebugRequest) {
 
 impl SnapshotSink {
     fn new(tx: SyncSender<Snapshot>, in_flight: Arc<std::sync::atomic::AtomicUsize>, request: SharedDebugRequest) -> Self {
-        SnapshotSink { in_flight, tx, tick: 0, terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, pose_ops: Vec::new(), hidden: Vec::new(), request, grid_key: None, grid: None, fog: Default::default(), sent_game_over: false, consumer: None }
+        SnapshotSink { in_flight, tx, tick: 0, after: Default::default(), terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, answered: Default::default(), grid_key: None, grid: None, fog: Default::default(), seat_fog: Default::default(), sent_game_over: false, resyncing: false, consumer: None }
     }
 
     /// The same channel to the renderer for another session, with nothing
@@ -1175,40 +1383,100 @@ impl SnapshotSink {
         Self { consumer: self.consumer, ..Self::new(self.tx, self.in_flight, self.request) }
     }
 
-    /// Runs the sim in lockstep with the consumer: it sends the tick of
-    /// each snapshot it has handled (and anything it does in reply, such as
-    /// player commands, before that) on the returned sender, and the sim
-    /// waits for it after each tick. A consumer that goes away ends the
-    /// lockstep.
-    pub fn lockstep(&mut self) -> std::sync::mpsc::Sender<u64> {
+    /// Runs the sim in lockstep with the consumer: once it has handled a
+    /// snapshot (and sent its player commands in reply) it says so on the
+    /// returned sender. A consumer that goes away ends the lockstep.
+    pub fn lockstep(&mut self) -> std::sync::mpsc::Sender<Handled> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.consumer = Some(rx);
+        self.consumer = Some(Consumer { rx, sent: 0, handled: 0, commands: 0, took: std::time::Duration::ZERO });
         tx
     }
-}
 
-/// Between ticks, in lockstep with the consumer ([`SnapshotSink::lockstep`]):
-/// waits until it has handled the latest tick's snapshot, so what it sends
-/// back in reply lands on the next tick whatever the wall clock does.
-/// `waiting` runs every second of the wait (the stall watchdog's beat).
-pub fn await_consumer(lua: &mlua::Lua, waiting: impl Fn()) {
-    let Some(mut sink) = lua.app_data_mut::<SnapshotSink>() else { return };
-    let tick = sink.tick;
-    let Some(rx) = &sink.consumer else { return };
-    loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(handled) if handled >= tick => return,
-            Ok(_) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => waiting(),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                sink.consumer = None;
-                return;
-            }
+    /// The renderer's scene started over ([`DebugRequest::resync`]): what
+    /// it was sent once, or as changes since, all goes again with the next
+    /// snapshot. What the main thread keeps (blueprints, armies, the
+    /// scenario) it still has. Presentation only: the sim isn't touched.
+    fn resync(&mut self) {
+        self.terrain_version = None;
+        self.sent_props = false;
+        self.pending_props.clear();
+        self.sent_meshes = 0;
+        self.sent_clips = 0;
+        self.sent_effect_assets = 0;
+        self.sent_decals = None;
+        self.sent_vfs = false;
+        self.grid_key = None;
+        self.fog.resend();
+        self.resyncing = true;
+    }
+
+    /// A snapshot went out: one more for a consumer in lockstep to handle.
+    fn delivered(&mut self) {
+        self.resyncing = false;
+        if let Some(consumer) = self.consumer.as_mut() {
+            consumer.sent += 1;
         }
     }
 }
 
-fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::engine::sim::category::CategorySet>) -> EntityView {
+/// Between ticks, in lockstep with the consumer ([`SnapshotSink::lockstep`]):
+/// waits until it has handled every snapshot but the latest. It handles the
+/// latest while the sim runs the next tick, and the sim takes only the
+/// commands sent in reply to the ones it waited for
+/// ([`consumer_commands`]), so a reply to tick N's snapshot runs on tick
+/// N + 2 whatever the wall clock does.
+/// `waiting` runs every second of the wait (the stall watchdog's beat).
+/// The wait is timed as the `Interface` stage.
+pub fn await_consumer(lua: &mlua::Lua, waiting: impl Fn()) {
+    let started = std::time::Instant::now();
+    {
+        let Some(mut sink) = lua.app_data_mut::<SnapshotSink>() else { return };
+        let Some(consumer) = sink.consumer.as_mut() else { return };
+        while consumer.handled + 1 < consumer.sent {
+            match consumer.rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(h) => {
+                    consumer.handled += 1;
+                    consumer.commands = h.commands;
+                    consumer.took += h.took;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => waiting(),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    sink.consumer = None;
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(mut t) = lua.app_data_mut::<crate::engine::watchdog::StageTimes>() {
+        t.add(crate::engine::watchdog::Phase::Interface, started.elapsed());
+    }
+}
+
+/// In lockstep with a consumer: its time on the snapshots it has handled
+/// since the last call (`--bench`'s interface series).
+pub fn take_consumer_time(lua: &mlua::Lua) -> Option<std::time::Duration> {
+    let mut sink = lua.app_data_mut::<SnapshotSink>()?;
+    Some(std::mem::take(&mut sink.consumer.as_mut()?.took))
+}
+
+/// In lockstep with a consumer: how many of its player commands the sim may
+/// take (those sent in reply to snapshots [`await_consumer`] waited for; the
+/// rest wait for a later tick). `None`: no lockstep, take what has come.
+pub fn consumer_commands(lua: &mlua::Lua) -> Option<u64> {
+    lua.app_data_ref::<SnapshotSink>()?.consumer.as_ref().map(|c| c.commands)
+}
+
+/// `v.to_num::<f32>()`, bit for bit, without `fixed`'s generic conversion
+/// (~30 a view, ~200k views a snapshot in a big battle): the raw bits to
+/// f32 is one correctly rounded step (ties to even, as `to_num`), and the
+/// scale by 2^-32 is exact (no `Fx` is small enough to go subnormal).
+#[inline]
+pub fn fx_f32(v: crate::engine::sim::math::Fx) -> f32 {
+    v.to_bits() as f32 * (1.0 / 4_294_967_296.0)
+}
+
+/// `tick`: the sim's now (a stun lasts until one).
+fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::engine::sim::category::CategorySet>, tick: u64) -> EntityView {
     let kind = match e.kind {
         EntityKind::Unit if e.cold.killed => ViewKind::Dying,
         EntityKind::Unit if e.category_index.zip(structure).is_some_and(|(i, s)| s.contains(i)) => ViewKind::Structure,
@@ -1217,7 +1485,7 @@ fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::eng
         EntityKind::Projectile => ViewKind::Projectile,
         _ => ViewKind::Other,
     };
-    let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
+    let f = fx_f32;
     let (center, half) = match e.collision_shape() {
         CollisionShape::Box { center, half } => ([f(center.x), f(center.y), f(center.z)], [f(half.x), f(half.y), f(half.z)]),
         CollisionShape::Sphere { center, radius } => ([f(center.x), f(center.y), f(center.z)], [f(radius); 3]),
@@ -1243,13 +1511,18 @@ fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::eng
         build: f(e.fraction_complete),
         work: e.unit.as_deref().map_or(0.0, |u| f(u.work_progress)),
         shield: e.unit.as_deref().filter(|u| u.has_shield).map_or(-1.0, |u| f(u.shield_ratio)),
+        fuel: e.unit.as_deref().filter(|u| u.fuel_use_time > crate::engine::sim::math::Fx::ZERO).map_or(-1.0, |u| f(u.fuel_ratio)),
         blueprint: if e.kind == EntityKind::Projectile { e.cold.strategic_icon } else { e.category_index }.unwrap_or(u32::MAX),
         mesh: e.cold.render_mesh.unwrap_or(u32::MAX),
         scale: [f(e.cold.draw_scale.x), f(e.cold.draw_scale.y), f(e.cold.draw_scale.z)],
         pose_start: 0,
         pose_len: 0,
         sighting: Sighting::Seen,
-        in_builder: e.attachment.is_some() && e.kind == EntityKind::Unit && e.fraction_complete < crate::engine::sim::math::Fx::ONE,
+        in_builder: (e.attachment.is_some() && e.kind == EntityKind::Unit && e.fraction_complete < crate::engine::sim::math::Fx::ONE)
+            || e.unit.as_deref().is_some_and(|u| {
+                static BEING_UPGRADED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                u.states.any(*BEING_UPGRADED.get_or_init(|| crate::engine::sim::unit_state::UnitStates::mask(&["BeingUpgraded"])))
+            }),
         attached: e.attachment.is_some() && e.kind == EntityKind::Unit && e.fraction_complete >= crate::engine::sim::math::Fx::ONE,
         scroll: e.cold.scroller.map_or([0.0; 4], |s| [f(s.previous.0), f(s.previous.1), f(s.current.0), f(s.current.1)]),
         order_flags: e.unit.as_deref().map_or(0, |u| {
@@ -1257,7 +1530,9 @@ fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::eng
             let upgrading = *UPGRADING.get_or_init(|| crate::engine::sim::unit_state::UnitStates::mask(&["Upgrading"]));
             (if u.capturable { order_flags::CAPTURABLE } else { 0 })
                 | (if u.states.any(upgrading) { order_flags::UPGRADING } else { 0 })
-                | if u.fire_state == 2 { order_flags::GROUND_FIRE } else { 0 }
+                | (if u.fire_state == 2 { order_flags::GROUND_FIRE } else { 0 })
+                | (if switched_off(u) { order_flags::PAUSED } else { 0 })
+                | if u.stunned_until > tick { order_flags::STUNNED } else { 0 }
         }),
     }
 }
@@ -1266,6 +1541,7 @@ fn view_of(e: &crate::engine::sim::entity::Entity, structure: Option<&crate::eng
 pub fn build(
     world: &EntityWorld,
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     out: &mut Vec<EntityView>,
 ) {
     out.clear();
@@ -1274,7 +1550,7 @@ pub fn build(
     // in parallel measured 3x slower in game: rayon's wake + unindexed
     // collect for ~150 us of work.)
     out.reserve(world.len());
-    out.extend(world.iter().filter(|e| !e.destroyed && drawn(e) && !stored(e)).map(|e| view_of(e, structure)));
+    out.extend(world.iter().filter(|e| !e.destroyed && drawn(e) && !stored(e)).map(|e| view_of(e, structure, tick)));
 }
 
 /// Shield entities are drawn only while their bubble mesh is on (FAF sets
@@ -1293,6 +1569,7 @@ fn stored(e: &crate::engine::sim::entity::Entity) -> bool {
 pub fn build_where(
     world: &EntityWorld,
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     out: &mut Vec<EntityView>,
     pick: impl Fn(&crate::engine::sim::entity::Entity) -> bool + Sync,
 ) {
@@ -1301,7 +1578,7 @@ pub fn build_where(
     let keep = |e: &&crate::engine::sim::entity::Entity| !e.destroyed && drawn(e) && !stored(e) && pick(e);
     let all = world.as_slice();
     if !parallel(all.len(), VIEWS_PARALLEL_MIN) {
-        out.extend(all.iter().filter(keep).map(|e| view_of(e, structure)));
+        out.extend(all.iter().filter(keep).map(|e| view_of(e, structure, tick)));
         return;
     }
     // Chunks in parallel, appended in id order.
@@ -1309,7 +1586,7 @@ pub fn build_where(
         .par_chunks(VIEWS_CHUNK)
         .map(|chunk| {
             let _s = crate::prof_span!("snapshot entities (worker)");
-            chunk.iter().filter(keep).map(|e| view_of(e, structure)).collect()
+            chunk.iter().filter(keep).map(|e| view_of(e, structure, tick)).collect()
         })
         .collect();
     out.reserve(chunks.iter().map(Vec::len).sum());
@@ -1360,7 +1637,7 @@ pub fn note_hidden_bones(lua: &mlua::Lua, id: u32) {
 pub fn hidden_bones(world: &EntityWorld, owners: &mut HiddenBoneOwners, out: &mut Vec<(u32, u32)>, placed: &mut Vec<(u32, Pose)>) {
     out.clear();
     placed.clear();
-    let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
+    let f = fx_f32;
     owners.0.retain(|&id| match world.get(id) {
         Some(e) if !e.destroyed && (!e.cold.hidden_bones.is_empty() || !e.cold.bone_links.is_empty() || !e.cold.copied_pose.is_empty()) => {
             out.extend(e.cold.hidden_bones.iter().map(|&b| (id, b)));
@@ -1401,7 +1678,7 @@ pub fn manipulator_poses<'m>(
 ) {
     use crate::engine::sim::pose::Op;
     use rayon::prelude::*;
-    let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
+    let f = fx_f32;
     let v3 = |v: crate::engine::sim::math::FxVec3| [f(v.x), f(v.y), f(v.z)];
     out.clear();
     // Owner order straight from the (owner, id) index (what sorting the
@@ -1412,8 +1689,6 @@ pub fn manipulator_poses<'m>(
     let ids: Vec<crate::engine::sim::manipulator::ManipulatorId> = manips.owner_order().collect();
     drop(list_span);
     crate::prof_plot!("snapshot manipulators", ids.len());
-    // Each id fetched in the pass that builds its ops (below).
-    let posing = |id: &crate::engine::sim::manipulator::ManipulatorId| manips.get(*id).filter(|m| crate::engine::sim::manipulator::Manipulators::poses(m));
     // An op with its clip still a path (interned serially below).
     enum Pending<'a> {
         Ready(PoseOp),
@@ -1422,17 +1697,27 @@ pub fn manipulator_poses<'m>(
         /// onto `dest`, once the owner's other ops are known (below).
         Slave { dest: u32, src: u32 },
     }
-    let ops_for = |m: &&'m crate::engine::sim::manipulator::Manipulator| -> Vec<(u32, u32, Pending<'m>)> {
-        let m: &'m crate::engine::sim::manipulator::Manipulator = m;
-        let mut v = Vec::new();
-        if manips.aim_hidden(m) {
-            return v;
+    // Each manipulator's ops straight onto its chunk's list (no list per
+    // manipulator: ~120k of them in a big battle, every snapshot).
+    // `owned`: the owner's manipulators when the caller has them all (an
+    // aim or builder arm then needn't look them up again).
+    let ops_for = |m: &'m crate::engine::sim::manipulator::Manipulator, owned: Option<&[&'m crate::engine::sim::manipulator::Manipulator]>, v: &mut Vec<(u32, u32, Pending<'m>)>| {
+        let hidden = match owned {
+            Some(owned) => crate::engine::sim::manipulator::Manipulators::aim_hidden_among(m, owned.iter().copied()),
+            None => manips.aim_hidden(m),
+        };
+        if hidden {
+            return;
         }
         if let crate::engine::sim::manipulator::ManipulatorKind::Slave { dest: Some(dest), src: Some(src) } = m.kind {
             v.push((m.owner, m.id, Pending::Slave { dest, src }));
-            return v;
+            return;
         }
-        let scale = world.get(m.owner).map_or(crate::engine::sim::math::Fx::ONE, |e| e.cold.scale);
+        // (Only a slider reads its owner's scale: no entity lookup for the rest.)
+        let scale = match m.kind {
+            crate::engine::sim::manipulator::ManipulatorKind::Slider(_) => world.get(m.owner).map_or(crate::engine::sim::math::Fx::ONE, |e| e.cold.scale),
+            _ => crate::engine::sim::math::Fx::ONE,
+        };
         crate::engine::sim::pose::ops_of(&m.kind, m.owner, scale, weapons, None, |op| {
             let p = match op {
                 Op::Clip { clip: path, time, duration, looping, .. } => Pending::Clip { path, time: f(time), duration: f(duration), looping },
@@ -1441,6 +1726,24 @@ pub fn manipulator_poses<'m>(
             };
             v.push((m.owner, m.id, p));
         });
+    };
+    // A run of ids in owner order: each fetched once, then taken owner by
+    // owner. An owner cut by the run's ends may have more manipulators
+    // outside it, so those look theirs up (unless `complete`: every id).
+    let ops_of_all = |ids: &[crate::engine::sim::manipulator::ManipulatorId], complete: bool| {
+        let mut v = Vec::with_capacity(ids.len() * 2);
+        let all: Vec<&'m crate::engine::sim::manipulator::Manipulator> = ids.iter().filter_map(|&id| manips.get(id)).collect();
+        let mut start = 0;
+        while start < all.len() {
+            let owner = all[start].owner;
+            let end = start + all[start..].iter().take_while(|m| m.owner == owner).count();
+            let whole = complete || (start > 0 && end < all.len());
+            let run = &all[start..end];
+            for &m in run.iter().filter(|m| crate::engine::sim::manipulator::Manipulators::poses(m)) {
+                ops_for(m, whole.then_some(run), &mut v);
+            }
+            start = end;
+        }
         v
     };
     // (Thousands of units each with a few pods / rotators / clips: one
@@ -1450,11 +1753,11 @@ pub fn manipulator_poses<'m>(
         ids.par_chunks(256)
             .map(|chunk| {
                 let _s = crate::prof_span!("snapshot poses (worker)");
-                chunk.iter().filter_map(posing).flat_map(|m| ops_for(&m)).collect()
+                ops_of_all(chunk, false)
             })
             .collect()
     } else {
-        vec![ids.iter().filter_map(posing).flat_map(|m| ops_for(&m)).collect()]
+        vec![ops_of_all(&ids, true)]
     };
     drop(ops_span);
     let _merge = crate::prof_span!("snapshot manip merge");
@@ -1505,8 +1808,10 @@ pub fn manipulator_poses<'m>(
 }
 
 /// The most placement spots answered a snapshot (a drag build's longest
-/// line, `render::player::DRAG_BUILD_MAX`, with room for a template).
-const PLACEMENT_QUERIES_MAX: usize = 128;
+/// line, `render::player::DRAG_BUILD_MAX`, with room for a template; and
+/// the player bot's all-seats mode, where every seat's build ghosts are
+/// asked at once: up to 16 a seat, a few seats at a time).
+const PLACEMENT_QUERIES_MAX: usize = 512;
 
 /// Manipulators from which [`manipulator_poses`] splits across threads.
 const POSES_PARALLEL_MIN: usize = 1024;
@@ -1588,9 +1893,9 @@ fn effect_views_with(
     use rayon::prelude::*;
     out.clear();
     curves.clear();
-    let f3 = |v: FxVec3| [v.x.to_num::<f32>(), v.y.to_num::<f32>(), v.z.to_num::<f32>()];
+    let f3 = |v: FxVec3| [fx_f32(v.x), fx_f32(v.y), fx_f32(v.z)];
     let view_at = |id: u32, e: &crate::engine::sim::presentation::Effect, pos: FxVec3, rot: FxQuat, ended: bool| -> (EffectView, Vec<EffectCurve>) {
-        let r = [rot.x.to_num::<f32>(), rot.y.to_num::<f32>(), rot.z.to_num::<f32>(), rot.w.to_num::<f32>()];
+        let r = [fx_f32(rot.x), fx_f32(rot.y), fx_f32(rot.z), fx_f32(rot.w)];
         let q = glam::Quat::from_array(r).normalize();
         let position = glam::Vec3::from_array(f3(pos)) + q * glam::Vec3::new(e.offset[0] as f32, e.offset[1] as f32, e.offset[2] as f32);
         let param = |k: &str| e.params.get(k).map_or(f32::NAN, |v| *v as f32);
@@ -1831,7 +2136,7 @@ fn blueprint_unselectable(lua: &mlua::Lua, ids: &[String]) -> Vec<bool> {
 /// `Transport.ClassGenericUpTo`, same index as [`blueprint_caps`]. The slot
 /// classes are bits (bit `class - 1`, classes 1..4) from the model's
 /// `attachpoint` bones — the same ones
-/// [`crate::engine::api::transport::free_slots`] boards into, so the cursor
+/// [`crate::engine::api::transport::assign_slot`] boards into, so the cursor
 /// offers loads only where boarding can actually work (a docking pad's
 /// `attachpoint` bones are class 1 only: an air-staging dock takes the
 /// gunships that land on it, not the engineers classed 2 and 3). Class is
@@ -1888,6 +2193,7 @@ impl SnapshotSink {
         self.in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let snap = Snapshot { ticket: Some(Ticket(self.in_flight.clone())), ..snap };
         if self.tx.try_send(snap).is_ok() {
+            self.delivered();
             self.sent_vfs = true;
         }
     }
@@ -1911,6 +2217,7 @@ impl SnapshotSink {
         self.in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let snap = Snapshot { ticket: Some(Ticket(self.in_flight.clone())), ..snap };
         if self.tx.try_send(snap).is_ok() {
+            self.delivered();
             self.terrain_version = Some(t.version);
         }
     }
@@ -1992,6 +2299,18 @@ fn blueprint_assist_range(lua: &mlua::Lua, ids: &[String]) -> Vec<f32> {
         .collect()
 }
 
+/// Each blueprint's `Physics.Elevation` (see [`Snapshot::blueprint_elevation`]).
+fn blueprint_elevation(lua: &mlua::Lua, ids: &[String]) -> Vec<f32> {
+    use mlua::prelude::*;
+    let bps: Option<LuaTable> = lua.globals().raw_get("__blueprints").ok().flatten();
+    ids.iter()
+        .map(|id| {
+            let physics = bps.as_ref().and_then(|b| b.raw_get::<Option<LuaTable>>(id.as_str()).ok().flatten()).and_then(|bp| bp.raw_get::<Option<LuaTable>>("Physics").ok().flatten());
+            physics.and_then(|p| p.raw_get::<Option<f64>>("Elevation").ok().flatten()).unwrap_or(0.0) as f32
+        })
+        .collect()
+}
+
 /// Each blueprint's overlay ranges (see [`Snapshot::blueprint_ranges`]):
 /// weapons by `RangeCategory` (`UWRC_<kind>`, min and max radius; a weapon
 /// shows its `EffectiveRadius` when it has one, as moho's unit sync and range
@@ -2066,18 +2385,31 @@ fn blueprint_pick(lua: &mlua::Lua, ids: &[String]) -> Vec<[f32; 5]> {
         .collect()
 }
 
+/// A blueprint's lifebar from its `LifeBarSize`, `LifeBarHeight` and
+/// `LifeBarOffset` (`None`: not given), with moho's defaults: one not
+/// given is the `REntityBlueprint` constructor's (MohoEngine.dll
+/// 0x10100840: size 1 at +0x100, height 0.1 at +0x104, offset 0 at
+/// +0xfc); a size or height of 0 or less is the lifebar's own fallback
+/// (0x104213f0 reads 1.5 and 0.125 from .data 0x10898ddc / 0x10898dd8). A
+/// probe of FAF (`probe_gfx_lifebars`) measured the size: a blueprint
+/// without `LifeBarSize` draws 1 world unit wide whatever its `SizeX`, and
+/// without `LifeBarOffset` sits at its position.
+fn lifebar([size, height, offset]: [Option<f32>; 3]) -> [f32; 3] {
+    let or = |v: Option<f32>, unset: f32, zero: f32| v.map_or(unset, |v| if v > 0.0 { v } else { zero });
+    [or(size, 1.0, 1.5), or(height, 0.1, 0.125), offset.unwrap_or(0.0)]
+}
+
 /// Each blueprint's lifebar (see [`Snapshot::blueprint_lifebars`]).
 fn blueprint_lifebars(lua: &mlua::Lua, ids: &[String]) -> Vec<[f32; 3]> {
     use mlua::prelude::*;
     let bps: Option<LuaTable> = lua.globals().raw_get("__blueprints").ok().flatten();
     ids.iter()
         .map(|id| {
-            let Some(bp) = bps.as_ref().and_then(|b| b.raw_get::<Option<LuaTable>>(id.as_str()).ok().flatten()) else { return [0.0; 3] };
+            let Some(bp) = bps.as_ref().and_then(|b| b.raw_get::<Option<LuaTable>>(id.as_str()).ok().flatten()) else { return lifebar([None; 3]) };
             if bp.raw_get::<Option<bool>>("LifeBarRender").ok().flatten() == Some(false) {
                 return [-1.0, 0.0, 0.0];
             }
-            let get = |k: &str| bp.raw_get::<Option<f64>>(k).ok().flatten().unwrap_or(0.0) as f32;
-            [get("LifeBarSize"), get("LifeBarHeight"), get("LifeBarOffset")]
+            lifebar(["LifeBarSize", "LifeBarHeight", "LifeBarOffset"].map(|k| bp.raw_get::<Option<f64>>(k).ok().flatten().map(|v| v as f32)))
         })
         .collect()
 }
@@ -2089,7 +2421,7 @@ fn blueprint_lifebars(lua: &mlua::Lua, ids: &[String]) -> Vec<[f32; 3]> {
 /// aircraft, as the ghost. Civilian and campaign units are left out (several
 /// name meshes the game data lacks). Registers the meshes (render-side
 /// numbering, not sim state); the renderer loads one only when it draws it.
-fn blueprint_meshes(lua: &mlua::Lua, ids: &[String]) -> Vec<(u32, f32)> {
+fn blueprint_meshes(lua: &mlua::Lua, ids: &[String]) -> Vec<GhostMesh> {
     use mlua::prelude::*;
     let bps: Option<LuaTable> = lua.globals().raw_get("__blueprints").ok().flatten();
     let domain = crate::engine::api::categories::domain(lua).ok();
@@ -2098,16 +2430,17 @@ fn blueprint_meshes(lua: &mlua::Lua, ids: &[String]) -> Vec<(u32, f32)> {
         .enumerate()
         .map(|(i, id)| {
             if !built.iter().any(|s| s.contains(i as u32)) {
-                return (u32::MAX, 1.0);
+                return GhostMesh::NONE;
             }
             bps.as_ref()
                 .and_then(|b| b.raw_get::<Option<LuaTable>>(id.as_str()).ok().flatten())
                 .and_then(|bp| {
                     let mesh = crate::engine::api::mesh::render_index_for(lua, &bp).ok().flatten()?;
                     let scale = crate::engine::api::entity::blueprint_scale(&bp).map_or(1.0, |s| s.to_num::<f32>());
-                    Some((mesh, scale))
+                    let under_water = crate::engine::sim::layer::stands_under_water(&bp).unwrap_or(false);
+                    Some(GhostMesh { mesh, scale, under_water })
                 })
-                .unwrap_or((u32::MAX, 1.0))
+                .unwrap_or(GhostMesh::NONE)
         })
         .collect()
 }
@@ -2172,6 +2505,20 @@ fn blueprint_icon_layer(lua: &mlua::Lua, ids: &[String]) -> Vec<u8> {
             icon_layer(priority, can_fly)
         })
         .collect()
+}
+
+/// [`splat_texture`] of `name`, shared through `paths` (keyed by the
+/// name's `Arc`; started over past a few dozen).
+fn splat_path(paths: &mut Vec<(Arc<str>, Arc<str>)>, name: &Arc<str>) -> Arc<str> {
+    if let Some((_, path)) = paths.iter().find(|(n, _)| Arc::ptr_eq(n, name)) {
+        return path.clone();
+    }
+    if paths.len() >= 64 {
+        paths.clear();
+    }
+    let path: Arc<str> = splat_texture(name).into();
+    paths.push((name.clone(), path.clone()));
+    path
 }
 
 /// A splat texture's path: bare names live in `/env/common/splats/`.
@@ -2410,6 +2757,36 @@ fn order_etas(inputs: &EtaInputs, orders: &mut [(u32, Vec<OrderMarker>)]) {
     }
 }
 
+/// Every mobile build queued by `view_army`'s units (every army's when
+/// `None`: observers) whose structure isn't started, once per command, in
+/// unit then queue order. The base game ghosts each one whether its builder
+/// is selected or not (real game, `probe_rf_visual2` `eng-unsel`); another
+/// army's, allies' included, aren't drawn, as Shift shows only the army's own.
+fn queued_builds(
+    world: &EntityWorld,
+    commands: &crate::engine::sim::command::Commands,
+    domain: &crate::engine::sim::category::CategoryDomain,
+    view_army: Option<u32>,
+    started: &std::collections::BTreeSet<crate::engine::sim::command::CommandId>,
+) -> Vec<QueuedBuild> {
+    use crate::engine::sim::command::{CommandKind, CommandTarget};
+    let mut out: Vec<QueuedBuild> = Vec::new();
+    for unit in commands.busy_units() {
+        if !world.get(unit).is_some_and(|e| !e.destroyed && !e.cold.killed && (view_army.is_none() || e.army == view_army)) {
+            continue;
+        }
+        for c in commands.queue(unit) {
+            let (CommandKind::BuildMobile, CommandTarget::Ground(p), Some(bp)) = (c.kind, c.target, c.blueprint.as_deref()) else { continue };
+            if started.contains(&c.id) || out.iter().any(|q| q.command == c.id) {
+                continue;
+            }
+            let Some(blueprint) = domain.index_of(bp) else { continue };
+            out.push(QueuedBuild { command: c.id, blueprint, position: f3(p) });
+        }
+    }
+    out
+}
+
 /// Most selected units whose orders a snapshot carries.
 const MAX_ORDER_UNITS: usize = 2000;
 
@@ -2418,8 +2795,42 @@ fn f3(v: crate::engine::sim::math::FxVec3) -> [f32; 3] {
     [x as f32, y as f32, z as f32]
 }
 
+/// A unit's economy a second as the interface reads it (`GetEconData`):
+/// mass consumed, energy consumed, mass produced, energy produced, mass
+/// requested, energy requested. Consumption is as served. A missile in
+/// progress (its fractional economy event) shows as the unit's drain, as
+/// moho's silo build sets the unit's maintenance cost (`probe_ui_units` A: a
+/// tactical launcher reads 120 energy, 8.33 mass a second). `silo` is the
+/// `SiloBuildingAmmo` state's index.
+fn unit_econ(id: u32, u: &crate::engine::sim::entity::UnitData, silo: u32, events: Option<&crate::engine::sim::economy::EconomyEvents>) -> [f32; 6] {
+    let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
+    let served = f(u.resource_consumed);
+    let (mut cm, mut ce) = if u.consumption_active { (f(u.consumption_mass), f(u.consumption_energy)) } else { (0.0, 0.0) };
+    if u.states.contains(silo)
+        && let Some(ev) = events
+    {
+        for e in ev.map.values().filter(|e| e.unit == id && !e.whole_steps && !e.held && !e.done()) {
+            cm += f(e.mass) * 10.0;
+            ce += f(e.energy) * 10.0;
+        }
+    }
+    let (pm, pe) = if u.production_active { (f(u.production_mass), f(u.production_energy)) } else { (0.0, 0.0) };
+    [cm * served, ce * served, pm, pe, cm, ce]
+}
+
+/// Whether the viewer (`view_army`) may see `owner`'s orders and unit
+/// details: its own side's (allies included); observers (no view army)
+/// see everyone's.
+fn orders_visible(armies: Option<&crate::engine::sim::army::Armies>, view_army: Option<u32>, owner: Option<u32>) -> bool {
+    match (view_army, owner) {
+        (None, _) => true,
+        (Some(v), Some(o)) => o == v || armies.is_some_and(|a| a.alliance(v, o) == crate::engine::sim::army::Alliance::Ally),
+        (Some(_), None) => false,
+    }
+}
+
 /// Debug extras the renderer asked for (read-only over the sim).
-fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> DebugData {
+fn debug_data(lua: &mlua::Lua, req: &DebugRequest, view_army: Option<u32>, sink: &mut SnapshotSink) -> DebugData {
     use crate::engine::sim::command::{CommandTarget, Commands};
     use crate::engine::sim::weapon::{WeaponTarget, Weapons};
     let mut out = DebugData::default();
@@ -2430,11 +2841,7 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
     // observers (no view army) see everyone's. A selected enemy shows no
     // command graph, path or orders, and the interface gets no queue for it.
     let armies = lua.app_data_ref::<crate::engine::sim::army::Armies>();
-    let orders_visible = |owner: Option<u32>| match (req.view_army, owner) {
-        (None, _) => true,
-        (Some(v), Some(o)) => o == v || armies.as_ref().is_some_and(|a| a.alliance(v, o) == crate::engine::sim::army::Alliance::Ally),
-        (Some(_), None) => false,
-    };
+    let orders_visible = |owner: Option<u32>| orders_visible(armies.as_deref(), view_army, owner);
     if let Some(e) = req.selected.and_then(|id| world.get(id)).filter(|e| !e.destroyed) {
         let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
         let mut sel = Selected {
@@ -2449,7 +2856,8 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
             sel.layer = u.layer.as_str().to_string();
             sel.focus = u.focus;
             sel.speed = f(u.motion_state.speed);
-            if let Some(p) = u.path.as_ref().filter(|_| orders_visible(e.army)) {
+            // The path line is a debug overlay (`--overlay paths`, the "unit paths" box): players don't see it.
+            if let Some(p) = u.path.as_ref().filter(|_| req.paths && orders_visible(e.army)) {
                 sel.path = p.waypoints[p.next.min(p.waypoints.len())..].iter().map(|w| f3(*w)).collect();
             }
         }
@@ -2498,7 +2906,7 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
         let mut units = req.selection.clone();
         if req.all_orders {
             // Factories' rally orders too.
-            units.extend(c.busy_units().chain(c.factories_with_orders()).filter(|&id| req.view_army.is_none() || world.get(id).is_some_and(|e| e.army == req.view_army)));
+            units.extend(c.busy_units().chain(c.factories_with_orders()).filter(|&id| view_army.is_none() || world.get(id).is_some_and(|e| e.army == view_army)));
             units.sort_unstable();
             units.dedup();
         }
@@ -2520,6 +2928,9 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
             let builds = |u: u32| world.get(u).and_then(|e| e.category_index).is_some_and(|c| sets.iter().any(|s| s.contains(c)));
             order_etas(&EtaInputs { world: &world, commands: c, build_targets: &build_targets, build_time: &build_time, builds: &builds }, &mut out.orders);
         }
+        if let Ok(domain) = crate::engine::api::categories::domain(lua) {
+            out.queued_builds = queued_builds(&world, c, &domain, view_army, &started);
+        }
     }
     if let Some(c) = &commands {
         let f = |v: crate::engine::sim::math::Fx| v.to_num::<f32>();
@@ -2537,6 +2948,29 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
             for u in c.busy_units() {
                 if let Some(CommandTarget::Entity(t)) = c.current(u).filter(|cmd| matches!(cmd.kind, K::Guard | K::Repair)).map(|cmd| cmd.target) {
                     assisting.entry(t).or_default().push(u);
+                }
+            }
+        }
+        // Every unit's economy the interface may read (`GetEconData`): its
+        // own side's (moho's FAF reads it for unselected units, e.g. the
+        // assist-to-upgrade check of a mass extractor's adjacency) and the
+        // selected ones'. Units with none are left out (the getter's zeros).
+        {
+            let silo = crate::engine::sim::unit_state::UnitStates::index("SiloBuildingAmmo").expect("unit state");
+            let events = lua.app_data_ref::<crate::engine::sim::economy::EconomyEvents>();
+            for e in world.units().filter(|e| !e.destroyed && !e.cold.killed) {
+                let visible = orders_visible(e.army);
+                let Some(u) = e.unit.as_deref().filter(|_| visible || req.selection.binary_search(&e.id).is_ok()) else { continue };
+                let econ = unit_econ(e.id, u, silo, events.as_deref());
+                if econ == [0.0; 6] {
+                    continue;
+                }
+                out.econ.push((e.id, econ));
+                if req.econ_overlay && visible {
+                    let net = [econ[2] - econ[0], econ[3] - econ[1]];
+                    if net != [0.0, 0.0] {
+                        out.unit_econ.push((e.id, net));
+                    }
                 }
             }
         }
@@ -2574,25 +3008,11 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
                     })
                     .collect();
                 let building_silo = u.states.contains(crate::engine::sim::unit_state::UnitStates::index("SiloBuildingAmmo").expect("unit state"));
-                let served = f(u.resource_consumed);
-                let (mut cm, mut ce) = if u.consumption_active { (f(u.consumption_mass), f(u.consumption_energy)) } else { (0.0, 0.0) };
-                // A missile in progress (its fractional economy event) shows
-                // as the unit's drain, as moho's silo build sets the unit's
-                // maintenance cost (`probe_ui_units` A: a tactical launcher
-                // reads 120 energy, 8.33 mass a second).
-                if building_silo && let Some(ev) = lua.app_data_ref::<crate::engine::sim::economy::EconomyEvents>() {
-                    for e in ev.map.values().filter(|e| e.unit == id && !e.whole_steps && !e.held && !e.done()) {
-                        cm += f(e.mass) * 10.0;
-                        ce += f(e.energy) * 10.0;
-                    }
-                }
-                let (pm, pe) = if u.production_active { (f(u.production_mass), f(u.production_energy)) } else { (0.0, 0.0) };
                 Some(UnitDetail {
                     id,
                     commands,
                     factory_commands,
                     focus: u.focus,
-                    econ: [cm * served, ce * served, pm, pe, cm, ce],
                     fuel: if u.fuel_use_time > crate::engine::sim::math::Fx::ZERO { f(u.fuel_ratio) } else { -1.0 },
                     fire_state: u.fire_state,
                     script_bits: u.script_bits,
@@ -2630,6 +3050,7 @@ fn debug_data(lua: &mlua::Lua, req: &DebugRequest, sink: &mut SnapshotSink) -> D
                         r.dedup();
                         r
                     },
+                    caps: ((u.command_caps, u.toggle_caps) != (u.blueprint_command_caps, u.blueprint_toggle_caps)).then_some((u.command_caps, u.toggle_caps)),
                     // `BTreeMap` iterates in name order (deterministic).
                     stats: u.stats.iter().map(|(k, v)| (k.clone(), *v as f32)).collect(),
                 })
@@ -2733,6 +3154,7 @@ fn world_views(
     weapons: Option<&crate::engine::sim::weapon::Weapons>,
     clips: (&mut std::collections::HashMap<String, u32>, &mut Vec<String>),
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     out: &mut WorldViews,
 ) {
     let WorldViews { ops, hidden, entities, poses } = out;
@@ -2760,7 +3182,7 @@ fn world_views(
         },
         || {
             let _s = crate::prof_span!("snapshot entities");
-            build_where(world, structure, entities, |_| true);
+            build_where(world, structure, tick, entities, |_| true);
         },
     );
     crate::prof_plot!("snapshot hidden bones", hidden.len());
@@ -2800,6 +3222,7 @@ fn world_views_serial(
     weapons: Option<&crate::engine::sim::weapon::Weapons>,
     clips: (&mut std::collections::HashMap<String, u32>, &mut Vec<String>),
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     out: &mut WorldViews,
 ) {
     let WorldViews { ops, hidden, entities, poses } = out;
@@ -2818,7 +3241,7 @@ fn world_views_serial(
         ops.sort_by_key(|(owner, _)| *owner);
     }
     let posed = |id: u32| ops.binary_search_by_key(&id, |(o, _)| *o).is_ok() || hidden.binary_search_by_key(&id, |(o, _)| *o).is_ok();
-    build_where(world, structure, entities, |e| e.kind != EntityKind::Prop || posed(e.id));
+    build_where(world, structure, tick, entities, |e| e.kind != EntityKind::Prop || posed(e.id));
     attach_poses(entities, ops, hidden, poses);
 }
 
@@ -2838,6 +3261,7 @@ fn check_against_serial(
     weapons: Option<&crate::engine::sim::weapon::Weapons>,
     clips: (&mut std::collections::HashMap<String, u32>, &mut Vec<String>),
     structure: Option<&crate::engine::sim::category::CategorySet>,
+    tick: u64,
     presentation: Option<&crate::engine::sim::presentation::Presentation>,
     beams: Option<&crate::engine::api::beam::Beams>,
     built: &WorldViews,
@@ -2848,7 +3272,7 @@ fn check_against_serial(
     static CHECKED: AtomicU64 = AtomicU64::new(0);
     FORCE_SERIAL.store(true, Ordering::Relaxed);
     let mut serial = WorldViews { ops: Vec::new(), hidden: Vec::new(), entities: Vec::new(), poses: Vec::new() };
-    world_views_serial(world, owners, manips, weapons, clips, structure, &mut serial);
+    world_views_serial(world, owners, manips, weapons, clips, structure, tick, &mut serial);
     let (mut serial_effects, mut serial_curves) = (Vec::new(), Vec::new());
     if let Some(p) = presentation {
         effect_views_with(world, p, beams, &mut serial_effects, &mut serial_curves);
@@ -2870,7 +3294,7 @@ fn check_against_serial(
 /// End of tick: offer a snapshot if a renderer is attached. `started` is
 /// when the tick began: the snapshot's `tick_ms` (the renderer's status bar)
 /// is taken as the last thing before it is sent, so it covers the whole
-/// tick, this build included.
+/// tick, this build included, but for what comes after ([`spent_after`]).
 pub fn publish(lua: &mlua::Lua, started: std::time::Instant) {
     // Renderer-only work: it must not move the gcid counter (a run with a
     // window and one without are the same game; `docs/architecture/replays.md`).
@@ -2878,16 +3302,39 @@ pub fn publish(lua: &mlua::Lua, started: std::time::Instant) {
     offer(lua, Some(started), true);
 }
 
+/// The tick just published went on for `time` (the Lua garbage collection):
+/// counted in the next snapshot's `tick_ms`. Display only.
+pub fn spent_after(lua: &mlua::Lua, time: std::time::Duration) {
+    if let Some(mut sink) = lua.app_data_mut::<SnapshotSink>() {
+        sink.after = time;
+    }
+}
+
 /// Offers the current tick's snapshot again (no tick advance): while the sim
 /// is held (`--screenshot-tick`), so a snapshot dropped on a full channel
-/// still reaches the renderer.
+/// still reaches the renderer, and while it is paused, when the renderer
+/// wants more of it ([`request_changed`]).
 pub fn republish(lua: &mlua::Lua) {
     let _frozen = has_sink(lua).then(|| crate::engine::lua::heap_snapshot::FrozenGcids::new(lua));
     offer(lua, None, false);
 }
 
-/// The game is over and the renderer (if any) has been told: nothing more
-/// to send.
+/// The renderer asked for everything again ([`DebugRequest::resync`]) and
+/// hasn't had it: a sim that isn't ticking (paused, over) offers its
+/// snapshot again for that.
+pub fn resync_wanted(lua: &mlua::Lua) -> bool {
+    lua.app_data_ref::<SnapshotSink>().is_some_and(|s| s.resyncing || s.request.lock().is_ok_and(|r| r.resync))
+}
+
+/// The renderer wants something else than the last snapshot answered
+/// ([`DebugRequest`]: units selected, Shift held, a build ghost moved): a
+/// paused sim offers its tick again with the answer, as moho's paused
+/// interface reads its units directly. Not in lockstep with a consumer,
+/// which gets one snapshot a tick.
+pub fn request_changed(lua: &mlua::Lua) -> bool {
+    lua.app_data_ref::<SnapshotSink>().is_some_and(|s| s.consumer.is_none() && s.request.lock().is_ok_and(|r| *r != s.answered))
+}
+
 /// A renderer is attached.
 fn has_sink(lua: &mlua::Lua) -> bool {
     lua.app_data_ref::<SnapshotSink>().is_some()
@@ -2926,12 +3373,21 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         return;
     }
     let head_span = crate::prof_span!("snapshot head");
-    let request = sink.request.lock().map(|r| r.clone()).unwrap_or_default();
-    // Who the snapshot shows the world to (fog of war), if anyone.
-    let view = fog::view(lua, &request);
+    let request = sink.request.lock().map(|mut r| DebugRequest { resync: std::mem::take(&mut r.resync), ..r.clone() }).unwrap_or_default();
+    if request.resync {
+        sink.resync();
+    }
+    // Who the snapshot shows the world to (`None`: everything), and in
+    // which fog mode, if any.
+    let view_army = fog::view_army(lua, request.view);
+    let view = fog::view(lua, &request, view_army);
     let domain = crate::engine::api::categories::domain(lua).ok();
     let structure = domain.as_ref().and_then(|d| d.named.get("STRUCTURE"));
-    let mut snap = Snapshot { tick: sink.tick, sim_tick: crate::engine::api::sim_time::current_tick(lua), game_over: crate::engine::api::sim_time::has_ended(lua), ..Default::default() };
+    // (Input numbering, as `player_input::tick`'s `now`: the commands
+    // stamped up to it have run this tick.)
+    let done = crate::engine::api::sim_time::current_tick(lua).saturating_sub(1);
+    let local_acked = lua.app_data_mut::<crate::engine::sim::input::InputLink>().map_or(0, |mut l| l.acked(done));
+    let mut snap = Snapshot { tick: sink.tick, local_acked, sim_tick: crate::engine::api::sim_time::current_tick(lua), game_over: crate::engine::api::sim_time::has_ended(lua), campaign_mode: crate::engine::sync::campaign_mode(lua), ..Default::default() };
     // Props changed since the last delivered snapshot.
     drop(head_span);
     let mut prop_ids = std::mem::take(&mut sink.pending_props);
@@ -2947,6 +3403,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         let weapons = lua.app_data_ref::<crate::engine::sim::weapon::Weapons>();
         let presentation = lua.app_data_ref::<crate::engine::sim::presentation::Presentation>();
         let beams = lua.app_data_ref::<crate::engine::api::beam::Beams>();
+        let tick_now = snap.sim_tick;
         let mut out = WorldViews { ops: std::mem::take(&mut sink.pose_ops), hidden: std::mem::take(&mut sink.hidden), entities: Vec::new(), poses: Vec::new() };
         let (mut effects, mut curves) = (Vec::new(), Vec::new());
         {
@@ -2957,7 +3414,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             // built side by side (each splits further when large), so the
             // sim thread doesn't wait for one after the other.
             rayon::join(
-                || world_views(world, owners.as_deref_mut(), manips, weapons, (&mut *clip_ids, &mut *clips), structure, &mut out),
+                || world_views(world, owners.as_deref_mut(), manips, weapons, (&mut *clip_ids, &mut *clips), structure, tick_now, &mut out),
                 || {
                     if let Some(p) = presentation {
                         let _s = crate::prof_span!("snapshot effects");
@@ -2966,13 +3423,14 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
                 },
             );
             if check_enabled() {
-                check_against_serial(world, owners, manips, weapons, (clip_ids, clips), structure, presentation, beams, &out, &effects, &curves);
+                check_against_serial(world, owners, manips, weapons, (clip_ids, clips), structure, tick_now, presentation, beams, &out, &effects, &curves);
             }
         }
         crate::prof_plot!("snapshot effects", effects.len());
         crate::prof_plot!("snapshot effect curves", curves.len());
         if let Some(p) = presentation.as_deref() {
             snap.new_effect_assets = p.assets.iter().enumerate().skip(sink.sent_effect_assets).map(|(i, a)| (i as u32, a.clone())).collect();
+            snap.new_effect_sources = p.asset_sources.range(sink.sent_effect_assets as u32..).map(|(i, s)| (*i, s.clone())).collect();
         }
         snap.effects = effects;
         snap.effect_curves = curves;
@@ -2988,14 +3446,24 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
                 snap.busy.sort_unstable();
                 snap.busy.dedup();
             }
+            let mut attached = Vec::new();
+            world.attached_into(&mut attached);
+            // Only the viewer's side's cargo (as its units' details).
+            let armies = lua.app_data_ref::<crate::engine::sim::army::Armies>();
+            snap.carriers.extend(
+                attached
+                    .into_iter()
+                    .filter(|&id| world.get(id).is_some_and(|e| orders_visible(armies.as_deref(), view_army, e.army)))
+                    .filter_map(|id| crate::engine::api::transport::transported_by(world, id).map(|t| (id, t))),
+            );
             if !sink.sent_props {
                 let mut props = Vec::new();
-                build_where(world, structure, &mut props, |e| e.kind == EntityKind::Prop);
+                build_where(world, structure, snap.sim_tick, &mut props, |e| e.kind == EntityKind::Prop);
                 snap.props = Some(Arc::new(props));
             } else {
                 snap.prop_changes = prop_ids
                     .iter()
-                    .map(|&id| (id, world.get(id).filter(|e| !e.destroyed && e.kind == EntityKind::Prop).map(|e| view_of(e, structure))))
+                    .map(|&id| (id, world.get(id).filter(|e| !e.destroyed && e.kind == EntityKind::Prop).map(|e| view_of(e, structure, tick_now))))
                     .collect();
             }
         }
@@ -3030,6 +3498,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             snap.blueprint_skirts = Some(Arc::new(ids.iter().map(|id| crate::engine::api::build::skirt_of(lua, id).ok().flatten()).collect()));
             snap.blueprint_ranges = Some(Arc::new(blueprint_ranges(lua, &ids)));
             snap.blueprint_assist_range = Some(Arc::new(blueprint_assist_range(lua, &ids)));
+            snap.blueprint_elevation = Some(Arc::new(blueprint_elevation(lua, &ids)));
             snap.blueprints = Some(Arc::new(ids));
         }
         snap.deposits = lua.app_data_ref::<crate::engine::sim::deposit::Deposits>().map(|d| Arc::new(crate::engine::api::deposits::list(&d)));
@@ -3051,6 +3520,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             snap.scenario = scenario_info(lua).map(Arc::new);
             let source = crate::engine::api::command_source::local_source(lua);
             snap.local_army = armies.list.iter().find(|a| a.command_sources.contains(&source)).map(|a| a.index);
+            snap.cheats = lua.app_data_ref::<crate::engine::api::command_source::Cheats>().is_some_and(|c| c.enabled);
             snap.armies = Some(Arc::new(armies.list.iter().map(|a| ArmyInfo { index: a.index, name: a.name.clone(), nickname: a.nickname.clone(), faction: a.faction, human: a.human, civilian: a.civilian }).collect()));
         }
         // The first snapshot's `local_army` covers the start (the player
@@ -3061,7 +3531,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
         }
         sink.sent_focus_army = Some(focus);
         if sink.sent_army_display != Some(armies.display_version()) {
-            snap.army_display = Some(Arc::new(armies.list.iter().map(|a| ArmyDisplay { army: a.index, color: a.color, player_color: a.player_color, show_score: a.show_score }).collect()));
+            snap.army_display = Some(Arc::new(armies.list.iter().map(|a| ArmyDisplay { army: a.index, color: a.color, player_color: a.player_color, show_score: a.show_score, ramp_band: armies.ramp_band(a.color) }).collect()));
             sink.sent_army_display = Some(armies.display_version());
         }
         if sink.sent_alliances != Some(armies.alliance_version()) {
@@ -3072,10 +3542,11 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     drop(mid_span);
     let pres_span = crate::prof_span!("snapshot splats + decals");
     if let Some(mut p) = lua.app_data_mut::<crate::engine::sim::presentation::Presentation>() {
+        let paths = &mut sink.splat_paths;
         snap.splats = std::mem::take(&mut p.fresh_splats)
             .into_iter()
             .map(|sp| GroundSplat {
-                texture: splat_texture(&sp.texture),
+                texture: splat_path(paths, &sp.texture),
                 centre: sp.position.map(|v| v as f32),
                 heading: sp.heading as f32,
                 size: sp.size.map(|v| v as f32),
@@ -3140,9 +3611,11 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     drop(tail_span);
     snap.debug = {
         let _s = crate::prof_span!("snapshot debug + unit details");
-        debug_data(lua, &request, &mut sink)
+        debug_data(lua, &request, view_army, &mut sink)
     };
     snap.debug.draw = crate::engine::api::debug_draw::current(lua);
+    // (Before `fog::apply` cuts the entities down to the view army's.)
+    snap.sightings = fog::sightings(lua, &mut sink.seat_fog, &request.sightings, &snap.entities);
     fog::apply(lua, &mut sink.fog, view, &mut snap);
     let tail_span = crate::prof_span!("snapshot sync");
     let (terrain_version, blueprints) = (lua.app_data_ref::<Terrain>().map(|t| t.version), snap.blueprints.is_some());
@@ -3160,9 +3633,10 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     snap.engine_counts.decals = lua.app_data_ref::<crate::engine::sim::presentation::Presentation>().map_or(0, |p| p.decals.len() as u32);
     snap.engine_counts.lua_threads = lua.app_data_ref::<crate::engine::sim::scheduler::Scheduler>().map_or(0, |s| s.task_count() as u32);
     snap.ticket = Some(Ticket(sink.in_flight.clone()));
+    snap.resync = sink.resyncing;
     // The whole tick, up to here (a held tick's repeats: none).
     if let Some(started) = started {
-        snap.tick_ms = started.elapsed().as_secs_f32() * 1000.0;
+        snap.tick_ms = (started.elapsed() + std::mem::take(&mut sink.after)).as_secs_f32() * 1000.0;
     }
     // In lockstep with the consumer every snapshot goes (it waits for room).
     let sent = match &sink.consumer {
@@ -3171,6 +3645,8 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     };
     match sent {
         Ok(()) => {
+            sink.delivered();
+            sink.answered = request;
             // Only mark one-off data as delivered once it actually went out.
             if terrain_version.is_some() {
                 sink.terrain_version = terrain_version;
@@ -3424,11 +3900,11 @@ mod viz_tests {
         (v.focus, v.allies, v.enemies, v.neutrals) = (VisionMode::Never, VisionMode::Never, VisionMode::Never, VisionMode::Never);
         world.get_mut(partly).unwrap().cold.viz.enemies = VisionMode::Never;
         let mut out = Vec::new();
-        super::build(&world, None, &mut out);
+        super::build(&world, None, 0, &mut out);
         let ids: Vec<u32> = out.iter().map(|v| v.id).collect();
         assert_eq!(ids, vec![shown, partly]);
         out.clear();
-        super::build_where(&world, None, &mut out, |_| true);
+        super::build_where(&world, None, 0, &mut out, |_| true);
         assert_eq!(out.iter().map(|v| v.id).collect::<Vec<_>>(), vec![shown, partly]);
     }
 
@@ -3442,7 +3918,7 @@ mod viz_tests {
         let killed = world.spawn(EntityKind::Unit, BlueprintKind::Unit, String::new(), Some(1), FxVec3::default(), FxQuat::IDENTITY);
         world.get_mut(killed).unwrap().cold.killed = true;
         let mut out = Vec::new();
-        super::build(&world, None, &mut out);
+        super::build(&world, None, 0, &mut out);
         let kinds: Vec<(u32, ViewKind)> = out.iter().map(|v| (v.id, v.kind)).collect();
         assert_eq!(kinds, vec![(alive, ViewKind::Unit), (killed, ViewKind::Dying)]);
         // Only the live one reaches the interface.
@@ -3551,6 +4027,23 @@ mod parallel_build_tests {
     use crate::engine::sim::manipulator::{ManipulatorKind, Manipulators, Rotator};
     use crate::engine::sim::math::{Fx, FxQuat, FxVec3};
 
+    /// Moho's pause badge: paused, its shield toggled off (bit clear), or
+    /// another toggle's bit set; only with the toggle's cap, and never the
+    /// weapon or special toggle's.
+    #[test]
+    fn switched_off_reads_the_toggles_as_moho() {
+        let unit = |paused, toggle_caps, script_bits| super::switched_off(&crate::engine::sim::entity::UnitData { paused, toggle_caps, script_bits, ..Default::default() });
+        assert!(!unit(false, 0, 0) && unit(true, 0, 0), "paused");
+        assert!(unit(false, 1, 0) && !unit(false, 1, 1), "the shield: on while its bit is set");
+        for bit in [2, 3, 4, 5, 6, 8] {
+            assert!(unit(false, 1 << bit, 1 << bit) && !unit(false, 1 << bit, 0), "toggle {bit}: off while its bit is set");
+            assert!(!unit(false, 0, 1 << bit), "toggle {bit} without its cap");
+        }
+        for bit in [1, 7] {
+            assert!(!unit(false, 1 << bit, 1 << bit), "the weapon and special toggles");
+        }
+    }
+
     /// The entity side built in parallel (hidden bones, pose ops and views
     /// side by side, props dropped after) is the serial build, field for
     /// field: units, props posed and not, wrecks in a copied pose, bones
@@ -3589,10 +4082,10 @@ mod parallel_build_tests {
             let (mut clip_ids, mut clips) = (Default::default(), Vec::new());
             let mut out = WorldViews { ops: Vec::new(), hidden: Vec::new(), entities: Vec::new(), poses: Vec::new() };
             if parallel {
-                world_views(&world, Some(&mut owners), Some(&manips), None, (&mut clip_ids, &mut clips), None, &mut out);
+                world_views(&world, Some(&mut owners), Some(&manips), None, (&mut clip_ids, &mut clips), None, 0, &mut out);
             } else {
                 FORCE_SERIAL.store(true, std::sync::atomic::Ordering::Relaxed);
-                world_views_serial(&world, Some(&mut owners), Some(&manips), None, (&mut clip_ids, &mut clips), None, &mut out);
+                world_views_serial(&world, Some(&mut owners), Some(&manips), None, (&mut clip_ids, &mut clips), None, 0, &mut out);
                 FORCE_SERIAL.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             format!("{:?}\n{:?}\n{:?}\n{:?}", out.ops, out.hidden, out.entities, out.poses)
@@ -3600,5 +4093,165 @@ mod parallel_build_tests {
         let (a, b) = (build(true), build(false));
         assert!(a.len() > 100_000, "a real build");
         assert!(a == b, "parallel entity side differs from the serial build");
+    }
+}
+
+#[cfg(test)]
+mod lifebar_tests {
+    /// Moho's lifebar defaults: a field not given is the blueprint
+    /// constructor's (size 1, height 0.1, offset 0), one of 0 or less the
+    /// lifebar's own fallback (1.5, 0.125); a given one as it is.
+    #[test]
+    fn lifebar_defaults_are_mohos() {
+        assert_eq!(super::lifebar([None; 3]), [1.0, 0.1, 0.0], "none given (FAF's OPC1001: SizeX 5, still 1 wide)");
+        assert_eq!(super::lifebar([Some(0.65), Some(0.075), Some(0.35)]), [0.65, 0.075, 0.35]);
+        assert_eq!(super::lifebar([Some(0.0), Some(0.0), Some(0.0)]), [1.5, 0.125, 0.0], "zeros");
+    }
+}
+
+#[cfg(test)]
+mod prop_list_tests {
+    use super::*;
+
+    fn view(id: u32, kind: ViewKind, x: f32) -> EntityView {
+        EntityView { id, kind, army: 0, position: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0; 3], half: [0.5; 3], health: 1.0, max_health: 1.0, build_rate: 0.0, build: 1.0, work: 0.0, shield: -1.0, fuel: -1.0, blueprint: 0, mesh: 0, scale: [1.0; 3], pose_start: 0, pose_len: 0, sighting: Sighting::Seen, in_builder: false, attached: false, scroll: [0.0; 4], order_flags: 0 }
+    }
+
+    fn ids(v: &[EntityView]) -> Vec<u32> {
+        v.iter().map(|e| e.id).collect()
+    }
+
+    /// The first snapshot's props, then changes: views changed, props gone
+    /// and new ones.
+    #[test]
+    fn prop_changes_keep_the_copy_in_id_order() {
+        let mut props = Props::new();
+        let first = Snapshot { props: Some(Arc::new([2, 4, 6, 8, 10].map(|id| view(id, ViewKind::Prop, 0.0)).to_vec())), ..Default::default() };
+        apply_props(&mut props, &first);
+        let list = |p: &Props| p.values().copied().collect::<Vec<_>>();
+        assert_eq!(ids(&list(&props)), [2, 4, 6, 8, 10]);
+        let changes = Snapshot {
+            prop_changes: vec![(1, Some(view(1, ViewKind::Prop, 0.0))), (4, None), (6, Some(view(6, ViewKind::Prop, 9.0))), (7, Some(view(7, ViewKind::Prop, 0.0))), (10, None), (11, None), (12, Some(view(12, ViewKind::Prop, 0.0)))],
+            ..Default::default()
+        };
+        apply_props(&mut props, &changes);
+        assert_eq!(ids(&list(&props)), [1, 2, 6, 7, 8, 12]);
+        assert_eq!(props[&6].position[0], 9.0);
+    }
+
+    /// Each view with its last-tick self, blended as a frame draws it; a
+    /// projectile fired since from its muzzle.
+    #[test]
+    fn views_pair_and_blend() {
+        let previous = [view(2, ViewKind::Unit, 0.0), view(4, ViewKind::Unit, 10.0)];
+        let latest = [view(1, ViewKind::Unit, 5.0), view(4, ViewKind::Unit, 20.0), view(6, ViewKind::Projectile, 8.0)];
+        let pairs: Vec<(u32, Option<u32>)> = paired(&latest, &previous).map(|(e, p)| (e.id, p.map(|p| p.id))).collect();
+        assert_eq!(pairs, [(1, None), (4, Some(4)), (6, None)]);
+        assert_eq!(latest[1].blended(Some(&previous[1]), None, 0.25).position[0], 12.5);
+        assert_eq!(latest[2].blended(None, Some([4.0, 0.0, 0.0]), 0.5).position[0], 6.0);
+        assert_eq!(latest[0].blended(None, None, 0.5).position[0], 5.0);
+    }
+}
+
+#[cfg(test)]
+mod fx_f32_tests {
+    use super::fx_f32;
+    use crate::engine::sim::math::Fx;
+
+    /// The fast conversion is `to_num::<f32>()` bit for bit: edges, ties
+    /// (both ways), and a sweep of every bit width.
+    #[test]
+    fn matches_to_num() {
+        let mut bits: Vec<i64> = vec![0, 1, -1, 2, -2, i64::MIN, i64::MAX, i64::MIN + 1, i64::MAX - 1, 1 << 32, -(1 << 32), 3 << 31];
+        for shift in 0..63 {
+            for d in [-3i64, -1, 0, 1, 3] {
+                bits.push((1i64 << shift).wrapping_add(d));
+                bits.push((-(1i64 << shift)).wrapping_add(d));
+                // Exactly half an f32 step past 2^shift (ties) and either side.
+                if shift > 24 {
+                    let half = 1i64 << (shift - 24);
+                    for k in [1i64, 2, 3] {
+                        bits.push((1i64 << shift) + k * half + d);
+                        bits.push(-((1i64 << shift) + k * half) + d);
+                    }
+                }
+            }
+        }
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            bits.push(x as i64);
+            bits.push((x as i64) >> (x % 63));
+        }
+        for b in bits {
+            let v = Fx::from_bits(b);
+            assert_eq!(fx_f32(v).to_bits(), v.to_num::<f32>().to_bits(), "bits {b:#x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod pose_tests {
+    use super::{PoseOp, fx_f32, manipulator_poses};
+    use crate::engine::sim::entity::EntityWorld;
+    use crate::engine::sim::manipulator::{Aim, BuilderArm, ManipulatorKind, Manipulators, Rotator};
+    use crate::engine::sim::math::Fx;
+    use crate::engine::sim::pose::{Op, ops_of};
+
+    /// Weapon aims and builder arms on the same bones, over enough owners
+    /// that the ops are built in parallel chunks that cut owners in two:
+    /// each manipulator shows or hides exactly as `aim_hidden` says, in
+    /// owner order.
+    #[test]
+    fn aims_under_builder_arms_across_chunks() {
+        let mut manips = Manipulators::default();
+        let owners: Vec<u32> = (1..=1500).collect();
+        // (Added round by round: ids aren't in owner order.)
+        for k in 0..3u32 {
+            for &owner in &owners {
+                let kind = match k {
+                    0 => ManipulatorKind::Aim(Aim {
+                        weapon_index: 0,
+                        label: String::new(),
+                        yaw_bone: Some(1),
+                        pitch_bone: Some(2),
+                        muzzle_bone: None,
+                        arc: Default::default(),
+                        reset_pose_time: Fx::ZERO,
+                        heading: Fx::from_num(owner) / 1000,
+                        pitch: Fx::from_num(0.25),
+                        heading_offset: Fx::ZERO,
+                        under_yaw_aim: false,
+                        active: owner % 5 != 0,
+                        straight_on_disable: false,
+                    }),
+                    1 => ManipulatorKind::BuilderArm(BuilderArm { yaw_bone: Some(1), pitch_bone: Some(2), aim_bone: None, arc: Default::default(), heading: Fx::from_num(0.5), pitch: Fx::ZERO, active: owner % 2 == 0 }),
+                    _ => ManipulatorKind::Rotator(Rotator { bone: Some(3), axis: "y".into(), angle: Fx::from_num(owner), goal: None, speed: Fx::ZERO, accel: Fx::ZERO, target_speed: Fx::ZERO, spin: Fx::ZERO }),
+                };
+                manips.add(owner, kind);
+            }
+        }
+        let mut want = Vec::new();
+        for m in manips.by_owner().filter(|m| Manipulators::poses(m) && !manips.aim_hidden(m)) {
+            ops_of(&m.kind, m.owner, Fx::ONE, None, None, |op| {
+                if let Op::Rotate { bone, radians, .. } = op {
+                    want.push((m.owner, m.id, bone, fx_f32(radians)));
+                }
+            });
+        }
+        let mut got = Vec::new();
+        manipulator_poses(&manips, None, &EntityWorld::default(), |_| 0, &mut got);
+        let got: Vec<_> = got
+            .iter()
+            .map(|(owner, p)| match p.op {
+                PoseOp::Rotate { bone, radians, .. } => (*owner, p.source, bone, radians),
+                other => panic!("unexpected op {other:?}"),
+            })
+            .collect();
+        // Some aims hidden and some shown, or the test proves nothing.
+        assert!(want.len() > owners.len() * 2 && want.len() < owners.len() * 5, "{}", want.len());
+        assert_eq!(got, want);
     }
 }

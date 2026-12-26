@@ -1,23 +1,31 @@
-//! Rewrites Lua 5.3 bitwise operators to `bit32.*` calls for Luau compatibility.
+//! Rewrites moho's bitwise operators to calls of the `__bit_*` helpers for
+//! Luau, which has no bitwise operators.
 //!
-//! | Lua 5.3   | Luau equivalent       |
-//! |-----------|----------------------|
-//! | `a & b`   | `bit32.band(a, b)`   |
-//! | `a \| b`  | `bit32.bor(a, b)`    |
-//! | `a ~ b`   | `bit32.bxor(a, b)`   |
-//! | `~a`      | `bit32.bnot(a)`      |
-//! | `a << b`  | `bit32.lshift(a, b)` |
-//! | `a >> b`  | `bit32.rshift(a, b)` |
-//! | `a ^ b`   | `bit32.bxor(a, b)` (moho's `^` is XOR, see [`bit_fn`]) |
+//! | moho      | Luau                  | metamethod |
+//! |-----------|-----------------------|------------|
+//! | `a & b`   | `__bit_and(a, b)`     | `__band`   |
+//! | `a \| b`  | `__bit_or(a, b)`      | `__bor`    |
+//! | `a ~ b`   | `__bit_xor(a, b)`     | `__pow`    |
+//! | `~a`      | `__bit_not(a)`        | `__bnot`   |
+//! | `a << b`  | `__bit_shl(a, b)`     | `__bshl`   |
+//! | `a >> b`  | `__bit_shr(a, b)`     | `__bshr`   |
+//! | `a ^ b`   | `__bit_xor(a, b)` (moho's `^` is XOR, see [`bit_fn`]) | `__pow` |
+//!
+//! The helpers (`lua/shims/lua50_aliases.lua`, in every VM) give numbers to
+//! `bit32` (results unchanged) and dispatch metamethods otherwise, as moho's
+//! opcodes do: 4z0t's UMT pipes query tables with `__bor`. The event names
+//! are LuaPlus_1081.dll's metamethod table (`__index` .. `__call`, with
+//! `__band`, `__bor`, `__bshl`, `__bshr`, `__pow` between `__div` and
+//! `__unm`); moho has no unary-not or XOR opcode of its own, so `__bnot` is
+//! Lua 5.3's name and XOR is `__pow`.
 //!
 //! Strategy: parse with `full_moon` (Lua 5.3 + Luau enabled together, so the
 //! same grammar accepts both bitwise operators *and* Luau's `continue`), find
-//! every bitwise expression, and splice `bit32.*` calls over their byte ranges
+//! every bitwise expression, and splice `__bit_*` calls over their byte ranges
 //! in the original source. Everything outside a bitwise expression — including
 //! strings, comments, and formatting — is left byte-for-byte untouched, because
 //! `full_moon` correctly classifies those as trivia rather than operators.
 
-use full_moon::LuaVersion;
 use full_moon::ast::{BinOp, Expression, UnOp};
 use full_moon::node::Node;
 use full_moon::visitors::Visitor;
@@ -31,22 +39,12 @@ pub fn rewrite(source: &str) -> String {
         return source.to_owned();
     }
 
-    let version = LuaVersion::lua53().with_luau();
-    let result = full_moon::parse_fallible(source, version);
-    if !result.errors().is_empty() {
-        // Fail-safe: on any parse error, byte positions are unreliable, so leave
-        // the source untouched rather than risk corrupting it.
-        tracing::warn!(
-            "lua_translation: full_moon parse failed during bitwise rewrite \
-             ({} error(s)); leaving source unchanged: {}",
-            result.errors().len(),
-            result.errors().first().map(|e| e.to_string()).unwrap_or_default(),
-        );
+    let Some(ast) = super::parse(source, "bitwise") else {
         return source.to_owned();
-    }
+    };
 
     let mut collector = Collector::default();
-    collector.visit_ast(result.ast());
+    collector.visit_ast(&ast);
     let found = collector.found;
     splice(source, 0, source.len(), &found)
 }
@@ -65,10 +63,21 @@ struct Collector {
 impl Visitor for Collector {
     fn visit_expression(&mut self, expr: &Expression) {
         if is_bitwise_root(expr)
-            && let Some((start, end)) = expr.range() {
-            self.found.push((start.bytes(), end.bytes(), expr.clone()));
+            && let Some((start, end)) = span(expr) {
+            self.found.push((start, end, expr.clone()));
         }
     }
+}
+
+/// The bytes an expression covers, from its first token to its last.
+/// (`Node::range` stops short of a closing `]`: `t[k]` ends at `k`.)
+fn span(expr: &Expression) -> Option<(usize, usize)> {
+    // Not the iterator's two ends: it yields a pair of brackets before
+    // what they hold.
+    expr.tokens().fold(None, |span, t| {
+        let (s, e) = (t.token().start_position().bytes(), t.token().end_position().bytes());
+        Some(span.map_or((s, e), |(a, b): (usize, usize)| (a.min(s), b.max(e))))
+    })
 }
 
 /// Whether an expression's root operation is a bitwise one we rewrite. Sees
@@ -82,7 +91,7 @@ fn is_bitwise_root(expr: &Expression) -> bool {
     }
 }
 
-/// The `bit32` function name for a bitwise binary operator, or `None`.
+/// The `__bit_*` helper for a bitwise binary operator, or `None`.
 ///
 /// `^` is moho's XOR, not power: the real game gives `2 ^ 0.5` = 2, `2 ^ 3`
 /// = 1, `-2 ^ 2` = 0 (`^` binds tighter than unary minus, as power did),
@@ -92,46 +101,46 @@ fn is_bitwise_root(expr: &Expression) -> bool {
 /// Power is `math.pow`.
 fn bit_fn(op: &BinOp) -> Option<&'static str> {
     match op {
-        BinOp::Ampersand(_) => Some("band"),
-        BinOp::Pipe(_) => Some("bor"),
-        BinOp::Tilde(_) | BinOp::Caret(_) => Some("bxor"),
-        BinOp::DoubleLessThan(_) => Some("lshift"),
-        BinOp::DoubleGreaterThan(_) => Some("rshift"),
+        BinOp::Ampersand(_) => Some("__bit_and"),
+        BinOp::Pipe(_) => Some("__bit_or"),
+        BinOp::Tilde(_) | BinOp::Caret(_) => Some("__bit_xor"),
+        BinOp::DoubleLessThan(_) => Some("__bit_shl"),
+        BinOp::DoubleGreaterThan(_) => Some("__bit_shr"),
         _ => None,
     }
 }
 
 // ─── rendering ───────────────────────────────────────────────────────────────
 
-/// Renders an expression to its Luau form. Bitwise operations become `bit32.*`
+/// Renders an expression to its Luau form. Bitwise operations become `__bit_*`
 /// calls; every non-bitwise sub-expression is copied from the original source
 /// (formatting and comments survive), with any bitwise expression nested
 /// inside it rewritten in place (`a & (b + (c | d))`).
 fn render(src: &str, expr: &Expression, found: &[Found]) -> String {
     match expr {
         Expression::BinaryOperator { lhs, binop, rhs } if bit_fn(binop).is_some() => format!(
-            "bit32.{}({}, {})",
+            "{}({}, {})",
             bit_fn(binop).unwrap_or_default(),
             render(src, lhs, found),
             render(src, rhs, found)
         ),
         Expression::UnaryOperator { unop: UnOp::Tilde(_), expression } => {
-            format!("bit32.bnot({})", render(src, expression, found))
+            format!("__bit_not({})", render(src, expression, found))
         }
-        // Drop redundant parens around a bitwise op — `bit32.*(…)` is already a
+        // Drop redundant parens around a bitwise op — `__bit_*(…)` is already a
         // single atomic term, so the parens are never needed for precedence.
         Expression::Parentheses { expression, .. } if is_bitwise_root(expression) => {
             render(src, expression, found)
         }
-        _ => match expr.range() {
-            Some((s, e)) => splice(src, s.bytes(), e.bytes(), found),
+        _ => match span(expr) {
+            Some((s, e)) => splice(src, s, e, found),
             None => expr.to_string(),
         },
     }
 }
 
 /// The source in `start..end` with each outermost bitwise expression strictly
-/// inside it replaced by its `bit32.*` rendering (nested ones are rendered by
+/// inside it replaced by its `__bit_*` rendering (nested ones are rendered by
 /// [`render`] recursively, so splicing them separately would double-rewrite).
 fn splice(src: &str, start: usize, end: usize, found: &[Found]) -> String {
     let candidates: Vec<&Found> = found
@@ -190,32 +199,32 @@ mod tests {
 
     #[test]
     fn simple_band() {
-        assert_eq!(rewrite("local x = a & b"), "local x = bit32.band(a, b)");
+        assert_eq!(rewrite("local x = a & b"), "local x = __bit_and(a, b)");
     }
 
     #[test]
     fn simple_bor() {
-        assert_eq!(rewrite("local x = a | b"), "local x = bit32.bor(a, b)");
+        assert_eq!(rewrite("local x = a | b"), "local x = __bit_or(a, b)");
     }
 
     #[test]
     fn simple_lshift() {
-        assert_eq!(rewrite("local x = a << 2"), "local x = bit32.lshift(a, 2)");
+        assert_eq!(rewrite("local x = a << 2"), "local x = __bit_shl(a, 2)");
     }
 
     #[test]
     fn simple_rshift() {
-        assert_eq!(rewrite("local x = a >> 2"), "local x = bit32.rshift(a, 2)");
+        assert_eq!(rewrite("local x = a >> 2"), "local x = __bit_shr(a, 2)");
     }
 
     #[test]
     fn simple_bxor() {
-        assert_eq!(rewrite("local x = a ~ b"), "local x = bit32.bxor(a, b)");
+        assert_eq!(rewrite("local x = a ~ b"), "local x = __bit_xor(a, b)");
     }
 
     #[test]
     fn simple_bnot() {
-        assert_eq!(rewrite("local x = ~a"), "local x = bit32.bnot(a)");
+        assert_eq!(rewrite("local x = ~a"), "local x = __bit_not(a)");
     }
 
     #[test]
@@ -223,7 +232,7 @@ mod tests {
         let input = "processAffinityMask = systemAffinityMask & (systemAffinityMask << 2)";
         assert_eq!(
             rewrite(input),
-            "processAffinityMask = bit32.band(systemAffinityMask, bit32.lshift(systemAffinityMask, 2))"
+            "processAffinityMask = __bit_and(systemAffinityMask, __bit_shl(systemAffinityMask, 2))"
         );
     }
 
@@ -232,20 +241,20 @@ mod tests {
         let input = "local mantissa = (op & 0x1f) | (b << 5)";
         assert_eq!(
             rewrite(input),
-            "local mantissa = bit32.bor(bit32.band(op, 0x1f), bit32.lshift(b, 5))"
+            "local mantissa = __bit_or(__bit_and(op, 0x1f), __bit_shl(b, 5))"
         );
     }
 
     #[test]
     fn debug_function_mantissa2() {
         let input = "mantissa = mantissa | (c << 14)";
-        assert_eq!(rewrite(input), "mantissa = bit32.bor(mantissa, bit32.lshift(c, 14))");
+        assert_eq!(rewrite(input), "mantissa = __bit_or(mantissa, __bit_shl(c, 14))");
     }
 
     #[test]
     fn debug_function_if() {
         let input = "if op & 0x20 ~= 0 then end";
-        assert_eq!(rewrite(input), "if bit32.band(op, 0x20) ~= 0 then end");
+        assert_eq!(rewrite(input), "if __bit_and(op, 0x20) ~= 0 then end");
     }
 
     #[test]
@@ -277,7 +286,7 @@ mod tests {
         // LuaLS `|` type unions live in `---` comments and must not be touched,
         // even when the same file has real bitwise code.
         let input = "---@return number | nil\nlocal x = a | b";
-        assert_eq!(rewrite(input), "---@return number | nil\nlocal x = bit32.bor(a, b)");
+        assert_eq!(rewrite(input), "---@return number | nil\nlocal x = __bit_or(a, b)");
     }
 
     #[test]
@@ -287,32 +296,80 @@ mod tests {
         let input = "for i = 1, 10 do\n    if i & 1 == 0 then continue end\nend";
         assert_eq!(
             rewrite(input),
-            "for i = 1, 10 do\n    if bit32.band(i, 1) == 0 then continue end\nend"
+            "for i = 1, 10 do\n    if __bit_and(i, 1) == 0 then continue end\nend"
         );
     }
 
     #[test]
     fn nested_in_call_args() {
-        assert_eq!(rewrite("foo(a & b, c)"), "foo(bit32.band(a, b), c)");
+        assert_eq!(rewrite("foo(a & b, c)"), "foo(__bit_and(a, b), c)");
     }
 
     #[test]
     fn caret_is_xor() {
-        assert_eq!(rewrite("for k = 1, (0.5 * head) ^ 0 do end"), "for k = 1, bit32.bxor((0.5 * head), 0) do end");
+        assert_eq!(rewrite("for k = 1, (0.5 * head) ^ 0 do end"), "for k = 1, __bit_xor((0.5 * head), 0) do end");
         // Binds tighter than unary minus: `-(2 ^ 2)`.
-        assert_eq!(rewrite("r = -2 ^ 2"), "r = -bit32.bxor(2, 2)");
-        assert_eq!(rewrite("r = 2 ^ 3 ^ 2"), "r = bit32.bxor(2, bit32.bxor(3, 2))");
+        assert_eq!(rewrite("r = -2 ^ 2"), "r = -__bit_xor(2, 2)");
+        assert_eq!(rewrite("r = 2 ^ 3 ^ 2"), "r = __bit_xor(2, __bit_xor(3, 2))");
         assert_eq!(rewrite(r#"s = string.find(x, "^a")"#), r#"s = string.find(x, "^a")"#);
     }
 
     #[test]
     fn nested_inside_plain_expression() {
-        assert_eq!(rewrite("r = x & (y + (a | b))"), "r = bit32.band(x, (y + bit32.bor(a, b)))");
-        assert_eq!(rewrite("r = f(a ^ 1, g(b | c))"), "r = f(bit32.bxor(a, 1), g(bit32.bor(b, c)))");
+        assert_eq!(rewrite("r = x & (y + (a | b))"), "r = __bit_and(x, (y + __bit_or(a, b)))");
+        assert_eq!(rewrite("r = f(a ^ 1, g(b | c))"), "r = f(__bit_xor(a, 1), g(__bit_or(b, c)))");
+    }
+
+    #[test]
+    fn operand_ending_in_an_index() {
+        assert_eq!(rewrite("x = b[1] ^ 3"), "x = __bit_xor(b[1], 3)");
+        assert_eq!(rewrite("x = t[a[M.p]] + b[M.q] ^ 3"), "x = t[a[M.p]] + __bit_xor(b[M.q], 3)");
+        assert_eq!(rewrite("x = (a | b[i]) + c[j]"), "x = __bit_or(a, b[i]) + c[j]");
+        assert_eq!(rewrite("x = f(a)[1] & m[2] -- c"), "x = __bit_and(f(a)[1], m[2]) -- c");
     }
 
     #[test]
     fn xor_not_confused_with_ne() {
-        assert_eq!(rewrite("local x = a ~ b ~= c"), "local x = bit32.bxor(a, b) ~= c");
+        assert_eq!(rewrite("local x = a ~ b ~= c"), "local x = __bit_xor(a, b) ~= c");
+    }
+
+    fn run(src: &str) -> mlua::Result<String> {
+        let lua = mlua::Lua::new();
+        lua.load(include_str!("../lua/shims/lua50_aliases.lua")).exec()?;
+        lua.load(rewrite(src)).eval()
+    }
+
+    /// Numbers give `bit32`'s results, as before (`^` is XOR; numeric
+    /// strings convert like moho's arithmetic).
+    #[test]
+    fn numbers_keep_bit32_results() {
+        let r = run("return table.concat({ 0xf0 | 0x0f, 0xff & 0x3c, 6 ^ 3, 5 ~ 1, ~0, 1 << 4, 256 >> 4, 2.7 ^ 0, -1 >> 28, '12' | 1 }, ',')").unwrap();
+        assert_eq!(r, "255,60,5,4,4294967295,16,16,2,15,13");
+    }
+
+    /// A table operand calls its metamethod, the first operand's before the
+    /// second's (UMT's `Fun.enumerate(t) | Fun.where(f)`).
+    #[test]
+    fn tables_call_metamethods() {
+        let r = run(
+            "local Q = setmetatable({}, { __bor = function(a, b) return 'bor:' .. tostring(type(a)) .. ',' .. tostring(type(b)) end,
+                                          __band = function() return 'band' end, __pow = function() return 'pow' end,
+                                          __bshl = function() return 'bshl' end, __bshr = function() return 'bshr' end,
+                                          __bnot = function() return 'bnot' end })
+             local first = setmetatable({}, { __bor = function() return 'first' end })
+             return table.concat({ Q | 1, 1 | Q, Q & 1, Q ^ 1, Q ~ 1, Q << 1, Q >> 1, ~Q, first | Q }, ' ')",
+        )
+        .unwrap();
+        assert_eq!(r, "bor:table,number bor:number,table band pow pow bshl bshr bnot first");
+    }
+
+    /// No metamethod: Lua 5.0's arithmetic error, at the operator's line.
+    #[test]
+    fn non_number_without_metamethod_errors() {
+        let e = run("local t = {}\nreturn t | 1").unwrap_err().to_string();
+        assert!(e.contains("attempt to perform arithmetic on a table value"), "{e}");
+        assert!(e.contains(":2:"), "{e}");
+        let e = run("return 1 & nil").unwrap_err().to_string();
+        assert!(e.contains("attempt to perform arithmetic on a nil value"), "{e}");
     }
 }

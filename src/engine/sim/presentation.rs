@@ -7,7 +7,9 @@
 pub struct Splat {
     pub position: [f64; 3],
     pub heading: f64,
-    pub texture: String,
+    /// Shared: tread marks lay ~20k a tick from a handful of textures
+    /// (serialised as a plain string).
+    pub texture: std::sync::Arc<str>,
     pub size: [f64; 2],
     pub lod: f64,
     /// Seconds; 0 = never expires.
@@ -150,7 +152,7 @@ pub struct Presentation {
     pub splats: Vec<Splat>,
     /// Timed splats (footprints, tread marks from scripts) not yet sent to
     /// the renderer, which fades them itself; dropped once their duration
-    /// is up (headless runs never take them).
+    /// and fade are up (headless runs never take them).
     pub fresh_splats: Vec<Splat>,
     /// Sound events since the last delivered snapshot (headless runs drop
     /// them each tick).
@@ -183,6 +185,11 @@ pub struct Presentation {
     /// bookkeeping: the sim never reads them.
     pub assets: Vec<String>,
     asset_ids: std::collections::BTreeMap<String, u32>,
+    /// The blueprint text of effect assets with no file behind them, by
+    /// asset index: blueprints a mod stored from script (Nomads copies its
+    /// beams and trails once per army colour). The renderer reads these
+    /// in place of the file.
+    pub asset_sources: std::collections::BTreeMap<u32, String>,
     /// Private so every change goes through [`Presentation::add_effect`],
     /// [`Presentation::effect_mut`] and [`Presentation::remove_effect`],
     /// which keep [`EffectIndex`] in step; read with [`Presentation::effects`].
@@ -328,7 +335,10 @@ impl Presentation {
         let (d, s) = (self.decals.len(), self.splats.len());
         self.decals.retain(|_, x| live(x.created, x.duration));
         self.splats.retain(|x| live(x.created, x.duration));
-        self.fresh_splats.retain(|x| live(x.created, x.duration));
+        // A timed splat still shows while it fades (20 beats after its
+        // duration: `render::terrain::SPLAT_FADE`), so one a late snapshot
+        // takes is still worth sending.
+        self.fresh_splats.retain(|x| tick < x.created + (x.duration * 10.0).ceil() as u64 + 20);
         if (d, s) != (self.decals.len(), self.splats.len()) {
             self.decal_version += 1;
         }
@@ -385,6 +395,17 @@ impl Presentation {
     /// in [`Presentation::assets`], adding it on first use. Interned once
     /// when an effect is made, so snapshots copy an index rather than look
     /// up a path for every effect every tick.
+    /// Whether `path` (as given) has been interned.
+    pub fn knows_asset(&self, path: &str) -> bool {
+        self.asset_ids.contains_key(path)
+    }
+
+    /// Gives effect asset `path` its blueprint text (the first one stays).
+    pub fn set_asset_source(&mut self, path: &str, source: String) {
+        let i = self.intern_asset(path);
+        self.asset_sources.entry(i).or_insert(source);
+    }
+
     pub fn intern_asset(&mut self, path: &str) -> u32 {
         if let Some(&i) = self.asset_ids.get(path) {
             return i;

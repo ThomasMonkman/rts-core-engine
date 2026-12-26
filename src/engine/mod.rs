@@ -1,7 +1,10 @@
 pub mod api;
+pub mod bench;
+pub mod bench_frames;
 pub mod assets;
 pub mod keyframe;
 pub mod replay;
+pub mod save;
 pub mod session;
 pub mod snapshot;
 pub mod sync;
@@ -10,6 +13,7 @@ pub mod lua;
 pub mod lua_translation;
 pub mod game_code;
 pub mod mods;
+pub mod model_viewer;
 pub mod vfs;
 pub mod watchdog;
 pub mod disk_watch;
@@ -44,35 +48,51 @@ pub struct Engine {
     /// Record the game into a new file in this folder when the session
     /// starts (`record_into`: the default recording).
     record_dir: Option<std::path::PathBuf>,
+    /// Stream the recording to the FAF client when the session starts
+    /// (`stream_replay`).
+    replay_stream: Option<String>,
     /// Keyframes written as the game plays (`set_keyframes`).
     keyframes: Option<keyframe::recorder::Recorder>,
     /// Carry on from the latest keyframe at or before this tick once
     /// started (`set_keyframes`).
     resume_at: Option<u64>,
+    /// `--bench`'s measurements (`set_bench`), for `run_ticks`.
+    bench: Option<bench::Recorder>,
+    /// The session as started (a save game holds it).
+    session: Option<session::SessionConfig>,
+    /// A save game's keyframe to carry on from once started (`load_save`).
+    pending_load: Option<keyframe::Keyframe>,
+    /// This session carries on from a save game.
+    loaded_save: bool,
+    /// Take the interface's save requests (`serve_saves`).
+    serves_saves: bool,
+    /// Save games being written (`serve_save_requests`).
+    saving: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 /// The recording notes how far the game got (`# end`) when its engine
 /// goes (a run of `--ticks`, a test); a real-time session notes it when it
-/// ends or closes.
+/// ends or closes. Save games being written are finished.
 impl Drop for Engine {
     fn drop(&mut self) {
         api::replay::end_recording(&self.sim_lua);
+        for writer in std::mem::take(&mut *self.saving.lock().unwrap_or_else(|e| e.into_inner())) {
+            let _ = writer.join();
+        }
     }
 }
 
+/// How often a paused sim offers its tick again to a renderer that wants
+/// something else of it: as often as ticks would come, so a pause costs both
+/// threads no more than the game running does.
+const PAUSED_ANSWER_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl Engine {
+    /// An engine on the files `init_path` mounts, and with `vault` a FAF vault
+    /// folder's maps too (`<vault>/maps/<name>` at `/maps/<name>`, as FAF's
+    /// `MountMapContent`).
     // #[instrument(skip(debug_ui))]
     pub fn new(
-        init_path: &str,
-        fa_path: &str,
-        debug_ui: Arc<Mutex<DebugUiState>>,
-    ) -> LuaResult<Self> {
-        Self::new_with_vault(init_path, fa_path, debug_ui, None)
-    }
-
-    /// Like [`Self::new`], also mounting a FAF vault folder's maps
-    /// (`<vault>/maps/<name>` at `/maps/<name>`, as FAF's `MountMapContent`).
-    pub fn new_with_vault(
         init_path: &str,
         fa_path: &str,
         debug_ui: Arc<Mutex<DebugUiState>>,
@@ -86,7 +106,9 @@ impl Engine {
             init_output(init_path, fa_path)?
         };
         let mut mount_points = init_script_output.mount_points.clone();
-        crate::net::map_download::set_maps_dir(vault.unwrap_or(&init_script_output.vault).join("maps"));
+        let vault_dir = vault.unwrap_or(&init_script_output.vault);
+        crate::net::map_download::set_maps_dir(vault_dir.join("maps"));
+        crate::net::mod_download::set_mods_dir(vault_dir.join("mods"));
         if let Some(vault) = vault {
             let mut banks = mount_points.iter().filter(|m| m.mountpoint.eq_ignore_ascii_case("/sounds")).flat_map(|m| wave_banks(&m.source)).collect();
             mount_points.extend(vault_maps(vault, &mut banks).map_err(LuaError::external)?);
@@ -105,6 +127,7 @@ impl Engine {
 
         let _s = crate::prof_span!("sim vm + engine API");
         let sim_lua = Lua::new();
+        lua::fast_builtins::enable(&sim_lua);
         sim_lua.set_compiler(lua::script_cache::compiler());
         // Collections only at fixed points, the same on every machine.
         sim::gc::manual(&sim_lua);
@@ -122,14 +145,22 @@ impl Engine {
             vfs,
             control: None,
             record_dir: None,
+            replay_stream: None,
             pace: None,
             watchdog,
             keyframes: None,
             resume_at: None,
+            bench: None,
+            session: None,
+            pending_load: None,
+            loaded_save: false,
+            serves_saves: false,
+            saving: Mutex::new(Vec::new()),
         })
     }
 
     pub fn start(&mut self, session: &session::SessionConfig) -> LuaResult<()> {
+        self.session = Some(session.clone());
         self.start_recording(session);
         {
             let _s = crate::prof_span!("game startup");
@@ -191,6 +222,10 @@ impl Engine {
                 let _s = crate::prof_span!("resume from a keyframe");
                 k.resume(&self.sim_lua, tick)?;
             }
+            if let Some(k) = self.pending_load.take() {
+                let _s = crate::prof_span!("load a save game");
+                self.load_keyframe(&k)?;
+            }
         }
         self.watchdog.arm();
         match session.ticks {
@@ -207,11 +242,146 @@ impl Engine {
         self.resume_at = resume_at;
     }
 
-    /// End of a tick: a keyframe if one is due.
+    /// End of a tick: a replay's off-schedule collection (a save's), the
+    /// interface's saves, and a keyframe if one is due.
     fn after_step(&self) -> LuaResult<()> {
+        let tick = api::sim_time::current_tick(&self.sim_lua);
+        if self.sim_lua.app_data_ref::<api::replay::Collections>().is_some_and(|c| c.0.contains(&tick)) {
+            sim::gc::collect(&self.sim_lua)?;
+        }
+        self.serve_save_requests();
         match &self.keyframes {
-            Some(k) => k.after_tick(&self.sim_lua, api::sim_time::current_tick(&self.sim_lua)),
+            Some(k) => k.after_tick(&self.sim_lua, tick),
             None => Ok(()),
+        }
+    }
+
+    /// Carries on from a save game once started: the session to its base,
+    /// then the save's keyframe and the game code's `OnPostLoad`. Start it
+    /// with the save's session.
+    pub fn load_save(&mut self, game: save::SaveGame) {
+        self.pending_load = Some(game.keyframe);
+    }
+
+    /// This session carried on from a save game ([`load_save`](Self::load_save)).
+    pub fn is_loaded_save(&self) -> bool {
+        self.loaded_save || self.pending_load.is_some()
+    }
+
+    /// Loads a save game's keyframe into the engine at its base, then tells
+    /// the game code as moho does after a load: `SimSync.lua`'s
+    /// `SyncPlayableRect` with the playable area, then `OnPostLoad()`
+    /// (`simInit.lua`: the objectives, unit data, transmissions and
+    /// campaign flag go to the fresh interface again). A failing
+    /// `OnPostLoad` is logged, as moho's ("OnPostLoad() failed").
+    fn load_keyframe(&mut self, k: &keyframe::Keyframe) -> LuaResult<()> {
+        if !keyframe::fits(&self.sim_lua, k) {
+            return Err(LuaError::runtime("the save game's session starts up differently here (other game files, mods or vault?): it can't be loaded"));
+        }
+        keyframe::load(&self.sim_lua, k)?;
+        self.loaded_save = true;
+        info!(tick = k.tick, "loaded a save game");
+        let rect = self.sim_lua.app_data_ref::<api::terrain::PlayableRect>().map(|r| *r);
+        if let Some(r) = rect {
+            let sync = self.sim_lua.load(
+                "local x0, y0, x1, y1 = ... import('/lua/SimSync.lua').SyncPlayableRect(Rect(x0, y0, x1, y1))",
+            );
+            let args = (r.min_x.to_num::<f64>(), r.min_z.to_num::<f64>(), r.max_x.to_num::<f64>(), r.max_z.to_num::<f64>());
+            if let Err(e) = sync.set_name("=[engine post-load]").call::<()>(args) {
+                warn!(target: "lua", "Error running SyncPlayableRect in /lua/SimSync.lua: {e}");
+            }
+        }
+        match self.sim_lua.globals().get::<Option<LuaFunction>>(api::callbacks::SimGlobals::ON_POST_LOAD) {
+            Ok(Some(f)) => {
+                if let Err(e) = api::callbacks::SimGlobals::call_on_post_load(&f) {
+                    warn!(target: "lua", "OnPostLoad() failed: {e}");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => warn!(target: "lua", "OnPostLoad() failed: {e}"),
+        }
+        Ok(())
+    }
+
+    /// Takes the interface's save requests (`InternalSaveGame`, through
+    /// `save::request`): a windowed or `--headless-with-ui` session.
+    pub fn serve_saves(&mut self) {
+        self.serves_saves = true;
+    }
+
+    /// Why this game can't be saved: a replay (moho saves only the game
+    /// being played) or a networked game (one player can't load it alone).
+    fn save_refusal(&self) -> Option<&'static str> {
+        if self.is_replay() {
+            Some("A replay can't be saved.")
+        } else if self.sim_lua.app_data_ref::<crate::net::lockstep::Lockstep>().is_some() && crate::net::core::current().is_some_and(|n| !n.session_clients().is_empty()) {
+            Some("A multiplayer game can't be saved.")
+        } else if self.session.is_none() {
+            Some("No game is running.")
+        } else {
+            None
+        }
+    }
+
+    /// The game as it is now, as a save game named `name`: the end of a
+    /// tick. Off a collection tick the heap is collected first (a keyframe
+    /// holds only live objects), and the recording notes it
+    /// (`replay::COLLECT`): collecting changes when weak tables empty, so
+    /// its replay collects there too.
+    pub fn capture_save(&self, name: &str) -> Result<save::SaveGame, String> {
+        if let Some(why) = self.save_refusal() {
+            return Err(why.to_string());
+        }
+        let tick = api::sim_time::current_tick(&self.sim_lua);
+        let _s = crate::prof_span!("save game");
+        if !sim::gc::due(tick) {
+            sim::gc::collect(&self.sim_lua).map_err(|e| e.to_string())?;
+            api::replay::write_line(&self.sim_lua, &format!("{}{tick}", replay::COLLECT));
+        }
+        let keyframe = keyframe::save(&self.sim_lua, tick).map_err(|e| e.to_string())?;
+        let session = self.session.clone().map(|s| session::SessionConfig { ticks: None, ..s }).unwrap_or_default();
+        Ok(save::SaveGame { build: crate::net::core::build_id(), session, name: name.to_string(), keyframe })
+    }
+
+    /// Saves the game as it is now to `path` (tests, tools).
+    pub fn save_game(&self, path: &Path, name: &str) -> Result<(), String> {
+        self.capture_save(name)?.write(path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The interface's waiting saves, if it asked for any: the game is
+    /// saved now (the end of this tick, or paused), and each file
+    /// compressed and written on a thread of its own, which reports how it
+    /// went (`save::finish`).
+    fn serve_save_requests(&self) {
+        if !self.serves_saves || !save::pending() {
+            return;
+        }
+        for request in save::take_requests() {
+            let game = match self.capture_save(&request.name) {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!(path = %request.path.display(), "save game: {e}");
+                    save::finish(request.id, Err(e));
+                    continue;
+                }
+            };
+            info!(path = %request.path.display(), tick = game.keyframe.tick, "saving the game");
+            let spawned = std::thread::Builder::new().name("save game".into()).spawn(move || {
+                let outcome = game.write(&request.path).map_err(|e| format!("{}: {e}", request.path.display()));
+                match &outcome {
+                    Ok(()) => info!(path = %request.path.display(), "game saved"),
+                    Err(e) => warn!("save game not written: {e}"),
+                }
+                save::finish(request.id, outcome);
+            });
+            match spawned {
+                Ok(writer) => {
+                    let mut saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+                    saving.retain(|w| !w.is_finished());
+                    saving.push(writer);
+                }
+                Err(e) => save::finish(request.id, Err(format!("save game: {e}"))),
+            }
         }
     }
 
@@ -281,6 +451,12 @@ impl Engine {
         self.sim_lua.set_app_data(watchdog::StageTimes::default());
     }
 
+    /// Times every tick of `run_ticks` for `--bench`, printing the summary
+    /// when it ends.
+    pub fn set_bench(&mut self, recorder: bench::Recorder) {
+        self.bench = Some(recorder);
+    }
+
     /// Runs `n` sim ticks back to back (headless runs, tests, benches).
     /// Logs progress every 1000 ticks (wall time is for the log only).
     pub fn run_ticks(&mut self, n: u64) -> LuaResult<()> {
@@ -332,12 +508,19 @@ impl Engine {
             if let (Some(control), Some((_, step))) = (&pace, speed_at.filter(|(t, _)| *t == i)) {
                 control.set_speed(snapshot::SimControl::percent_of(step));
             }
+            if let Some(b) = self.bench.as_mut() {
+                b.before(i, &self.sim_lua);
+            }
             let step_started = std::time::Instant::now();
             self.step()?;
             self.after_step()?;
-            self.note_net_tick(step_started);
-            // `--headless-with-ui`: the interface handles this tick first.
+            // `--headless-with-ui`: the interface handles the last tick
+            // first (in `--bench`, the wait is part of the tick's time).
             snapshot::await_consumer(&self.sim_lua, || self.watchdog.beat());
+            if let Some(b) = self.bench.as_mut() {
+                b.after(i, step_started.elapsed(), &self.sim_lua);
+            }
+            self.note_net_tick(step_started);
             if let Some(control) = &pace {
                 self.sync_net_speed(control);
             }
@@ -397,6 +580,9 @@ impl Engine {
             info!(tick = n, "stage ms/tick: {}", t.report(n % 1000));
         }
         info!(ticks = n, "sim ticks complete");
+        if let Some(b) = self.bench.take() {
+            b.finish(self.checksum(), &self.sim_lua);
+        }
         if let Some(armies) = self.sim_lua.app_data_ref::<sim::army::Armies>() {
             for a in &armies.list {
                 let (m, e) = (&a.economy.mass, &a.economy.energy);
@@ -430,6 +616,10 @@ impl Engine {
         // Ticks that took longer than their real-time slot (waiting for
         // players excluded: the lockstep logs that), for the log.
         let mut slow_ticks = crate::diagnostics::Hitches::new("sim tick");
+        // (The sim's Lua heap for the memory log line, while this runs.)
+        let _heap = crate::diagnostics::SessionHeap;
+        // While paused: when the tick was last offered again for a request.
+        let mut answered = std::time::Instant::now();
         loop {
             self.sync_net_pause(&control);
             let tick = self.sim_lua.app_data_ref::<sim::scheduler::Scheduler>().map_or(0, |s| s.tick());
@@ -450,7 +640,7 @@ impl Engine {
                     l.pump(&self.sim_lua);
                     self.sim_lua.set_app_data(l);
                 }
-                if !snapshot::game_over_delivered(&self.sim_lua) && !control.left() {
+                if (!snapshot::game_over_delivered(&self.sim_lua) || snapshot::resync_wanted(&self.sim_lua)) && !control.left() {
                     snapshot::republish(&self.sim_lua);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -459,7 +649,20 @@ impl Engine {
             if control.paused() || tick >= control.hold_at() {
                 // Paused on purpose (or held for a screenshot): not a stall.
                 self.watchdog.beat();
-                if tick >= control.hold_at() {
+                // A save asked for while paused is taken now, not at the
+                // next collection tick (which won't come until resumed).
+                if control.paused() {
+                    self.serve_save_requests();
+                }
+                // (Or a renderer that started over, asking for the world
+                // again, or that wants something else of this tick: another
+                // unit's queue, a build ghost's spot. No tick comes to bring
+                // it. No more often than ticks would.)
+                let asked = answered.elapsed() >= PAUSED_ANSWER_EVERY && snapshot::request_changed(&self.sim_lua);
+                if asked {
+                    answered = std::time::Instant::now();
+                }
+                if tick >= control.hold_at() || asked || snapshot::resync_wanted(&self.sim_lua) {
                     snapshot::republish(&self.sim_lua);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -471,6 +674,7 @@ impl Engine {
             let step_started = std::time::Instant::now();
             self.step()?;
             self.after_step()?;
+            crate::diagnostics::SIM_LUA_BYTES.store(self.sim_lua.used_memory() as u64, std::sync::atomic::Ordering::Relaxed);
             self.note_net_tick(step_started);
             // `--headless-with-ui`: the interface handles this tick first.
             snapshot::await_consumer(&self.sim_lua, || self.watchdog.beat());
@@ -587,8 +791,15 @@ impl Engine {
     /// header naming this build and the session, written as it starts.
     pub fn record_commands(&mut self, path: &Path) -> std::io::Result<()> {
         let f = std::fs::File::create(path)?;
-        self.sim_lua.set_app_data(sim::input::Recorder(std::io::BufWriter::new(f)));
+        self.sim_lua.set_app_data(sim::input::Recorder(std::io::BufWriter::new(replay::ReplayOut { file: Some(f), stream: None })));
         Ok(())
+    }
+
+    /// Streams the recording live to the FAF client's replay server
+    /// (`/savereplay gpgnet://host:port/<game id>/<name>.SCFAreplay`) from
+    /// when the session starts, beside any file it goes to.
+    pub fn stream_replay(&mut self, url: &str) {
+        self.replay_stream = Some(url.to_owned());
     }
 
     /// Records the game into a new file in `dir` once the session starts,
@@ -608,6 +819,22 @@ impl Engine {
                     replay::prune(&dir, replay::KEEP_REPLAYS);
                 }
                 Err(e) => tracing::warn!(path = %path.display(), "not recording the game: {e}"),
+            }
+        }
+        if let Some(url) = self.replay_stream.take() {
+            match crate::net::replay_stream::ReplayStream::open(&url) {
+                Ok(stream) => {
+                    info!(url, "streaming the replay to the FAF client");
+                    let has_file = self.sim_lua.app_data_ref::<sim::input::Recorder>().is_some();
+                    if has_file {
+                        if let Some(mut r) = self.sim_lua.app_data_mut::<sim::input::Recorder>() {
+                            r.0.get_mut().stream = Some(stream);
+                        }
+                    } else {
+                        self.sim_lua.set_app_data(sim::input::Recorder(std::io::BufWriter::new(replay::ReplayOut { file: None, stream: Some(stream) })));
+                    }
+                }
+                Err(e) => tracing::warn!("--save-replay: {e}"),
             }
         }
         if let Some(mut r) = self.sim_lua.app_data_mut::<sim::input::Recorder>()
@@ -654,6 +881,7 @@ impl Engine {
             .collect::<Result<_, _>>()?;
         let n = commands.len();
         let timeline = replay::read_timeline(&text);
+        self.sim_lua.set_app_data(api::replay::Collections(replay::collections(&text)));
         if timeline.marked {
             self.sim_lua.set_app_data(api::replay::ReplayEnd(timeline.length));
         }
@@ -811,9 +1039,11 @@ fn build_game_files(mount_points: Vec<MountPoint>, hook_paths: Vec<String>) -> L
     // cached by the VFS, rather than re-translated on every dofile/doscript.
     // Blueprints are Lua too: the base game's (and LOUD's, and older mods')
     // have `#` comments after fields (`StartColor = {...}, # R,G,B,A`).
-    let translate: vfs::Transform = Arc::new(|b: &[u8]| lua_translation::translate(&String::from_utf8_lossy(b)).into_bytes());
+    let translate: vfs::Transform = Arc::new(lua_translation::translate_bytes);
     vfs.register_transform("lua", translate.clone());
     vfs.register_transform("bp", translate);
+    // The main menu's Model Viewer entry.
+    vfs.register_patch(model_viewer::MENU, Arc::new(model_viewer::add_menu_entry));
     let vfs = Arc::new(RwLock::new(vfs));
 
     let tree = {
@@ -947,15 +1177,20 @@ fn init_vault(lua: &Lua) -> PathBuf {
 /// mounted ahead of everything else.
 /// Files under [`ENGINE_HOOK`] are the engine's own hooks, applied after
 /// the init file's.
-const LUA_OVERRIDES: &[(&str, &[u8])] = &[
+pub(crate) const LUA_OVERRIDES: &[(&str, &[u8])] = &[
     ("/engine_hook/lua/gamecolors.lua", include_bytes!("../lua_overrides/engine_hook/lua/gamecolors.lua")),
     ("/engine_hook/lua/ui/lobby/lobby.lua", include_bytes!("../lua_overrides/engine_hook/lua/ui/lobby/lobby.lua")),
     ("/engine_hook/lua/ui/lobby/lobbycomm.lua", include_bytes!("../lua_overrides/engine_hook/lua/ui/lobby/lobbycomm.lua")),
     // Picture-in-picture popups.
     ("/lua/sim/pip.lua", include_bytes!("../lua_overrides/lua/sim/pip.lua")),
     ("/lua/ui/game/pip.lua", include_bytes!("../lua_overrides/lua/ui/game/pip.lua")),
+    // The model viewer (`--model-viewer`): its sim half and its panel.
+    ("/lua/ui/game/modelviewer.lua", include_bytes!("../lua_overrides/lua/ui/game/modelviewer.lua")),
+    ("/lua/sim/modelviewer.lua", include_bytes!("../lua_overrides/lua/sim/modelviewer.lua")),
     // The replay timeline.
     ("/lua/ui/game/timeline.lua", include_bytes!("../lua_overrides/lua/ui/game/timeline.lua")),
+    // Ctrl-F's chat line once a screenshot is written.
+    ("/lua/ui/game/screenshot.lua", include_bytes!("../lua_overrides/lua/ui/game/screenshot.lua")),
     ("/engine_hook/lua/sim/Unit.lua", include_bytes!("../lua_overrides/engine_hook/lua/sim/Unit.lua")),
     ("/engine_hook/lua/sim/units/ACUUnit.lua", include_bytes!("../lua_overrides/engine_hook/lua/sim/units/ACUUnit.lua")),
     // The in-game tabs' exit names the platform it exits to.
@@ -965,12 +1200,14 @@ const LUA_OVERRIDES: &[(&str, &[u8])] = &[
     ("/engine_hook/lua/system/debug.lua", include_bytes!("../lua_overrides/engine_hook/lua/system/debug.lua")),
     ("/engine_hook/lua/ui/game/gamemain.lua", include_bytes!("../lua_overrides/engine_hook/lua/ui/game/gamemain.lua")),
     ("/engine_hook/lua/options/options.lua", include_bytes!("../lua_overrides/engine_hook/lua/options/options.lua")),
+    // FAF's campaign Launch button: says to run on the base game's Lua.
+    ("/engine_hook/lua/ui/campaign/operationbriefing.lua", include_bytes!("../lua_overrides/engine_hook/lua/ui/campaign/operationbriefing.lua")),
 ];
 
 /// The engine's hook folder, after the init file's `hook` folders: its
 /// files are appended to FAF's scripts of the same path, so FAF's files
 /// stay untouched and FAF's own hooks still apply.
-const ENGINE_HOOK: &str = "/engine_hook";
+pub(crate) const ENGINE_HOOK: &str = "/engine_hook";
 
 /// FAF's development init file mounts the repository at
 /// `local locationOfRepository = '<path>'`, a path each developer edits
@@ -1053,6 +1290,9 @@ fn vault_folders(dir: &Path, kind: &str) -> std::io::Result<Vec<vfs::MountPoint>
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir())
+        // Hidden folders aren't maps or mods: the lobby's replaced mods
+        // (`mods/.replaced`) and half-unpacked downloads.
+        .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
         .collect();
     dirs.sort();
     Ok(dirs
@@ -1138,6 +1378,20 @@ mod tests {
     /// The exit key takes the locale's `_Exit`: on load and after a
     /// language change, and only when the locale has an `_Exit` to give it.
     #[cfg(not(windows))]
+    /// Hidden folders in a vault aren't mounted: the lobby's replaced mods
+    /// (`mods/.replaced`) and half-unpacked downloads.
+    #[test]
+    fn vault_hidden_folders_are_not_mounted() {
+        let vault = std::env::temp_dir().join(format!("vault_hidden_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault);
+        for d in ["mods/Real", "mods/.replaced/Real.old", "mods/.Real.download"] {
+            std::fs::create_dir_all(vault.join(d)).unwrap();
+        }
+        let mounts = vault_folders(&vault.join("mods"), "mods").unwrap();
+        assert_eq!(mounts.iter().map(|m| m.mountpoint.as_str()).collect::<Vec<_>>(), ["/mods/real"]);
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
     #[test]
     fn localization_hook_remaps_exit_to_windows() {
         let lua = Lua::new();

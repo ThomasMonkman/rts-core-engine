@@ -22,6 +22,7 @@ use mlua::prelude::*;
 
 use crate::engine::api::moho::{self, MohoClass};
 use crate::lua_api::{Obj, Status, lua_fn, lua_method};
+use crate::ui::callbacks::{BitmapCallbacks, ControlCallbacks, DraggerCallbacks, EditCallbacks, ItemListCallbacks, Uimain};
 use crate::engine::api::script_object::{self, C_OBJECT};
 
 pub type ControlId = u32;
@@ -276,8 +277,10 @@ const DOUBLE_CLICK_DISTANCE: f32 = 2.0;
 pub enum DrawItem {
     /// A textured (or, with `texture: None`, flat) rectangle.
     Quad { rect: [f32; 4], texture: Option<String>, uv: [f32; 4], color: [f32; 4], tiled: bool },
-    /// The minimap: the map seen from above, filling `rect`.
-    Minimap { rect: [f32; 4] },
+    /// The minimap: the map seen from above, filling `rect`; `cartographic`
+    /// (`SetCartographic`): drawn in elevation tints and contour lines.
+    /// `resources`: `EnableResourceRendering` (the deposits' icons).
+    Minimap { rect: [f32; 4], cartographic: bool, resources: bool },
     /// A main world view: camera `camera`'s view of the world fills `rect`
     /// (drawn under the interface, not by it).
     World { rect: [f32; 4], camera: String, shapes: Option<std::sync::Arc<crate::engine::api::debug_draw::DebugDraw>> },
@@ -287,11 +290,13 @@ pub enum DrawItem {
     /// Movie control `movie`'s current frame stretched over `rect`
     /// (YCbCr planes; the renderer converts them).
     Movie { rect: [f32; 4], movie: ControlId, frame: super::movie::FrameRef, color: [f32; 4] },
-    /// A strategic icon (moho's `primbatcher.fx` `TStrategicIcon`): the
-    /// texture point sampled, its grey texels (within 0.5 of mid-grey)
-    /// replaced by `color`'s RGB, the rest (outline, glyph, tech pip) kept;
-    /// `color`'s alpha fades it. `uv` as a quad's.
-    Icon { rect: [f32; 4], texture: String, uv: [f32; 4], color: [f32; 4] },
+    /// Where the renderer draws the parts of the minimap that come from the
+    /// GPU's own data, among the minimap's quads (`frame::minimap_items`
+    /// puts one of each around them; what they draw is the frame input's
+    /// `minimap`). Under (`over: false`): the fog of war and the range
+    /// rings, over the terrain. Over: the units' strategic icons, then the
+    /// main camera's outline.
+    MinimapLayers { over: bool },
 }
 
 /// `"ffRRGGBB"` (ARGB), `"RRGGBB"`, or a moho colour name
@@ -557,7 +562,9 @@ fn create(lua: &Lua, obj: &LuaTable, parent: Option<&LuaTable>, kind: Kind) -> L
             Kind::Bitmap(_) => "Bitmap",
             _ => "",
         };
-        c.map.insert(id, Control { parent, children: Vec::new(), kind, hidden: false, alpha: 1.0, hit_test: true, name: name.to_owned(), needs_frame: false, render_pass: UIRP_POST_GLOW, layout: None, obj: key });
+        // Made under a hidden parent it starts hidden (`probe_ui_hidden`).
+        let hidden = parent.and_then(|p| c.map.get(&p)).is_some_and(|p| p.hidden);
+        c.map.insert(id, Control { parent, children: Vec::new(), kind, hidden, alpha: 1.0, hit_test: true, name: name.to_owned(), needs_frame: false, render_pass: UIRP_POST_GLOW, layout: None, obj: key });
         if let Some(p) = parent.and_then(|p| c.map.get_mut(&p)) {
             p.children.push(id);
         }
@@ -573,8 +580,8 @@ fn create(lua: &Lua, obj: &LuaTable, parent: Option<&LuaTable>, kind: Kind) -> L
         set_var(obj, name, 0)?;
     }
     lua.named_registry_value::<LuaFunction>("ui.reset")?.call::<()>(obj.clone())?;
-    if let Some(on_init) = obj.get::<Option<LuaFunction>>("OnInit")? {
-        on_init.call::<()>(obj.clone())?;
+    if let Some(on_init) = obj.get::<Option<LuaFunction>>(ControlCallbacks::ON_INIT)? {
+        ControlCallbacks::call_on_init(&on_init, obj)?;
     }
     Ok(id)
 }
@@ -607,8 +614,8 @@ fn destroy(lua: &Lua, id: ControlId) -> LuaResult<()> {
     let ids = subtree(&controls(lua), id);
     for &d in ids.iter().rev() {
         if let Some(obj) = object(lua, d)?
-            && let Some(f) = obj.get::<Option<LuaFunction>>("OnDestroy")?
-            && let Err(e) = f.call::<()>(obj.clone()) {
+            && let Some(f) = obj.get::<Option<LuaFunction>>(ControlCallbacks::ON_DESTROY)?
+            && let Err(e) = ControlCallbacks::call_on_destroy(&f, &obj) {
             tracing::warn!(target: "lua", "UI OnDestroy failed: {e}");
         }
     }
@@ -692,6 +699,11 @@ pub fn set_mouse_head(lua: &Lua, head: usize) {
     controls(lua).mouse_head = head as i64;
 }
 
+/// The head the mouse is on.
+pub fn mouse_head(lua: &Lua) -> usize {
+    controls(lua).mouse_head as usize
+}
+
 /// The root frame `id` is under (itself, for a root).
 fn root_of(c: &Controls, mut id: ControlId) -> ControlId {
     while let Some(p) = c.map.get(&id).and_then(|ctl| ctl.parent) {
@@ -704,7 +716,6 @@ fn root_of(c: &Controls, mut id: ControlId) -> ControlId {
 /// renderer decodes the preview image stored in the map).
 pub const SCMAP_PREVIEW: &str = "#scmap:";
 
-/// Width and height of a `.dds` / `.png` texture from its header (0, 0 if it won't read).
 /// `GetTextureDimensions`: the size less the 1-pixel border, as a bitmap
 /// with that texture is (`probe_api_spot`: 4 x 32 gives `2 30`).
 pub fn texture_dimensions(lua: &Lua, path: &str) -> (u32, u32) {
@@ -712,6 +723,7 @@ pub fn texture_dimensions(lua: &Lua, path: &str) -> (u32, u32) {
     (w.saturating_sub(2), h.saturating_sub(2))
 }
 
+/// Width and height of a texture from its header (0, 0 if it won't read).
 fn texture_size(lua: &Lua, path: &str) -> (u32, u32) {
     let Some(vfs) = lua.app_data_ref::<std::sync::Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>().map(|v| v.clone()) else { return (0, 0) };
     let Ok(bytes) = vfs.read().map_err(|_| ()).and_then(|v| v.read(&path.to_lowercase()).map_err(|_| ())) else { return (0, 0) };
@@ -1001,8 +1013,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     /// The control's `OnHide(hidden)`: true when it vetoes.
     fn on_hide(lua: &Lua, id: ControlId, hidden: bool) -> LuaResult<bool> {
         let Some(obj) = object(lua, id)? else { return Ok(false) };
-        let Some(f) = obj.get::<Option<LuaFunction>>("OnHide")? else { return Ok(false) };
-        Ok(f.call::<Option<bool>>((obj.clone(), hidden)).unwrap_or(None) == Some(true))
+        let Some(f) = obj.get::<Option<LuaFunction>>(ControlCallbacks::ON_HIDE)? else { return Ok(false) };
+        Ok(ControlCallbacks::call_on_hide(&f, &obj, hidden).unwrap_or(false))
     }
     fn hide_children(lua: &Lua, id: ControlId, hidden: bool) -> LuaResult<()> {
         let children = controls(lua).map.get(&id).map(|c| c.children.clone()).unwrap_or_default();
@@ -1150,10 +1162,9 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     lua_method!(lua, moho::UIWorldView,
         IsInputLocked = |lua, (this, _camera): (Obj<moho::UIWorldView>, Loose<Option<Obj<moho::CameraImpl>>>)| Ok(with_view(lua, &this, |v| v.input_locks > 0)?.unwrap_or(false)))?;
     lua_method!(lua, moho::UIWorldView,
-        /// Every camera object drives the renderer's one camera, and the minimap
-        /// always shows the whole map: only a main view resets.
+        /// Resets the view's camera (`Reset`): a world view's to the default view, the minimap's to the whole map.
         CameraReset = |lua, this: Obj<moho::UIWorldView>| {
-            let Some(Some(name)) = with_view(lua, &this, |v| v.camera.clone().filter(|_| !v.mini))? else { return Ok(()) };
+            let Some(Some(name)) = with_view(lua, &this, |v| v.camera.clone())? else { return Ok(()) };
             let cameras: LuaTable = lua.named_registry_value("user.cameras")?;
             match cameras.raw_get::<Option<LuaTable>>(name)? {
                 Some(cam) => cam.call_method("Reset", ()),
@@ -1324,7 +1335,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     lua_method!(lua, moho::ItemList,
         GetRowHeight = |lua, this: Obj<moho::ItemList>| Ok(with_list(lua, &this, |l| l.clone())?.map_or(0.0, |l| row_height(lua, &l))))?;
     lua_method!(lua, moho::ItemList,
-        GetStringAdvance = |lua, (this, text): (Obj<moho::ItemList>, String)| {
+        GetStringAdvance = |lua, (this, text): (Obj<moho::ItemList>, LuaString)| {
+            let text = text.to_string_lossy();
             let Some((family, size)) = with_list(lua, &this, |l| (l.family.clone(), l.size))? else { return Ok(0.0) };
             Ok(measure(lua, &family, size, &text).advance)
         })?;
@@ -1384,7 +1396,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// a 64 x 64 icon is 62 x 62 and draws its inner 62 x 62 pixels.
         SetNewTexture = |lua, (this, file, border): (Obj<moho::Bitmap>, Loose<Either<String, Vec<String>>>, Option<f64>)| {
         let textures: Vec<String> = match &*file {
-            LuaValue::String(s) => vec![s.to_str()?.to_string()],
+            LuaValue::String(s) => vec![s.to_string_lossy()],
             LuaValue::Table(t) => t.clone().sequence_values::<String>().collect::<LuaResult<_>>()?,
             _ => Vec::new(),
         };
@@ -1462,8 +1474,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         Stop = |lua, this: Obj<moho::Bitmap>| {
             let was = with_bitmap(lua, &this, |b| std::mem::replace(&mut b.anim.playing, false))?.unwrap_or(false);
             if was
-                && let Some(f) = this.get::<Option<LuaFunction>>("OnAnimationStopped")? {
-                f.call::<()>(this.clone())?;
+                && let Some(f) = this.get::<Option<LuaFunction>>(BitmapCallbacks::ON_ANIMATION_STOPPED)? {
+                BitmapCallbacks::call_on_animation_stopped(&f, &this)?;
             }
             Ok(())
         })?;
@@ -1529,11 +1541,14 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
     }
     lua_method!(lua, moho::Text,
         /// Sets the text (nil is empty, other values are converted to a string) and updates the text metrics.
-        SetText = |lua, (this, text): (Obj<moho::Text>, Loose<Option<Either<String, f64>>>)| {
+        /// Bytes that aren't UTF-8 (FAF's `string.sub` cuts characters in
+        /// half, old mods' files are Windows-1252) draw as U+FFFD instead
+        /// of failing the call, as do the other text setters and measures.
+        SetText =|lua, (this, text): (Obj<moho::Text>, Loose<Option<Either<String, f64>>>)| {
             let text = match text.into_inner() {
-                LuaValue::String(s) => s.to_str()?.to_string(),
+                LuaValue::String(s) => s.to_string_lossy(),
                 LuaValue::Nil => String::new(),
-                v => lua.coerce_string(v)?.map(|s| s.to_str().map(|s| s.to_string())).transpose()?.unwrap_or_default(),
+                v => lua.coerce_string(v)?.map(|s| s.to_string_lossy()).unwrap_or_default(),
             };
             with_text(lua, &this, |t| t.text = text)?;
             update_text_metrics(lua, &this)
@@ -1573,7 +1588,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         SetNewClipToWidth = |lua, (this, on): (Obj<moho::Text>, bool)| with_text(lua, &this, |t| t.clip = on).map(|_| ()))?;
     lua_method!(lua, moho::Text,
         /// The width in pixels of `text` in this control's font.
-        GetStringAdvance = |lua, (this, text): (Obj<moho::Text>, String)| {
+        GetStringAdvance = |lua, (this, text): (Obj<moho::Text>, LuaString)| {
+            let text = text.to_string_lossy();
             let font = with_text(lua, &this, |t| (t.family.clone(), t.size))?.unwrap_or(("Arial".into(), 12.0));
             Ok(match lua.app_data_mut::<crate::ui::fonts::Fonts>() {
                 Some(mut f) => f.measure(&font.0, font.1, &text).advance,
@@ -1591,7 +1607,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// Sets the text, cut to `MaxChars`; the caret moves to the end, and
         /// `OnTextChanged(new, old)` runs if the text changed
         /// (`probe_ui_controls` edit: `SetText('abcdef')` logs `>abcdef;`).
-        SetText = |lua, (this, text): (Obj<moho::Edit>, Option<String>)| set_edit_text(lua, id_of(&this)?, &text.unwrap_or_default()))?;
+        SetText = |lua, (this, text): (Obj<moho::Edit>, Option<LuaString>)| set_edit_text(lua, id_of(&this)?, &text.map(|t| t.to_string_lossy()).unwrap_or_default()))?;
     lua_method!(lua, moho::Edit,
         GetText = |lua, this: Obj<moho::Edit>| with_edit(lua, &this, |e| e.text.text.clone()).map(Option::unwrap_or_default))?;
     lua_method!(lua, moho::Edit,
@@ -1619,7 +1635,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         })?;
     lua_method!(lua, moho::Edit,
         /// The width in pixels of `text` in this edit's font.
-        GetStringAdvance = |lua, (this, text): (Obj<moho::Edit>, String)| {
+        GetStringAdvance = |lua, (this, text): (Obj<moho::Edit>, LuaString)| {
+            let text = text.to_string_lossy();
             let (family, size) = with_edit(lua, &this, |e| (e.text.family.clone(), e.text.size))?.unwrap_or(("Arial".into(), 12.0));
             Ok(measure(lua, &family, size, &text).advance)
         })?;
@@ -1745,13 +1762,13 @@ fn animate(lua: &Lua, dt: f32) -> LuaResult<()> {
     for (id, frame, finished) in events {
         let Some(obj) = object(lua, id)? else { continue };
         if let Some(f) = frame
-            && let Some(cb) = obj.get::<Option<LuaFunction>>("OnAnimationFrame")?
-            && let Err(e) = cb.call::<()>((obj.clone(), f)) {
+            && let Some(cb) = obj.get::<Option<LuaFunction>>(BitmapCallbacks::ON_ANIMATION_FRAME)?
+            && let Err(e) = BitmapCallbacks::call_on_animation_frame(&cb, &obj, f) {
             tracing::warn!(target: "lua", "UI OnAnimationFrame failed: {e}");
         }
         if finished
-            && let Some(cb) = obj.get::<Option<LuaFunction>>("OnAnimationFinished")?
-            && let Err(e) = cb.call::<()>(obj.clone()) {
+            && let Some(cb) = obj.get::<Option<LuaFunction>>(BitmapCallbacks::ON_ANIMATION_FINISHED)?
+            && let Err(e) = BitmapCallbacks::call_on_animation_finished(&cb, &obj) {
             tracing::warn!(target: "lua", "UI OnAnimationFinished failed: {e}");
         }
     }
@@ -1763,8 +1780,8 @@ pub fn on_frame(lua: &Lua, dt: f32) -> LuaResult<()> {
     let ids: Vec<ControlId> = controls(lua).map.iter().filter(|(_, c)| c.needs_frame).map(|(&id, _)| id).collect();
     for id in ids {
         let Some(obj) = object(lua, id)? else { continue };
-        if let Some(f) = obj.get::<Option<LuaFunction>>("OnFrame")?
-            && let Err(e) = f.call::<()>((obj.clone(), dt)) {
+        if let Some(f) = obj.get::<Option<LuaFunction>>(ControlCallbacks::ON_FRAME)?
+            && let Err(e) = ControlCallbacks::call_on_frame(&f, &obj, dt) {
             tracing::warn!(target: "lua", "UI OnFrame failed: {e}");
         }
     }
@@ -1792,10 +1809,14 @@ pub fn draw_list(lua: &Lua, head: usize) -> LuaResult<Vec<DrawItem>> {
         let mut stack: Vec<ControlId> = roots.iter().rev().copied().collect();
         while let Some(id) = stack.pop() {
             let Some(ctl) = c.map.get(&id) else { continue };
+            // Each control by its own flag, as moho draws (`probe_ui_hidden`
+            // shot): one shown under a hidden parent is drawn (the items of
+            // FAF's grid, which itself stays hidden when its parent is shown
+            // again).
+            stack.extend(ctl.children.iter().rev());
             if ctl.hidden {
                 continue;
             }
-            stack.extend(ctl.children.iter().rev());
             let kind = &ctl.kind;
             let draws = matches!(kind, Kind::Other("movie") | Kind::Border(_)) || matches!(kind, Kind::Bitmap(b) if !b.textures.is_empty() || b.solid.is_some()) || matches!(kind, Kind::Text(t) if !t.text.is_empty()) || matches!(kind, Kind::Edit(_) | Kind::Scrollbar(_) | Kind::ItemList(_) | Kind::WorldView(WorldView { mini: true, .. }) | Kind::WorldView(WorldView { mini: false, camera: Some(_), .. }));
             if draws {
@@ -1849,7 +1870,7 @@ pub fn draw_list(lua: &Lua, head: usize) -> LuaResult<Vec<DrawItem>> {
         };
         let item = match kind {
             Kind::Other("movie") => movie.map(|frame| DrawItem::Movie { rect: [l, t, l + w, t + h], movie: id, frame, color: [1.0, 1.0, 1.0, alpha] }),
-            Kind::WorldView(WorldView { mini: true, .. }) => (w > 1.0 && h > 1.0).then_some(DrawItem::Minimap { rect: [l, t, l + w, t + h] }),
+            Kind::WorldView(WorldView { mini: true, cartographic, resources, .. }) => (w > 1.0 && h > 1.0).then_some(DrawItem::Minimap { rect: [l, t, l + w, t + h], cartographic, resources }),
             Kind::WorldView(WorldView { camera: Some(camera), custom_render, .. }) => {
                 if w < 1.0 || h < 1.0 {
                     None
@@ -2000,29 +2021,40 @@ const UIRP_POST_GLOW: i32 = 8;
 /// Moho's under-world pass: world views and the controls marked
 /// `UIRP_UnderWorld` draw together by depth, the rest of the interface over
 /// all of them. The renderer draws every world view first, so a marked item
-/// (a `Window`'s middle, as the minimap's) gives way to each world view
-/// above it: it's cut out of their rectangles. Over the views below it (the
-/// main one), it draws as any item.
+/// (a `Window`'s middle, as a picture-in-picture's) gives way to each world
+/// view above it: it's cut out of their rectangles. Over the views below it
+/// (the main one), it draws as any item. The minimap draws in this pass too,
+/// ahead of every unmarked control whatever its depth (FAF's pause overlay, a
+/// full-screen fill at depth 0, darkens the real game's minimap to 187/255),
+/// and over every marked one: FAF gives it its window's depth, under its
+/// window's middle (`mini-map_brd_m`, black at 112/255), yet the real game's
+/// minimap isn't darkened by that (FAF probe `probe_gfx_minimap`).
 fn under_world(items: Vec<(bool, DrawItem)>) -> Vec<DrawItem> {
-    let mut above: Vec<[f32; 4]> = Vec::new();
-    let mut out: Vec<DrawItem> = Vec::with_capacity(items.len());
+    let mut above: Vec<[f32; 4]> = items.iter().filter_map(|(_, i)| if let DrawItem::Minimap { rect, .. } = i { Some(*rect) } else { None }).collect();
+    // (In the under-world pass, item.)
+    let mut out: Vec<(bool, DrawItem)> = Vec::with_capacity(items.len());
     for (under, item) in items.into_iter().rev() {
         match &item {
-            DrawItem::World { rect, .. } | DrawItem::Minimap { rect } => above.push(*rect),
+            DrawItem::World { rect, .. } => above.push(*rect),
+            DrawItem::Minimap { .. } => {
+                out.push((true, item));
+                continue;
+            }
             _ if under && !above.is_empty() => {
                 let mut pieces = vec![item];
                 for hole in &above {
                     pieces = pieces.into_iter().flat_map(|p| cut(p, *hole)).collect();
                 }
-                out.extend(pieces.into_iter().rev());
+                out.extend(pieces.into_iter().rev().map(|p| (true, p)));
                 continue;
             }
             _ => {}
         }
-        out.push(item);
+        out.push((under, item));
     }
     out.reverse();
-    out
+    let (pass, rest): (Vec<_>, Vec<_>) = out.into_iter().partition(|(first, _)| *first);
+    pass.into_iter().chain(rest).map(|(_, i)| i).collect()
 }
 
 /// `item` without the part inside `hole`: a quad as up to four quads (its
@@ -2030,7 +2062,7 @@ fn under_world(items: Vec<(bool, DrawItem)>) -> Vec<DrawItem> {
 /// covers it.
 fn cut(item: DrawItem, hole: [f32; 4]) -> Vec<DrawItem> {
     let rect = match &item {
-        DrawItem::Quad { rect, .. } | DrawItem::Text { rect, .. } | DrawItem::Movie { rect, .. } | DrawItem::Icon { rect, .. } => *rect,
+        DrawItem::Quad { rect, .. } | DrawItem::Text { rect, .. } | DrawItem::Movie { rect, .. } => *rect,
         _ => return vec![item],
     };
     let [l, t, r, b] = rect;
@@ -2141,15 +2173,15 @@ fn list_mouse(lua: &Lua, id: ControlId, x: f32, y: f32, ev: Option<&LuaTable>) -
         if let Some(Control { kind: Kind::ItemList(l), .. }) = controls(lua).map.get_mut(&id) {
             l.hover = row;
         }
-        hook(lua, id, "OnMouseoverItem", row.map_or(-1, |r| r as i64))?;
+        hook(lua, id, ItemListCallbacks::ON_MOUSEOVER_ITEM, |f, obj| ItemListCallbacks::call_on_mouseover_item(f, obj, row.map_or(-1, |r| r as i64)))?;
     }
     let Some(ev) = ev else { return Ok(false) };
     match (ev.raw_get::<String>("Type")?.as_str(), row) {
         ("ButtonPress", Some(row)) => {
-            hook(lua, id, "OnClick", (row as i64, ev.clone()))?;
+            hook(lua, id, ItemListCallbacks::ON_CLICK, |f, obj| ItemListCallbacks::call_on_click(f, obj, row as i64, ev.clone()))?;
         }
         ("ButtonDClick", Some(row)) => {
-            hook(lua, id, "OnDoubleClick", (row as i64, ev.clone()))?;
+            hook(lua, id, ItemListCallbacks::ON_DOUBLE_CLICK, |f, obj| ItemListCallbacks::call_on_double_click(f, obj, row as i64, ev.clone()))?;
         }
         ("WheelRotation", _) => {
             let notches: f64 = ev.raw_get("WheelRotation")?;
@@ -2263,7 +2295,7 @@ fn press_focus(lua: &Lua, target: ControlId, x: f32) -> LuaResult<()> {
     let previous = focused_edit(lua).filter(|&p| p != target);
     if let Some(p) = previous {
         abandon_focus(lua, p)?;
-        hook(lua, p, "OnLoseKeyboardFocus", ())?;
+        hook(lua, p, ControlCallbacks::ON_LOSE_KEYBOARD_FOCUS, ControlCallbacks::call_on_lose_keyboard_focus)?;
     }
     if let Some(e) = edit {
         acquire_focus(lua, target, true)?;
@@ -2323,11 +2355,9 @@ fn hit(lua: &Lua, x: f32, y: f32) -> LuaResult<Option<Hit>> {
         let mut stack: Vec<ControlId> = roots.into_iter().rev().collect();
         while let Some(id) = stack.pop() {
             let Some(ctl) = c.map.get(&id) else { continue };
-            if ctl.hidden {
-                continue;
-            }
+            // By its own flag, as it is drawn (see `draw_list`).
             stack.extend(ctl.children.iter().rev());
-            if !ctl.hit_test {
+            if ctl.hidden || !ctl.hit_test {
                 continue;
             }
             let what = match &ctl.kind {
@@ -2377,9 +2407,9 @@ fn event_table(lua: &Lua, kind: &str, x: f32, y: f32, mods: Modifiers, wheel: f3
 fn bubble(lua: &Lua, mut id: Option<ControlId>, event: &LuaTable) -> LuaResult<bool> {
     while let Some(i) = id {
         let Some(obj) = object(lua, i)? else { return Ok(false) };
-        if let Some(f) = obj.get::<Option<LuaFunction>>("HandleEvent")? {
-            match f.call::<Option<bool>>((obj.clone(), event.clone())) {
-                Ok(Some(true)) => return Ok(true),
+        if let Some(f) = obj.get::<Option<LuaFunction>>(ControlCallbacks::HANDLE_EVENT)? {
+            match ControlCallbacks::call_handle_event(&f, &obj, event.clone()) {
+                Ok(true) => return Ok(true),
                 Ok(_) => {}
                 Err(e) => tracing::warn!(target: "lua", "UI HandleEvent failed: {e}"),
             }
@@ -2399,12 +2429,20 @@ pub fn hovered_world_view(lua: &Lua) -> LuaResult<Option<LuaTable>> {
     object(lua, id)
 }
 
+/// World view `id`'s script object (`None`: another control, or gone).
+pub fn world_view(lua: &Lua, id: ControlId) -> LuaResult<Option<LuaTable>> {
+    if !matches!(controls(lua).map.get(&id).map(|c| &c.kind), Some(Kind::WorldView(_))) {
+        return Ok(None);
+    }
+    object(lua, id)
+}
+
 /// An event for `id`: a world view's own `HandleEvent` only (its input
 /// goes on to the world, not up its parents), any other control's bubbling
 /// up as usual.
 fn deliver(lua: &Lua, id: ControlId, e: &LuaTable) -> LuaResult<()> {
     if matches!(controls(lua).map.get(&id).map(|c| &c.kind), Some(Kind::WorldView(_))) {
-        hook(lua, id, "HandleEvent", e.clone())?;
+        hook(lua, id, ControlCallbacks::HANDLE_EVENT, |f, obj| ControlCallbacks::call_handle_event(f, obj, e.clone()))?;
         return Ok(());
     }
     bubble(lua, Some(id), e).map(|_| ())
@@ -2442,16 +2480,16 @@ pub fn mouse(lua: &Lua, ev: MouseEvent, x: f32, y: f32, mods: Modifiers) -> LuaR
     if let Some(dragger) = lua.named_registry_value::<Option<LuaTable>>("user.dragger")? {
         match ev {
             MouseEvent::Move => {
-                if let Some(f) = dragger.get::<Option<LuaFunction>>("OnMove")?
-                    && let Err(e) = f.call::<()>((dragger.clone(), x, y)) {
+                if let Some(f) = dragger.get::<Option<LuaFunction>>(DraggerCallbacks::ON_MOVE)?
+                    && let Err(e) = DraggerCallbacks::call_on_move(&f, &dragger, x, y) {
                     tracing::warn!(target: "lua", "UI dragger OnMove failed: {e}");
                 }
                 return Ok(true);
             }
             MouseEvent::Release(_) => {
                 lua.set_named_registry_value("user.dragger", LuaNil)?;
-                if let Some(f) = dragger.get::<Option<LuaFunction>>("OnRelease")?
-                    && let Err(e) = f.call::<()>((dragger, x, y)) {
+                if let Some(f) = dragger.get::<Option<LuaFunction>>(DraggerCallbacks::ON_RELEASE)?
+                    && let Err(e) = DraggerCallbacks::call_on_release(&f, &dragger, x, y) {
                     tracing::warn!(target: "lua", "UI dragger OnRelease failed: {e}");
                 }
                 return Ok(true);
@@ -2463,13 +2501,13 @@ pub fn mouse(lua: &Lua, ev: MouseEvent, x: f32, y: f32, mods: Modifiers) -> LuaR
     // first (combo drop-downs and popups close on a click outside them).
     if let MouseEvent::Press(_) = ev {
         let import: LuaFunction = lua.globals().get("import")?;
-        if let Ok(main) = import.call::<LuaTable>("/lua/ui/uimain.lua")
-            && let Some(f) = main.get::<Option<LuaFunction>>("OnMouseButtonPress")? {
+        if let Ok(main) = import.call::<LuaTable>(Uimain::PATH)
+            && let Some(f) = main.get::<Option<LuaFunction>>(Uimain::ON_MOUSE_BUTTON_PRESS)? {
             let e = lua.create_table()?;
             e.raw_set("Type", "ButtonPress")?;
             e.raw_set("x", x)?;
             e.raw_set("y", y)?;
-            if let Err(err) = f.call::<()>(e) {
+            if let Err(err) = Uimain::call_on_mouse_button_press(&f, e) {
                 tracing::warn!(target: "lua", "uimain.OnMouseButtonPress failed: {err}");
             }
         }
@@ -2496,6 +2534,7 @@ pub fn mouse(lua: &Lua, ev: MouseEvent, x: f32, y: f32, mods: Modifiers) -> LuaR
         if let Some(p) = previous.filter(|p| controls(lua).map.contains_key(p)) {
             let e = event_table(lua, "MouseExit", x, y, mods, 0.0, 0)?;
             deliver(lua, p, &e)?;
+            super::cursor::leave(lua, p)?;
         }
         lua.set_named_registry_value("user.hover", hovered)?;
         if let Some(h) = hovered {
@@ -2628,23 +2667,21 @@ fn acquire_focus(lua: &Lua, id: ControlId, blocks: bool) -> LuaResult<()> {
     let previous = focused(lua).map(|f| f.0).filter(|&p| p != id);
     controls(lua).focus = Some((id, blocks));
     if let Some(p) = previous {
-        hook(lua, p, "OnKeyboardFocusChange", ())?;
+        hook(lua, p, ControlCallbacks::ON_KEYBOARD_FOCUS_CHANGE, ControlCallbacks::call_on_keyboard_focus_change)?;
     }
     Ok(())
 }
 
 /// Calls Lua method `name` on control `id`, if it has one: its first
 /// result (nil when missing or it failed; failures are logged).
-fn hook(lua: &Lua, id: ControlId, name: &str, args: impl IntoLuaMulti) -> LuaResult<LuaValue> {
-    let Some(obj) = object(lua, id)? else { return Ok(LuaNil) };
-    let Some(f) = obj.get::<Option<LuaFunction>>(name)? else { return Ok(LuaNil) };
-    let mut all = args.into_lua_multi(lua)?;
-    all.push_front(LuaValue::Table(obj));
-    match f.call::<LuaValue>(all) {
+fn hook<R: Default>(lua: &Lua, id: ControlId, name: &str, call: impl FnOnce(&LuaFunction, &LuaTable) -> LuaResult<R>) -> LuaResult<R> {
+    let Some(obj) = object(lua, id)? else { return Ok(R::default()) };
+    let Some(f) = obj.get::<Option<LuaFunction>>(name)? else { return Ok(R::default()) };
+    match call(&f, &obj) {
         Ok(v) => Ok(v),
         Err(e) => {
             tracing::warn!(target: "lua", "UI {name} failed: {e}");
-            Ok(LuaNil)
+            Ok(R::default())
         }
     }
 }
@@ -2753,7 +2790,7 @@ fn text_changed(lua: &Lua, id: ControlId, new: String, old: String) -> LuaResult
     if !set_flag(true) {
         return Ok(());
     }
-    let result = hook(lua, id, "OnTextChanged", (new, old));
+    let result = hook(lua, id, EditCallbacks::ON_TEXT_CHANGED, |f, obj| EditCallbacks::call_on_text_changed(f, obj, new, old));
     set_flag(false);
     result.map(|_| ())
 }
@@ -2817,7 +2854,7 @@ fn edit_key_native(lua: &Lua, id: ControlId, name: &str, mods: Modifiers, types:
         // Then emptied (FAF's lobby chat and console send and never clear
         // the box themselves), without `OnTextChanged`.
         "Enter" => {
-            hook(lua, id, "OnEnterPressed", text())?;
+            hook(lua, id, EditCallbacks::ON_ENTER_PRESSED, |f, obj| EditCallbacks::call_on_enter_pressed(f, obj, text()))?;
             if let Some(Control { kind: Kind::Edit(e), .. }) = controls(lua).map.get_mut(&id) {
                 e.text.text.clear();
                 e.caret = 0;
@@ -2825,8 +2862,8 @@ fn edit_key_native(lua: &Lua, id: ControlId, name: &str, mods: Modifiers, types:
             Ok(())
         }
         "Esc" => {
-            let kept = hook(lua, id, "OnEscPressed", text())?;
-            if matches!(kept, LuaNil | LuaValue::Boolean(false)) {
+            let kept = hook(lua, id, EditCallbacks::ON_ESC_PRESSED, |f, obj| EditCallbacks::call_on_esc_pressed(f, obj, text()))?;
+            if !kept {
                 edit_text(lua, id, |t, c, _| {
                     t.clear();
                     *c = 0;
@@ -2838,7 +2875,7 @@ fn edit_key_native(lua: &Lua, id: ControlId, name: &str, mods: Modifiers, types:
         _ => {
             let e = key_event(lua, name, mods)?;
             let vk: i64 = e.raw_get("RawKeyCode")?;
-            hook(lua, id, "OnNonTextKeyPressed", (vk, e)).map(|_| ())
+            hook(lua, id, EditCallbacks::ON_NON_TEXT_KEY_PRESSED, |f, obj| EditCallbacks::call_on_non_text_key_pressed(f, obj, vk, e))
         }
     }
 }
@@ -2851,7 +2888,7 @@ pub fn edit_char(lua: &Lua, ch: char) -> LuaResult<bool> {
     if ch.is_control() {
         return Ok(true);
     }
-    if !matches!(hook(lua, id, "OnCharPressed", ch as u32)?, LuaNil | LuaValue::Boolean(false)) {
+    if hook(lua, id, EditCallbacks::ON_CHAR_PRESSED, |f, obj| EditCallbacks::call_on_char_pressed(f, obj, ch as u32))? {
         return Ok(true);
     }
     edit_text(lua, id, |t, c, max| {
@@ -2923,5 +2960,21 @@ mod tests {
         assert_eq!(rects(&under_world(vec![(false, view([10.0, 20.0, 90.0, 80.0])), (true, quad([0.0, 0.0, 100.0, 100.0]))])).len(), 1);
         // Covered completely: gone.
         assert!(rects(&under_world(vec![(true, quad([20.0, 30.0, 40.0, 50.0])), (false, view([10.0, 20.0, 90.0, 80.0]))])).is_empty());
+    }
+
+    /// The minimap's window middle (marked, above the minimap by depth, as
+    /// FAF lays it out) still gives way to the minimap, and the unmarked
+    /// interface is over it whatever the depths: the real game's minimap is
+    /// darkened by FAF's pause overlay, not by its window's middle.
+    #[test]
+    fn the_minimap_is_over_its_window_middle() {
+        let quad = |rect: [f32; 4]| DrawItem::Quad { rect, texture: Some("m.dds".into()), uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4], tiled: false };
+        let mini = DrawItem::Minimap { rect: [10.0, 20.0, 90.0, 80.0], cartographic: true, resources: false };
+        let out = under_world(vec![(false, mini), (true, quad([0.0, 0.0, 100.0, 100.0]))]);
+        let area: f32 = out.iter().filter_map(|i| match i { DrawItem::Quad { rect, .. } => Some((rect[2] - rect[0]) * (rect[3] - rect[1])), _ => None }).sum();
+        assert_eq!(area, 100.0 * 100.0 - 80.0 * 60.0);
+        // An unmarked control is over it, even one below it by depth.
+        let out = under_world(vec![(false, quad([0.0, 0.0, 100.0, 100.0])), (false, DrawItem::Minimap { rect: [10.0, 20.0, 90.0, 80.0], cartographic: true, resources: false })]);
+        assert!(matches!(out[..], [DrawItem::Minimap { .. }, DrawItem::Quad { .. }]), "{out:?}");
     }
 }

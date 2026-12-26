@@ -105,6 +105,25 @@ mod tests {
         assert_eq!(r, "3:1=a,2=b 4:1=a,2=b,4=x 0: 1:1=x 4:1=a,2=b,3=c,4=d,5=e,6=f 5:1=a,2=b,3=c,4=d,5=x,6=f 3:1=a nil 2:1=a 6:1=u1,2=u3,3=u4,4=u6 7:1=u1,2=u3,3=u4,4=u6,7=new");
     }
 
+    /// A table the library never touched counts up to its first nil, as
+    /// probed (`tbl.getn1`, probe_tablesize), and an insert goes there.
+    #[test]
+    fn an_untouched_table_counts_to_its_first_nil() {
+        let lua = mlua::Lua::new();
+        super::register(&lua).unwrap();
+        let r: String = lua
+            .load(
+                "local getn, t = table.getn, { 'a', 'b', 'c' }
+                 t[1] = nil
+                 local lods = { 'near', 'mid', 'far' } lods[2] = nil
+                 local into = { 1, 2, nil, 4 } table.insert(into, 'x')
+                 return table.concat({ getn({ 1, 2, nil, 4 }), getn({ nil, nil, 3 }), getn(t), getn(lods), getn(into), into[3], into[4] }, ' ')",
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(r, "2 0 0 1 3 x 4");
+    }
+
     /// `gsub` with a function: only a string result replaces the match.
     #[test]
     fn gsub_function_non_string_deletes() {

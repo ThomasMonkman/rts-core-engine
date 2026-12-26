@@ -38,7 +38,7 @@ const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/shadows.wgsl"));
 impl Shadows {
     pub fn new(device: &wgpu::Device, model_textures: &wgpu::BindGroupLayout, palette: &wgpu::BindGroupLayout, vertex_layouts: &[wgpu::VertexBufferLayout]) -> Self {
         let (array_view, layer_views) = maps(device, SIZE);
-        let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let light_layout = crate::render::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("shadows: light layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -47,10 +47,10 @@ impl Shadows {
                 count: None,
             }],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shadows: shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadows: pipeline layout"), bind_group_layouts: &[Some(&light_layout), Some(model_textures), Some(palette)], immediate_size: 0 });
+        let shader = crate::render::shader_module(device, "shadows: shader", SHADER);
+        let layout = crate::render::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor { label: Some("shadows: pipeline layout"), bind_group_layouts: &[Some(&light_layout), Some(model_textures), Some(palette)], immediate_size: 0 });
         let pipeline = |label: &str, fs: Option<&str>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            crate::render::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow"), buffers: vertex_layouts, compilation_options: Default::default() },
@@ -201,9 +201,48 @@ fn maps(device: &wgpu::Device, size: u32) -> (wgpu::TextureView, Vec<wgpu::Textu
     (array_view, layer_views)
 }
 
+/// The lowest and highest terrain under the camera's view: where its corner
+/// rays meet the map's lowest ground (`ground.0`; rays over the horizon
+/// reach as far as [`fit`] lets them) bounds a rectangle, sampled on a
+/// 32 x 32 grid with `height_at`. [`fit`] starts its cascades where the
+/// view first meets this range's top, so a high hill elsewhere on the map
+/// doesn't spend the near cascades on empty air (a camera lower than the
+/// map's highest hill put nearly the whole view in the far cascade, whose
+/// texels made the trees' shadows coarse grey smudges).
+pub fn ground_under_view(camera: &Camera, ground: (f32, f32), height_at: impl Fn(f32, f32) -> f32) -> (f32, f32) {
+    let inv = camera.view_proj().inverse();
+    let eye = camera.eye();
+    let cap = camera.eye_distance() * 4.0;
+    let (mut lo, mut hi) = (Vec3::new(eye.x, 0.0, eye.z), Vec3::new(eye.x, 0.0, eye.z));
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let near = inv.project_point3(Vec3::new(x, y, 0.0));
+        let far = inv.project_point3(Vec3::new(x, y, 1.0));
+        let r = (far - near).normalize();
+        let t = if r.y < -1e-3 { ((ground.0 - eye.y) / r.y).max(0.0).min(cap) } else { cap };
+        let p = eye + r * t;
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    const N: usize = 32;
+    let (mut min, mut max) = (f32::MAX, f32::MIN);
+    for j in 0..=N {
+        for i in 0..=N {
+            let x = lo.x + (hi.x - lo.x) * i as f32 / N as f32;
+            let z = lo.z + (hi.z - lo.z) * j as f32 / N as f32;
+            let h = height_at(x, z);
+            min = min.min(h);
+            max = max.max(h);
+        }
+    }
+    // The grid can step over a peak: never above the map's own range, and
+    // a margin for what it missed.
+    (min.max(ground.0), (max + 5.0).min(ground.1).max(min))
+}
+
 /// Fits `CASCADES` sun views around the part of the camera's view that can
 /// hold ground: from where it first meets the highest terrain to where it
-/// last meets the lowest (`ground` = (lowest, highest) terrain height).
+/// last meets the lowest (`ground` = (lowest, highest) terrain height under
+/// the view, [`ground_under_view`]).
 /// `sun` points toward the sun; `size`: texels per cascade side; `reach`:
 /// the view depth past which nothing is shadowed (`ren_ShadowLOD`); `count`:
 /// cascades to split it into (1..=`CASCADES`), the rest unused.

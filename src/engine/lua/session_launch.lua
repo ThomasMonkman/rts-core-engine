@@ -9,8 +9,9 @@
 -- players replace the ones made up here. Returns the army the local player
 -- has in the lobby's game (nil without a lobby, or as an observer). Last, the
 -- game code (`GameCode::name`: 'faf', 'loud' or 'other'). Last, the AI chosen
--- with `--ai` (`{default = key, [army] = key}`, or nil: the default below).
-local scenarioPath, aiArmies, withAI, humanArmy, teamCount, prebuilt, launch, gameCode, aiChoice = ...
+-- with `--ai` (`{default = key, [army] = key}`, or nil: the default below),
+-- and the factions chosen with `--faction` (the same shape, or nil).
+local scenarioPath, aiArmies, withAI, humanArmy, teamCount, prebuilt, launch, gameCode, aiChoice, factionChoice, aiCheat = ...
 local isFaf, isLoud = gameCode == 'faf', gameCode == 'loud'
 teamCount = teamCount or 0
 
@@ -168,6 +169,45 @@ if aiChoice then
     end
 end
 
+-- The `--faction` keys, as indices into the game's faction list
+-- (`/lua/factions.lua`, with a mod's hooks: `PlayerOptions.Faction` is an
+-- index into it). Letter case aside; `--faction list` or an unknown key
+-- stops with the keys there are.
+local chosenFaction = {}
+if factionChoice then
+    local ok, mod = pcall(import, '/lua/factions.lua')
+    local list = ok and rawget(mod, 'Factions')
+    if type(list) ~= 'table' then
+        error("--faction: can't read the game's factions (/lua/factions.lua): " .. tostring(mod), 0)
+    end
+    local byKey, lines = {}, {}
+    for i, faction in ipairs(list) do
+        if type(faction.Key) == 'string' then
+            byKey[string.lower(faction.Key)] = i
+            table.insert(lines, '  ' .. faction.Key)
+        end
+    end
+    local keys = table.concat(lines, '\n')
+    local function check(key, what)
+        if key == 'list' then
+            error('Faction keys (the game\'s, with its mods\'):\n' .. keys, 0)
+        end
+        local i = byKey[string.lower(key)]
+        if not i then
+            error('--faction ' .. what .. ': no faction with the key ' .. key .. '. The keys:\n' .. keys, 0)
+        end
+        return i
+    end
+    if factionChoice.default then
+        chosenFaction.default = check(factionChoice.default, factionChoice.default)
+    end
+    for army, key in pairs(factionChoice) do
+        if type(army) == 'number' then
+            chosenFaction[army] = check(key, army .. '=' .. key)
+        end
+    end
+end
+
 local armySetup = {}
 local index = 0
 local starts = teams[1].armies
@@ -184,6 +224,13 @@ if launch then
     -- and LOUD's leave every player at the default 1).
     local config = launch.Config
     scenario.Options = config.GameOptions or {}
+    -- A launch with no lobby (`LaunchSinglePlayerSession`) brings the rest of
+    -- its scenario info: the campaign's `campaignInfo` (where the operation
+    -- sits in its campaign, for the end of the operation) and `tutorial`.
+    -- The scenario file's own fields stay.
+    for k, v in config.ScenarioInfo or {} do
+        if scenario[k] == nil then scenario[k] = v end
+    end
     local players = config.PlayerOptions or {}
     for spot = 1, table.getn(starts) do
         local name, player = starts[spot], players[spot]
@@ -194,14 +241,77 @@ if launch then
             opts.AIPersonality = opts.AIPersonality or ''
             opts.Civilian = opts.Civilian or false
             armySetup[name] = opts
-            if opts.Human and opts.OwnerID == launch.LocalID then localArmy = index end
+            -- A single-player launch's human army is this machine's (its
+            -- players have no owner).
+            if opts.Human and (opts.OwnerID == launch.LocalID or launch.SinglePlayer) then localArmy = index end
         end
     end
     starts = {}
+elseif scenario.type == 'campaign' then
+    -- A campaign operation, as the retail front end launches one
+    -- (`SetupCampaignSession` in /lua/SinglePlayerLaunch.lua): the first
+    -- army is the player's, at the chosen faction (`--faction`, default
+    -- UEF); every other army is scripted by the operation (no AI
+    -- personality); the options are the campaign's few. The difficulty is
+    -- the engine's (`--difficulty`, set after this).
+    local factions = import('/lua/factions.lua').Factions
+    local faction = chosenFaction[1] or chosenFaction.default or 1
+    scenario.Options = {
+        FogOfWar = 'explored',
+        Difficulty = 2,
+        DoNotShareUnitCap = true,
+        Timeouts = -1,
+        GameSpeed = 'normal',
+        FACampaignFaction = factions[faction].Key,
+    }
+    for i, name in ipairs(starts) do
+        local opts = playerOptions(name)
+        opts.Human = (i == 1)
+        opts.Faction = (i == 1) and faction or 1
+        opts.ArmyName, opts.ArmyIndex = name, i
+        armySetup[name] = opts
+    end
+    scenario.ArmySetup = armySetup
+    ScenarioInfo = scenario
+    return (humanArmy > 0) and humanArmy or 1
+elseif scenario.type == 'campaign_coop' then
+    -- A co-op operation, as FAF's co-op lobby launches one (fa-coop's
+    -- `LobbyComm.LaunchGame` hook): the players at the `Player` armies, every
+    -- other army scripted by the operation (no AI personality, so FAF's
+    -- `OnCreateArmyBrain` gives it the campaign brain), all in the scenario's
+    -- army order. One player here, at `Player1` (`--faction` picks its
+    -- faction, default UEF); the other `Player` armies are free spots, which
+    -- get no army. The options stay the lobby's defaults.
+    local faction = chosenFaction[1] or chosenFaction.default or 1
+    local players = 0
+    for _, name in ipairs(starts) do
+        local isPlayer = string.find(name, '^Player') ~= nil
+        if isPlayer then players = players + 1 end
+        if not isPlayer or players == 1 then
+            index = index + 1
+            local opts = playerOptions(name)
+            opts.Human = isPlayer
+            opts.Faction = isPlayer and faction or 1
+            opts.ArmyName, opts.ArmyIndex = name, index
+            if isPlayer then localArmy = index end
+            armySetup[name] = opts
+        end
+    end
+    scenario.ArmySetup = armySetup
+    ScenarioInfo = scenario
+    return localArmy
 end
-local count = (aiArmies > 0 and aiArmies < table.getn(starts)) and aiArmies or table.getn(starts)
+local count =(aiArmies > 0 and aiArmies < table.getn(starts)) and aiArmies or table.getn(starts)
 if aiChoice and launch then
     WARN('--ai is ignored: the lobby\'s launch names each slot\'s AI')
+end
+if factionChoice and launch then
+    WARN('--faction is ignored: the lobby\'s launch names each slot\'s faction')
+end
+for army in pairs(chosenFaction) do
+    if type(army) == 'number' and not launch and army > count then
+        error('--faction ' .. army .. '=...: there are only ' .. count .. ' armies', 0)
+    end
 end
 for army in pairs(chosenAI) do
     if type(army) == 'number' and not launch then
@@ -243,6 +353,7 @@ for i = 1, count do
     -- getting one of each in turn
     local k = teamed and math.floor((i - 1) / teamCount) or (i - 1)
     opts.Faction = math.mod(k, 4) + 1
+    opts.Faction = chosenFaction[i] or chosenFaction.default or opts.Faction
     -- the matchmaker's colours: warm against cold by start spot (FAF's
     -- `MapToWarmCold` covers 16 spots; the rest in palette order)
     local color = warmCold(i) or i
@@ -250,9 +361,10 @@ for i = 1, count do
     -- LOUD's lobby gives each player an RGB colour its sim sets
     -- (`SetArmyColor` in `InitializeTeams`): the palette's; and an AI
     -- cheat multiplier and adaptive-cheat mode (its `HostTryAddPlayer`:
-    -- `Mult = '1.0'`, `ACT = 1`, no adaptive cheat).
+    -- `Mult = '1.0'`, `ACT = 1`, no adaptive cheat). `--ai-cheat` sets an
+    -- AI's `Mult` (the brain's `CheatValue`, `aibrain.lua`).
     if isLoud then
-        opts.Mult, opts.ACT = '1.0', 1
+        opts.Mult, opts.ACT = (not opts.Human and aiCheat) or '1.0', 1
         local hex = gameColors and gameColors.PlayerColors and gameColors.PlayerColors[color]
         if type(hex) == 'string' then
             hex = string.sub(hex, -6)
@@ -285,7 +397,10 @@ if isLoud and scenario.Options.PlayerCount == nil then
     scenario.Options.PlayerCount = count
 end
 
-local extras = scenario.Configurations.standard.customprops
+-- A map's extra armies, as civilians: a lobby's launch makes them, a
+-- single-player launch makes only the armies it lists (FAF's skirmish setup
+-- lists them; the campaign's doesn't: `probe_sp_launch`).
+local extras = not (launch and launch.SinglePlayer) and scenario.Configurations.standard.customprops
     and scenario.Configurations.standard.customprops.ExtraArmies
 if extras then
     -- In written order (STR_GetTokens is 0-based, and `for k, v in` would
