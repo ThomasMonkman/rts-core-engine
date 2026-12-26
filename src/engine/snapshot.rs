@@ -981,8 +981,8 @@ pub struct Snapshot {
     /// The renderer stops drawing an order ahead of the sim from here.
     pub local_acked: u64,
     /// Wall time the sim spent on this tick, ms, up to sending this
-    /// snapshot (display only: measured outside sim state, never fed back
-    /// into it).
+    /// snapshot, and on the last one after sending its own (display only:
+    /// measured outside sim state, never fed back into it).
     pub tick_ms: f32,
     pub entities: Vec<EntityView>,
     /// Present when the terrain changed since the last snapshot (and in the
@@ -1268,6 +1268,8 @@ pub struct SnapshotSink {
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
     tx: SyncSender<Snapshot>,
     tick: u64,
+    /// The last tick's time after its snapshot went ([`spent_after`]).
+    after: std::time::Duration,
     terrain_version: Option<u32>,
     sent_blueprints: bool,
     /// `Armies::alliance_version` last sent.
@@ -1372,7 +1374,7 @@ pub fn channel() -> (SnapshotSink, Receiver<Snapshot>, SharedDebugRequest) {
 
 impl SnapshotSink {
     fn new(tx: SyncSender<Snapshot>, in_flight: Arc<std::sync::atomic::AtomicUsize>, request: SharedDebugRequest) -> Self {
-        SnapshotSink { in_flight, tx, tick: 0, terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, answered: Default::default(), grid_key: None, grid: None, fog: Default::default(), seat_fog: Default::default(), sent_game_over: false, resyncing: false, consumer: None }
+        SnapshotSink { in_flight, tx, tick: 0, after: Default::default(), terrain_version: None, sent_blueprints: false, sent_alliances: None, sent_focus_army: None, sent_army_display: None, sent_decals: None, sent_custom_names: None, sent_props: false, pending_props: Vec::new(), sent_meshes: 0, sent_projectile_icons: 0, sent_vfs: false, clip_ids: Default::default(), clips: Vec::new(), sent_clips: 0, sent_effect_assets: 0, splat_paths: Vec::new(), pose_ops: Vec::new(), hidden: Vec::new(), request, answered: Default::default(), grid_key: None, grid: None, fog: Default::default(), seat_fog: Default::default(), sent_game_over: false, resyncing: false, consumer: None }
     }
 
     /// The same channel to the renderer for another session, with nothing
@@ -3292,12 +3294,20 @@ fn check_against_serial(
 /// End of tick: offer a snapshot if a renderer is attached. `started` is
 /// when the tick began: the snapshot's `tick_ms` (the renderer's status bar)
 /// is taken as the last thing before it is sent, so it covers the whole
-/// tick, this build included.
+/// tick, this build included, but for what comes after ([`spent_after`]).
 pub fn publish(lua: &mlua::Lua, started: std::time::Instant) {
     // Renderer-only work: it must not move the gcid counter (a run with a
     // window and one without are the same game; `docs/architecture/replays.md`).
     let _frozen = has_sink(lua).then(|| crate::engine::lua::heap_snapshot::FrozenGcids::new(lua));
     offer(lua, Some(started), true);
+}
+
+/// The tick just published went on for `time` (the Lua garbage collection):
+/// counted in the next snapshot's `tick_ms`. Display only.
+pub fn spent_after(lua: &mlua::Lua, time: std::time::Duration) {
+    if let Some(mut sink) = lua.app_data_mut::<SnapshotSink>() {
+        sink.after = time;
+    }
 }
 
 /// Offers the current tick's snapshot again (no tick advance): while the sim
@@ -3626,7 +3636,7 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
     snap.resync = sink.resyncing;
     // The whole tick, up to here (a held tick's repeats: none).
     if let Some(started) = started {
-        snap.tick_ms = started.elapsed().as_secs_f32() * 1000.0;
+        snap.tick_ms = (started.elapsed() + std::mem::take(&mut sink.after)).as_secs_f32() * 1000.0;
     }
     // In lockstep with the consumer every snapshot goes (it waits for room).
     let sent = match &sink.consumer {
