@@ -50,8 +50,8 @@ static void stack_init(lua_State* L1, lua_State* L)
 // collector has nothing to clear or shrink, and `stack_last` is the top, so
 // whatever makes room to push gives the thread a stack of its own again
 // (`luaE_ownstack`).
-static TValue donestack[1 + LUA_MINSTACK] = {}; // zeroed: LUA_TNIL
-static CallInfo doneci = {donestack + 1, donestack, donestack + 1 + LUA_MINSTACK};
+static TValue donestack[2] = {}; // zeroed: LUA_TNIL; the second only gives the top a place
+static CallInfo doneci = {donestack + 1, donestack, donestack + 1}; // base, func, top: no room, as `stack_last` says
 static_assert(LUA_TNIL == 0, "donestack must be nil");
 
 void luaE_ownstack(lua_State* L)
