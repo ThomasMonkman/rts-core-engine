@@ -1011,6 +1011,9 @@ pub struct Snapshot {
     pub blueprint_unselectable: Option<Arc<Vec<bool>>>,
     /// Each blueprint's `StrategicIconName` (empty: none), same index.
     pub blueprint_icons: Option<Arc<Vec<String>>>,
+    /// The stock icon name each blueprint's radar contact takes its shape
+    /// from ([`contact_icon`]; empty: no icon), same index.
+    pub blueprint_contacts: Option<Arc<Vec<String>>>,
     /// Each blueprint's `Display.IconFadeInZoom`: the camera zoom from
     /// which its strategic icon shows (over the mesh, while that still
     /// draws), same index.
@@ -2458,6 +2461,38 @@ fn blueprint_icons(lua: &mlua::Lua, ids: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The icon name a radar contact's shape is read from: a stock name
+/// (`icon_<class>...`) says its class itself; a mod's own icon
+/// (`<mod>/<icon>`) doesn't, so the unit's `Physics.MotionType` does.
+fn contact_icon(icon: &str, motion: Option<&str>) -> String {
+    if icon.is_empty() || icon.starts_with("icon_") {
+        return icon.to_owned();
+    }
+    match motion {
+        Some("RULEUMT_None") => "icon_structure",
+        Some("RULEUMT_Water" | "RULEUMT_SurfacingSub") => "icon_ship",
+        Some("RULEUMT_Air") => "icon_fighter",
+        _ => "icon_land",
+    }
+    .to_owned()
+}
+
+fn blueprint_contacts(lua: &mlua::Lua, ids: &[String], icons: &[String]) -> Vec<String> {
+    use mlua::prelude::*;
+    let bps: Option<LuaTable> = lua.globals().raw_get("__blueprints").ok().flatten();
+    ids.iter()
+        .zip(icons)
+        .map(|(id, icon)| {
+            let motion = bps
+                .as_ref()
+                .and_then(|b| b.raw_get::<Option<LuaTable>>(id.as_str()).ok().flatten())
+                .and_then(|bp| bp.raw_get::<Option<LuaTable>>("Physics").ok().flatten())
+                .and_then(|p| p.raw_get::<Option<String>>("MotionType").ok().flatten());
+            contact_icon(icon, motion.as_deref())
+        })
+        .collect()
+}
+
 /// `Display.IconFadeInZoom` of each blueprint: the camera zoom its
 /// strategic icon shows from. 130 (nearly every unit's) when unset.
 fn blueprint_icon_zoom(lua: &mlua::Lua, ids: &[String]) -> Vec<f32> {
@@ -3488,7 +3523,9 @@ fn offer(lua: &mlua::Lua, started: Option<std::time::Instant>, advance: bool) {
             snap.blueprint_transport = Some(Arc::new(blueprint_transport(lua, &ids)));
             snap.blueprint_selection_priority = Some(Arc::new(blueprint_selection_priority(lua, &ids)));
             snap.blueprint_unselectable = Some(Arc::new(blueprint_unselectable(lua, &ids)));
-            snap.blueprint_icons = Some(Arc::new(blueprint_icons(lua, &ids)));
+            let icons = blueprint_icons(lua, &ids);
+            snap.blueprint_contacts = Some(Arc::new(blueprint_contacts(lua, &ids, &icons)));
+            snap.blueprint_icons = Some(Arc::new(icons));
             snap.blueprint_icon_zoom = Some(Arc::new(blueprint_icon_zoom(lua, &ids)));
             snap.blueprint_icon_layer = Some(Arc::new(blueprint_icon_layer(lua, &ids)));
             snap.blueprint_meshes = Some(Arc::new(blueprint_meshes(lua, &ids)));
@@ -4253,5 +4290,22 @@ mod pose_tests {
         // Some aims hidden and some shown, or the test proves nothing.
         assert!(want.len() > owners.len() * 2 && want.len() < owners.len() * 5, "{}", want.len());
         assert_eq!(got, want);
+    }
+}
+
+#[cfg(test)]
+mod contact_icon_tests {
+    /// A mod's own icon says nothing of the unit's class: its contact takes
+    /// the class from how the unit moves. A stock name keeps its own.
+    #[test]
+    fn a_mods_own_icon_takes_its_contact_from_the_unit() {
+        use super::contact_icon as of;
+        assert_eq!(of("mod/kernel", Some("RULEUMT_None")), "icon_structure");
+        assert_eq!(of("mod/boat", Some("RULEUMT_Water")), "icon_ship");
+        assert_eq!(of("mod/sub", Some("RULEUMT_SurfacingSub")), "icon_ship");
+        assert_eq!(of("mod/drone", Some("RULEUMT_Air")), "icon_fighter");
+        assert_eq!(of("mod/mote", Some("RULEUMT_Hover")), "icon_land");
+        assert_eq!(of("icon_ship1_directfire", Some("RULEUMT_Hover")), "icon_ship1_directfire");
+        assert_eq!(of("", Some("RULEUMT_None")), "");
     }
 }

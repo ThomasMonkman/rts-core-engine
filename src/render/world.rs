@@ -179,8 +179,7 @@ pub struct FrameInput {
     /// The sim's blueprint tables (`Snapshot::blueprints` and the rest).
     pub blueprints: Option<Arc<Vec<String>>>,
     pub blueprint_icons: Option<Arc<Vec<String>>>,
-    /// See `World::sim_icons`.
-    pub sim_icons: Option<Arc<Vec<String>>>,
+    pub blueprint_contacts: Option<Arc<Vec<String>>>,
     pub blueprint_icon_zoom: Option<Arc<Vec<f32>>>,
     pub blueprint_icon_layer: Option<Arc<Vec<u8>>>,
     pub blueprint_meshes: Option<Arc<Vec<crate::engine::snapshot::GhostMesh>>>,
@@ -221,7 +220,7 @@ impl Default for FrameInput {
             army_ramp: Arc::new(Vec::new()),
             blueprints: None,
             blueprint_icons: None,
-            sim_icons: None,
+            blueprint_contacts: None,
             blueprint_icon_zoom: None,
             blueprint_icon_layer: None,
             blueprint_meshes: None,
@@ -342,9 +341,11 @@ pub struct World {
     /// The strategic icon each blueprint shows: the sim's, or an icon mod's
     /// (`mod_icons`).
     pub blueprint_icons: Option<Arc<Vec<String>>>,
-    /// The sim's names alone, which a contact's shape follows whatever an
-    /// icon mod shows.
-    pub sim_icons: Option<Arc<Vec<String>>>,
+    /// The sim's names alone.
+    sim_icons: Option<Arc<Vec<String>>>,
+    /// What a contact's shape follows (`Snapshot::blueprint_contacts`),
+    /// whatever an icon mod shows.
+    pub blueprint_contacts: Option<Arc<Vec<String>>>,
     /// The player's icon mods' choices by blueprint id (`UserVm::mod_icons`).
     mod_icons: std::collections::BTreeMap<String, String>,
     pub blueprint_icon_zoom: Option<Arc<Vec<f32>>>,
@@ -469,6 +470,7 @@ impl World {
             mod_icons: Default::default(),
             blueprint_icons: None,
             sim_icons: None,
+            blueprint_contacts: None,
             blueprint_icon_zoom: None,
             blueprint_icon_layer: None,
             blueprint_meshes: None,
@@ -835,6 +837,9 @@ impl World {
                 self.cameras.insert(super::camera::MAIN, c);
             }
             let mut icons_changed = false;
+            if let Some(c) = snap.blueprint_contacts.take() {
+                self.blueprint_contacts = Some(c);
+            }
             if let Some(i) = snap.blueprint_icons.take() {
                 self.sim_icons = Some(i);
                 icons_changed = true;
@@ -1029,7 +1034,7 @@ impl World {
         input.army_ramp = self.army_ramp.clone();
         input.blueprints = self.blueprints.clone();
         input.blueprint_icons = self.blueprint_icons.clone();
-        input.sim_icons = self.sim_icons.clone();
+        input.blueprint_contacts = self.blueprint_contacts.clone();
         input.blueprint_icon_zoom = self.blueprint_icon_zoom.clone();
         input.blueprint_icon_layer = self.blueprint_icon_layer.clone();
         input.blueprint_meshes = self.blueprint_meshes.clone();
@@ -1199,7 +1204,7 @@ impl World {
             Some(None) => {
                 let s = match names.get(bp as usize).filter(|n| !n.is_empty()) {
                     Some(name) => {
-                        let own = self.sim_icons.as_ref().and_then(|n| n.get(bp as usize)).unwrap_or(name);
+                        let own = self.blueprint_contacts.as_ref().and_then(|n| n.get(bp as usize)).unwrap_or(name);
                         let air = layers.and_then(|l| l.get(bp as usize)).copied() == Some(super::overlays::AIR_LAYER);
                         let full = super::overlays::icon_info_of(&mut sizes.info, self.vfs.as_ref(), name).sizes;
                         let contact = super::overlays::icon_info_of(&mut sizes.info, self.vfs.as_ref(), super::overlays::unidentified_icon(own, air)).sizes;
@@ -1585,7 +1590,7 @@ mod pick_timing {
 #[cfg(test)]
 mod icon_mod_tests {
     /// An icon mod changes the icon shown, whether it is known before or
-    /// after the sim's names, and not the sim's own name (the contact shape).
+    /// after the sim's names, and not the sim's own names.
     #[test]
     fn an_icon_mod_changes_the_icon_shown() {
         use std::sync::Arc;
