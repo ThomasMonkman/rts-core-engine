@@ -37,10 +37,14 @@ fn start(data: &GameData, script: Option<&str>, ai: bool) -> engine::Engine {
 /// Runs `tests/scenarios/<name>.lua` for at most `max_ticks`; panics with the
 /// scenario's failed checks (or if it never finished).
 fn scenario(name: &str, max_ticks: u32) {
-    let Some(data) = game_data() else {
-        return;
-    };
-    let mut engine = start(&data, Some(&format!("tests/scenarios/{name}.lua")), false);
+    if let Some(data) = game_data() {
+        scenario_on(&data, name, max_ticks);
+    }
+}
+
+/// [`scenario`] on `data`'s game files.
+fn scenario_on(data: &rts_core_engine::test_data::GameData, name: &str, max_ticks: u32) {
+    let mut engine = start(data, Some(&format!("tests/scenarios/{name}.lua")), false);
     let result = |engine: &engine::Engine| -> Option<LuaTable> { engine.sim_lua().globals().raw_get("ScenarioResult").ok().flatten() };
     let mut ticks = 0;
     while ticks < max_ticks && !result(&engine).is_some_and(|r| r.get::<bool>("done").unwrap_or(false)) {
@@ -1506,6 +1510,12 @@ fn patrol_single() {
     scenario("patrol_single", 400);
 }
 
+/// Automatic reclaim passes by what the army's storage has no room for.
+#[test]
+fn auto_reclaim_storage() {
+    scenario("auto_reclaim_storage", 2200);
+}
+
 #[test]
 fn engineer_attack_move() {
     scenario("engineer_attack_move", 900);
@@ -1893,6 +1903,56 @@ fn plane_move_end() {
 #[test]
 fn staging_lands() {
     scenario("staging_lands", 440);
+}
+
+/// Planes whose orders are cleared settle a second's flight on instead of
+/// flying to the old order's point.
+#[test]
+fn air_stop() {
+    scenario("air_stop", 280);
+}
+
+/// Planes turn to their slot on the way down to an air staging pad instead
+/// of snapping round as they dock.
+#[test]
+fn staging_lineup() {
+    scenario("staging_lineup", 440);
+}
+
+#[test]
+fn staging_lineup_in_the_base_game() {
+    if let Some(data) = rts_core_engine::test_data::require_retail("base game air staging") {
+        scenario_on(&data, "staging_lineup", 440);
+    }
+}
+
+/// Planes a full air staging pad has no room for wait in the air.
+#[test]
+fn staging_waits() {
+    scenario("staging_waits", 2000);
+}
+
+/// Planes on patrol go to a pad by themselves when low on fuel or hurt, and
+/// back to the patrol.
+#[test]
+fn staging_patrol() {
+    scenario("staging_patrol", 900);
+}
+
+/// Which pads they go to by themselves, from which orders, and what they do
+/// when it's full or dies.
+#[test]
+fn staging_trips() {
+    scenario("staging_trips", 2000);
+}
+
+/// The same on the base game's own files, whose blueprints lack what FAF's
+/// loader adds: planes circled its pads and never came down (issue #343).
+#[test]
+fn staging_lands_in_the_base_game() {
+    if let Some(data) = rts_core_engine::test_data::require_retail("base game air staging") {
+        scenario_on(&data, "staging_lands", 440);
+    }
 }
 
 #[test]

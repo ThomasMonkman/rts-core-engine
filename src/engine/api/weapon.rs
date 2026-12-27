@@ -285,6 +285,11 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
                 let in_range = silo.is_some() || weapons.in_attack_range(&world, terrain.as_deref(), u, target);
                 weapons.ordered.insert(u, crate::engine::sim::weapon::OrderedTarget { target, silo, overcharge: None, in_range });
             }
+            weapons.patrolling.clear();
+            weapons.patrolling.extend(commands.units_doing(&[K::Patrol, K::FormPatrol, K::AggressiveMove, K::FormAggressiveMove]).into_iter().filter_map(|u| {
+                let d = world.get(u)?.unit.as_deref()?;
+                (d.layer == crate::engine::sim::layer::Layer::Air).then_some((u, commands.current(u)?.id))
+            }));
             // Overcharge orders point their overcharge weapon (`api::overcharge`).
             if let Some(tasks) = lua.app_data_ref::<crate::engine::api::overcharge::OverchargeTasks>() {
                 weapons.ordered.extend(tasks.ordered(&commands));
@@ -336,6 +341,8 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
         let terrain = lua.app_data_ref::<crate::engine::sim::terrain::Terrain>();
         crate::engine::sim::weapon::step_with(&mut weapons, &world, armies.as_deref(), intel.as_deref(), terrain.as_deref(), &mut events, crate::engine::sim::weapon::PARALLEL_MIN);
     }
+    let needs_pad = lua.app_data_mut::<Weapons>().map(|mut w| std::mem::take(&mut w.needs_pad)).unwrap_or_default();
+    crate::engine::api::transport::send_to_pads(lua, &needs_pad);
     auto_initiate_attacks(lua, &mut events);
     let _events = crate::prof_span!("lua weapon events");
     let now = crate::engine::api::sim_time::current_tick(lua);

@@ -4,7 +4,7 @@ use crate::lua_api::shapes;
 use mlua::prelude::*;
 
 use crate::engine::api::blueprints::{BlueprintKind, BlueprintRegistry};
-use crate::engine::api::callbacks::EntityCallbacks;
+use crate::engine::api::callbacks::{EntityCallbacks, UnitCallbacks};
 use crate::engine::api::{moho, script_object};
 use crate::lua_api::{MohoClass, Obj, Status, lua_fn, lua_method};
 use crate::engine::sim::entity::{EntityId, EntityKind, EntityWorld};
@@ -668,6 +668,68 @@ fn rect_args(args: &LuaMultiValue, name: &str) -> LuaResult<(Fx, Fx, Fx, Fx)> {
         _ => (num(args.front())?, num(args.get(1))?, num(args.get(2))?, num(args.get(3))?),
     };
     Ok((x0.min(x1), z0.min(z1), x0.max(x1), z0.max(z1)))
+}
+
+/// `Entity:Kill` (moho's `Unit::Kill`, MohoEngine.dll 0x102878b0). False:
+/// it was dead already, or its script says it can't be killed.
+pub(crate) fn kill(lua: &Lua, this: Obj<moho::Entity>, instigator: shapes::Instigator, kind: Option<shapes::DamageType>, excess: Option<f64>) -> LuaResult<bool> {
+    let alive = world(lua).get(entity_id(&this)?).is_some_and(|e| !e.cold.killed && !e.gone);
+    if alive
+        && let Ok(LuaValue::Function(check)) = this.table().get::<LuaValue>("CheckCanBeKilled")
+        && matches!(check.call::<LuaValue>((this.table().clone(), (*instigator).clone()))?, LuaValue::Nil | LuaValue::Boolean(false)) {
+        return Ok(false);
+    }
+    let first = with_entity_mut(lua, &this, |e| {
+        let first = !e.cold.killed && !e.gone;
+        if first {
+            e.cold.killed = true;
+            e.health = Fx::ZERO;
+        }
+        first
+    })?;
+    if !first {
+        return Ok(false);
+    }
+    // Lost / killed stats; credit goes to the instigator's army.
+    let killer = match &*instigator {
+        LuaValue::Table(t) => script_object::handle::<EntityHandle>(t).ok().map(|h| h.0),
+        _ => None,
+    };
+    crate::engine::api::unit_stats::unit_killed(lua, entity_id(&this)?, killer)?;
+    // Its build ends here, before `OnKilled` (probe_q_build).
+    crate::engine::api::construction::builder_died(lua, entity_id(&this)?)?;
+    crate::engine::api::movement::start_falling(lua, entity_id(&this)?);
+    let kind = kind.map(shapes::DamageType::into_inner).unwrap_or_else(|| LuaValue::String(lua.create_string("Normal").expect("string")));
+    // One killed aboard a transport is let go first, and killed 10 times
+    // over whatever the damage was (`Unit::Kill`, 0x10287983..0x10287a08).
+    let id = entity_id(&this)?;
+    let aboard = crate::engine::api::transport::let_go_killed(lua, id)?;
+    // A unit's script is told it's dead before anything else hears of it
+    // (`Unit::Kill` in FAF's exe, 0x6a82e6). Half the base game's aircraft
+    // killed in the air skip `Unit.OnKilled` (`DestroyNoFallRandomChance`),
+    // so nothing else marks them dead as they fall.
+    if world(lua).get(id).is_some_and(|e| e.unit.is_some()) {
+        UnitCallbacks::set_dead(lua, &Obj::<moho::Unit>::new(this.table().clone()), "unit")?;
+    }
+    // Then the attachments hear of it (moho's `Entity::Kill`,
+    // 0x1025e3b0, for every kind of entity): `parent:OnAttachedKilled(self)`,
+    // then `child:OnParentKilled(self)` for each child.
+    let (parent, children) = {
+        let w = world(lua);
+        (w.get(id).and_then(|e| e.attachment.map(|a| a.parent)), w.attached_to(id))
+    };
+    if let Some(parent) = parent.map(|p| object(lua, p)).transpose()?.flatten() {
+        EntityCallbacks::on_attached_killed(lua, &parent, "entity", Obj::new(this.table().clone()))?;
+    }
+    for child in children {
+        if let Some(child) = object(lua, child)? {
+            EntityCallbacks::on_parent_killed(lua, &child, "entity", Obj::new(this.table().clone()))?;
+        }
+    }
+    // A transport's cargo goes first.
+    crate::engine::api::transport::kill_cargo(lua, id)?;
+    EntityCallbacks::on_killed(lua, &this, "entity", instigator, shapes::DamageType(kind), if aboard { 10.0 } else { excess.unwrap_or(0.0) })?;
+    Ok(true)
 }
 
 pub fn register(lua: &Lua) -> LuaResult<()> {
@@ -1553,50 +1615,8 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// next kill after `SetCanBeKilled(true)` goes through
         /// (`probe_wpn_misc2` `kill cantkill*`, `probe_wpn_damage` `kill nokill*`).
         Kill = |lua, (this, instigator, kind, excess): (Obj<moho::Entity>, shapes::Instigator, Option<shapes::DamageType>, Option<f64>)| {
-            let alive = world(lua).get(entity_id(&this)?).is_some_and(|e| !e.cold.killed && !e.gone);
-            if alive
-                && let Ok(LuaValue::Function(check)) = this.table().get::<LuaValue>("CheckCanBeKilled")
-                && matches!(check.call::<LuaValue>((this.table().clone(), (*instigator).clone()))?, LuaValue::Nil | LuaValue::Boolean(false)) {
-                return Ok(());
-            }
-            let first = with_entity_mut(lua, &this, |e| {
-                let first = !e.cold.killed && !e.gone;
-                if first {
-                    e.cold.killed = true;
-                    e.health = Fx::ZERO;
-                }
-                first
-            })?;
-            if !first {
-                return Ok(());
-            }
-            // Lost / killed stats; credit goes to the instigator's army.
-            let killer = match &*instigator {
-                LuaValue::Table(t) => script_object::handle::<EntityHandle>(t).ok().map(|h| h.0),
-                _ => None,
-            };
-            crate::engine::api::unit_stats::unit_killed(lua, entity_id(&this)?, killer)?;
-            // Its build ends here, before `OnKilled` (probe_q_build).
-            crate::engine::api::construction::builder_died(lua, entity_id(&this)?)?;
-            crate::engine::api::movement::start_falling(lua, entity_id(&this)?);
-            let kind = kind.map(shapes::DamageType::into_inner).unwrap_or_else(|| LuaValue::String(lua.create_string("Normal").expect("string")));
-            // Then the attachments hear of it (moho's `Entity::Kill`,
-            // 0x1025e3b0, for every kind of entity): `parent:OnAttachedKilled(self)`,
-            // then `child:OnParentKilled(self)` for each child.
-            let id = entity_id(&this)?;
-            let (parent, children) = {
-                let w = world(lua);
-                (w.get(id).and_then(|e| e.attachment.map(|a| a.parent)), w.attached_to(id))
-            };
-            if let Some(parent) = parent.map(|p| object(lua, p)).transpose()?.flatten() {
-                EntityCallbacks::on_attached_killed(lua, &parent, "entity", Obj::new(this.table().clone()))?;
-            }
-            for child in children {
-                if let Some(child) = object(lua, child)? {
-                    EntityCallbacks::on_parent_killed(lua, &child, "entity", Obj::new(this.table().clone()))?;
-                }
-            }
-            EntityCallbacks::on_killed(lua, &this, "entity", instigator, shapes::DamageType(kind), excess.unwrap_or(0.0))
+            kill(lua, this, instigator, kind, excess)?;
+            Ok(())
         })?;
 
     lua_fn!(lua, global,

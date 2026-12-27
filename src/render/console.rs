@@ -59,6 +59,20 @@ pub fn run(s: &mut RenderState, line: &str) {
             }
             s.input.events.extend(events);
         }
+        // The modifiers held for the `dev_` clicks after it (`dev_mods shift
+        // ctrl`; none: let go). Shift shows the command graph as the key does.
+        "dev_mods" => {
+            use winit::keyboard::KeyCode as K;
+            let held = |name: &str| rest.split_whitespace().any(|m| m.eq_ignore_ascii_case(name));
+            s.input.mods = crate::render::player::Mods { shift: held("shift"), ctrl: held("ctrl"), alt: held("alt") };
+            for (key, down) in [(K::ShiftLeft, held("shift")), (K::ControlLeft, held("ctrl"))] {
+                if down {
+                    s.input.keys.insert(key);
+                } else {
+                    s.input.keys.remove(&key);
+                }
+            }
+        }
         // Ctrl-F (FAF's `cap_frame`): moho's `dump_Frame [folder]`, "Dump a
         // single video frame" (ForgedAlliance.exe's help text). Moho wrote a
         // .bmp and asked for a folder when given none; ours writes a .png in
@@ -573,6 +587,9 @@ fn dump_frame(s: &mut RenderState, folder: &str) {
     let dir = if folder.is_empty() { rts_core_engine::install::screenshots_dir() } else { Some(folder.into()) };
     let Some(dir) = dir else {
         tracing::warn!("Dump_Frame: no screenshots folder");
+        if s.front_end {
+            let _ = s.screenshot_tx.send(Err("no screenshots folder".into()));
+        }
         return;
     };
     let map = s.world.terrain_view.as_ref().and_then(|t| t.map.as_deref()).map_or_else(|| "menu".to_owned(), replay::map_folder);

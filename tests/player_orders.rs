@@ -265,6 +265,100 @@ fn a_dragged_waypoint_moves_the_order() {
     }
 }
 
+/// Shift+Ctrl+right click on an order's waypoint (moho's
+/// `RemoveCommandFromUnitQueue`): the order leaves every unit that has it,
+/// whatever kind it is and wherever it stands, and the rest carry on; not
+/// another army's, and a factory's rally orders too (#360).
+#[test]
+fn a_cancelled_order_leaves_the_rest_of_the_queue() {
+    use rts_core_engine::engine::sim::input::Toggle;
+    let Some((mut engine, tanks, enemy)) = setup() else { return };
+    let cancel = |army: u32, id: u32| PlayerCommand { kind: CommandKind::Stop, queue: true, target: CommandTarget::None, toggle: Some(Toggle::CancelOrder(id)), ..move_to(army, &[], 0.0, 0.0) };
+    let queue = |engine: &engine::Engine, u: u32| -> Vec<(u32, CommandKind)> { engine.sim_lua().app_data_ref::<Commands>().unwrap().queue(u).map(|c| (c.id, c.kind)).collect() };
+    let queued = |kind, target| PlayerCommand { kind, target, queue: true, ..move_to(1, &tanks[..2], 0.0, 0.0) };
+    let t = tick_now(&engine) + 1;
+    let orders = [
+        queued(CommandKind::Move, ground(500.0, 640.0)),
+        queued(CommandKind::Attack, CommandTarget::Entity(enemy)),
+        queued(CommandKind::Guard, CommandTarget::Entity(tanks[5])),
+        queued(CommandKind::Patrol, ground(420.0, 640.0)),
+    ];
+    let count = orders.len();
+    for (i, c) in orders.into_iter().enumerate() {
+        send(&engine, t, i as u32, c);
+    }
+    let factory = spawn_factories(&engine, &[("ueb0101", 360.0, 560.0)])[0];
+    for (i, x) in [380.0, 400.0].into_iter().enumerate() {
+        send(&engine, t, 10 + i as u32, PlayerCommand { units: vec![factory], queue: true, ..move_to(1, &[], x, 540.0) });
+    }
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    let before = queue(&engine, tanks[0]);
+    assert_eq!(before.len(), count, "{before:?}");
+    // The enemy can't; the last, then the first (under way), then the rest.
+    send(&engine, tick_now(&engine) + 1, 0, cancel(2, before[1].0));
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    assert_eq!(queue(&engine, tanks[0]), before);
+    let mut left = before;
+    for i in [3, 0, 1, 0] {
+        let (id, kind) = left.remove(i);
+        send(&engine, tick_now(&engine) + 1, 0, cancel(1, id));
+        engine.tick().unwrap();
+        engine.tick().unwrap();
+        for &tank in &tanks[..2] {
+            assert_eq!(queue(&engine, tank), left, "{kind:?} cancelled");
+        }
+    }
+    let rally = |engine: &engine::Engine| -> Vec<u32> { engine.sim_lua().app_data_ref::<Commands>().unwrap().factory_queue(factory).map(|c| c.id).collect() };
+    let mut points = rally(&engine);
+    assert!(points.len() >= 2, "{points:?}");
+    let cancelled = points.remove(1);
+    send(&engine, tick_now(&engine) + 1, 0, cancel(1, cancelled));
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    assert_eq!(rally(&engine), points);
+}
+
+/// The first of an engineer's planned structures cancelled while it builds
+/// it: it goes on to the next, and the one begun stays unfinished (#360).
+#[test]
+fn a_cancelled_build_under_way_gives_way_to_the_next() {
+    use rts_core_engine::engine::sim::input::Toggle;
+    let Some((mut engine, _, _)) = setup() else { return };
+    let engineer = spawn_factories(&engine, &[("uel0105", 390.0, 560.0)])[0];
+    let t = tick_now(&engine) + 1;
+    for (i, x) in [394.5, 400.5].into_iter().enumerate() {
+        let build = PlayerCommand { kind: CommandKind::BuildMobile, blueprint: Some("ueb1101".into()), count: 1, queue: true, ..move_to(1, &[engineer], x, 560.5) };
+        send(&engine, t, i as u32, build);
+    }
+    let built = |engine: &engine::Engine| -> Vec<(f64, f64)> {
+        let script = "local out = {} for _, u in ArmyBrains[1]:GetListOfUnits(categories.ueb1101, false) or {} do table.insert(out, u:GetPosition()[1]) table.insert(out, u:GetFractionComplete()) end return out";
+        let flat: Vec<f64> = engine.sim_lua().load(script).eval().unwrap();
+        flat.chunks(2).map(|c| (c[0], c[1])).collect()
+    };
+    for _ in 0..200 {
+        engine.tick().unwrap();
+        if !built(&engine).is_empty() {
+            break;
+        }
+    }
+    for _ in 0..10 {
+        engine.tick().unwrap();
+    }
+    let id = engine.sim_lua().app_data_ref::<Commands>().unwrap().current(engineer).unwrap().id;
+    let begun = built(&engine);
+    assert!(begun.len() == 1 && begun[0].1 < 1.0, "the first is under way: {begun:?}");
+    send(&engine, tick_now(&engine) + 1, 0, PlayerCommand { kind: CommandKind::Stop, queue: true, toggle: Some(Toggle::CancelOrder(id)), ..move_to(1, &[], 0.0, 0.0) });
+    for _ in 0..600 {
+        engine.tick().unwrap();
+    }
+    let after = built(&engine);
+    let at = |x: f64| after.iter().find(|b| (b.0 - x).abs() < 0.6).map(|b| b.1);
+    assert_eq!(at(400.5), Some(1.0), "the second is built: {after:?}");
+    assert!(at(394.5).is_none_or(|f| f < 1.0), "the first isn't: {after:?}");
+}
+
 /// A ferry route's waypoint dragged: the beacon (the order's focus unit,
 /// made where the route was set) goes with it, so units sent to the beacon
 /// gather at the new spot.
@@ -311,7 +405,7 @@ fn a_transport_assisting_a_ferry_beacon_joins_its_route() {
     let (a, b) = (spawn(250.0, 450.0), spawn(404.0, 596.0));
     let t = tick_now(&engine) + 1;
     send(&engine, t, 0, PlayerCommand { kind: CommandKind::Ferry, ..move_to(1, &[a], 400.0, 600.0) });
-    send(&engine, t, 1, PlayerCommand { kind: CommandKind::Ferry, queue: true, ..move_to(1, &[a], 440.0, 640.0) });
+    send(&engine, t, 1, PlayerCommand { kind: CommandKind::Ferry, queue: true, ..move_to(1, &[a], 432.0, 592.0) });
     for _ in 0..3 {
         engine.tick().unwrap();
     }
@@ -344,7 +438,7 @@ fn a_transport_assisting_a_ferry_beacon_joins_its_route() {
             && tanks[..2].iter().all(|&tank| {
                 let p = position(&engine, tank);
                 let attached = engine.sim_lua().app_data_ref::<EntityWorld>().unwrap().get(tank).is_some_and(|e| e.attachment.is_some());
-                !attached && ((p.0 - 440.0).powi(2) + (p.1 - 640.0).powi(2)).sqrt() < 12.0
+                !attached && ((p.0 - 432.0).powi(2) + (p.1 - 592.0).powi(2)).sqrt() < 12.0
             });
         if delivered {
             break;
@@ -1298,6 +1392,77 @@ fn engineers_assisting_the_acu_help_what_it_assists() {
     }
 }
 
+/// Engineers assisting the ACU walk over and reclaim what it reclaims,
+/// carry on when it's told to stop, then go back to assisting it.
+#[test]
+fn engineers_assisting_the_acu_help_it_reclaim() {
+    let Some((mut engine, _tanks, _)) = setup() else { return };
+    let ids: mlua::Table = engine
+        .sim_lua()
+        .load(
+            r#"
+            ArmyBrains[1]:__engine_SetStorage('MASS', 50000)
+            local acu = CreateUnitHPR('uel0001', 'ARMY_1', 446, GetTerrainHeight(446, 640), 640, 0, 0, 0)
+            local e1 = CreateUnitHPR('uel0105', 'ARMY_1', 470, GetTerrainHeight(470, 636), 636, 0, 0, 0)
+            local e2 = CreateUnitHPR('uel0105', 'ARMY_1', 470, GetTerrainHeight(470, 644), 644, 0, 0, 0)
+            local rock = CreateProp({ 440, GetTerrainHeight(440, 640), 640 }, '/env/evergreen/props/rocks/fieldstone01_prop.bp')
+            rock:SetMaxReclaimValues(1, 4000, 0)
+            local id = function(x) return tonumber(x:GetEntityId()) end
+            return { id(rock), id(acu), id(e1), id(e2) }
+            "#,
+        )
+        .eval()
+        .unwrap();
+    let ids: Vec<u32> = ids.sequence_values::<u32>().map(Result::unwrap).collect();
+    let (rock, acu, engineers) = (ids[0], ids[1], &ids[2..]);
+    send(&engine, tick_now(&engine) + 1, 0, guard_order(engineers.to_vec(), acu, false));
+    send(&engine, tick_now(&engine) + 2, 1, PlayerCommand { kind: CommandKind::Reclaim, ..guard_order(vec![acu], rock, false) });
+    let reclaims = |e: &engine::Engine, id: u32| {
+        let state = engine::sim::unit_state::UnitStates::index("Reclaiming").unwrap();
+        e.sim_lua().app_data_ref::<EntityWorld>().unwrap().get(id).and_then(|x| x.unit.as_deref()).is_some_and(|u| u.states.contains(state) && u.focus == Some(rock))
+    };
+    let left = |e: &engine::Engine| e.sim_lua().app_data_ref::<EntityWorld>().unwrap().get(rock).filter(|x| !x.destroyed).map(|x| x.fraction_complete.to_num::<f64>());
+    let mut alone = None;
+    for _ in 0..200 {
+        let before = left(&engine);
+        engine.tick().unwrap();
+        if alone.is_none() && reclaims(&engine, acu) && before < Some(1.0) {
+            alone = Some(before.unwrap() - left(&engine).unwrap());
+        }
+        if engineers.iter().all(|&e| reclaims(&engine, e)) {
+            break;
+        }
+    }
+    assert!(engineers.iter().all(|&e| reclaims(&engine, e)), "both engineers reclaim the rock too");
+    let before = left(&engine).expect("some rock left");
+    engine.tick().unwrap();
+    let together = before - left(&engine).expect("some rock left");
+    assert!(together > alone.unwrap() * 1.5, "faster together: {together} a tick, the ACU alone {alone:?}");
+    // The ACU walks off: they finish the rock, then follow it.
+    send(&engine, tick_now(&engine) + 1, 0, PlayerCommand { kind: CommandKind::Move, target: ground(470.0, 640.0), ..move_to(1, &[acu], 0.0, 0.0) });
+    for _ in 0..3 {
+        engine.tick().unwrap();
+    }
+    assert!(!reclaims(&engine, acu) && engineers.iter().all(|&e| reclaims(&engine, e)), "they carry on without it");
+    for _ in 0..1500 {
+        engine.tick().unwrap();
+        if left(&engine).is_none() {
+            break;
+        }
+    }
+    assert_eq!(left(&engine), None, "the rock is used up");
+    for _ in 0..100 {
+        engine.tick().unwrap();
+    }
+    for &e in engineers {
+        assert_eq!(engine.sim_lua().app_data_ref::<Commands>().unwrap().current(e).map(|c| c.kind), Some(CommandKind::Guard), "still assisting");
+        let w = engine.sim_lua().app_data_ref::<EntityWorld>().unwrap();
+        let (a, b) = (w.get(e).unwrap().position(), w.get(acu).unwrap().position());
+        let d = ((a.x - b.x).to_num::<f64>()).hypot((a.z - b.z).to_num::<f64>());
+        assert!(d < 12.0, "back by the ACU: {d}");
+    }
+}
+
 /// Upgrades queued from the construction panel: a T1 extractor
 /// upgrading to T2 is clicked for T3, and FAF's panel sends the chain T2,
 /// T3 queued behind the upgrade in progress. The T2 extractor carries on
@@ -1994,6 +2159,74 @@ fn aboard_of(engine: &engine::Engine, unit: u32) -> Option<u32> {
     engine.sim_lua().app_data_ref::<EntityWorld>().unwrap().get(unit).and_then(|e| e.attachment.map(|a| a.parent))
 }
 
+/// Killed by the engine's own `Unit::Kill` (FAF's `KillCargo` out of the
+/// way, as in the base game's Lua), a transport takes its cargo with it:
+/// each let go (`OnTransportDetach`), then killed 10 times over, before the
+/// transport's own `OnKilled` (`probe_trans_death`). Each unit's `SetDead`
+/// comes before its death does anything else.
+#[test]
+fn a_killed_transport_takes_its_cargo_with_it() {
+    let Some((mut engine, transport, cargo)) = loaded_transport() else { return };
+    send(&engine, tick_now(&engine) + 1, 0, PlayerCommand { kind: CommandKind::Move, target: ground(460.0, 600.0), ..move_to(1, &[transport], 0.0, 0.0) });
+    for _ in 0..20 {
+        engine.tick().unwrap();
+    }
+    let list = cargo.iter().map(|c| format!("'{c}'")).collect::<Vec<_>>().join(", ");
+    let heard: String = engine
+        .sim_lua()
+        .load(format!(
+            "local tr = GetUnitById('{transport}') \
+             local heard = {{}} \
+             local function note(u, name, cb) \
+                 local f = u[cb] \
+                 u[cb] = function(self, a, b, c) table.insert(heard, name .. cb .. (cb == 'OnKilled' and c or '')) return f(self, a, b, c) end \
+             end \
+             note(tr, 'tr ', 'OnTransportDetach') note(tr, 'tr ', 'SetDead') note(tr, 'tr ', 'OnKilled') \
+             for _, id in {{ {list} }} do note(GetUnitById(id), '', 'SetDead') note(GetUnitById(id), '', 'OnKilled') end \
+             moho.entity_methods.Kill(tr) \
+             return table.concat(heard, ', ')"
+        ))
+        .eval()
+        .expect("kill");
+    // (1 in 100 is let go alive, by the sim's own random numbers: none here.)
+    let each = "tr OnTransportDetach, SetDead, OnKilled10, ";
+    assert_eq!(heard, format!("tr SetDead, {}tr OnKilled0", each.repeat(3)));
+    let w = engine.sim_lua().app_data_ref::<EntityWorld>().unwrap();
+    assert!(cargo.iter().all(|&c| w.get(c).is_none_or(|e| e.cold.killed && e.attachment.is_none())), "all dead, none still hanging on");
+}
+
+/// Two transports ordered to unload at one point set down apart, each on
+/// free ground: the first at the point, the second one step of the search
+/// (twice its footprint's longer side: 8) away (`probe_trans_drop`
+/// `twoatonce`).
+#[test]
+fn a_transport_unloads_beside_a_spot_already_taken() {
+    let Some((mut engine, transport, cargo)) = loaded_transport() else { return };
+    let other: u32 = engine
+        .sim_lua()
+        .load(
+            "local tr = CreateUnitHPR('uea0107', 'ARMY_1', 380, 40, 600, 0, 0, 0) \
+             local tank = CreateUnitHPR('uel0201', 'ARMY_1', 380, 25, 600, 0, 0, 0) \
+             tank:AttachBoneTo(0, tr, 'Left_Attachpoint_sml_01') \
+             return tonumber(tr:GetEntityId())",
+        )
+        .eval()
+        .expect("second transport");
+    engine.tick().unwrap();
+    let unload = PlayerCommand { kind: CommandKind::TransportUnloadUnits, target: ground(432.0, 592.0), ..move_to(1, &[transport, other], 0.0, 0.0) };
+    send(&engine, tick_now(&engine) + 1, 0, unload);
+    for _ in 0..3 {
+        engine.tick().unwrap();
+    }
+    let spot = |e: &engine::Engine, id: u32| e.sim_lua().app_data_ref::<EntityWorld>().unwrap().get(id).unwrap().unit.as_deref().unwrap().drop_spot.as_deref().map(|s| (s.1.x.to_num::<f64>(), s.1.z.to_num::<f64>()));
+    let (a, b) = (spot(&engine, transport).expect("a spot"), spot(&engine, other).expect("a spot"));
+    assert_eq!(a, (432.0, 592.0), "the first has the point itself");
+    assert_eq!((b.0 - a.0).abs().max((b.1 - a.1).abs()), 8.0, "the second one step off: {b:?}");
+    run_unloads(&mut engine, transport);
+    let at = position(&engine, cargo[0]);
+    assert!((at.0 - 432.0).hypot(at.1 - 592.0) < 6.0, "at the point: {at:?}");
+}
+
 /// The Unload mode's click with cargo picked in FAF's construction panel
 /// (`AddToSessionExtraSelectList`), as the interface sends it: one
 /// unload-specific order for the transport and the picked cargo.
@@ -2023,7 +2256,7 @@ fn run_unloads(engine: &mut engine::Engine, transport: u32) {
 #[test]
 fn unload_specific_lets_off_only_the_picked_cargo() {
     let Some((mut engine, transport, cargo)) = loaded_transport() else { return };
-    send(&engine, tick_now(&engine) + 1, 0, unload_specific(&[transport, cargo[1]], 440.0, 600.0, false));
+    send(&engine, tick_now(&engine) + 1, 0, unload_specific(&[transport, cargo[1]], 432.0, 592.0, false));
     engine.tick().unwrap();
     engine.tick().unwrap();
     let current = |e: &engine::Engine, id: u32| e.sim_lua().app_data_ref::<Commands>().unwrap().current(id).map(|c| (c.kind, c.id));
@@ -2033,7 +2266,7 @@ fn unload_specific_lets_off_only_the_picked_cargo() {
     run_unloads(&mut engine, transport);
     assert_eq!(aboard_of(&engine, cargo[1]), None, "the picked tank is off");
     let at = position(&engine, cargo[1]);
-    assert!((at.0 - 440.0).hypot(at.1 - 600.0) < 6.0, "at the point: {at:?}");
+    assert!((at.0 - 432.0).hypot(at.1 - 592.0) < 6.0, "at the point: {at:?}");
     assert_eq!(aboard_of(&engine, cargo[0]), Some(transport), "the others stay aboard");
     assert_eq!(aboard_of(&engine, cargo[2]), Some(transport), "the others stay aboard");
     assert!(engine.sim_lua().app_data_ref::<Commands>().unwrap().is_idle(cargo[1]), "its order is done once off");
@@ -2044,7 +2277,7 @@ fn unload_specific_lets_off_only_the_picked_cargo() {
 #[test]
 fn unload_specific_with_no_picked_cargo_aboard_lets_off_the_rest() {
     let Some((mut engine, transport, cargo)) = loaded_transport() else { return };
-    send(&engine, tick_now(&engine) + 1, 0, unload_specific(&[transport, cargo[1]], 440.0, 600.0, false));
+    send(&engine, tick_now(&engine) + 1, 0, unload_specific(&[transport, cargo[1]], 432.0, 592.0, false));
     let detach = PlayerCommand { kind: CommandKind::DetachFromTransport, target: CommandTarget::None, ..move_to(1, &[cargo[1]], 0.0, 0.0) };
     send(&engine, tick_now(&engine) + 3, 0, detach);
     run_unloads(&mut engine, transport);
@@ -2052,7 +2285,7 @@ fn unload_specific_with_no_picked_cargo_aboard_lets_off_the_rest() {
         assert_eq!(aboard_of(&engine, t), None, "{t} is off");
     }
     let at = position(&engine, cargo[0]);
-    assert!((at.0 - 440.0).hypot(at.1 - 600.0) < 8.0, "the rest at the point: {at:?}");
+    assert!((at.0 - 432.0).hypot(at.1 - 592.0) < 8.0, "the rest at the point: {at:?}");
 }
 
 /// Two queued unloads, each picked its own unit: each lets off its own
@@ -2060,13 +2293,13 @@ fn unload_specific_with_no_picked_cargo_aboard_lets_off_the_rest() {
 #[test]
 fn queued_unload_specifics_keep_their_own_picks() {
     let Some((mut engine, transport, cargo)) = loaded_transport() else { return };
-    send(&engine, tick_now(&engine) + 1, 0, unload_specific(&[transport, cargo[0]], 440.0, 600.0, false));
-    send(&engine, tick_now(&engine) + 1, 1, unload_specific(&[transport, cargo[1]], 440.0, 640.0, true));
+    send(&engine, tick_now(&engine) + 1, 0, unload_specific(&[transport, cargo[0]], 432.0, 592.0, false));
+    send(&engine, tick_now(&engine) + 1, 1, unload_specific(&[transport, cargo[1]], 400.0, 580.0, true));
     run_unloads(&mut engine, transport);
     let (a, b) = (position(&engine, cargo[0]), position(&engine, cargo[1]));
     assert_eq!((aboard_of(&engine, cargo[0]), aboard_of(&engine, cargo[1])), (None, None), "both picked are off");
-    assert!((a.0 - 440.0).hypot(a.1 - 600.0) < 6.0, "first at the first point: {a:?}");
-    assert!((b.0 - 440.0).hypot(b.1 - 640.0) < 6.0, "second at the second point: {b:?}");
+    assert!((a.0 - 432.0).hypot(a.1 - 592.0) < 6.0, "first at the first point: {a:?}");
+    assert!((b.0 - 400.0).hypot(b.1 - 580.0) < 6.0, "second at the second point: {b:?}");
     assert_eq!(aboard_of(&engine, cargo[2]), Some(transport), "the third stays aboard");
 }
 

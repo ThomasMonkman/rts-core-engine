@@ -14,6 +14,7 @@
 //! state only, so it runs in parallel into a scratch list; transforms, order
 //! completion and motion events are applied serially in id order.
 
+use crate::engine::api::transport::PadSlot;
 use crate::engine::sim::command::{CommandKind, CommandTarget, Commands};
 use crate::engine::sim::entity::{EntityId, EntityWorld};
 use crate::engine::sim::math::{atan2, sqrt, Fx, FxQuat, FxVec3};
@@ -213,10 +214,12 @@ pub struct AirParams {
     pub start_turn_distance: Fx,
     /// Seconds idle before landing (`AutoLandTime`; 0 = never).
     pub auto_land_time: Fx,
-    /// Cells it holds on the ground (`Footprint.SizeX/Z`, unrotated) and
-    /// whether it may land on water (`TRANSPORTATION`): its landing spot
-    /// (`sim::landing`).
-    pub land_footprint: (u8, u8),
+    /// The side of the square of cells it holds on the ground (the larger
+    /// of `Footprint.SizeX/Z`), the steepest step between its corners
+    /// (`Footprint.MaxSlope`; 0 = any) and whether it may land on water
+    /// (`TRANSPORTATION`): its landing spot (`sim::landing`).
+    pub land_footprint: u8,
+    pub land_max_slope: Fx,
     pub lands_on_water: bool,
     /// Hover height while carrying cargo (`TransportHoverHeight`; 0 = elevation).
     pub transport_hover_height: Fx,
@@ -292,7 +295,8 @@ impl Default for AirParams {
             bank_factor: Fx::from_num(0.5),
             start_turn_distance: Fx::ZERO,
             auto_land_time: Fx::ZERO,
-            land_footprint: (1, 1),
+            land_footprint: 1,
+            land_max_slope: Fx::ZERO,
             lands_on_water: false,
             transport_hover_height: Fx::ZERO,
             sustained_turn: Fx::from_num(10),
@@ -406,8 +410,8 @@ pub struct MotionState {
     pub combat_engaged: bool,
     /// Ticks spent manoeuvring (states 3-5) since the last break-off.
     pub turn_ticks: u16,
-    /// A hovering aircraft's vertical speed (per second) and the ground
-    /// height it follows, smoothed (moho's motion +0x54); `None` until set.
+    /// An aircraft's vertical speed (per second) and the ground height it
+    /// follows, smoothed (moho's motion +0x54); `None` until set.
     pub climb: Fx,
     pub ground: Option<Fx>,
     /// Facing (radians) of a unit tilted to the ground: its orientation's
@@ -882,6 +886,8 @@ fn goal(cmd: Option<&crate::engine::sim::command::Command>, world: &EntityWorld,
         // A builder inside a structure leaves it first (`Env::build_sites`
         // then holds the way out, marked `NO_REACH`).
         K::Guard | K::Repair if build_site.is_some_and(|(_, s)| s == NO_REACH) => build_site.map(|(p, _)| (p, Fx::from_num(0.5), false)),
+        // Helping its guarded unit reclaim (`api::reclaim::GuardReclaims`).
+        K::Guard if build_site.is_some() => build_site.map(|(p, _)| (p, build_range, false)),
         K::Guard => {
             let building = me.filter(|_| helps(world, unit)).and_then(|me| match cmd.target {
                 CommandTarget::Entity(id) => world
@@ -951,8 +957,12 @@ fn goal(cmd: Option<&crate::engine::sim::command::Command>, world: &EntityWorld,
         {
             None
         }
-        // Fly to the drop point (`api::transport` unloads there).
-        K::TransportUnloadUnits | K::TransportUnloadSpecificUnits => at(cmd.target).map(|p| (p, Fx::ONE, false)),
+        // Fly to the drop point (`api::transport` unloads there): the free
+        // ground nearest the order's (`UnitData::drop_spot`).
+        K::TransportUnloadUnits | K::TransportUnloadSpecificUnits => {
+            let spot = world.get(unit).and_then(|e| e.unit.as_deref()?.drop_spot.as_deref()).filter(|s| s.0 == cmd.id).map(|s| s.1);
+            spot.or_else(|| at(cmd.target)).map(|p| (p, Fx::ONE, false))
+        }
         // A ferry route flies its legs as orders queued ahead of it
         // (`api::ferry`); the ferry order itself holds still.
         K::Ferry => None,
@@ -1336,13 +1346,14 @@ pub fn leaning(bank: (Fx, Fx)) -> bool {
     bank.0.saturating_mul(bank.0).saturating_add(bank.1.saturating_mul(bank.1)) > Fx::from_num(1e-6)
 }
 
-/// Where the air staging pad `cmd` docks onto stands: a load order onto a
-/// live `AIRSTAGINGPLATFORM` that isn't a carrier (carriers take aircraft
-/// inside, `api::transport`).
-fn staging_pad(cmd: Option<&crate::engine::sim::command::Command>, world: &EntityWorld) -> Option<FxVec3> {
+/// The slot `unit` docks in: its order loads it onto a live
+/// `AIRSTAGINGPLATFORM` that isn't a carrier (carriers take aircraft inside,
+/// `api::transport`) and that has given it one ([`Env::pad_slots`]).
+fn staging_slot(unit: EntityId, cmd: Option<&crate::engine::sim::command::Command>, world: &EntityWorld, env: &Env) -> Option<PadSlot> {
     let cmd = cmd.filter(|c| c.kind == CommandKind::TransportLoadUnits)?;
     let CommandTarget::Entity(t) = cmd.target else { return None };
-    world.get(t).filter(|t| !t.destroyed && t.unit.as_deref().and_then(|u| u.staging.as_deref()).is_some_and(|s| !s.carrier)).map(|t| t.position())
+    let slot = env.pad_slots.and_then(|s| s.get(&unit)).copied().filter(|s| s.pad == t)?;
+    world.get(t).filter(|t| !t.destroyed && t.unit.as_deref().and_then(|u| u.staging.as_deref()).is_some_and(|s| !s.carrier)).map(|_| slot)
 }
 
 /// Horizontal distance.
@@ -1531,14 +1542,15 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     // fighters start each turn of a square of waypoints ~11 early at
     // speed, its gunship cuts the corner: dev/probes probe_turns).
     let moving = |k: CommandKind| matches!(k, CommandKind::Move | CommandKind::FormMove | CommandKind::AggressiveMove | CommandKind::FormAggressiveMove | CommandKind::Patrol | CommandKind::FormPatrol);
-    // A hovering aircraft's patrol point the loop goes on from (anything
+    // An aircraft's patrol point the loop goes on from (anything
     // queued after it, or a player's leg home to follow) is flown through
     // the same way, done `StartTurnDistance` short: the real game's
     // gunships (5) turned 3-7 short of each point and never braked (5-tick
     // speed 1-5 at the turn, mean 4.8 on a +-6 leg; ours braked to a stop
     // at each point and crawled at 1.6: dev/probes probe_re3_mov GP).
-    // (Winged patrols keep their turning-radius rule: not measured.)
-    let patrol_on = |c: &crate::engine::sim::command::Command| !p.winged && matches!(c.kind, CommandKind::Patrol | CommandKind::FormPatrol) && (c.patrol_home || commands.queue(unit).nth(1).is_some());
+    // Fighters given a point 2 to 10 away turn to it as fast as one another
+    // (dev/probes `probe_air_fights` `patrol`).
+    let patrol_on = |c: &crate::engine::sim::command::Command| matches!(c.kind, CommandKind::Patrol | CommandKind::FormPatrol) && (c.patrol_home || commands.queue(unit).nth(1).is_some());
     let through = p.kind == MotionKind::Air
         && cmd.is_some_and(|c| (matches!(c.kind, CommandKind::Move | CommandKind::FormMove) && commands.queue(unit).nth(1).is_some_and(|c| moving(c.kind))) || patrol_on(c));
     let pace = if immobile || engaged { None } else { pace(cmd, unit, env.tick) };
@@ -1663,30 +1675,36 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     // spot and lands there (`sim::landing`). The real game's T3 fighters do
     // (dev/probes probe_air); ours circled.
     let mut land_search = false;
-    // Docking on an air staging pad (a load order onto one): over the pad
-    // (within `StartTurnDistance`, at least a unit) a plane lands on it as
-    // an idle one lands on its spot, without the wait, and the pad takes it
-    // once it's down (`api::transport`). The real game's interceptor
-    // arrived over the pad at t~41, came down to about half its height,
-    // circled, and touched down and docked at t=153 (dev/probes
-    // probe_mov_air F4; ours docked on arrival, 11 s sooner).
-    let pad = if p.kind == MotionKind::Air && p.winged && !immobile { staging_pad(cmd, world) } else { None };
-    let docking = pad.filter(|&d| winged && (state.landing == Some(d) || dist2(pos, d) <= p.air.start_turn_distance.max(Fx::ONE)));
-    let holding = winged && !immobile && ((goal.is_none() && cmd.is_none()) || docking.is_some());
+    // Docking on an air staging pad (a load order onto one): it flies to
+    // its slot, and within `StartTurnDistance` of it (at least a unit) comes
+    // down as a hovering aircraft does, sliding onto the slot and turning
+    // to face as it does ([`hover_step`]); the pad takes it once it's down
+    // (`api::transport`). The real game's planes do, a T1 interceptor
+    // fitted to a twentieth of a unit (dev/probes probe_padqueue); one that
+    // overshoots past that distance (FAF's, faster) flies on, climbing, and
+    // comes round again. Ours
+    // came down in the middle of the pad heading any way, and jumped to the
+    // slot and round as it docked.
+    let slot = if p.kind == MotionKind::Air && p.winged && !immobile { staging_slot(unit, cmd, world, &env) } else { None };
+    if let Some(dock) = slot {
+        if winged && data.layer == crate::engine::sim::layer::Layer::Air && dist2(pos, dock.at) <= p.air.start_turn_distance.max(Fx::ONE) {
+            let state = MotionState { landing: Some(dock.at), hold: None, circle: None, ..state };
+            let hover = Hover { unit, world, env, goal: None, pace: None, face: None, aim: None, aim_range: Fx::ZERO, max_speed: p.max_speed, transport_dip: false, state, hover_instead: false, through: false, dock: Some(dock) };
+            return hover_step(e, data, &hover).map(|m| Moved { ordered: true, ..m });
+        }
+        goal = goal.map(|(_, radius, completes)| (dock.at, radius, completes));
+    }
+    let holding = winged && !immobile && goal.is_none() && cmd.is_none();
     let state = if winged && !immobile {
         // (It looks for a spot only once nearly stopped over its point:
         // every plane in the real-game probe started down from a hover.
         // Inferred.)
-        let (mut s, search) = landing_state(p, state, pos, pos, holding && docking.is_none() && state.speed < Fx::ONE, holding, env.tick.unwrap_or(0));
-        if docking.is_some() {
-            s.landing = docking;
-        }
-        if holding {
-            if let Some(at) = s.landing.or(s.hold) {
-                goal = Some((at, Fx::ZERO, false));
-            }
-        } else {
-            s.hold = goal.map(|(g, ..)| g);
+        // Its order cleared, it settles a second's flight on
+        // ([`abort_point`]); done, at the order's point (kept below).
+        let start = if holding && state.hold.is_none() { abort_point(e, &p.air, state.spin) } else { pos };
+        let (s, search) = landing_state(p, state, pos, start, holding && state.speed < Fx::ONE, holding, env.tick.unwrap_or(0));
+        if holding && let Some(at) = s.landing.or(s.hold) {
+            goal = Some((at, Fx::ZERO, false));
         }
         land_search = search;
         s
@@ -1729,7 +1747,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         // (Down on the pad it's docking on: it waits for the pad to take it.
         // A transport set down over its cargo (`Hover`) holds there until
         // the transport stage lifts it off: `api::transport`.)
-        if (cmd.is_none() && data.navigator_goal.is_none()) || pad.is_some_and(|d| dist2(pos, d) <= Fx::ONE) || state.vertical == VerticalMotion::Hover {
+        if (cmd.is_none() && data.navigator_goal.is_none()) || state.vertical == VerticalMotion::Hover {
             return None;
         }
         let mut m = still(unit, e, MotionState { vertical: VerticalMotion::Up, idle_since: None, hold: None, landing: None, ..state });
@@ -1802,7 +1820,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         if through {
             goal = goal.map(|(g, radius, completes)| (g, radius.max(p.air.start_turn_distance), completes));
         }
-        let hover = Hover { unit, world, env, goal, pace, face, aim, aim_range, max_speed, transport_dip, state: hover_state, hover_instead, through };
+        let hover = Hover { unit, world, env, goal, pace, face, aim, aim_range, max_speed, transport_dip, state: hover_state, hover_instead, through, dock: None };
         let mut moved = hover_step(e, data, &hover);
         if search {
             moved.get_or_insert_with(|| still(unit, e, hover_state)).land = Some(LandEvent::Search);
@@ -1966,7 +1984,27 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         // (Cargo gathering for a pick-up settles in a clump round the
         // gather point, as a group moved to one spot does.)
         let gathering = cmd.is_some_and(|c| gathers(c, unit));
-        if dist <= radius || parked || ((completes || gathering) && crowded()) {
+        // An aircraft's patrol or aggressive move ends within its top speed
+        // of the point, by the square and only at some of its task's steps
+        // (`Weapons::patrol_checks`): its cell in the goal's cells widened
+        // by that all round (MohoEngine.dll 0x10205b80, the unit's +0x584).
+        // So three fighters given a first point 2, 6 and 10 away all turn
+        // to it and go on to the next at the same tick, 18 after the order
+        // (dev/probes `probe_air_fights` `patrol`).
+        let patrol_leg = env.patrol_checks.filter(|_| {
+            p.kind == MotionKind::Air && completes && cmd.is_some_and(|c| c.slot(unit).is_none() && matches!(c.kind, CommandKind::Patrol | CommandKind::FormPatrol | CommandKind::AggressiveMove | CommandKind::FormAggressiveMove))
+        });
+        let near = match patrol_leg {
+            Some(checks) => {
+                let half = Fx::from_num(p.air.land_footprint) / 2;
+                let cell = |v: Fx| crate::engine::sim::nav::round_half_even(v - half);
+                let by = max_speed.ceil().to_num::<i64>();
+                let within = |at: Fx, goal: Fx| (-by..=by + 1).contains(&(cell(at) - cell(goal)));
+                checks.contains(&unit) && within(pos.x, g.x) && within(pos.z, g.z)
+            }
+            None => dist <= radius || ((completes || gathering) && crowded()),
+        };
+        if near || parked {
             arrived = completes;
             // A formation move ends with each member turned on the spot to
             // the layout's facing: the real game's six tanks all finished
@@ -2409,6 +2447,9 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     // Inferred.)
     let mut spin = FxVec3::default();
     let mut flown = None;
+    let mut followed = None;
+    // The height it fights at.
+    let mut fighting = None;
     let (mut orientation, s, c) = if winged {
         let nose = e.orientation.rotate(FxVec3 { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ONE });
         let flat = sqrt(nose.x * nose.x + nose.z * nose.z);
@@ -2430,6 +2471,13 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         // slower (median 10 against 15 for T3 fighters), banked less and
         // stayed closer than the real game's (dev/probes probe_dogfight).)
         let reach = steering.map_or(target_speed, |(_, d)| if through || combat_engaged { target_speed } else { target_speed.min(d) });
+        // Fighting, it steers its height for its target ([`fight_height`]),
+        // over the ground under that; breaking off (6), over the ground a
+        // second ahead.
+        if let (Some(t), Some(target), true) = (terrain, run_target, combat_engaged && combat != 0) {
+            let at = if combat == 6 { FxVec3 { x: pos.x + fx * max_speed, y: pos.y, z: pos.z + fz * max_speed } } else { target.position() };
+            fighting = Some(t.surface_at(at.x, at.z) + fight_height(p, target, combat));
+        }
         let want = if combat <= 2 { reach.saturating_mul(ec.max(Fx::from_num(0.5))) } else { reach };
         // Climbing to its height, D points up at it as much as along: its
         // flat part is s x s / |(s, height still to climb)|, so a plane
@@ -2438,8 +2486,15 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         // winged plane's thrust along the ground is that share within 0.03
         // on flat ground, the rest the followed ground's look-ahead,
         // dev/probes probe_re9_takeoff). Climbs only: descents not measured.
-        let want = match surface_height(p.kind, terrain, pos.x, pos.z, p.elevation) {
-            Some(y) if state.landing.is_none() && y > pos.y && reach > Fx::ZERO => {
+        let mut want = want;
+        // (Not while it fights: `fighting`.)
+        if let (Some(t), None, false) = (terrain, state.landing, combat_engaged) {
+            let (ground, slow) = follow_ground(p, t, pos, dist, max_speed, state.ground);
+            followed = Some(ground);
+            want = want.saturating_mul(slow);
+        }
+        let want = match followed.map(|g| g + p.elevation) {
+            Some(y) if y > pos.y && reach > Fx::ZERO => {
                 let up = y - pos.y;
                 want.saturating_mul(reach) / sqrt(reach.saturating_mul(reach).saturating_add(up.saturating_mul(up)))
             }
@@ -2518,11 +2573,12 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     }
     let mut vertical = state.vertical;
     let mut surface = None;
-    // Landing: half its height on the way, down once stopped within a unit
-    // of the spot (a hovering aircraft comes down within a half,
-    // `hover_step`).
+    // Landing: half its height on the way, down once within a half of the
+    // spot, whatever its speed (as a hovering aircraft, `hover_step`; the
+    // real game's planes in 54 of 58 landings, the others bound for a pad:
+    // dev/probes `probe_air_bombers` and the other `probe_air_*`).
     let elevation = match state.landing.filter(|_| winged) {
-        Some(spot) if dist2(next, spot) < Fx::ONE && state.speed < Fx::ONE => Fx::ZERO,
+        Some(spot) if dist2(next, spot) < Fx::ONE / 2 => Fx::ZERO,
         Some(_) => p.elevation / 2,
         None if p.kind == MotionKind::Water => data.depth,
         None => p.elevation,
@@ -2536,8 +2592,21 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     if let Some(y) = surface_height(p.kind, terrain, next.x, next.z, elevation) {
         surface = Some(y - elevation);
         // Aircraft climb / descend toward their elevation at `lift`; winged
-        // ones climb only as fast as their wings are level allows.
-        next.y = if p.kind == MotionKind::Air && p.lift > Fx::ZERO && winged && elevation > Fx::ZERO && (y - pos.y > -Fx::ONE || state.climb > Fx::ZERO) {
+        // ones climb only as fast as their wings are level allows, over the
+        // ground they follow ([`follow_ground`]).
+        let y = fighting.or(followed.map(|g| g + elevation)).unwrap_or(y);
+        // Landing, it comes down by the same controller at half its `KLift`:
+        // 18 up, a fighter eases towards half its height, then sets down at
+        // about its height a second (dev/probes `probe_air_*`, 58 landings:
+        // the height it steers for worked out from its climb is 8.8 to 9.3
+        // for planes that fly at 18, then the ground).
+        let landing = winged && state.landing.is_some() && y < pos.y;
+        next.y = if landing && p.lift > Fx::ZERO {
+            let ay = (p.air.k_lift / 2).saturating_mul(y - pos.y) - p.air.k_lift_damping.saturating_mul(state.climb);
+            let new = state.climb + ay * dt;
+            lift_speed = Some(new);
+            (pos.y + ((state.climb + new) / 2) * dt).max(y - elevation)
+        } else if p.kind == MotionKind::Air && p.lift > Fx::ZERO && winged && elevation > Fx::ZERO && (followed.is_some() || fighting.is_some() || y - pos.y > -Fx::ONE || state.climb > Fx::ZERO) {
             // Climbing (and settling at its height): moho's lift controller,
             // force KLift x D.y - KLiftDamping x vertical speed, D.y the
             // height still to climb capped by `CalcWingedLift`, except on
@@ -2549,7 +2618,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
             // dev/probes probe_re9_takeoff. Descents keep the rate rule below.
             let take_off = state.vertical == VerticalMotion::Up && state.climb == Fx::ZERO;
             let wanted = y - pos.y;
-            let d = if take_off { wanted } else { wanted.min(winged_lift(e.orientation, p.lift, elevation, pos.y - (y - elevation))) };
+            let d = if take_off { wanted } else { wanted.min(winged_lift(e.orientation, p.lift, elevation, pos.y - surface.unwrap_or(y - elevation))) };
             let ay = p.air.k_lift.saturating_mul(d) - p.air.k_lift_damping.saturating_mul(state.climb);
             let new = state.climb + ay * dt;
             lift_speed = Some(new);
@@ -2679,6 +2748,9 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     } else {
         HorzState::Cruise
     };
+    // A winged aircraft that got there comes back round to its point once it
+    // has nothing else to do.
+    let hold = if winged && arrived && cmd.is_some() { goal.map(|(g, ..)| g) } else { state.hold };
     let event = (horz != state.horz).then_some((horz, state.horz));
     let vertical_event = (vertical != state.vertical).then_some((vertical, state.vertical));
     Some(Moved {
@@ -2687,7 +2759,7 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
         patrolling: cmd.is_some_and(|c| matches!(c.kind, CommandKind::Patrol | CommandKind::FormPatrol)),
         position: next,
         orientation,
-        state: MotionState { speed, horz, course, vertical, combat, combat_until, combat_engaged, turn_ticks, heading: snapped_heading, wobble, bank, spin, climb: if winged { climb } else { Fx::ZERO }, arrival, pivot, ..state },
+        state: MotionState { speed, horz, course, vertical, combat, combat_until, combat_engaged, turn_ticks, heading: snapped_heading, wobble, bank, spin, climb: if winged { climb } else { Fx::ZERO }, ground: followed, arrival, pivot, hold, ..state },
         arrived,
         event,
         vertical_event,
@@ -2702,7 +2774,48 @@ fn advance_unit(unit: EntityId, world: &EntityWorld, commands: &Commands, env: E
     })
 }
 
-/// A hovering aircraft's tick inputs (see [`hover_step`]).
+/// The ground height an aircraft at `pos` follows this tick, `dist` from
+/// where it steers, and the share of its speed it keeps (`CalcMoveAir`,
+/// MohoEngine.dll 0x1029dfdc..0x1029e1a1): it heeds the highest ground of
+/// the map block it's in, sized by 5 seconds of flight or the distance left
+/// ([`Terrain::highest_near`]), so it climbs well before a hill and stays up
+/// between them. What it follows (`was`, motion +0x54) moves to that by at
+/// most `LiftFactor` x 0.1 a tick, half going down. Ground more than
+/// `LiftFactor` above the plane itself slows it, to a 25th at most.
+fn follow_ground(p: &MotionParams, terrain: &Terrain, pos: FxVec3, dist: Fx, max_speed: Fx, was: Option<Fx>) -> (Fx, Fx) {
+    let reach = (max_speed * 5).min(dist);
+    let ahead = terrain.highest_near(pos.x, pos.z, reach);
+    let slow = if ahead - pos.y > p.lift && reach > Fx::ONE {
+        let near = reach / 2;
+        let over = (terrain.highest_near(pos.x, pos.z, near) * 3 / 2 - pos.y).max(Fx::ZERO);
+        let share = ((near - over) / near).max(Fx::from_num(0.2));
+        share * share
+    } else {
+        Fx::ONE
+    };
+    let was = was.unwrap_or_else(|| terrain.surface_at(pos.x, pos.z));
+    let step = p.lift / 10;
+    (ahead.clamp(was - step / 2, was + step), slow)
+}
+
+/// Where a winged aircraft makes for once it has no order: where it would be
+/// a second from now, its velocity turning at its present yaw rate
+/// (`NavigatorAbortMove`, MohoEngine.dll 0x10194ac0, and the prediction
+/// 0x10216a90: ten steps, each turning the velocity, then adding it).
+fn abort_point(e: &crate::engine::sim::entity::Entity, air: &AirParams, spin: FxVec3) -> FxVec3 {
+    let l = e.orientation.conjugate().rotate(spin);
+    let i = air.inverse_inertia;
+    let yaw = e.orientation.rotate(FxVec3 { x: l.x * i.x, y: l.y * i.y, z: l.z * i.z }).y;
+    let (sin, cos) = crate::engine::sim::math::sin_cos(yaw / 10);
+    let (mut v, mut at) = (velocity(e), e.position());
+    for _ in 0..10 {
+        (v.x, v.z) = (v.x * cos + v.z * sin, v.z * cos - v.x * sin);
+        at.x += v.x / 10;
+        at.z += v.z / 10;
+    }
+    at
+}
+
 /// A hovering aircraft's idle bookkeeping for this tick (MohoEngine.dll
 /// `CUnitMotion::MotionTick` 0x102987ee, `CalcMoveAir` 0x1029dd1e): with an
 /// order (`idle` false) it forgets its wait and any landing; idle, it keeps
@@ -2748,6 +2861,7 @@ fn still(unit: EntityId, e: &crate::engine::sim::entity::Entity, state: MotionSt
     }
 }
 
+/// A hovering aircraft's tick inputs (see [`hover_step`]).
 struct Hover<'a> {
     unit: EntityId,
     world: &'a EntityWorld,
@@ -2774,6 +2888,8 @@ struct Hover<'a> {
     hover_instead: bool,
     /// Flying through its goal to the next move (see `advance`).
     through: bool,
+    /// The air staging slot it's coming down to dock in.
+    dock: Option<PadSlot>,
 }
 
 /// Deterministic per-unit noise in [0, 1) for circling re-rolls: a hash of
@@ -2791,6 +2907,18 @@ fn run_point(p: &MotionParams, t: &crate::engine::sim::entity::Entity) -> FxVec3
     let lead = if ahead > Fx::ZERO && u.layer != crate::engine::sim::layer::Layer::Air { ahead } else { Fx::ONE };
     let v = velocity(t);
     FxVec3 { x: at.x + v.x * lead, y: at.y, z: at.z + v.z * lead }
+}
+
+/// How high over the ground at its target a winged aircraft fights
+/// (MohoEngine.dll 0x1029b490): against a target in the air, that target's
+/// own `Elevation`, though no lower than half its own; else its
+/// `AttackElevation` on an attack run (state 1), its `Elevation` otherwise.
+fn fight_height(p: &MotionParams, target: &crate::engine::sim::entity::Entity, combat: u8) -> Fx {
+    match target.unit.as_deref() {
+        Some(u) if u.layer == crate::engine::sim::layer::Layer::Air => u.motion_params.elevation.max(p.elevation / 2),
+        _ if combat == 1 => p.attack_elevation,
+        _ => p.elevation,
+    }
 }
 
 fn circle_noise(unit: EntityId, tick: u64, salt: u64) -> Fx {
@@ -3170,7 +3298,9 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
     let mut target = Fx::ZERO;
     // The height it flies at (see the vertical controller below).
     let flight_elevation = |at: FxVec3| {
-        if let Some(d) = to_spot {
+        if let Some(dock) = h.dock {
+            dock.at.y - surface_height(p.kind, h.env.terrain, at.x, at.z, Fx::ZERO).unwrap_or(Fx::ZERO)
+        } else if let Some(d) = to_spot {
             if h.hover_instead {
                 p.air.transport_hover_height
             } else if d < Fx::from_num(0.5) {
@@ -3251,7 +3381,9 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
     // Circling, it faces the ring's centre (`CalcCirclingOrientation`
     // hands `CalcHoverOrientation` the direction to it): the real game's
     // Novax kept its target ahead, yawing after it as it drifted round.
-    let err = if let Some((c, _)) = circling {
+    let err = if let Some(dock) = h.dock {
+        Some(wrap(dock.facing - old_heading))
+    } else if let Some((c, _)) = circling {
         let (dx, dz) = (c.x - pos.x, c.z - pos.z);
         (dx != Fx::ZERO || dz != Fx::ZERO).then(|| wrap(atan2(dx, dz) - old_heading))
     } else if target > h.max_speed / 4 {
@@ -3299,7 +3431,19 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
             None => smooth + elevation,
         };
         let error = circling.map_or(y - pos.y, |(_, d)| d.y);
-        let ay = air.k_lift.saturating_mul(error) - air.k_lift_damping.saturating_mul(climb);
+        // Onto an air staging slot: straight for its height, at half `KLift`
+        // going down, a tenth under it (fitted: within 0.25 over the real
+        // game's whole descents from 18 up, and 0.05 where they dock,
+        // dev/probes probe_padqueue).
+        let (error, k_lift) = match h.dock {
+            Some(dock) => {
+                followed = None;
+                let error = dock.at.y - Fx::from_num(0.1) - pos.y;
+                (error, if error < Fx::ZERO { air.k_lift / 2 } else { air.k_lift })
+            }
+            None => (error, air.k_lift),
+        };
+        let ay = k_lift.saturating_mul(error) - air.k_lift_damping.saturating_mul(climb);
         lift_push = ay;
         let new_climb = climb + ay * dt;
         next.y = pos.y + ((climb + new_climb) / 2) * dt;
@@ -3344,7 +3488,7 @@ fn hover_step(e: &crate::engine::sim::entity::Entity, data: &crate::engine::sim:
     // `HandleGroundCollision` 0x1029ae30).
     let mut orientation = orientation;
     let mut land = None;
-    if let (Some(d), Some(t), false) = (to_spot, h.env.terrain, h.hover_instead) {
+    if let (Some(d), Some(t), false) = (to_spot, h.env.terrain, h.hover_instead || h.dock.is_some()) {
         // Touching: its collision box (sphere) meets the ground, or would
         // a twentieth lower (it rests on it), or the water's surface.
         let surface = t.surface_at(next.x, next.z);
@@ -3648,6 +3792,13 @@ pub struct Env<'a> {
     /// (ascending). A unit needing a path that isn't here asks for one and
     /// holds. `None`: search inline.
     pub granted: Option<&'a [(EntityId, Vec<FxVec3>)]>,
+    /// Aircraft with a slot on the air staging pad they're ordered onto (pad
+    /// and attach bone, `api::transport::PadSlots`): only these come down on
+    /// it; others wait in the air.
+    pub pad_slots: Option<&'a std::collections::BTreeMap<EntityId, PadSlot>>,
+    /// Aircraft whose patrol or aggressive move may end at its point this
+    /// tick (`Weapons::patrol_checks`). `None`: any may, by distance.
+    pub patrol_checks: Option<&'a UnitSet>,
     /// The sim tick, for staggered formation checks ([`FormationView`]);
     /// `None` checks every tick.
     pub tick: Option<u64>,
@@ -3750,7 +3901,7 @@ pub fn patrol_steps(world: &EntityWorld, commands: &crate::engine::sim::command:
 /// target within the scan radius (0x10205e89) and saves the unit's position
 /// as its guarded position (`Unit::SetGuardedPos`); the attacker breaks off
 /// an attack past the return radius from it, or from the guarded unit
-/// (0x101c5c30). Aircraft fly their own attack runs.
+/// (0x101c5c30). Aircraft: `Weapons::patrol_attacks`.
 pub fn chases(world: &mut EntityWorld, commands: &crate::engine::sim::command::Commands, targets: &UnitMap<EntityId>, leashed: &mut Vec<EntityId>) -> (UnitMap<EntityId>, Vec<EntityId>) {
     use crate::engine::sim::command::{CommandKind as K, CommandTarget as T};
     let mut chases = UnitMap::default();
@@ -4823,6 +4974,89 @@ mod tests {
         let up = heights.iter().position(|&h| h >= 13.5).expect("reaches its height");
         assert!((22..=30).contains(&up), "at its height in {up} ticks (real 26): {heights:?}");
         assert!((3.0..4.2).contains(&speeds[8]), "slow along the ground while it climbs: {speeds:?}");
+    }
+
+    /// How high it fights: at a flying target's own height (no lower than
+    /// half its own), on an attack run at its `AttackElevation`, otherwise at
+    /// its own.
+    #[test]
+    fn winged_aircraft_fight_at_their_targets_height() {
+        let mut w = EntityWorld::default();
+        let p = plane(&mut w, 100.0, 100.0);
+        let foe = plane(&mut w, 120.0, 100.0);
+        let ground = tank(&mut w, 120.0, 100.0);
+        let mut own = w.get(p).unwrap().unit.as_ref().unwrap().motion_params;
+        own.elevation = Fx::from_num(18);
+        own.attack_elevation = Fx::from_num(12);
+        w.get_mut(foe).unwrap().unit.as_mut().unwrap().layer = crate::engine::sim::layer::Layer::Air;
+        for (theirs, height) in [(22, 22), (14, 14), (5, 9)] {
+            w.get_mut(foe).unwrap().unit.as_mut().unwrap().motion_params.elevation = Fx::from_num(theirs);
+            assert_eq!(fight_height(&own, w.get(foe).unwrap(), 1), Fx::from_num(height), "a target that flies at {theirs}");
+        }
+        assert_eq!(fight_height(&own, w.get(ground).unwrap(), 1), Fx::from_num(12));
+        assert_eq!(fight_height(&own, w.get(ground).unwrap(), 6), Fx::from_num(18));
+    }
+
+    /// A winged aircraft's patrol leg ends only on a tick its task checks it
+    /// (`Env::patrol_checks`), and then from as far off as its top speed.
+    #[test]
+    fn winged_patrol_legs_end_at_their_tasks_steps() {
+        let mut w = EntityWorld::default();
+        let mut c = Commands::default();
+        let p = plane(&mut w, 100.0, 100.0);
+        let speed = w.get(p).unwrap().unit.as_ref().unwrap().motion_params.max_speed.to_num::<f64>();
+        let first = c.issue(&[p], CommandKind::Patrol, CommandTarget::Ground(FxVec3::from_f64(100.0, 0.0, 100.0 + speed - 1.0)), None, 0);
+        c.issue(&[p], CommandKind::Patrol, CommandTarget::Ground(FxVec3::from_f64(100.0, 0.0, 300.0)), None, 0);
+        let (mut cands, mut moved, mut events) = (Vec::new(), Vec::new(), Vec::new());
+        let mut run = |w: &mut EntityWorld, c: &mut Commands, checks: &UnitSet| {
+            candidates(w, c, &mut cands);
+            step(w, c, Env { patrol_checks: Some(checks), ..Env::default() }, &cands, usize::MAX, &mut moved);
+            apply(w, c, &moved, &mut events);
+            c.current(p).map(|c| c.id)
+        };
+        let (none, checked): (UnitSet, UnitSet) = (Default::default(), std::collections::BTreeSet::from([p]).into());
+        assert_eq!(run(&mut w, &mut c, &none), Some(first), "near enough, but not at a step");
+        assert_ne!(run(&mut w, &mut c, &checked), Some(first), "on to the next");
+    }
+
+    /// A winged aircraft lands by its lift controller: it eases to half its
+    /// height on the way, then down to the ground over its spot.
+    #[test]
+    fn winged_aircraft_ease_down_as_they_land() {
+        use crate::engine::assets::scmap::Heightmap;
+        let t = Terrain::from_heightmap(&Heightmap { width: 64, height: 64, scale: 1.0 / 128.0, samples: vec![0u16; 65 * 65] });
+        let mut w = EntityWorld::default();
+        let c = Commands::default();
+        let p = plane(&mut w, 32.0, 10.0);
+        let spot = FxVec3::from_f64(32.0, 0.0, 30.0);
+        {
+            let u = w.get_mut(p).unwrap().unit.as_mut().unwrap();
+            u.layer = crate::engine::sim::layer::Layer::Air;
+            u.motion_state.landing = Some(spot);
+            let m = &mut u.motion_params;
+            m.elevation = Fx::from_num(18);
+            m.lift = Fx::from_num(10);
+            m.air.k_lift = Fx::from_num(3);
+            m.air.k_lift_damping = Fx::from_num(2.5);
+            m.air.k_move_damping = Fx::from_num(2);
+        }
+        w.set_transform(p, FxVec3::from_f64(32.0, 18.0, 10.0), FxQuat::IDENTITY);
+        let (mut cands, mut moved, mut events) = (Vec::new(), Vec::new(), Vec::new());
+        let mut c = c;
+        let mut path = vec![(20.0, 18.0)];
+        for _ in 0..400 {
+            cands.clear();
+            cands.push(p);
+            step(&w, &c, Env { terrain: Some(&t), ..Env::default() }, &cands, usize::MAX, &mut moved);
+            apply(&mut w, &mut c, &moved, &mut events);
+            let at = w.get(p).unwrap().position();
+            path.push((dist2(at, spot).to_num::<f64>().sqrt(), at.y.to_num::<f64>()));
+        }
+        let falls: Vec<f64> = path.windows(2).map(|h| h[0].1 - h[1].1).collect();
+        assert!(falls[0] < 0.2, "eases into it: {path:?}");
+        assert!(falls.windows(2).all(|f| f[1] - f[0] < 0.2), "no sudden drop: {path:?}");
+        assert!(path.iter().all(|&(d, y)| d < 1.5 || y > 8.0), "half its height on the way: {path:?}");
+        assert!(path.last().unwrap().1 < 0.1, "down: {path:?}");
     }
 
     #[test]

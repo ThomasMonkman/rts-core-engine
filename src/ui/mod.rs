@@ -1374,6 +1374,24 @@ impl UserVm {
         })
     }
 
+    /// An order to `units`, sent as `sent`, was cancelled before the sim had
+    /// it: it leaves their queues.
+    pub fn order_withdrawn(&self, units: &[u32], sent: u64) -> LuaResult<()> {
+        let fresh: LuaFunction = self.lua.globals().raw_get("__engine_unit_fresh")?;
+        for &u in units {
+            let queue = {
+                let Some(mut p) = self.lua.app_data_mut::<PredictedOrders>().filter(|p| p.has(u)) else { continue };
+                p.withdraw(u, sent);
+                let written = self.lua.app_data_ref::<WrittenDetails>();
+                p.queue(u, written.as_ref().and_then(|w| w.0.get(&u)).map_or(&[], |d| d.commands.as_slice()))
+            };
+            if let Some(t) = fresh.call::<Option<LuaTable>>(u)? {
+                write_queue(&self.lua, &t, &queue)?;
+            }
+        }
+        self.check_queue()
+    }
+
     /// The construction panel's edit of `units`' build queues, sent
     /// (`Toggle::BuildCount`; `sent` as [`Self::command_issued`]'s).
     pub fn build_count_changed(&self, units: &[u32], index: u16, delta: i32, sent: u64) -> LuaResult<bool> {
@@ -2327,6 +2345,19 @@ impl UserVm {
         Ok(upgrades_changed)
     }
 
+    /// A build mode click that placed nothing (every spot refused): the
+    /// interface hears of a command of type `None`, as from moho, so FAF ends
+    /// the mode unless Shift is held (real game: `probe_queuecancel` O2, O11).
+    pub fn build_refused(&self, queue: bool) -> LuaResult<()> {
+        use crate::engine::sim::command::{CommandKind, CommandTarget};
+        let cmd = self.user_command(CommandKind::Stop, CommandTarget::None, queue, None, &[], None)?;
+        cmd.set("CommandType", "None")?;
+        let import: LuaFunction = self.lua.globals().get("import")?;
+        let cm: LuaTable = import.call(callbacks::Commandmode::PATH)?;
+        callbacks::Commandmode::on_command_issued(&cm, cmd)?;
+        Ok(())
+    }
+
     /// A click on the world at `at` in the script command mode
     /// (`RULEUCC_Script`: a unit ability aimed at a spot). FAF's
     /// `VerifyScriptCommand` (`/lua/user/UserScriptCommand.lua`) is asked
@@ -2664,6 +2695,19 @@ impl UserVm {
             }
             return Ok(true);
         }
+        // So does the screenshot key (`Dump_Frame`, whatever it's bound
+        // to) where a modal dialog or a text box would keep it: FAF blocks
+        // key bindings there. Only for chords that type nothing. (Elsewhere
+        // the focus still sees it: the key bindings dialog's "press a key".)
+        let function_key = key.strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok());
+        if (ctrl || alt || function_key)
+            && controls::keeps_keys(&self.lua)?
+            && let Some(action) = self.bound_action(key, ctrl, alt, shift)?
+            && action.split_whitespace().next().is_some_and(|c| c.eq_ignore_ascii_case("Dump_Frame"))
+        {
+            self.run_key_action(key, &action);
+            return Ok(true);
+        }
         // The control with the keyboard focus sees it first (the key
         // bindings dialog's "press a key"); one that blocks keeps it.
         let held = controls::Modifiers { ctrl, alt, shift, ..Default::default() };
@@ -2683,6 +2727,13 @@ impl UserVm {
                 return Ok(true);
             }
         }
+        let Some(action) = self.bound_action(key, ctrl, alt, shift)? else { return Ok(false) };
+        self.run_key_action(key, &action);
+        Ok(true)
+    }
+
+    /// The action FAF's key map binds to this chord.
+    fn bound_action(&self, key: &str, ctrl: bool, alt: bool, shift: bool) -> LuaResult<Option<String>> {
         let mods: Vec<&str> = [("Ctrl", ctrl), ("Alt", alt), ("Shift", shift)].iter().filter(|m| m.1).map(|m| m.0).collect();
         // FAF's maps aren't consistent about modifier order: try them all.
         let mut names = Vec::new();
@@ -2701,11 +2752,13 @@ impl UserVm {
                 }
             }
         }
-        let Some(action) = keymap::action(&self.lua, &names)? else { return Ok(false) };
-        if let Err(e) = self.console(&action) {
-            tracing::warn!(target: "lua", key = %names[0], action, "key action failed: {e}");
+        keymap::action(&self.lua, &names)
+    }
+
+    fn run_key_action(&self, key: &str, action: &str) {
+        if let Err(e) = self.console(action) {
+            tracing::warn!(target: "lua", key, action, "key action failed: {e}");
         }
-        Ok(true)
     }
 
     /// Does an edit have the keyboard focus (keys type instead of

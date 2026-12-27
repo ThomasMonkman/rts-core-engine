@@ -30,8 +30,9 @@
 //! Reclaim order at once. Auto-reclaimers (RULEUCC_Reclaim, current order an
 //! aggressive move / patrol, not already reclaiming) look for a prop with
 //! reclaim value in range every `SCAN_TICKS`, staggered by id; movement holds
-//! them while a job runs (`reclaiming`). Everything runs in reclaimer id
-//! order.
+//! them while a job runs (`reclaiming`). A `RECLAIM` unit guarding one that
+//! reclaims walks over and reclaims the same thing ([`guard_helps`]).
+//! Everything runs in reclaimer id order.
 //!
 //! Resources per fraction, for units as well as props, are moho's: the
 //! reclaim task (MohoEngine.dll 0x10209d30..0x1020a1a5) gains `(energy,
@@ -40,7 +41,12 @@
 //!
 //! Inferred, not verified against the binary: range = build range + 2
 //! (moho tests the reclaimer's `MaxBuildDistance`, from a distance not
-//! traced), auto-reclaim only takes props already in range (no detours).
+//! traced). Ours, not moho's: auto-reclaim only takes props already in range;
+//! the real game's engineers leave their route for one some way off
+//! (dev/probes `probe_reclaimfull`).
+//!
+//! Auto-reclaimers pass by props of a resource the army has more than 3/4 of
+//! its storage of ([`storage_wants`]).
 
 use std::collections::BTreeMap;
 
@@ -51,6 +57,7 @@ use crate::engine::api::entity;
 use crate::lua_api::Obj;
 use crate::engine::sim::army::Armies;
 use crate::engine::sim::command::{CommandId, CommandKind, CommandTarget, Commands};
+use crate::engine::sim::economy::ResourceState;
 use crate::engine::sim::entity::{EntityId, EntityWorld};
 use crate::engine::sim::math::Fx;
 use crate::engine::sim::unit_state::UnitStates;
@@ -81,6 +88,44 @@ impl Reclaims {
     pub fn reclaiming(&self) -> impl Iterator<Item = EntityId> + '_ {
         self.0.keys().copied()
     }
+}
+
+/// Guards helping the unit they guard reclaim: what they reclaim, and their
+/// Guard order. Kept until the target is gone or the order changes, whether
+/// or not the guarded unit goes on with it.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct GuardReclaims(BTreeMap<EntityId, (EntityId, CommandId)>);
+
+impl GuardReclaims {
+    /// Each helper and what it reclaims, id order (movement walks it there).
+    pub fn targets(&self) -> impl Iterator<Item = (EntityId, EntityId)> + '_ {
+        self.0.iter().map(|(&u, &(t, _))| (u, t))
+    }
+}
+
+/// Whether `guard`, on Guard order `command` of `guarded`, helps it reclaim
+/// (moho's guard task, MohoEngine.dll 0x101fd7a0, called between its scans
+/// for a build and for a repair to help with): it carries on with what it
+/// is reclaiming, or, when `free`, takes up the focus of a guarded unit in
+/// the `Reclaiming` state, if it has the `RECLAIM` category itself.
+pub(crate) fn guard_helps(lua: &Lua, guard: EntityId, guarded: EntityId, command: CommandId, free: bool) -> LuaResult<bool> {
+    let there = |t: EntityId| entity::world(lua).get(t).is_some_and(|e| !e.destroyed);
+    let current = lua.app_data_ref::<GuardReclaims>().and_then(|g| g.0.get(&guard).copied());
+    if current.is_some_and(|(t, c)| c == command && there(t)) {
+        return Ok(true);
+    }
+    let reclaiming = UnitStates::index("Reclaiming").expect("unit state");
+    let target = entity::world(lua).get(guarded).filter(|e| free && !e.destroyed).and_then(|e| e.unit.as_deref()).filter(|u| u.states.contains(reclaiming)).and_then(|u| u.focus);
+    let target = match target.filter(|&t| t != guard && there(t)) {
+        Some(t) if crate::engine::api::construction::has_category(lua, guard, "RECLAIM")? => Some(t),
+        _ => None,
+    };
+    let mut helping = lua.app_data_mut::<GuardReclaims>().expect("GuardReclaims");
+    match target {
+        Some(t) => helping.0.insert(guard, (t, command)),
+        None => helping.0.remove(&guard),
+    };
+    Ok(target.is_some())
 }
 
 fn set_state(lua: &Lua, unit: EntityId, name: &str, on: bool) {
@@ -175,7 +220,36 @@ fn auto_candidates(lua: &Lua, tick: u64, busy: &BTreeMap<EntityId, Job>) -> Vec<
         .collect()
 }
 
-/// The nearest prop in reach with reclaim value (ties: lowest id).
+/// Which of the unit's army's storages are more than 3/4 full: (mass, energy).
+fn well_stocked(lua: &Lua, unit: EntityId) -> (bool, bool) {
+    let army = entity::world(lua).get(unit).and_then(|e| e.army);
+    let armies = lua.app_data_ref::<Armies>();
+    let Some(econ) = army.zip(armies.as_ref()).and_then(|(a, armies)| armies.get(a)).map(|a| &a.economy) else { return (false, false) };
+    let over = |r: &ResourceState| r.stored > r.capacity.saturating_mul(Fx::from_num(3) / Fx::from_num(4));
+    (over(&econ.mass), over(&econ.energy))
+}
+
+/// Whether an automatic reclaim takes `prop` with storages `stocked`
+/// ([`well_stocked`]): always with neither well stocked, else only when the
+/// prop's blueprint has some of a resource that isn't. It goes by the
+/// blueprint's `Economy.ReclaimMassMax` / `ReclaimEnergyMax`, not the
+/// values scripts set, so every wreck counts as mass (its blueprint has
+/// mass 1). Tested only when picking a prop: one already begun is finished,
+/// and a Reclaim order never asks. From moho's patrol task, which runs
+/// aggressive moves too (FA exe 0x61bf23), and dev/probes
+/// `probe_reclaimfull`.
+fn storage_wants(lua: &Lua, prop: EntityId, stocked: (bool, bool)) -> LuaResult<bool> {
+    if stocked == (false, false) {
+        return Ok(true);
+    }
+    let Some((kind, id)) = entity::world(lua).get(prop).map(|e| (e.cold.blueprint_kind, e.cold.blueprint_id.clone())) else { return Ok(false) };
+    let Some(economy) = entity::blueprint_table(lua, kind, &id)?.get::<Option<LuaTable>>("Economy")? else { return Ok(false) };
+    let has = |k: &str| -> LuaResult<bool> { Ok(economy.get::<Option<f64>>(k)?.unwrap_or(0.0) > 0.0) };
+    Ok((!stocked.0 && has("ReclaimMassMax")?) || (!stocked.1 && has("ReclaimEnergyMax")?))
+}
+
+/// The nearest prop in reach with reclaim value the army has room for
+/// (ties: lowest id).
 fn pick_prop(lua: &Lua, unit: EntityId, buf: &mut Vec<EntityId>) -> LuaResult<Option<EntityId>> {
     let ranked: Vec<(Fx, EntityId)> = {
         let w = entity::world(lua);
@@ -193,9 +267,11 @@ fn pick_prop(lua: &Lua, unit: EntityId, buf: &mut Vec<EntityId>) -> LuaResult<Op
         v.sort_unstable();
         v
     };
+    let stocked = well_stocked(lua, unit);
     for (_, id) in ranked {
         if let Some(obj) = entity::object(lua, id)?
-            && has_value(&obj)? {
+            && has_value(&obj)?
+            && storage_wants(lua, id, stocked)? {
             return Ok(Some(id));
         }
     }
@@ -247,6 +323,19 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
             if in_reach(&entity::world(lua), reclaimer, target) {
                 start(lua, reclaimer, Job { target, command, ordered: true, site: false })?;
             }
+        }
+    }
+    // Guards helping their guarded unit reclaim start once in reach. (The
+    // assist pass drops those whose target is gone: `guard_helps`.)
+    {
+        let c = lua.app_data_ref::<Commands>().expect("Commands");
+        lua.app_data_mut::<GuardReclaims>().expect("GuardReclaims").0.retain(|&u, &mut (_, command)| c.current(u).is_some_and(|c| c.id == command));
+    }
+    let helping: Vec<(EntityId, (EntityId, CommandId))> = lua.app_data_ref::<GuardReclaims>().map(|g| g.0.iter().map(|(&u, &t)| (u, t)).collect()).unwrap_or_default();
+    for (guard, (target, command)) in helping {
+        let idle = lua.app_data_ref::<Reclaims>().is_some_and(|r| !r.0.contains_key(&guard));
+        if idle && in_reach(&entity::world(lua), guard, target) {
+            start(lua, guard, Job { target, command, ordered: false, site: false })?;
         }
     }
     // Auto-reclaim: pick up props in reach during aggressive moves / patrols.
@@ -385,6 +474,9 @@ fn drain(lua: &Lua, reclaimer: EntityId, mut job: Job, step: Fx, r_obj: &LuaTabl
     };
     // On to the wreck, under the same order.
     job.target = prop;
+    if let Some(g) = lua.app_data_mut::<GuardReclaims>().expect("GuardReclaims").0.get_mut(&reclaimer) {
+        g.0 = prop;
+    }
     if job.ordered {
         lua.app_data_mut::<Commands>().expect("Commands").set_target(job.command, CommandTarget::Entity(prop));
     }
@@ -416,5 +508,6 @@ fn start(lua: &Lua, reclaimer: EntityId, job: Job) -> LuaResult<()> {
 
 pub fn register(lua: &Lua) -> LuaResult<()> {
     lua.set_app_data(Reclaims::default());
+    lua.set_app_data(GuardReclaims::default());
     Ok(())
 }
