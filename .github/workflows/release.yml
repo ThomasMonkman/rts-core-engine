@@ -114,6 +114,21 @@ jobs:
           # Already compressed.
           compression-level: 0
 
+      # What a release carries beside the downloads: the installers and the
+      # oldest version allowed online (docs/guides/updating.md). Same on every
+      # OS, so only the Linux x64 leg keeps them.
+      - uses: actions/upload-artifact@v7
+        if: matrix.leg.name == 'linux'
+        with:
+          name: rts-core-engine-installers
+          path: |
+            dev/package/install.sh
+            dev/package/install.ps1
+            dev/package/install-windows.bat
+            dev/package/update-policy.json
+          if-no-files-found: error
+          retention-days: 30
+
       # The Lua type files (Luau `.d.luau` + EmmyLua `.lua` per VM), from the
       # binary just built: `--dump-api` needs no game files. Same on every
       # OS, so only the Linux x64 leg makes them. See docs/guides/lua-api-types.md.
