@@ -778,6 +778,15 @@ fn exit_soon() {
     const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
     let _ = std::thread::Builder::new().name("exit".into()).spawn(|| {
         std::thread::sleep(EXIT_GRACE);
+        // The updater's restart is `main`'s last act, and watches the new
+        // version for longer than this; a shutdown that got stuck before it
+        // doesn't lose the restart.
+        use rts_core_engine::update;
+        match update::take_relaunch() {
+            Some(next) => std::process::exit(i32::from(!update::hand_over(next))),
+            None if update::handing_over() => return,
+            None => {}
+        }
         tracing::warn!("the game closed but the process didn't end: exiting");
         std::process::exit(0);
     });

@@ -26,6 +26,16 @@ pub struct Cli {
     #[arg(long)]
     pub license: bool,
 
+    /// Download the newest release, install it over this one and exit. The
+    /// main menu does the same (Extras, Updates); this is for when it doesn't
+    /// come up. This version is kept: --rollback goes back to it.
+    #[arg(long, conflicts_with = "rollback")]
+    pub update: bool,
+
+    /// Go back to the version the last update replaced, and exit.
+    #[arg(long)]
+    pub rollback: bool,
+
     /// Run without a window or renderer (fast feedback; no snapshots built).
     #[arg(long)]
     pub headless: bool,

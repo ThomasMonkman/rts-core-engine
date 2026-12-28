@@ -183,3 +183,15 @@ table.insert(options.video.items, lookAt, {
         },
     },
 })
+
+-- Engine hook: whether the main menu looks for a newer version of the
+-- engine as it opens (Interface tab), read by `/lua/ui/menus/updater.lua`.
+-- Extras, Updates looks whenever it's clicked.
+table.insert(options.ui.items, {
+    title = "<LOC update_0068>Check for Updates",
+    tip = "<LOC update_0069>Ask GitHub for a newer version of the engine when the main menu opens. Off, Extras, Updates still does.",
+    key = 'update_check',
+    type = 'toggle',
+    default = 1,
+    custom = { states = { { text = "<LOC _Off>", key = 0 }, { text = "<LOC _On>", key = 1 } } },
+})

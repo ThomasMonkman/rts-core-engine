@@ -37,6 +37,7 @@ pub mod shapes;
 pub mod signatures;
 pub mod sound;
 pub mod team_color;
+pub mod updater;
 pub mod user_api;
 pub mod world_draw;
 pub mod world_mesh;
@@ -656,6 +657,7 @@ impl UserVm {
         lua.load(include_str!("ping_grid.lua")).set_name("=[engine ping grid]").exec()?;
         movie::register(&lua)?;
         replay::register(&lua)?;
+        updater::register(&lua)?;
         user_api::register_method_stubs(&lua)?;
         lua.set_app_data(UiWorld::default());
         lua.set_app_data(HeldUnits::default());
@@ -1033,7 +1035,9 @@ impl UserVm {
     /// `menus/main.lua`).
     pub fn start_front_end(&self) -> LuaResult<()> {
         session::state(&self.lua).ui_state = session::UiState::Frontend;
-        self.lua.load(include_str!("front_end.lua")).set_name("=[engine front end]").exec()
+        let vfs = self.lua.app_data_ref::<Arc<RwLock<Vfs>>>().map(|v| v.clone());
+        let engine_hooks = vfs.is_some_and(|v| v.read().is_ok_and(|v| crate::engine::game_code::GameCode::detect(&v).engine_hooks()));
+        self.lua.load(include_str!("front_end.lua")).set_name("=[engine front end]").call::<()>(engine_hooks)
     }
 
     /// A sim beat: the UI's clock moves to `tick`, its economy view is

@@ -287,6 +287,12 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// and stays its peer id (`NetCore::create_with_id`).
         #[lua(internal)]
         __net_create = |_, (port, name, uid): (Option<u16>, String, Option<String>)| {
+            // The main menu says so before it gets here
+            // (`engine_hook/lua/ui/lobby/gameselect.lua`).
+            if let Some(policy) = crate::update::online_blocked() {
+                tracing::warn!(minimum = %policy.minimum_online, "network: lobby not created: this version is too old to play online");
+                return Ok((false, LuaValue::Nil));
+            }
             let uid = uid.unwrap_or_default();
             let created = match uid.parse::<u32>() {
                 Ok(id) if crate::net::gpgnet::active() => NetCore::create_with_id(port.unwrap_or(0), &name, id),

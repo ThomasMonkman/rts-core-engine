@@ -13,4 +13,5 @@ pub mod render_pose;
 pub mod test_data;
 pub mod threads;
 pub mod ui;
+pub mod update;
 pub mod weapon_audit;

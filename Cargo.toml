@@ -148,6 +148,13 @@ pollster = "0.4"
 zip = "9.9"
 # The tests' downloads are checked against recorded hashes (`test_data`)
 sha2 = "0.11"
+# Releases' versions, compared by the updater (src/update); already built for
+# rustc_version.
+semver = "1"
+# Unpacking the Linux downloads (`.tar.gz`, src/update/apply.rs). zip already
+# uses flate2.
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 # `.zst` files in folder mounts (the audit map in tests/vault); zip already uses it
 zstd = { version = "0.14", features = ["zstdmt"] }
 rayon = "1.12"

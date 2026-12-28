@@ -12,10 +12,15 @@ const TABLE: &str = "local menuExtras = {";
 
 const ENTRY: &str = "        {\n            name = 'Model Viewer',\n            action = function() LaunchModelViewer() end,\n        },\n";
 
-/// `main.lua` with a Model Viewer entry at the top of its Extras menu, in
-/// place of one of the menu's blank rows (the menu has a fixed number).
-/// Unchanged when the script isn't laid out as expected.
+/// `main.lua` with a Model Viewer entry at the top of its Extras menu.
 pub fn add_menu_entry(source: &[u8]) -> Vec<u8> {
+    add_extras_entry(source, ENTRY)
+}
+
+/// `main.lua` with `entry` at the top of its Extras menu, in place of one
+/// of the menu's blank rows (the menu has a fixed number). Unchanged when
+/// the script isn't laid out as expected.
+pub fn add_extras_entry(source: &[u8], entry: &str) -> Vec<u8> {
     // The base game's script isn't UTF-8 (a Latin-1 copyright sign in its
     // header): each byte as a character, and back, keeps it as it was.
     let text: String = source.iter().map(|&b| b as char).collect();
@@ -28,7 +33,7 @@ pub fn add_menu_entry(source: &[u8]) -> Vec<u8> {
         let end = first + text[first..].find("local menuTop")?;
         let mut out = String::with_capacity(text.len() + ENTRY.len());
         out.push_str(&text[..first]);
-        out.push_str(ENTRY);
+        out.push_str(entry);
         // The last blank row (`{ name = '', ... },`) makes room for it.
         let entries = &text[first..end];
         match entries.rfind("name = '',") {
@@ -48,7 +53,7 @@ pub fn add_menu_entry(source: &[u8]) -> Vec<u8> {
     match patched {
         Some(out) => out.chars().map(|c| c as u8).collect(),
         None => {
-            tracing::warn!("the main menu's Extras table wasn't found: no Model Viewer entry");
+            tracing::warn!(entry, "the main menu's Extras table wasn't found: an entry is missing from it");
             source.to_vec()
         }
     }

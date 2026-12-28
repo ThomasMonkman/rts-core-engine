@@ -138,6 +138,14 @@ fn http_client() -> Result<reqwest::Client, String> {
 /// Fetches `url` whole, calling `progress(received, total)` as it comes.
 /// `vault` names the server in errors ("FAF's map vault").
 pub fn fetch(url: &str, vault: &str, mut progress: impl FnMut(u64, Option<u64>)) -> Result<Vec<u8>, FetchError> {
+    fetch_while(url, vault, |received, total| {
+        progress(received, total);
+        true
+    })
+}
+
+/// [`fetch`], given up on as soon as `progress` returns false.
+pub fn fetch_while(url: &str, vault: &str, mut progress: impl FnMut(u64, Option<u64>) -> bool) -> Result<Vec<u8>, FetchError> {
     let failed = |text: String| FetchError::Failed(text);
     // reqwest is built (for iroh) without a TLS crypto provider of its own:
     // use ring's, as iroh does. rustls deprecates it only for lacking a
@@ -163,7 +171,9 @@ pub fn fetch(url: &str, vault: &str, mut progress: impl FnMut(u64, Option<u64>))
             if bytes.len() as u64 > MAX_DOWNLOAD {
                 return Err(failed("it's too big".to_owned()));
             }
-            progress(bytes.len() as u64, total);
+            if !progress(bytes.len() as u64, total) {
+                return Err(failed("the download was cancelled".to_owned()));
+            }
         }
         Ok(bytes)
     })

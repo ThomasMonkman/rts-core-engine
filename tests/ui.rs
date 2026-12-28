@@ -2772,6 +2772,146 @@ fn faf_profile_created_from_the_main_menu() {
     assert_eq!(create_profile_from_the_main_menu(&vm), ["Player", "Tester"]);
 }
 
+/// The updater's dialogs over FAF's main menu (`/lua/ui/menus/updater.lua`),
+/// on natives that say what the test wants: the offer, its progress and the
+/// restart, a failure, a version too old to play online kept from the
+/// multiplayer screen, and going back. The menu comes back after each.
+#[test]
+fn the_updaters_dialogs() {
+    use rts_core_engine::ui::controls::{Modifiers, MouseEvent};
+    let Some(vm) = vm() else { return };
+    vm.set_screen(1024.0, 768.0).unwrap();
+    // Before the menu starts it: `Status` is the answer, `Calls` what was asked.
+    vm.lua()
+        .load(
+            "rawset(_G, 'Calls', {})
+            rawset(_G, 'Status', { state = 'idle', version = '1.0.0', total = 0, notes = {}, asked = false })
+            rawset(_G, 'Saved', {})
+            rawset(_G, '__update_status', function() return Status end)
+            rawset(_G, '__update_saved', function() return Saved end)
+            rawset(_G, '__update_automatic', function() return true end)
+            rawset(_G, '__update_ready', function() end)
+            for _, name in { 'check', 'install', 'cancel', 'skip', 'rollback', 'restart', 'asked' } do
+                local name = name
+                rawset(_G, '__update_' .. name, function() table.insert(Calls, name) end)
+            end
+            rawset(_G, '__update_install', function()
+                table.insert(Calls, 'install')
+                Status.state, Status.step, Status.received = 'working', 'download', 0
+            end)
+            rawset(_G, '__update_cancel', function()
+                table.insert(Calls, 'cancel')
+                Status.state = 'available'
+            end)
+            rawset(_G, 'ExitApplication', function() table.insert(Calls, 'exit') end)",
+        )
+        .exec()
+        .unwrap();
+    let set = |fields: &str| vm.lua().load(format!("for k, v in {{ {fields} }} do Status[k] = v end")).exec().unwrap();
+    let calls = || -> Vec<String> { vm.lua().load("local c = Calls rawset(_G, 'Calls', {}) return c").eval().unwrap() };
+    let run = |seconds: f32| {
+        for _ in 0..(seconds * 60.0) as u32 {
+            vm.frame(1.0 / 60.0).unwrap();
+        }
+    };
+    let texts = || -> Vec<String> { vm.draw_list().unwrap().into_iter().filter_map(|i| if let DrawItem::Text { text, .. } = i { Some(text) } else { None }).collect() };
+    let shows = |part: &str| texts().iter().any(|t| t.contains(part));
+    let click = |label: &str| {
+        let items = vm.draw_list().unwrap();
+        let (x, y) = items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                DrawItem::Text { rect, text, .. } if text == label => Some(((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no '{label}' drawn: {:?}", texts()));
+        vm.mouse(MouseEvent::Move, x, y, Modifiers::default()).unwrap();
+        vm.mouse(MouseEvent::Press(1), x, y, Modifiers { left: true, ..Default::default() }).unwrap();
+        vm.mouse(MouseEvent::Release(1), x, y, Modifiers::default()).unwrap();
+        run(3.0);
+    };
+    vm.start_front_end().expect("main menu");
+
+    // Nothing is shown until the check has found something.
+    set("state = 'checking'");
+    run(5.0);
+    assert_eq!(calls(), ["check"]);
+    assert!(shows("Skirmish") && !shows("Update"));
+    set("state = 'available', latest = '1.1.0', total = 81000000, notes = { 'Fixed: the gate' }, page = 'https://x/1.1.0'");
+    run(4.0);
+    assert!(shows("Version 1.1.0 is out") && shows("Fixed: the gate") && shows("81.0 MB"), "{:?}", texts());
+    assert!(!shows("Skirmish"), "the menu makes room for it");
+    assert_eq!(calls(), ["asked"]);
+
+    // Escape is "Not Now", never "Skip Version".
+    vm.key("Esc", false, false, false).unwrap();
+    run(3.0);
+    assert!(shows("Skirmish") && !shows("Version 1.1.0 is out"));
+    assert_eq!(calls(), Vec::<String>::new());
+
+    // From Extras, through the steps to the restart.
+    click("Extras");
+    click("Updates");
+    assert_eq!(calls(), ["check", "asked"]);
+    // Cancelling is no failure: the offer again.
+    click("Update");
+    click("Cancel");
+    assert_eq!(calls(), ["install", "cancel", "asked"]);
+    assert!(shows("Version 1.1.0 is out") && !shows("Failed"), "{:?}", texts());
+    click("Update");
+    assert_eq!(calls(), ["install"]);
+    set("received = 40500000");
+    run(0.2);
+    assert!(shows("50%") && shows("Downloading: 40.5 of 81.0 MB"), "{:?}", texts());
+    set("step = 'install'");
+    run(0.2);
+    assert!(shows("Installing...") && texts().iter().filter(|t| *t == "Done").count() == 5, "{:?}", texts());
+    // Too late to cancel.
+    vm.key("Esc", false, false, false).unwrap();
+    assert_eq!(calls(), Vec::<String>::new());
+    set("state = 'installed'");
+    run(5.0);
+    assert_eq!(calls(), ["restart", "exit"]);
+
+    // A failure says why, and another try starts over.
+    vm.lua().load("import('/lua/ui/menus/updater.lua').Open()").exec().unwrap();
+    set("state = 'failed', step = 'verify', reason = 'the download is damaged', log = '/x/update.log'");
+    run(0.5);
+    assert!(shows("The download is damaged") && shows("Nothing has changed: version 1.0.0"), "{:?}", texts());
+    calls();
+    click("Try Again");
+    assert_eq!(calls(), ["install"]);
+    set("state = 'failed', step = 'verify'");
+    run(0.5);
+    click("Close");
+
+    // Too old to play online: the multiplayer screen isn't opened.
+    set("state = 'available', minimum = '1.1.0', minimumReason = 'It desyncs.'");
+    vm.lua().load("import('/lua/ui/menus/main.lua').MenuShow()").exec().unwrap();
+    run(4.0);
+    vm.lua().load("import('/lua/ui/menus/main.lua').ButtonLAN()").exec().unwrap();
+    run(3.0);
+    assert!(shows("Online games need version 1.1.0 or newer") && shows("It desyncs.") && !shows("LAN/IP Connect"), "{:?}", texts());
+    click("Play Offline");
+    set("minimum = false");
+    vm.lua().load("Status.minimum = nil import('/lua/ui/menus/main.lua').ButtonLAN()").exec().unwrap();
+    run(3.0);
+    assert!(shows("LAN/IP Connect"), "{:?}", texts());
+
+    // Going back asks first.
+    set("state = 'current'");
+    vm.lua().load("Saved.previous = '0.9.0' import('/lua/ui/menus/updater.lua').Open()").exec().unwrap();
+    run(0.5);
+    assert!(shows("Version 1.0.0 is the newest") && shows("Restore point: version 0.9.0"), "{:?}", texts());
+    calls();
+    click("Roll Back");
+    assert!(shows("Go back to version 0.9.0?"));
+    assert_eq!(calls(), Vec::<String>::new());
+    click("Cancel");
+    assert_eq!(calls(), Vec::<String>::new());
+}
+
 /// LOUD (Git-LOUD checked out in the game folder, docs/guides/running.md):
 /// the same, with LOUD's main menu and profile dialog. Skipped without it.
 #[test]
