@@ -71,6 +71,7 @@ The VFS mounts the game's `.scd` archives and FAF's `.nx2` patches. FAF's Lua is
 | `src/audio/` | Sound |
 | `src/net/` | Networking and lockstep |
 | `src/install.rs` | Finding the game and FAF folders |
+| `src/update/` | The updater: newer releases, restore points, rollback ([updating.md](../guides/updating.md)) |
 | `src/weapon_audit.rs`, `src/audit.rs` | The engagement audits run by the tests |
 | `benches/` | Criterion benchmarks |
 | `tests/` | Integration tests and their fixtures: scenario scripts (`tests/scenarios/`), goldens, keyframes, API surface, the test vault |

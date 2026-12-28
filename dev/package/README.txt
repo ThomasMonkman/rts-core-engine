@@ -85,6 +85,20 @@ and choose Open, as for the app) and .sh on Linux. From a terminal it's
 --game-type faf, faf-coop-campaigns, base or loud.
 
 
+Updates
+-------
+The main menu offers new versions when there are any (Options, Interface,
+Check for Updates turns that off; Extras, Updates looks right away). The version
+you had is kept in the "updates" folder: Extras, Updates, Roll Back goes back
+to it. If the program doesn't start any more, do it from a terminal in this
+folder:
+
+    rts-core-engine --rollback      back to the version before
+    rts-core-engine --update        on to the newest one
+
+What an update did is in update.log, beside game.log.
+
+
 Where things are
 ----------------
 The log, game.log, is written beside rts-core-engine.exe (macOS: beside

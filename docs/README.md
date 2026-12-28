@@ -11,6 +11,7 @@ New here? Read [CONTRIBUTING.md](../CONTRIBUTING.md) first, then [the architectu
 | [lua-api-types.md](guides/lua-api-types.md) | Adding engine APIs: `lua_fn!`, `lua_method!`, `callbacks!`, typed tables and enums, the `--dump-api` Luau/EmmyLua output |
 | [benchmarks.md](guides/benchmarks.md) | Running the benches and comparing a change against a baseline; whole-game timing runs |
 | [packaging.md](guides/packaging.md) | Shipping builds: how the game and FAF folders are found, what's built into the binary, the package scripts |
+| [updating.md](guides/updating.md) | The installers and the built-in updater: the steps, restore points and rollback, requiring an update to play online |
 | [audits.md](guides/audits.md) | The scripts that find missing APIs, callbacks, blueprint fields and weapon failures, and how to re-run them |
 | [debugging-lua.md](guides/debugging-lua.md) | Debugging the game's Lua in VS Code: breakpoints, stepping, the stack and variables (`--lua-debug`) |
 | [probing.md](guides/probing.md) | Running the same script in the real game and ours to compare behaviour (needs Windows and FAF) |
