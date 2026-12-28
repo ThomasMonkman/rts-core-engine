@@ -52,7 +52,7 @@ are read as moho reads them: Windows paths and wildcards in `mount_dir` work on 
 else `Git-LOUD/bin/SupComDataPath.lua`, with the game folder as the vault unless `--vault` is given).
 `--game-type faf-coop-campaigns` searches for FAF as usual, then runs the FAF client's `bin/init_coop.lua` beside the
 `init_faf.lua` it found (the FAF client writes it when it first starts a Co-op game): FAF's co-op mod,
-whose campaign missions are picked in the skirmish lobby. `--game-type faf` is the usual search. It can't be given with `--fa` / `--init`, and an init file it
+whose campaigns the main menu's Campaign button lists ([coop-campaigns.md](coop-campaigns.md)). `--game-type faf` is the usual search. It can't be given with `--fa` / `--init`, and an init file it
 finds isn't saved to `settings.ini`. If it isn't there, a dialog (windowed) or the log (headless)
 names the files it looked for, and the program stops. Under FAF, the campaign briefing's Launch
 button (which FAF turns off) says to use `--game-type base` or `faf-coop-campaigns` (an engine hook,
