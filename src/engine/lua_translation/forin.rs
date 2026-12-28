@@ -20,7 +20,7 @@ const CLOSE: &str = ")";
 
 pub fn rewrite(source: &str) -> String {
     // Cheap pre-filter: no generic for loops at all.
-    if !source.contains(" in ") {
+    if ![" in ", " in(", " in{"].iter().any(|i| source.contains(i)) {
         return source.to_owned();
     }
     match token_spans(source) {
@@ -162,6 +162,10 @@ pub(super) fn splice(source: &str, mut spans: Vec<(usize, usize)>) -> String {
     for (start, end) in spans {
         let (start, end) = trim_span(source, start, end);
         out.push_str(&source[last..start]);
+        // `in(t)`: the name put in front must not run into the `in`.
+        if out.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            out.push(' ');
+        }
         out.push_str(OPEN);
         out.push_str(&source[start..end]);
         out.push_str(CLOSE);
@@ -235,6 +239,16 @@ mod tests {
         assert_eq!(rewrite("for k, v in next, t do end"), "for k, v in next, t do end");
     }
 
+    /// Without a space after `in` or before `do`: FAF's co-op mission
+    /// `SCCA_Coop_E02` has `for j, Truck in(ScenarioInfo.TruckList) do`.
+    #[test]
+    fn in_against_a_bracket_stays_apart_from_the_wrapper() {
+        assert_eq!(rewrite("for k, v in(t) do end"), "for k, v in __forin((t)) do end");
+        assert_eq!(rewrite("for k in{1, 2}do end"), "for k in __forin({1, 2})do end");
+        assert_eq!(rewrite_ast("for k, v in(t) do end"), rewrite("for k, v in(t) do end"));
+        assert_eq!(run("local n = 0 for _, v in({ 1, 2, 3 })do n = n + v end return tostring(n)"), "6");
+    }
+
     /// The token scan wraps exactly what the full parse does, over the
     /// expression shapes that decide it.
     #[test]
@@ -248,6 +262,7 @@ mod tests {
             "for k, v in f 's' do end",
             "for k, v in f[[s]] do end",
             "for k, v in (t) do end",
+            "for k, v in(t)do end",
             "for k, v in (f)() do end",
             "for k, v in f() or {} do end",
             "for k, v in a .. b do end",
