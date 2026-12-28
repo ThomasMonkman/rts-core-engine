@@ -23,6 +23,12 @@ use crate::engine::vfs::{MountPoint, Vfs, normalise};
 /// Where FAF's vault serves maps.
 pub const CONTENT_URL: &str = "https://content.faforever.com/maps/";
 
+/// What errors call the vault.
+const VAULT: &str = "FAF's map vault";
+
+/// Why a map the vault hasn't got can't be downloaded.
+pub(super) const NOT_IN_VAULT: &str = "it isn't in FAF's map vault";
+
 /// Where maps are downloaded from: [`CONTENT_URL`], or `RTS_MAP_VAULT_URL`
 /// (a mirror, or a local server in tests).
 fn vault_url() -> String {
@@ -59,15 +65,30 @@ pub fn start(scenario: &str, vfs: Arc<RwLock<Vfs>>) -> Option<Status> {
     let job_folder = folder.clone();
     Some(DOWNLOADS.start(&folder, "map-download", move || {
         let folder = job_folder;
-        let result = download(&folder, &maps_dir, |received, total| DOWNLOADS.set(&folder, Status::Downloading { received, total })).and_then(|dest| {
-            vfs.write().unwrap().mount_folder(MountPoint { source: dest, mountpoint: format!("/maps/{folder}") }).map_err(|e| format!("couldn't mount it: {e}"))
-        });
-        match &result {
-            Ok(()) => tracing::info!(map = %folder, "map download: mounted"),
-            Err(reason) => tracing::warn!(map = %folder, "map download failed: {reason}"),
-        }
-        result
+        fetch_and_mount(&folder, &maps_dir, &vfs, |received, total| DOWNLOADS.set(&folder, Status::Downloading { received, total }))
     }))
+}
+
+/// The folder downloaded maps go in ([`set_maps_dir`]).
+pub(super) fn maps_dir() -> Option<PathBuf> {
+    DOWNLOADS.dir()
+}
+
+/// Whether the vault has the map `folder` (`name.vNNNN`).
+pub(super) fn in_vault(folder: &str) -> Result<bool, String> {
+    vault::exists(&format!("{}{folder}.zip", vault_url()), VAULT)
+}
+
+/// Downloads the map `folder` into `maps_dir` and mounts it at
+/// `/maps/<folder>`, calling `progress(received, total)` as it comes.
+pub(super) fn fetch_and_mount(folder: &str, maps_dir: &Path, vfs: &RwLock<Vfs>, progress: impl FnMut(u64, Option<u64>)) -> Result<(), String> {
+    let result = download(folder, maps_dir, progress)
+        .and_then(|dest| vfs.write().unwrap().mount_folder(MountPoint { source: dest, mountpoint: format!("/maps/{folder}") }).map_err(|e| format!("couldn't mount it: {e}")));
+    match &result {
+        Ok(()) => tracing::info!(map = %folder, "map download: mounted"),
+        Err(reason) => tracing::warn!(map = %folder, "map download failed: {reason}"),
+    }
+    result
 }
 
 /// How the download of `scenario`'s map is going; `None` if it hasn't started.
@@ -90,8 +111,8 @@ fn download(folder: &str, maps_dir: &Path, progress: impl FnMut(u64, Option<u64>
 }
 
 fn fetch(url: &str, progress: impl FnMut(u64, Option<u64>)) -> Result<Vec<u8>, String> {
-    vault::fetch(url, "FAF's map vault", progress).map_err(|e| match e {
-        FetchError::NotFound => "it isn't in FAF's map vault".to_owned(),
+    vault::fetch(url, VAULT, progress).map_err(|e| match e {
+        FetchError::NotFound => NOT_IN_VAULT.to_owned(),
         FetchError::Failed(reason) => reason,
     })
 }

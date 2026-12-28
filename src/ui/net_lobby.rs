@@ -56,7 +56,8 @@ struct PingGridEntry {
     path: String,
 }
 
-/// How a map's download from FAF's vault is going (`__map_download`).
+/// How a map's download from FAF's vault is going (`__map_download`,
+/// `__coop_mission_download`).
 #[derive(crate::lua_api::LuaTable)]
 #[allow(dead_code)]
 #[lua(name = "EngineMapDownload", write_only)]
@@ -69,6 +70,26 @@ struct MapDownloadData {
     total: Option<f64>,
     /// Why it failed (failed).
     reason: Option<String>,
+}
+
+/// A map download's status as Lua gets it.
+fn map_download_data(lua: &Lua, status: Option<crate::net::map_download::Status>) -> LuaResult<Option<Shaped<MapDownloadData>>> {
+    use crate::net::map_download::Status;
+    let Some(status) = status else { return Ok(None) };
+    let out = lua.create_table_with_capacity(0, 3)?;
+    match status {
+        Status::Downloading { received, total } => {
+            out.set("state", "downloading")?;
+            out.set("received", received as f64)?;
+            out.set("total", total.map(|t| t as f64))?;
+        }
+        Status::Done => out.set("state", "done")?,
+        Status::Failed(reason) => {
+            out.set("state", "failed")?;
+            out.set("reason", reason)?;
+        }
+    }
+    Ok(Some(Shaped::new(out)))
 }
 
 /// How the download of one of the host's game mods from FAF's vault is
@@ -384,7 +405,7 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
         /// it before the download would hide the downloaded map from the lobby.
         #[lua(internal)]
         __map_download = |lua, scenario: String| {
-            use crate::net::map_download::{self, Status};
+            use crate::net::map_download;
             let status = match map_download::status(&scenario) {
                 Some(status) => Some(status),
                 None => {
@@ -395,22 +416,24 @@ pub fn register(lua: &Lua) -> LuaResult<()> {
                     map_download::start(&scenario, vfs)
                 }
             };
-            let Some(status) = status else { return Ok(None) };
-            let out = lua.create_table_with_capacity(0, 3)?;
-            match status {
-                Status::Downloading { received, total } => {
-                    out.set("state", "downloading")?;
-                    out.set("received", received as f64)?;
-                    out.set("total", total.map(|t| t as f64))?;
-                }
-                Status::Done => out.set("state", "done")?,
-                Status::Failed(reason) => {
-                    out.set("state", "failed")?;
-                    out.set("reason", reason)?;
-                }
-            }
-            Ok(Some(Shaped::<MapDownloadData>::new(out)))
+            map_download_data(lua, status)
         })?;
+    lua_fn!(lua, global,
+        /// Downloads the co-op mission `mission` (its map folder without the
+        /// version, `SCCA_Coop_E01`) from FAF's vault: the newest version from
+        /// `version` up (`net::coop_missions`). Says how it is going, as
+        /// `__coop_mission_status` does from then on; nil when it can't be
+        /// downloaded. One that failed starts again.
+        #[lua(internal)]
+        __coop_mission_download = |lua, (mission, version): (String, u32)| {
+            let Some(vfs) = lua.app_data_ref::<Arc<std::sync::RwLock<crate::engine::vfs::Vfs>>>().map(|v| v.clone()) else { return Ok(None) };
+            map_download_data(lua, crate::net::coop_missions::start(&mission, version, vfs))
+        })?;
+    lua_fn!(lua, global,
+        /// How `mission`'s download (`__coop_mission_download`) is going; nil
+        /// when it hasn't started this run.
+        #[lua(internal)]
+        __coop_mission_status = |lua, mission: String| map_download_data(lua, crate::net::coop_missions::status(&mission)))?;
     lua_fn!(lua, global,
         /// Downloads the host's game sim mod `uid` from FAF's vault when we
         /// don't have it, unless that has started already

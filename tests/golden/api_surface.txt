@@ -1249,6 +1249,8 @@ user __bit_or luau
 user __bit_shl luau
 user __bit_shr luau
 user __bit_xor luau
+user __coop_mission_download native
+user __coop_mission_status native
 user __disc_close native
 user __disc_count native
 user __disc_open native
