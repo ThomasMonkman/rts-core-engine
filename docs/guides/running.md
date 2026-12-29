@@ -487,6 +487,8 @@ switches through `GetCommandLineArg` ([networking.md](../architecture/networking
 | `--gpu-passes` | log each render pass's GPU time every 120 frames ([rendering.md](../architecture/rendering.md#gpu-time-per-pass---gpu-passes)) |
 | `--no-audio` | no sound output (use it for test runs); headless runs never open a device |
 | `--audio-dump <wav>` | write the first 20 s of the mix to a WAV ([audio.md](../architecture/audio.md)) |
+| `--update` | download the newest release over this copy and exit ([updating.md](updating.md)) |
+| `--rollback` | go back to the version the last update replaced, and exit |
 | `--vfs-dump [file]` | write every mounted game file path to `file` (default `vfs_dump.txt`) |
 
 ### Exit codes

@@ -14,7 +14,17 @@ A blog style posting of the progress can be found [HERE](https://forum.faforever
 
 ## Just get me running
 
-To just get playing, download the latest ![release here](https://github.com/ThomasMonkman/rts-core-engine/releases)
+**Windows**: download and double-click [install-windows.bat](https://github.com/ThomasMonkman/rts-core-engine/releases/latest/download/install-windows.bat).
+
+**Linux and macOS**: in a terminal,
+
+```sh
+curl -fsSL https://github.com/ThomasMonkman/rts-core-engine/releases/latest/download/install.sh | sh
+```
+
+Or unpack the download for your system from the [releases page](https://github.com/ThomasMonkman/rts-core-engine/releases) anywhere you like.
+
+New versions are offered in the main menu, and you can [go back](docs/guides/updating.md) if one doesn't work for you.
 
 If you have faf installed it will auto pick up your maps and mods.
 

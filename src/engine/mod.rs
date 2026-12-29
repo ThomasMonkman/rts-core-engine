@@ -1042,8 +1042,13 @@ fn build_game_files(mount_points: Vec<MountPoint>, hook_paths: Vec<String>) -> L
     let translate: vfs::Transform = Arc::new(lua_translation::translate_bytes);
     vfs.register_transform("lua", translate.clone());
     vfs.register_transform("bp", translate);
-    // The main menu's Model Viewer entry.
-    vfs.register_patch(model_viewer::MENU, Arc::new(model_viewer::add_menu_entry));
+    // The main menu's Model Viewer entry, and on FAF's code (whose controls
+    // its dialogs use) the updater's over it.
+    let updates = code.engine_hooks();
+    vfs.register_patch(model_viewer::MENU, Arc::new(move |source: &[u8]| {
+        let menu = model_viewer::add_menu_entry(source);
+        if updates { model_viewer::add_extras_entry(&menu, UPDATES_ENTRY) } else { menu }
+    }));
     let vfs = Arc::new(RwLock::new(vfs));
 
     let tree = {
@@ -1173,6 +1178,18 @@ fn init_vault(lua: &Lua) -> PathBuf {
     }
 }
 
+/// The Extras menu's Updates (`/lua/ui/menus/updater.lua`), written into the
+/// menu's own script: it uses that script's locals as its neighbours do.
+const UPDATES_ENTRY: &str = "        {
+            name = '<LOC update_0062>Updates',
+            action = function()
+                MenuHide(function()
+                    import('/lua/ui/menus/updater.lua').Open(function() MenuShow() SetEscapeHandle(ButtonBack) end)
+                end)
+            end,
+        },
+";
+
 /// The engine's replacements for FAF files, built into the binary and
 /// mounted ahead of everything else.
 /// Files under [`ENGINE_HOOK`] are the engine's own hooks, applied after
@@ -1181,6 +1198,9 @@ pub(crate) const LUA_OVERRIDES: &[(&str, &[u8])] = &[
     ("/engine_hook/lua/gamecolors.lua", include_bytes!("../lua_overrides/engine_hook/lua/gamecolors.lua")),
     ("/engine_hook/lua/ui/lobby/lobby.lua", include_bytes!("../lua_overrides/engine_hook/lua/ui/lobby/lobby.lua")),
     ("/engine_hook/lua/ui/lobby/lobbycomm.lua", include_bytes!("../lua_overrides/engine_hook/lua/ui/lobby/lobbycomm.lua")),
+    // The updater's dialogs over the main menu.
+    ("/lua/ui/menus/updater.lua", include_bytes!("../lua_overrides/lua/ui/menus/updater.lua")),
+    ("/engine_hook/lua/ui/lobby/gameselect.lua", include_bytes!("../lua_overrides/engine_hook/lua/ui/lobby/gameselect.lua")),
     // Picture-in-picture popups.
     ("/lua/sim/pip.lua", include_bytes!("../lua_overrides/lua/sim/pip.lua")),
     ("/lua/ui/game/pip.lua", include_bytes!("../lua_overrides/lua/ui/game/pip.lua")),

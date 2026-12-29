@@ -308,7 +308,7 @@ pub fn mismatch(ours: &str, theirs: &str) -> String {
     };
     let ((our_engine, our_faf), (their_engine, their_faf)) = (parts(ours), parts(theirs));
     let why = if our_engine != their_engine {
-        "The engine builds differ: everyone needs the same download of the engine."
+        "The engine builds differ: everyone needs the same version of the engine. The main menu's Extras has Updates, which gets the newest."
     } else if our_faf != their_faf {
         "The FAF versions differ: everyone needs the same FAF version (and the same kind: the FAF client's, or the same download of github.com/FAForever/fa)."
     } else {

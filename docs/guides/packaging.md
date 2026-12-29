@@ -266,7 +266,11 @@ The workflow is `.github/workflows/release.yml`.
 - **A `v*` tag** builds the same and then creates a GitHub release for that tag holding the Linux
   and Windows archives (x64 and arm64) and the Lua API zip (add the macOS zip by hand, above), with notes generated from the merged PRs. To cut one, from an up-to-date `main`:
   `git tag v0.1.0 && git push origin v0.1.0`.
-- A tag with a `-` in it (`v0.2.0-rc1`) is published as a **prerelease**.
+- A tag with a `-` in it (`v0.2.0-rc1`) is published as a **prerelease**. The updater never offers one.
+- A release also gets the installers (`install.sh`, `install.ps1`, `install-windows.bat`) and
+  `update-policy.json`, straight from `dev/package/`. Players' copies find the release, and their
+  file in it, by the names above: renaming an archive cuts older versions off from updating
+  ([updating.md](updating.md)).
 
 The builds are unsigned as before (macOS ad-hoc). Each leg installs cargo-about (pinned) and
 regenerates `THIRD-PARTY-LICENSES.txt`, so nothing needs regenerating before tagging.

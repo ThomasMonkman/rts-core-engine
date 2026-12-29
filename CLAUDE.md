@@ -33,6 +33,7 @@ A from-scratch reimplementation of the Supreme Commander: Forged Alliance engine
 | `docs/guides/lua-api-types.md` | The typed Lua API: registering functions/methods/callbacks (`lua_fn!`, `lua_method!`, `callbacks!`), typed tables/enums, `--dump-api` Luau/EmmyLua output, the checks |
 | `docs/guides/benchmarks.md` | Running the criterion benches, comparing against a saved `develop` baseline, whole-game timing runs |
 | `docs/guides/packaging.md` | Shipping builds to players: how the FAF / game folders are found (`src/install.rs`), what's built into the binary, the Windows / macOS package scripts |
+| `docs/guides/updating.md` | The installers and the built-in updater (`src/update/`, `ui/updater.rs`, `/lua/ui/menus/updater.lua`): the steps, restore points, rollback, forcing an update (`dev/package/update-policy.json`), trying it against a local server |
 | `docs/guides/mod-shaders.md` | Mods' own mesh shaders (`shaders/mesh/<Technique>.wesl`, `render/mod_shaders.rs`): what a mod provides, what it can import, limits, the example mod |
 | `docs/architecture/game-start-sequence.md` | Game start-up sequence |
 | `docs/architecture/lua-bridge.md` | Lua/mlua integration, SupCom Lua → Luau translation, the single script-loading path (never `lua.load` game source directly), import, coroutines, callbacks |

@@ -8,7 +8,7 @@ mod bench;
 mod cli;
 mod render;
 
-use rts_core_engine::{audio, debug_ui, engine, install};
+use rts_core_engine::{audio, debug_ui, engine, install, update};
 
 use debug_ui::DebugUiState;
 use std::sync::{Arc, Mutex};
@@ -87,7 +87,7 @@ fn ask_for_install(overrides: &install::Overrides, mut missing: Box<install::Mis
 
 /// Our own log targets: the library crate, this binary and the custom
 /// targets the code logs under. They keep TRACE.
-const OWN_TARGETS: &[&str] = &["rts_core_engine", "engine", "lua", "graphics", "gpu_passes", "panic"];
+const OWN_TARGETS: &[&str] = &["rts_core_engine", "engine", "lua", "graphics", "gpu_passes", "panic", "update"];
 
 /// The log filter: TRACE for our own targets, WARN for every other crate.
 /// Dependencies log per event-loop wake or per packet at TRACE (calloop and
@@ -114,6 +114,18 @@ fn main() -> std::process::ExitCode {
     if cli.license {
         print!("{}", cli::LICENSE);
         return std::process::ExitCode::SUCCESS;
+    }
+    if cli.update || cli.rollback {
+        return match if cli.update { update::run_update() } else { update::run_rollback() } {
+            Ok(done) => {
+                println!("{done}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{} failed: {e}", if cli.update { "--update" } else { "--rollback" });
+                std::process::ExitCode::FAILURE
+            }
+        };
     }
     // Before anything asks for a graphics adapter.
     rts_core_engine::hardware::choose_gpu_backend(cli.gpu_backend.and_then(|c| c.0));
@@ -263,6 +275,13 @@ fn main() -> std::process::ExitCode {
     tracing::info!(args = ?std::env::args_os().collect::<Vec<_>>(), %cwd, "launched");
     if !cli.ignored_moho_args.is_empty() {
         tracing::info!("ignored the game's command-line switches: {}", cli.ignored_moho_args.join(" "));
+    }
+    // An update that was cut short or never worked, before anything of the
+    // game's is needed. (Not under the FAF client, nor when nobody looks.)
+    if !cli.headless && cli.gpgnet.is_none() && !cli.audit_table && cli.screenshot.is_none()
+        && update::startup(&log_path, !cli.session && cli.audit_test.is_none())
+    {
+        return std::process::ExitCode::SUCCESS;
     }
     // Launched by the FAF client: its control connection, from the start
     // (moho says `GameState Idle` as it comes up).
@@ -716,6 +735,12 @@ fn main() -> std::process::ExitCode {
     };
     render::run(collector, debug_ui, snapshots, request, control, options);
     close_gpgnet();
+    // The updater put another version in place.
+    if let Some(next) = update::take_relaunch()
+        && !update::hand_over(next)
+    {
+        return std::process::ExitCode::FAILURE;
+    }
     std::process::ExitCode::SUCCESS
 }
 
@@ -847,7 +872,7 @@ mod tests {
             assert!(!f.would_enable(noisy, &Level::INFO), "{noisy} at INFO should be off");
             assert!(f.would_enable(noisy, &Level::WARN), "{noisy} at WARN should stay on");
         }
-        for own in ["rts_core_engine::sim::tick", "rts_core_engine", "engine", "lua", "graphics", "gpu_passes", "panic"] {
+        for own in ["rts_core_engine::sim::tick", "rts_core_engine", "engine", "lua", "graphics", "gpu_passes", "panic", "update"] {
             assert!(f.would_enable(own, &Level::TRACE), "{own} at TRACE should be on");
         }
     }

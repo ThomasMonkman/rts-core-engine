@@ -4,6 +4,7 @@
 -- again), the user layer's SetupUI (skin, layout, cursor), then FAF's
 -- StartFrontEndUI (menus/main.lua, unchanged). Esc reaches FAF's escape
 -- handlers through the key map's `escape` action.
+local engineHooks = ... -- on FAF's code (`GameCode::engine_hooks`)
 IN_AddKeyMapTable(import('/lua/keymap/keymapper.lua').GetKeyMappings())
 local uimain = import('/lua/ui/uimain.lua')
 uimain.SetupUI()
@@ -60,4 +61,15 @@ if GpgNetActive() then
     ForkThread(gpgnetLobby)
 else
     uimain.StartFrontEndUI()
+    -- The updater: a newer version, or what came of the last update. Its
+    -- dialogs are FAF's; on other game code it only hears that this
+    -- version works.
+    ForkThread(function()
+        if engineHooks then
+            import('/lua/ui/menus/updater.lua').Start()
+        else
+            WaitSeconds(2)
+            __update_ready()
+        end
+    end)
 end

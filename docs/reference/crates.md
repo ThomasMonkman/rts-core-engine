@@ -23,7 +23,8 @@ Every dependency in `Cargo.toml` and what it's for. Keep this in step when addin
 ## Files and assets
 | Crate | Purpose |
 |---|---|
-| `zip` | `.scd` / `.nx2` archives (they're plain zip files) |
+| `zip` | `.scd` / `.nx2` archives (they're plain zip files), and the updater's Windows and macOS downloads |
+| `tar`, `flate2` | The updater's Linux downloads (`src/update/apply.rs`). `zip` already uses `flate2` |
 | `zstd` | `.zst` files in folder mounts (the audit map in `tests/vault`) |
 | `memmap2` | Memory-mapped sound banks (streamed banks page in as they play) |
 | `walkdir` | Walking folder mounts and sound folders |
@@ -64,7 +65,8 @@ Every dependency in `Cargo.toml` and what it's for. Keep this in step when addin
 | `tokio` | The async runtime iroh needs, kept on the network thread (the sim stays synchronous) |
 | `bytes` | Packet buffers for iroh |
 | `data-encoding` | Base32 for join codes, and encoding in replay files |
-| `reqwest`, `rustls` | Downloading a host's map from FAF's vault in the lobby, over the same TLS as iroh |
+| `reqwest`, `rustls` | Downloading a host's map from FAF's vault in the lobby, and new versions from GitHub, over the same TLS as iroh |
+| `semver` | Comparing releases' versions (`src/update/release.rs`) |
 
 ## Logging, profiling and the CLI
 | Crate | Purpose |

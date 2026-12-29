@@ -1303,6 +1303,17 @@ user __net_port native
 user __net_send native
 user __net_session_clients native
 user __pow luau
+user __update_asked native
+user __update_automatic native
+user __update_cancel native
+user __update_check native
+user __update_install native
+user __update_ready native
+user __update_restart native
+user __update_rollback native
+user __update_saved native
+user __update_skip native
+user __update_status native
 user _c_CreateCursor native
 user _c_CreateDecal native
 user _c_CreatePathDebugger native

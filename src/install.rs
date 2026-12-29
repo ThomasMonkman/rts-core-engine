@@ -404,7 +404,7 @@ fn game_candidates(saved: Option<PathBuf>, init: Option<&Path>) -> Vec<(&'static
 
 /// The folders the executable sits in: its own, and on macOS the folder
 /// holding its `.app` bundle.
-fn exe_dirs() -> Vec<PathBuf> {
+pub(crate) fn exe_dirs() -> Vec<PathBuf> {
     let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) else { return vec![] };
     let app = dir.ancestors().nth(2).filter(|a| a.extension().is_some_and(|e| e == "app")).and_then(|a| a.parent()).map(Path::to_path_buf);
     std::iter::once(dir).chain(app).collect()
