@@ -5,6 +5,7 @@
 use rts_core_engine::engine::snapshot::ViewKind;
 
 use crate::render::camera::SCALE_LOD;
+use crate::render::pointer::{EdgePan, LockWhen};
 use crate::render::world::World;
 use crate::render::state::RenderState;
 
@@ -151,11 +152,37 @@ pub fn run(s: &mut RenderState, line: &str) {
                 s.settings.bloom_blur = v.clamp(0.0, 10.0);
             }
         }
-        // The Video options' Lock Fullscreen Cursor To Window.
+        // The engine's own: the two Lock ... Cursor To Window rows.
+        "eng_lockfullscreencursor" => {
+            if let Some(when) = LockWhen::from_console(rest) {
+                s.pointer.lock_fullscreen = when;
+            }
+        }
+        "eng_lockwindowedcursor" => {
+            if let Some(when) = LockWhen::from_console(rest) {
+                s.pointer.lock_windowed = when;
+            }
+        }
+        // The original's Lock Fullscreen Cursor To Window: on holds it in the menus too.
         "sc_togglecursorclip" => {
             if let Some(on) = console_bool(rest) {
-                s.cursor_clip = on;
-                s.apply_cursor_clip();
+                s.pointer.lock_fullscreen = if on { LockWhen::Always } else { LockWhen::Off };
+            }
+        }
+        // The Gameplay options' camera controls.
+        "ui_screenedgescrollview" => {
+            if let Some(edge_pan) = EdgePan::from_console(rest) {
+                s.pointer.edge_pan = edge_pan;
+            }
+        }
+        "ui_keyboardpanspeed" => {
+            if let Some(v) = rest.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0) {
+                s.pan_speed = v;
+            }
+        }
+        "ui_keyboardpanacceleratemultiplier" => {
+            if let Some(v) = rest.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0) {
+                s.pan_accelerate = v;
             }
         }
         // The Video options' Shadow Resolution.
@@ -304,15 +331,18 @@ pub fn run(s: &mut RenderState, line: &str) {
 
 /// Options applied at start as the command their setter sends on a change:
 /// the Video ones FAF's setters skip at start (moho reads them from the
-/// profile when it makes the device), and Interface ones moho's start-up
-/// `optionslogic.Apply(true)` sends (strategic icons); the profile key and
-/// the command.
+/// profile when it makes the device), and Interface and Gameplay ones moho's
+/// start-up `optionslogic.Apply(true)` sends (strategic icons, the camera
+/// controls); the profile key and the command.
 const PROFILE_AT_START: &[(&str, &str)] = &[
     ("antialiasing", "SC_AntiAliasingSamples"),
     ("vsync", "SC_VerticalSync"),
     ("frametime", "sc_FrameTimeClamp"),
     ("strat_icons_always_on", "ui_AlwaysRenderStrategicIcons"),
     ("strat_icon_scale", "ui_StrategicIconScale"),
+    ("screen_edge_pans_main_view", "ui_ScreenEdgeScrollView"),
+    ("keyboard_pan_speed", "ui_KeyboardPanSpeed"),
+    ("keyboard_pan_accelerate_multiplier", "ui_KeyboardPanAccelerateMultiplier"),
 ];
 
 /// Interface options moho reads from the profile itself: their FAF setters
@@ -568,7 +598,7 @@ fn set_or_toggle(current: bool, rest: &str) -> bool {
     }
 }
 
-fn console_bool(v: &str) -> Option<bool> {
+pub(super) fn console_bool(v: &str) -> Option<bool> {
     match v.to_ascii_lowercase().as_str() {
         "true" | "1" | "on" => Some(true),
         "false" | "0" | "off" => Some(false),

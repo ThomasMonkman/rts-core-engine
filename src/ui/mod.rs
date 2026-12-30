@@ -2895,6 +2895,16 @@ impl UserVm {
         Ok(Some(ids))
     }
 
+    /// Whether a pop-up takes all input.
+    pub fn modal_open(&self) -> bool {
+        controls::modal_open(&self.lua)
+    }
+
+    /// Whether the world view showing `camera` has its input locked.
+    pub fn camera_input_locked(&self, camera: &str) -> bool {
+        controls::camera_input_locked(&self.lua, camera)
+    }
+
     /// Is (x, y) over the interface (a control other than a world view)?
     pub fn hit_interface(&self, x: f32, y: f32) -> LuaResult<bool> {
         controls::over_interface(&self.lua, x, y)
