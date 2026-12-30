@@ -33,8 +33,10 @@ use super::frame_compute::MAIN_LIST;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// The terrain's level of detail: the coarsest whose cells are at most this
-/// many pixels across at the camera's target.
-const TERRAIN_LOD_PIXELS: f32 = 3.0;
+/// many pixels across at the camera's target. Below about 3 pixels a GPU
+/// spends more on the triangles than on what they show; at 8, ridge lines
+/// (lit by the mesh's own normals) turn jagged.
+const TERRAIN_LOD_PIXELS: f32 = 5.0;
 
 /// The terrain mesh: one vertex buffer, an index buffer per level of
 /// detail (every 1st, 2nd, 4th, 8th vertex; the same triangulation), each
@@ -1650,6 +1652,7 @@ impl Scene {
             let splats = std::mem::take(&mut self.pending_splats);
             self.map.lay_splats(device, queue, &splats, self.frame_game_seconds);
         }
+        self.map.expire_splats(self.frame_game_seconds);
         {
             let stage = &mut self.stage;
             stage.latest = self.latest.clone();
@@ -2765,6 +2768,14 @@ impl Scene {
         self.poll_terrain(device, queue);
     }
 
+    /// The water's quad, if any ground lies as low as its surface. A map can
+    /// ask for water and hold it all under the ground: it can't be seen
+    /// there, so it isn't drawn, nor is what it reflects and refracts. From
+    /// the ground as it is now: digging down to the water shows it.
+    pub(super) fn shown_water(&self) -> Option<&wgpu::Buffer> {
+        self.water.as_ref().filter(|w| self.height_range.0 <= w.1).map(|w| &w.0)
+    }
+
     fn upload_water(&mut self, device: &wgpu::Device, t: &TerrainView) {
         self.water = t.water.map(|y| {
             let (w, hh) = (t.width as f32, t.height as f32);
@@ -3059,7 +3070,8 @@ impl Scene {
             // The map's water refracts what's behind it (`water2.fx`'s
             // `RefractionSampler`): copy the frame so far and its depth,
             // then go on in another pass.
-            if self.water.is_some() && self.map.draws_water() && self.input.settings.fidelity >= 2 {
+            let water = self.shown_water();
+            if water.is_some() && self.map.draws_water() && self.input.settings.fidelity >= 2 {
                 drop(pass);
                 // What the water reflects: the opaque meshes, mirrored in
                 // its surface and clipped at it (`mesh.fx`'s `mirrored`).
@@ -3094,7 +3106,7 @@ impl Scene {
                 shown.bind(&mut pass);
                 pass.set_bind_group(0, &v.bind_group, &[]);
             }
-            if let Some((vb, _)) = &self.water {
+            if let Some(vb) = water {
                 let _s = rts_core_engine::prof_span!("draw water");
                 pass.timed_push("water");
                 if !self.map.draw_water(&mut pass, vb) {

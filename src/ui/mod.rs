@@ -52,6 +52,7 @@ use mlua::prelude::*;
 use crate::engine::api;
 use crate::lua_api::lua_fn;
 use crate::engine::lua::script_cache::ScriptCache;
+use crate::engine::sim::scheduler::Scheduler;
 use crate::engine::vfs::Vfs;
 use predicted::PredictedOrders;
 
@@ -115,6 +116,12 @@ pub struct UnitInfo {
     /// `DebugData::econ`): zeros for none, or for a unit whose economy the
     /// player doesn't see.
     pub econ: [f32; 6],
+    /// What it works on (`GetFocus`) and whether it's paused
+    /// (`GetIsPaused`), from the snapshot's `DebugData::jobs`: selected or
+    /// not, as moho replicates them. FAF's assist-to-upgrade reads an
+    /// unselected extractor's focus to leave one already upgrading alone.
+    pub focus: Option<u32>,
+    pub paused: bool,
     /// Selected units' details (`None`: not known).
     pub detail: Option<crate::engine::snapshot::UnitDetail>,
 }
@@ -135,6 +142,8 @@ impl UnitInfo {
             // (The view's -1 for none: the getter's 0.)
             shield: e.shield.max(0.0),
             econ: [0.0; 6],
+            focus: None,
+            paused: false,
             detail: None,
         }
     }
@@ -343,6 +352,8 @@ fn write_unit_basics(lua: &Lua, data: &LuaTable, u: &UnitInfo) -> LuaResult<(Lua
     };
     let [x, y, z] = u.position;
     UnitBasics { stamp, bp: &u.blueprint, army: u.army, health: u.health, max_health: u.max_health, build_rate: u.build_rate, build: u.build, x, y, z, work: u.work, shield: u.shield }.write_into(lua, &t)?;
+    t.raw_set("focus", u.focus)?;
+    t.raw_set("paused", u.paused)?;
     write_unit_econ(lua, &t, u.econ)?;
     Ok((t, fresh))
 }
@@ -568,6 +579,9 @@ struct GameSession;
 
 /// App data: the game's `SessionInit.lua` ran (it runs `UserSync.lua`).
 struct SessionInitRan;
+
+/// App data: the threads the interface had when its loading dialog started.
+struct WaitingThreads(Scheduler);
 
 /// The user-layer VM.
 pub struct UserVm {
@@ -1022,6 +1036,16 @@ impl UserVm {
     /// opening animation, which a campaign never runs. Set by the first
     /// `OnSync` afterwards, it left such a game's panels hidden for good.
     pub fn start_hud_with(&self, campaign_mode: bool) -> LuaResult<()> {
+        // moho's switch to the game's state: new root frames, so a loading
+        // dialog this VM showed goes, with its threads. The interface's clock
+        // starts here too: the engine waits on it for the opening animations.
+        if std::mem::take(&mut session::state(&self.lua).loading) {
+            controls::clear_frames(&self.lua, None)?;
+            self.lua.set_named_registry_value("user.time", 0.0)?;
+            if let Some(WaitingThreads(threads)) = self.lua.remove_app_data::<WaitingThreads>() {
+                self.lua.set_app_data(threads);
+            }
+        }
         if self.lua.app_data_ref::<SessionInitRan>().is_none() {
             self.lua.globals().get::<LuaFunction>("doscript")?.call::<()>("/lua/UserSync.lua")?;
         }
@@ -1032,8 +1056,55 @@ impl UserVm {
     /// (skin, layout, cursor), then `uimain.StartFrontEndUI()` (FAF's
     /// `menus/main.lua`).
     pub fn start_front_end(&self) -> LuaResult<()> {
+        self.run_front_end(false)
+    }
+
+    /// Starts the front end with the startup movies first, as moho does when
+    /// the command line names no session (exe 0x8ced67):
+    /// `uimain.StartSplashScreen()`. FAF's `splash.lua` goes on to the main
+    /// menu with `EngineStartFrontEndUI`.
+    pub fn start_splash_screens(&self) -> LuaResult<()> {
+        self.run_front_end(true)
+    }
+
+    fn run_front_end(&self, splash: bool) -> LuaResult<()> {
         session::state(&self.lua).ui_state = session::UiState::Frontend;
-        self.lua.load(include_str!("front_end.lua")).set_name("=[engine front end]").exec()
+        self.lua.load(include_str!("front_end.lua")).set_name("=[engine front end]").call::<()>(splash)?;
+        // (`movie.nologo`: the splash asked for the menu at once.)
+        self.take_front_end_request()
+    }
+
+    /// `EngineStartFrontEndUI`, if asked: the root frames are cleared, then
+    /// the main menu starts.
+    fn take_front_end_request(&self) -> LuaResult<()> {
+        if std::mem::take(&mut session::state(&self.lua).front_end_request) {
+            controls::clear_frames(&self.lua, None)?;
+            self.lua.load("import('/lua/ui/uimain.lua').StartFrontEndUI()").set_name("=[engine front end]").exec()?;
+        }
+        Ok(())
+    }
+
+    /// moho's session preload (exe 0x88bf1a..0x88bf41): every sound stops
+    /// (the menu's music too), new root frames, then the world provider's
+    /// loading dialog, and `WorldIsLoading` is true. The threads the interface
+    /// had wait for [`Self::start_hud_with`], which takes the dialog down (an
+    /// interface that launched a match never gets there, so they don't run on
+    /// over its destroyed controls).
+    pub fn start_loading_dialog(&self) -> LuaResult<()> {
+        // (Before the frames go: the menu's `OnDestroy` only fades its music.)
+        self.lua.globals().get::<LuaFunction>("StopAllSounds")?.call::<()>(())?;
+        controls::clear_frames(&self.lua, None)?;
+        if let Some(threads) = self.lua.remove_app_data::<Scheduler>() {
+            self.lua.set_app_data(WaitingThreads(threads));
+        }
+        self.lua.set_app_data(Scheduler::default());
+        session::state(&self.lua).loading = true;
+        self.lua.load(include_str!("loading.lua")).set_name("=[engine loading]").exec()
+    }
+
+    /// This interface is showing [`Self::start_loading_dialog`]'s dialog.
+    pub fn is_loading(&self) -> bool {
+        session::state(&self.lua).loading
     }
 
     /// A sim beat: the UI's clock moves to `tick`, its economy view is
@@ -2560,6 +2631,8 @@ impl UserVm {
         self.lua.set_app_data(world_draw::FrameDelta(dt));
         controls::on_frame(&self.lua, dt)?;
         movie::tick(&self.lua, dt)?;
+        // A splash movie that ended, or was skipped, asks for the main menu.
+        self.take_front_end_request()?;
         user_api::deliver_save_results(&self.lua)?;
         self.update_frame_rate(dt)?;
         engine_stats::update_cursor(&self.lua)?;
