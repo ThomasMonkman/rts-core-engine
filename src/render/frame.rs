@@ -1339,6 +1339,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
                     tracing::info!("front end started");
                     s.ui = Some(vm);
                     crate::render::console::apply_profile(s);
+                    s.ui_frame_at = std::time::Instant::now();
                 }
                 Err(e) => {
                     tracing::error!("front end failed to start: {e}");
@@ -1383,6 +1384,7 @@ fn update_ui(s: &mut RenderState, dt: f32) {
                 s.ui = Some(vm);
                 s.loading_ui = None;
                 crate::render::console::apply_profile(s);
+                s.ui_frame_at = std::time::Instant::now();
                 // Its first beat (the units) before its first frame: FAF's
                 // OnFirstUpdate zooms to the ACU (GetArmyAvatars).
                 s.ui_tick = u64::MAX;
@@ -2008,6 +2010,8 @@ fn update_ui(s: &mut RenderState, dt: f32) {
     }
     {
         let _s = rts_core_engine::prof_span!("interface frame (Lua)");
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(std::mem::replace(&mut s.ui_frame_at, now)).as_secs_f32();
         if let Err(e) = vm.frame(dt) {
             tracing::warn!("UI frame: {e}");
         }
@@ -3126,6 +3130,10 @@ pub fn render_frame(s: &mut RenderState) {
         let font = s.egui_ctx.fonts(|f| egui::epaint::ImageDelta::full(f.image(), egui::epaint::TextureAtlas::texture_options()));
         egui_textures.set.insert(0, (egui::TextureId::default(), font));
     }
+    // Frames wait on moho's movie library while a movie plays. Not in an
+    // uncapped bench, which measures the machine's frames.
+    let movie = !s.bench_uncapped && s.front_end && s.ui.as_ref().is_some_and(|vm| vm.movie_playing());
+    s.command_heads(|| crate::render::present::Command::Movie(movie));
     // The frame to the presenter: the snapshots, the input, the
     // interface's draw list, egui's output.
     let frame = crate::render::present::Frame {

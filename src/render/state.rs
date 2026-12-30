@@ -38,6 +38,10 @@ pub struct RenderState {
     pub snapshots: std::sync::mpsc::Receiver<crate::engine::snapshot::Snapshot>,
     pub input: Input,
     pub last_frame: std::time::Instant,
+    /// When the interface last had a frame, or finished starting: its delta
+    /// is the wall time since, however long, as moho's (the camera's, from
+    /// `last_frame`, is limited).
+    pub ui_frame_at: std::time::Instant,
     /// Smoothed real time between frames (seconds), for the FPS readout.
     pub frame_interval: f32,
     /// Recent frame intervals and sim tick times (ms), for the status
@@ -236,7 +240,8 @@ pub struct RenderState {
     /// picks among them).
     pub present_modes: Vec<wgpu::PresentMode>,
     /// FAF's Frametime option (`sc_FrameTimeClamp`): the shortest time a
-    /// frame takes (a frame rate cap; zero: none).
+    /// frame takes (a frame rate cap; zero: none). Starts at moho's
+    /// default ([`super::present::DEFAULT_MIN_FRAME`]).
     pub min_frame: std::time::Duration,
     /// FAF's Lock Fullscreen Cursor To Window option (`SC_ToggleCursorClip`).
     pub cursor_clip: bool,
@@ -297,7 +302,7 @@ pub struct RenderState {
     pub proxy: winit::event_loop::EventLoopProxy<super::app::UserEvent>,
     /// `--bench-window` without `--prefs`: the frame cap (and, unless
     /// `vsync` says, vsync) go off as the interface starts
-    /// (`console::apply_profile`).
+    /// (`console::apply_profile`), and movies don't hold frames to 60 Hz.
     pub bench_uncapped: bool,
     /// `--vsync on|off`, applied after the profile.
     pub force_vsync: Option<bool>,
@@ -652,6 +657,7 @@ impl RenderState {
             snapshots,
             input: Input { cursor: options.cursor, ..Input::default() },
             last_frame: std::time::Instant::now(),
+            ui_frame_at: std::time::Instant::now(),
             frame_interval: 1.0 / 60.0,
             frame_times: Percentiles::new(600),
             cpu_frame_ms: 0.0,
@@ -740,7 +746,7 @@ impl RenderState {
             os_cursors: Default::default(),
             prefs: options.prefs.clone(),
             present_modes,
-            min_frame: std::time::Duration::ZERO,
+            min_frame: super::present::DEFAULT_MIN_FRAME,
             cursor_clip: false,
             spinning: None,
             cam_free: false,
