@@ -53,7 +53,7 @@ methods.IsIdle = function(self)
     -- snapshot).
     if u.queue and u.queue[1] then
         if busy == nil then return false end
-        for _, s in __engine_selection or {} do
+        for _, s in rawget(_G, '__engine_selection') or {} do
             if s._id == self._id then return false end
         end
     end

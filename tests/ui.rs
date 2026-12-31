@@ -5032,3 +5032,66 @@ fn loading_dialog_plays_until_the_game_interface_starts() {
     assert!(!loading());
     assert!(!draws_movie(&vm), "the loading movie is gone");
 }
+
+/// A deselected unit with a cached predicted queue while `__engine_selection`
+/// is cleared (`nil`) must return `true` from `IsIdle()` without tripping
+/// FAF's strict `_G` metatable.
+#[test]
+fn is_idle_with_stale_queue_and_empty_selection() {
+    use rts_core_engine::engine::sim::command::CommandKind;
+    use rts_core_engine::engine::snapshot::{EntityView, Sighting, UnitDetail, ViewKind};
+    use rts_core_engine::ui::UnitInfo;
+    let Some(vm) = vm() else { return };
+    vm.start_hud().expect("game interface");
+    let tank = UnitInfo {
+        id: 8,
+        blueprint: "uel0201".into(),
+        army: 1,
+        health: 1.0,
+        max_health: 100.0,
+        build_rate: 0.0,
+        build: 1.0,
+        position: [400.0, 20.0, 610.0],
+        work: 0.0,
+        shield: 0.0,
+        econ: [0.0; 6],
+        focus: None,
+        paused: false,
+        detail: Some(UnitDetail {
+            id: 8,
+            commands: vec![(CommandKind::Move as u8, None, 0, [500.0, 20.0, 500.0])],
+            ..Default::default()
+        }),
+    };
+    vm.update_units(&[tank]).unwrap();
+    vm.lua().load("rawset(_G, '__engine_selection', nil)").exec().unwrap();
+    let view = EntityView {
+        id: 8,
+        kind: ViewKind::Unit,
+        army: 1,
+        position: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        center: [0.0; 3],
+        half: [1.0; 3],
+        health: 1.0,
+        max_health: 100.0,
+        build_rate: 0.0,
+        build: 1.0,
+        work: 0.0,
+        shield: -1.0,
+        fuel: -1.0,
+        blueprint: 0,
+        mesh: 0,
+        scale: [1.0; 3],
+        pose_start: 0,
+        pose_len: 0,
+        sighting: Sighting::Seen,
+        in_builder: false,
+        attached: false,
+        scroll: [0.0; 4],
+        order_flags: 0,
+    };
+    vm.set_world(rts_core_engine::ui::UiWorld::from_views(vec![view], vec!["uel0201".into()]));
+    let idle: bool = vm.lua().load("return __engine_unit(8):IsIdle()").eval().unwrap();
+    assert!(idle);
+}
