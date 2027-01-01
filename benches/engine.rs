@@ -2047,6 +2047,21 @@ fn transport(c: &mut Criterion) {
     g.finish();
 }
 
+/// Every busy unit's current command, as several sim passes look it up each
+/// tick: 63,000 units (the `air` whole-game bench), each on its own order,
+/// with ids as far apart as in a game (projectiles take ids too).
+fn commands(c: &mut Criterion) {
+    use rts_core_engine::engine::sim::command::{CommandKind, CommandTarget, Commands};
+    const UNITS: u32 = 63_000;
+    let mut commands = Commands::default();
+    for i in 0..UNITS {
+        commands.issue(&[i * 4], CommandKind::AggressiveMove, CommandTarget::None, None, 0);
+    }
+    c.bench_function("commands/current x63000", |b| {
+        b.iter(|| (0..UNITS).filter(|i| black_box(&commands).current(i * 4).is_some_and(|c| c.kind == CommandKind::AggressiveMove)).count())
+    });
+}
+
 /// The construction stage (`construction::tick`) with factories assisting:
 /// 40 land factories guarding an air factory whose queue they
 /// can't build — each looks up its assist chain and checks what it could
@@ -2914,5 +2929,5 @@ fn audio(c: &mut Criterion) {
     eprintln!("audio bench: {} cues active", e.active());
 }
 
-criterion_group!(benches, scripts, blueprints, mods, categories, rng, bounded_props, terrain, trig, scheduler, sim_tick, entities, spatial, economy, checksum, unit_stats, projectiles, projectile_collision, projectile_refusals, beams, weapons, threat, movement, avoidance, effects, attachments, intel, nav, snapshot, poses, models, map_render, manipulators, transport, construction, placement, lua_call_overhead, lua_table_shims, objects_table, lua_api, hot_accessors, splats, lua_interrupt, interface, movies, audio);
+criterion_group!(benches, scripts, blueprints, mods, categories, rng, bounded_props, terrain, trig, scheduler, sim_tick, entities, spatial, economy, checksum, unit_stats, projectiles, projectile_collision, projectile_refusals, beams, weapons, threat, movement, avoidance, effects, attachments, intel, nav, snapshot, poses, models, map_render, manipulators, commands, transport, construction, placement, lua_call_overhead, lua_table_shims, objects_table, lua_api, hot_accessors, splats, lua_interrupt, interface, movies, audio);
 criterion_main!(benches);
