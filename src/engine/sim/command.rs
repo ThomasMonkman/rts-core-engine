@@ -2,16 +2,17 @@
 //!
 //! A command issued to a group is one shared object (moho's `SimCommand`):
 //! each unit holds its id in a FIFO queue, and the command is done once no
-//! unit has it queued any more (`IsCommandDone`). Commands are stored by id
-//! in a `BTreeMap`; ids are monotonic and never reused, so a stale handle
-//! simply reads as done.
+//! unit has it queued any more (`IsCommandDone`). Ids are monotonic and never
+//! reused, so a stale handle simply reads as done. A unit's queue and a
+//! command are found by indexing with the id ([`Queues`], [`CommandStore`]):
+//! several passes ask for every unit's current command each tick.
 //!
 //! Executing commands (moving, attacking, building, ...) is the job of the
 //! other sim systems (`movement`, `api::construction`, `weapon`, ...); this
 //! module keeps the queues, including each factory's second queue: the
 //! commands its finished units join (`Commands::factory_queue`).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::engine::sim::entity::EntityId;
 use crate::engine::sim::math::FxVec3;
@@ -177,18 +178,208 @@ impl Command {
     }
 }
 
+/// Slot of an id that has nothing stored, and the front of an empty queue
+/// (command ids never get that far).
+const NONE: u32 = u32::MAX;
+
+/// The slot `id` has in `slots`, if any.
+fn slot_of(slots: &[u32], id: u32) -> Option<usize> {
+    slots.get(id as usize).filter(|&&s| s != NONE).map(|&s| s as usize)
+}
+
+/// Gives `id` the slot `to`, growing `slots` to reach it.
+fn set_slot(slots: &mut Vec<u32>, id: u32, to: usize) {
+    if slots.len() <= id as usize {
+        slots.resize(id as usize + 1, NONE);
+    }
+    slots[id as usize] = to as u32;
+}
+
+/// The live commands by id, as `EntityWorld` keeps entities: packed in id
+/// order, with `slot[id]` giving each one's place. Costs 4 bytes per command
+/// ever issued. Saved as a map from id to command.
+#[derive(Default)]
+struct CommandStore {
+    slot: Vec<u32>,
+    /// Ascending by id (new ids are always the largest); `None`: removed
+    /// since the last [`Self::compact`].
+    dense: Vec<Option<Command>>,
+    removed: usize,
+}
+
+impl CommandStore {
+    /// Removed commands kept before compacting is worth it.
+    const COMPACT_MIN: usize = 64;
+
+    fn get(&self, id: CommandId) -> Option<&Command> {
+        self.dense[slot_of(&self.slot, id)?].as_ref()
+    }
+
+    fn get_mut(&mut self, id: CommandId) -> Option<&mut Command> {
+        self.dense[slot_of(&self.slot, id)?].as_mut()
+    }
+
+    fn contains(&self, id: CommandId) -> bool {
+        slot_of(&self.slot, id).is_some()
+    }
+
+    /// Adds a command, whose id must be above every one added before.
+    fn insert(&mut self, id: CommandId, c: Command) {
+        assert!(id as usize >= self.slot.len(), "command ids only go up");
+        set_slot(&mut self.slot, id, self.dense.len());
+        self.dense.push(Some(c));
+    }
+
+    fn remove(&mut self, id: CommandId) -> Option<Command> {
+        let at = slot_of(&self.slot, id)?;
+        self.slot[id as usize] = NONE;
+        let c = self.dense[at].take();
+        self.removed += 1;
+        // Once half are gone, so each removal pays for moving one command.
+        if self.removed >= Self::COMPACT_MIN && self.removed * 2 >= self.dense.len() {
+            self.compact();
+        }
+        c
+    }
+
+    fn compact(&mut self) {
+        self.dense.retain(Option::is_some);
+        self.removed = 0;
+        for (i, c) in self.dense.iter().enumerate() {
+            if let Some(c) = c {
+                self.slot[c.id as usize] = i as u32;
+            }
+        }
+    }
+
+    /// Ascending by id.
+    fn values(&self) -> impl Iterator<Item = &Command> {
+        self.dense.iter().flatten()
+    }
+}
+
+impl serde::Serialize for CommandStore {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(self.dense.len() - self.removed))?;
+        for c in self.values() {
+            m.serialize_entry(&c.id, c)?;
+        }
+        m.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CommandStore {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut store = Self::default();
+        for (id, c) in BTreeMap::<CommandId, Command>::deserialize(d)? {
+            store.insert(id, c);
+        }
+        Ok(store)
+    }
+}
+
+/// The units' command queues. `slot[unit]` gives a queue's place in `front`
+/// and `ids`; places are reused, so they're in no order and never leave
+/// here. Costs 4 bytes per entity id up to the newest unit given an order
+/// (as `EntityWorld`'s own index does). Saved as a map from unit to queue,
+/// empty ones included.
+#[derive(Default)]
+struct Queues {
+    slot: Vec<u32>,
+    /// Each queue's front ([`NONE`] when empty), packed: what nearly every
+    /// lookup wants, without going through the queue itself.
+    front: Vec<CommandId>,
+    ids: Vec<VecDeque<CommandId>>,
+    /// Places in `front` and `ids` not in use.
+    free: Vec<u32>,
+    /// Units whose queue isn't empty.
+    busy: BTreeSet<EntityId>,
+}
+
+impl Queues {
+    fn get(&self, unit: EntityId) -> Option<&VecDeque<CommandId>> {
+        slot_of(&self.slot, unit).map(|at| &self.ids[at])
+    }
+
+    fn front(&self, unit: EntityId) -> Option<CommandId> {
+        slot_of(&self.slot, unit).map(|at| self.front[at]).filter(|&id| id != NONE)
+    }
+
+    /// Changes `unit`'s queue, if it has one. Every change goes through
+    /// here, which keeps `front` and `busy` in step.
+    fn edit<R>(&mut self, unit: EntityId, change: impl FnOnce(&mut VecDeque<CommandId>) -> R) -> Option<R> {
+        let at = slot_of(&self.slot, unit)?;
+        let q = &mut self.ids[at];
+        let out = change(q);
+        let before = std::mem::replace(&mut self.front[at], q.front().copied().unwrap_or(NONE));
+        match (before == NONE, q.is_empty()) {
+            (true, false) => {
+                self.busy.insert(unit);
+            }
+            (false, true) => {
+                self.busy.remove(&unit);
+            }
+            _ => {}
+        }
+        Some(out)
+    }
+
+    /// Gives `unit` an empty queue if it has none.
+    fn ensure(&mut self, unit: EntityId) {
+        if slot_of(&self.slot, unit).is_some() {
+            return;
+        }
+        let at = self.free.pop().map_or(self.ids.len(), |at| at as usize);
+        if at == self.ids.len() {
+            self.front.push(NONE);
+            self.ids.push(VecDeque::new());
+        }
+        set_slot(&mut self.slot, unit, at);
+    }
+
+    fn remove(&mut self, unit: EntityId) -> Option<VecDeque<CommandId>> {
+        let q = self.edit(unit, std::mem::take)?;
+        let at = std::mem::replace(&mut self.slot[unit as usize], NONE);
+        self.free.push(at);
+        Some(q)
+    }
+}
+
+impl serde::Serialize for Queues {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(self.ids.len() - self.free.len()))?;
+        for (unit, &at) in self.slot.iter().enumerate().filter(|&(_, &at)| at != NONE) {
+            m.serialize_entry(&(unit as EntityId), &self.ids[at as usize])?;
+        }
+        m.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Queues {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut queues = Self::default();
+        for (unit, q) in BTreeMap::<EntityId, VecDeque<CommandId>>::deserialize(d)? {
+            queues.ensure(unit);
+            queues.edit(unit, |to| *to = q);
+        }
+        Ok(queues)
+    }
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Commands {
     next_id: CommandId,
-    map: BTreeMap<CommandId, Command>,
+    map: CommandStore,
     /// Per-unit queues (front = current command).
-    queues: BTreeMap<EntityId, VecDeque<CommandId>>,
+    queues: Queues,
     /// Each busy unit's current command kind, and the units by it
     /// (ascending): passes looking for one kind of order (transport,
     /// teleport, capture...) skip the rest of a big game's busy units.
     /// Kept in step by every queue change (`sync`).
     current_kind: BTreeMap<EntityId, CommandKind>,
-    by_kind: BTreeMap<CommandKind, std::collections::BTreeSet<EntityId>>,
+    by_kind: BTreeMap<CommandKind, BTreeSet<EntityId>>,
     /// Focus units of commands done since last taken
     /// ([`Commands::take_dropped_focus`]), in the order their commands ended.
     dropped_focus: Vec<EntityId>,
@@ -209,9 +400,9 @@ pub struct Commands {
     #[serde(default)]
     started: BTreeMap<EntityId, CommandId>,
     #[serde(default)]
-    undispatched: std::collections::BTreeSet<EntityId>,
+    undispatched: BTreeSet<EntityId>,
     #[serde(default)]
-    waiting: std::collections::BTreeSet<EntityId>,
+    waiting: BTreeSet<EntityId>,
     /// Ground attacks whose weapon has fired: (command, tick it ends at),
     /// by unit ([`Commands::cycle_ground_attacks`]).
     #[serde(default)]
@@ -220,7 +411,7 @@ pub struct Commands {
     /// is `BuildMobile`): [`Commands::pending_builds`] visits these, not
     /// every command. Kept in step where `map` gains or loses a command.
     #[serde(default)]
-    builds: std::collections::BTreeSet<CommandId>,
+    builds: BTreeSet<CommandId>,
 }
 
 /// The entries the interface shows a queue's builds as
@@ -311,17 +502,19 @@ impl Commands {
     /// current command it's appended.
     fn add_to_queue(&mut self, unit: EntityId, id: CommandId, kind: CommandKind) {
         let patrol = |k: CommandKind| matches!(k, CommandKind::Patrol | CommandKind::FormPatrol);
-        let q = self.queues.entry(unit).or_default();
-        let at = if q.len() > 1 && patrol(kind) && q.front().and_then(|f| self.map.get(f)).is_some_and(|f| patrol(f.kind)) {
-            q.iter().enumerate().min_by_key(|&(_, &c)| c).map_or(0, |(i, _)| i)
-        } else {
-            0
-        };
-        if at > 0 {
-            q.insert(at, id);
-        } else {
-            q.push_back(id);
-        }
+        self.queues.ensure(unit);
+        self.queues.edit(unit, |q| {
+            let at = if q.len() > 1 && patrol(kind) && q.front().and_then(|&f| self.map.get(f)).is_some_and(|f| patrol(f.kind)) {
+                q.iter().enumerate().min_by_key(|&(_, &c)| c).map_or(0, |(i, _)| i)
+            } else {
+                0
+            };
+            if at > 0 {
+                q.insert(at, id);
+            } else {
+                q.push_back(id);
+            }
+        });
     }
 
     /// How many commands have been issued this game (ids are handed out in
@@ -355,14 +548,14 @@ impl Commands {
     /// Gives a command its formation slots (sorted by unit here).
     pub fn set_formation(&mut self, id: CommandId, mut slots: Vec<FormationSlot>) {
         slots.sort_unstable_by_key(|s| s.unit);
-        if let Some(c) = self.map.get_mut(&id) {
+        if let Some(c) = self.map.get_mut(id) {
             c.formation = slots;
         }
     }
 
     /// Gives a formation order its travelling groups.
     pub fn set_travel(&mut self, id: CommandId, travel: Vec<crate::engine::sim::formation::Travel>) {
-        if let Some(c) = self.map.get_mut(&id) {
+        if let Some(c) = self.map.get_mut(id) {
             c.travel = travel;
         }
     }
@@ -373,7 +566,7 @@ impl Commands {
     /// are kept by goal, so they re-plan), and a formation order's groups
     /// re-plan to it. False when there's no such command.
     pub fn set_target(&mut self, id: CommandId, target: CommandTarget) -> bool {
-        let Some(c) = self.map.get_mut(&id) else { return false };
+        let Some(c) = self.map.get_mut(id) else { return false };
         c.target = target;
         c.site_checked = false;
         if let CommandTarget::Ground(p) = target {
@@ -390,11 +583,11 @@ impl Commands {
     }
 
     pub fn get_mut(&mut self, id: CommandId) -> Option<&mut Command> {
-        self.map.get_mut(&id)
+        self.map.get_mut(id)
     }
 
     pub fn get(&self, id: CommandId) -> Option<&Command> {
-        self.map.get(&id)
+        self.map.get(id)
     }
 
     /// Focus units whose commands are done: their owner destroys them.
@@ -409,21 +602,25 @@ impl Commands {
             self.builds.iter().copied().eq(self.map.values().filter(|c| c.kind == CommandKind::BuildMobile).map(|c| c.id)),
             "build command index out of step"
         );
-        self.builds.iter().filter_map(|id| self.map.get(id))
+        self.builds.iter().filter_map(|&id| self.map.get(id))
     }
 
     /// Done once no unit has it queued (or it never existed).
     pub fn is_done(&self, id: CommandId) -> bool {
-        !self.map.contains_key(&id)
+        !self.map.contains(id)
     }
 
     /// `unit`'s queue, front first.
     pub fn queue(&self, unit: EntityId) -> impl Iterator<Item = &Command> {
-        self.queues.get(&unit).into_iter().flat_map(|q| q.iter()).filter_map(|id| self.map.get(id))
+        self.queues.get(unit).into_iter().flatten().filter_map(|&id| self.map.get(id))
     }
 
     pub fn current(&self, unit: EntityId) -> Option<&Command> {
-        self.queue(unit).next()
+        match self.map.get(self.queues.front(unit)?) {
+            Some(c) => Some(c),
+            // (A front that's no longer live is skipped, as `queue` does.)
+            None => self.queue(unit).next(),
+        }
     }
 
     /// `unit`'s current command once the dispatcher has started it (what
@@ -452,7 +649,7 @@ impl Commands {
         self.started.insert(unit, id);
         self.undispatched.remove(&unit);
         self.waiting.remove(&unit);
-        self.map.get(&id)
+        self.map.get(id)
     }
 
     /// `unit`'s weapon fired while its current command `id` is an attack on
@@ -489,19 +686,19 @@ impl Commands {
 
     /// How many commands `unit` has queued.
     pub fn queue_len(&self, unit: EntityId) -> usize {
-        self.queues.get(&unit).map_or(0, VecDeque::len)
+        self.queues.get(unit).map_or(0, VecDeque::len)
     }
 
     pub fn is_idle(&self, unit: EntityId) -> bool {
-        self.queues.get(&unit).is_none_or(|q| q.is_empty())
+        self.queues.front(unit).is_none()
     }
 
     fn release(&mut self, unit: EntityId, id: CommandId) {
-        if let Some(c) = self.map.get_mut(&id) {
+        if let Some(c) = self.map.get_mut(id) {
             c.units.retain(|&u| u != unit);
             if c.units.is_empty() {
                 self.builds.remove(&id);
-                if let Some(f) = self.map.remove(&id).and_then(|c| c.focus) {
+                if let Some(f) = self.map.remove(id).and_then(|c| c.focus) {
                     self.dropped_focus.push(f);
                 }
             }
@@ -511,7 +708,7 @@ impl Commands {
     /// One more of a counted command (`IssueBuildFactory`) is done; returns
     /// how many remain.
     pub fn count_down(&mut self, id: CommandId) -> u32 {
-        match self.map.get_mut(&id) {
+        match self.map.get_mut(id) {
             Some(c) => {
                 c.count = c.count.saturating_sub(1);
                 c.count
@@ -525,7 +722,8 @@ impl Commands {
     pub fn issue_front(&mut self, unit: EntityId, kind: CommandKind, target: CommandTarget, blueprint: Option<String>, count: u32) -> CommandId {
         let id = self.next_id;
         self.next_id += 1;
-        self.queues.entry(unit).or_default().push_front(id);
+        self.queues.ensure(unit);
+        self.queues.edit(unit, |q| q.push_front(id));
         self.insert_command(id, Command { id, kind, target, blueprint, count, issued: 1, units: vec![unit], formation: Vec::new(), travel: Vec::new(), off_factory: false, category: None, focus: None, repeat_count: count, patrol_home: false, gather: None, site_checked: false });
         self.sync(unit);
         id
@@ -533,7 +731,7 @@ impl Commands {
 
     /// `unit` finished (or abandoned) its current command.
     pub fn pop_front(&mut self, unit: EntityId) -> Option<CommandId> {
-        let id = self.queues.get_mut(&unit)?.pop_front()?;
+        let id = self.queues.edit(unit, VecDeque::pop_front)??;
         log_watched(unit, "pop_front", id);
         self.release(unit, id);
         self.sync(unit);
@@ -545,9 +743,10 @@ impl Commands {
     /// handing to an assisting factory, the last of a build behind its
     /// current command). False when it wasn't queued there.
     pub fn remove_from_queue(&mut self, unit: EntityId, id: CommandId) -> bool {
-        let Some(q) = self.queues.get_mut(&unit) else { return false };
-        let Some(i) = q.iter().position(|&q| q == id) else { return false };
-        q.remove(i);
+        let removed = self.queues.edit(unit, |q| q.iter().position(|&q| q == id).and_then(|i| q.remove(i)));
+        if removed.flatten().is_none() {
+            return false;
+        }
         log_watched(unit, "remove_from_queue", id);
         self.release(unit, id);
         self.sync(unit);
@@ -558,7 +757,7 @@ impl Commands {
     /// `RemoveCommandFromUnitQueue` on each): out of the unit's queue, or a
     /// factory's rally orders. The rest of each queue carries on.
     pub fn cancel(&mut self, id: CommandId) {
-        for unit in self.map.get(&id).map(|c| c.units.clone()).unwrap_or_default() {
+        for unit in self.map.get(id).map(|c| c.units.clone()).unwrap_or_default() {
             if self.remove_from_queue(unit, id) {
                 continue;
             }
@@ -577,22 +776,24 @@ impl Commands {
     /// TaskTick` 0x101893d7..0x1018952b: a factory on repeat (+0x292) resets
     /// a finished BuildFactory's count from +0xe0 and moves it to the back).
     pub fn repeat_to_back(&mut self, unit: EntityId, id: CommandId) {
-        let Some(c) = self.map.get_mut(&id) else { return };
+        let Some(c) = self.map.get_mut(id) else { return };
         c.count = c.repeat_count.max(1);
-        if let Some(q) = self.queues.get_mut(&unit)
-            && let Some(i) = q.iter().position(|&q| q == id) {
-            q.remove(i);
-            q.push_back(id);
-        }
+        self.queues.edit(unit, |q| {
+            if let Some(i) = q.iter().position(|&q| q == id) {
+                q.remove(i);
+                q.push_back(id);
+            }
+        });
         self.sync(unit);
     }
 
     /// Moves `unit`'s current command to the back of its queue (patrol loops).
     pub fn requeue_front(&mut self, unit: EntityId) {
-        if let Some(q) = self.queues.get_mut(&unit)
-            && let Some(id) = q.pop_front() {
-            q.push_back(id);
-        }
+        self.queues.edit(unit, |q| {
+            if let Some(id) = q.pop_front() {
+                q.push_back(id);
+            }
+        });
         self.sync(unit);
     }
 
@@ -605,7 +806,7 @@ impl Commands {
     /// Makes command `id` `unit`'s alone (a copy, if other units share it),
     /// so editing it leaves theirs as they are.
     fn own(&mut self, unit: EntityId, id: CommandId) -> CommandId {
-        let Some(c) = self.map.get(&id).filter(|c| c.units.len() > 1) else { return id };
+        let Some(c) = self.map.get(id).filter(|c| c.units.len() > 1) else { return id };
         let mut copy = c.clone();
         let new = self.next_id;
         self.next_id += 1;
@@ -613,9 +814,11 @@ impl Commands {
         copy.units = vec![unit];
         copy.issued = 1;
         self.insert_command(new, copy);
-        if let Some(slot) = self.queues.get_mut(&unit).and_then(|q| q.iter_mut().find(|q| **q == id)) {
-            *slot = new;
-        }
+        self.queues.edit(unit, |q| {
+            if let Some(slot) = q.iter_mut().find(|q| **q == id) {
+                *slot = new;
+            }
+        });
         self.release(unit, id);
         new
     }
@@ -628,9 +831,9 @@ impl Commands {
         let Some(ids) = index.checked_sub(1).and_then(|i| self.build_groups(unit).into_iter().nth(i)) else { return };
         if delta > 0 {
             let Some(&last) = ids.last() else { return };
-            if self.map.get(&last).is_some_and(|c| c.kind == CommandKind::BuildFactory) {
+            if self.map.get(last).is_some_and(|c| c.kind == CommandKind::BuildFactory) {
                 let id = self.own(unit, last);
-                if let Some(c) = self.map.get_mut(&id) {
+                if let Some(c) = self.map.get_mut(id) {
                     c.count = c.count.max(1).saturating_add(delta as u32);
                     // (Whether moho's +0xe0 follows isn't traced.)
                     c.repeat_count = c.repeat_count.max(1).saturating_add(delta as u32);
@@ -644,15 +847,13 @@ impl Commands {
                 break;
             }
             let id = self.own(unit, id);
-            let Some(c) = self.map.get_mut(&id) else { continue };
+            let Some(c) = self.map.get_mut(id) else { continue };
             let have = c.count.max(1);
             let take = remove.min(have);
             remove -= take;
             c.count = have - take;
             if c.count == 0 {
-                if let Some(q) = self.queues.get_mut(&unit) {
-                    q.retain(|&q| q != id);
-                }
+                self.queues.edit(unit, |q| q.retain(|&q| q != id));
                 self.release(unit, id);
             }
         }
@@ -673,25 +874,23 @@ impl Commands {
         }
         // (The upgrade, when current, is left for its job to end.)
         let upgrading = self.current(from).is_some_and(|c| c.kind == CommandKind::Upgrade);
-        let rest: Vec<CommandId> = match self.queues.get_mut(&from) {
-            Some(q) => q.drain(usize::from(upgrading)..).collect(),
-            None => return,
-        };
+        let Some(rest) = self.queues.edit(from, |q| q.drain(usize::from(upgrading)..).collect::<Vec<CommandId>>()) else { return };
         let (stale, rest): (Vec<CommandId>, Vec<CommandId>) = rest
             .into_iter()
-            .partition(|id| self.map.get(id).is_some_and(|c| c.kind == CommandKind::Upgrade && c.blueprint.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(to_bp))));
+            .partition(|&id| self.map.get(id).is_some_and(|c| c.kind == CommandKind::Upgrade && c.blueprint.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(to_bp))));
         for id in stale {
             self.release(from, id);
         }
         for &id in &rest {
-            let Some(c) = self.map.get_mut(&id) else { continue };
+            let Some(c) = self.map.get_mut(id) else { continue };
             c.units.retain(|&u| u != from);
             if let Err(i) = c.units.binary_search(&to) {
                 c.units.insert(i, to);
             }
             c.formation.retain(|s| s.unit != from);
         }
-        self.queues.entry(to).or_default().extend(rest);
+        self.queues.ensure(to);
+        self.queues.edit(to, |q| q.extend(rest));
         self.sync(from);
         self.sync(to);
     }
@@ -716,7 +915,7 @@ impl Commands {
 
     /// Empties `unit`'s queue (`IssueClearCommands`).
     pub fn clear(&mut self, unit: EntityId) {
-        let Some(q) = self.queues.remove(&unit) else { return };
+        let Some(q) = self.queues.remove(unit) else { return };
         if let Some(&id) = q.front() {
             log_watched(unit, "clear", id);
         }
@@ -762,7 +961,7 @@ impl Commands {
 
     /// `factory`'s factory queue, front first.
     pub fn factory_queue(&self, factory: EntityId) -> impl Iterator<Item = &Command> {
-        self.factory_queues.get(&factory).into_iter().flat_map(|q| q.iter()).filter_map(|id| self.map.get(id))
+        self.factory_queues.get(&factory).into_iter().flat_map(|q| q.iter()).filter_map(|&id| self.map.get(id))
     }
 
     /// Empties `factory`'s factory queue (`IssueClearFactoryCommands`),
@@ -787,7 +986,7 @@ impl Commands {
         self.clear_factory(to);
         let ids: Vec<CommandId> = self.factory_queues.get(&from).cloned().unwrap_or_default();
         for id in ids {
-            let Some(c) = self.map.get_mut(&id) else { continue };
+            let Some(c) = self.map.get_mut(id) else { continue };
             if let Err(i) = c.units.binary_search(&to) {
                 c.units.insert(i, to);
             }
@@ -817,7 +1016,7 @@ impl Commands {
         }
         let mut leading = skip_moves;
         for id in ids {
-            let Some(c) = self.map.get_mut(&id) else { continue };
+            let Some(c) = self.map.get_mut(id) else { continue };
             if leading && c.kind == CommandKind::Move {
                 continue;
             }
@@ -834,7 +1033,7 @@ impl Commands {
     /// its queue (an air transport joining the load order onto it,
     /// `api::transport`). False: no such command, or it has it already.
     pub fn join(&mut self, id: CommandId, unit: EntityId) -> bool {
-        let Some(c) = self.map.get_mut(&id) else { return false };
+        let Some(c) = self.map.get_mut(id) else { return false };
         let Err(i) = c.units.binary_search(&unit) else { return false };
         c.units.insert(i, unit);
         let kind = c.kind;
@@ -845,7 +1044,7 @@ impl Commands {
 
     /// Units with a non-empty queue, ascending.
     pub fn busy_units(&self) -> impl Iterator<Item = EntityId> + '_ {
-        self.queues.iter().filter(|(_, q)| !q.is_empty()).map(|(&u, _)| u)
+        self.queues.busy.iter().copied()
     }
 }
 
@@ -1012,6 +1211,104 @@ mod tests {
         c.count_down(tanks);
         c.repeat_to_back(1, tanks);
         assert_eq!(c.queue(1).map(|x| (x.id, x.count)).collect::<Vec<_>>(), vec![(scouts, 1), (tanks, 3)]);
+    }
+
+    /// What the indexes must always agree with: each unit's queue, its
+    /// front, the busy units and every live command, against plain maps
+    /// rebuilt from the saved form.
+    fn check_index(c: &Commands) {
+        let map: BTreeMap<CommandId, Command> = postcard::from_bytes(&postcard::to_allocvec(&c.map).unwrap()).unwrap();
+        let queues: BTreeMap<EntityId, VecDeque<CommandId>> = postcard::from_bytes(&postcard::to_allocvec(&c.queues).unwrap()).unwrap();
+        assert!(c.map.values().map(|x| x.id).eq(map.keys().copied()), "commands ascending");
+        for id in 0..c.next_id + 2 {
+            assert_eq!(c.get(id), map.get(&id), "command {id}");
+            assert_eq!(c.is_done(id), !map.contains_key(&id));
+        }
+        for unit in 0..40 {
+            let q = queues.get(&unit);
+            assert_eq!(c.queues.get(unit), q, "unit {unit}'s queue");
+            assert_eq!(c.queue_len(unit), q.map_or(0, VecDeque::len));
+            assert_eq!(c.is_idle(unit), q.is_none_or(VecDeque::is_empty));
+            let live: Vec<&Command> = q.into_iter().flatten().filter_map(|id| map.get(id)).collect();
+            assert!(c.queue(unit).eq(live.iter().copied()));
+            assert_eq!(c.current(unit), live.first().copied(), "unit {unit}'s current command");
+        }
+        assert!(c.busy_units().eq(queues.iter().filter(|(_, q)| !q.is_empty()).map(|(&u, _)| u)), "busy units ascending");
+    }
+
+    /// Every way a queue changes, in a long made-up order, with a save and
+    /// load now and then that must carry on the same.
+    #[test]
+    fn index_stays_in_step() {
+        let mut c = Commands::default();
+        let mut seed = 1u32;
+        let mut rand = |n: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % n
+        };
+        let ground = CommandTarget::Ground(FxVec3::default());
+        for step in 0..6000 {
+            let (u, v) = (rand(40), rand(40));
+            let (a, b) = (c.queue(u).next().map(|x| x.id), c.queue(u).last().map(|x| x.id));
+            match rand(18) {
+                0..=2 => drop(c.issue(&[u, v], CommandKind::Move, ground, None, 0)),
+                3 => drop(c.issue(&[u], CommandKind::Patrol, ground, None, 0)),
+                4 => drop(c.issue(&[u, v], CommandKind::BuildFactory, ground, Some("tank".into()), 3)),
+                5 => drop(c.issue(&[u], CommandKind::Upgrade, CommandTarget::None, Some("t2".into()), 1)),
+                6 => drop(c.issue_front(u, CommandKind::BuildMobile, ground, None, 1)),
+                7 => drop(c.pop_front(u)),
+                8 => c.requeue_front(u),
+                9 => c.clear(u),
+                10 => c.remove_units(&[u, v]),
+                11 => c.hand_over(u, v, "t2"),
+                12 => c.change_build_count(u, 1, rand(7) as i32 - 4),
+                13 => drop(c.issue_factory(&[u], CommandKind::Move, ground, rand(2) == 0)),
+                14 => c.join_factory_queue(v, u),
+                15 => {
+                    if let Some(id) = a {
+                        c.repeat_to_back(u, id);
+                        c.join(id, v);
+                    }
+                }
+                16 => {
+                    if let Some(id) = b {
+                        c.remove_from_queue(u, id);
+                    }
+                }
+                _ => {
+                    if let Some(id) = b {
+                        c.cancel(id);
+                    }
+                }
+            }
+            check_index(&c);
+            if step % 500 == 499 {
+                let saved = postcard::to_allocvec(&c).unwrap();
+                c = postcard::from_bytes(&saved).unwrap();
+                assert_eq!(postcard::to_allocvec(&c).unwrap(), saved, "saves the same again");
+                check_index(&c);
+            }
+        }
+        assert!(c.map.dense.len() < c.next_id as usize / 2, "removed commands are compacted away");
+        c.remove_units(&(0..40).collect::<Vec<_>>());
+        check_index(&c);
+        assert!(c.map.values().next().is_none() && c.busy_units().next().is_none());
+        assert_eq!(c.queues.free.len(), c.queues.ids.len(), "every queue's place is free again");
+    }
+
+    /// The saved form is the plain maps', an emptied queue included.
+    #[test]
+    fn saved_as_maps() {
+        let mut c = Commands::default();
+        let done = c.issue(&[7], CommandKind::Move, CommandTarget::None, None, 0);
+        let first = c.issue(&[9, 2], CommandKind::Move, CommandTarget::None, None, 0);
+        let second = c.issue(&[2], CommandKind::Attack, CommandTarget::Entity(9), None, 0);
+        c.pop_front(7);
+        assert!(c.is_done(done));
+        let map: BTreeMap<CommandId, Command> = [first, second].into_iter().map(|id| (id, c.get(id).unwrap().clone())).collect();
+        let queues: BTreeMap<EntityId, VecDeque<CommandId>> = BTreeMap::from([(2, [first, second].into()), (7, [].into()), (9, [first].into())]);
+        assert_eq!(postcard::to_allocvec(&c.map).unwrap(), postcard::to_allocvec(&map).unwrap());
+        assert_eq!(postcard::to_allocvec(&c.queues).unwrap(), postcard::to_allocvec(&queues).unwrap());
     }
 
     #[test]
