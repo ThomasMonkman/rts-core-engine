@@ -779,6 +779,10 @@ pub struct Weapons {
     /// What each of `patrolling` attacks, id order.
     #[serde(default)]
     patrols: Vec<AirPatrol>,
+    /// Each of `patrolling`'s step this tick (`None`: not a live unit),
+    /// reused.
+    #[serde(skip)]
+    patrol_steps: Vec<Option<PatrolStep>>,
     /// Those of `patrolling` whose task asked for an air staging pad this
     /// step ([`Entity::needs_air_staging`](crate::engine::sim::entity::Entity::needs_air_staging)),
     /// id order: the caller sends them if there is one.
@@ -819,6 +823,32 @@ struct AirPatrol {
     /// What it attacks, where it was when it began (its guarded position),
     /// and the tick from which it may engage.
     attack: Option<(EntityId, FxVec3, u64)>,
+}
+
+/// What one aircraft's patrol comes to in a tick ([`Weapons::patrol_steps`]).
+#[derive(Clone, Copy)]
+struct PatrolStep {
+    patrol: AirPatrol,
+    /// It asked for an air staging pad.
+    needs_pad: bool,
+    /// Whether it engages `patrol.attack` ([`OrderedTarget::in_range`]).
+    in_range: bool,
+}
+
+/// Aircraft per task of the parallel patrol pass.
+const PATROL_CHUNK: usize = 64;
+
+/// What the patrol searches of one worker reuse.
+#[derive(Default)]
+struct PatrolScratch {
+    buf: Vec<EntityId>,
+    /// The last searching weapon's category sets. Aircraft of one type
+    /// share them, so most searches keep them as they are: cloning them for
+    /// each would allocate, and have every worker count references on the
+    /// same few sets.
+    priorities: Vec<CategorySet>,
+    only_allow: Option<CategorySet>,
+    disallow: Option<CategorySet>,
 }
 
 /// The projectile views in a coarse XZ grid, built once a step (when some
@@ -1395,14 +1425,48 @@ impl Weapons {
     /// The same step first looks for an air staging pad if the aircraft
     /// needs one ([`Weapons::needs_pad`]; 0x1020652a), so never in the
     /// middle of an attack.
-    fn patrol_attacks(&mut self, world: &EntityWorld, armies: Option<&Armies>, intel: Option<&IntelGrids>, terrain: Option<&Terrain>) {
-        let mut old = std::mem::take(&mut self.patrols).into_iter().peekable();
-        let patrolling = std::mem::take(&mut self.patrolling);
-        let cells = std::mem::take(&mut self.cells);
-        let (nothing, no_projectiles, mut buf) = (std::collections::BTreeMap::new(), ProjectileGrid::default(), Vec::new());
-        let mut patrols = Vec::with_capacity(patrolling.len());
+    ///
+    /// The steps are worked out first, in parallel at `parallel_min`
+    /// aircraft or more, then applied in id order: a step reads only the
+    /// world, the weapons and its own patrol as they were before the pass,
+    /// never `ordered`, `needs_pad` or another aircraft's step.
+    fn patrol_attacks(&mut self, world: &EntityWorld, armies: Option<&Armies>, intel: Option<&IntelGrids>, terrain: Option<&Terrain>, parallel_min: usize) {
+        use rayon::prelude::*;
+        let mut steps = std::mem::take(&mut self.patrol_steps);
+        steps.clear();
+        steps.resize(self.patrolling.len(), None);
+        if self.patrolling.len() >= parallel_min {
+            self.patrolling
+                .par_chunks(PATROL_CHUNK)
+                .zip(steps.par_chunks_mut(PATROL_CHUNK))
+                .for_each_init(|| (PatrolScratch::default(), crate::prof_span!("weapons patrol (worker)")), |(scratch, _), (units, out)| self.patrol_steps(units, out, world, armies, intel, terrain, scratch));
+        } else {
+            self.patrol_steps(&self.patrolling, &mut steps, world, armies, intel, terrain, &mut PatrolScratch::default());
+        }
+        self.patrols.clear();
         self.needs_pad.clear();
-        for &(unit, command) in &patrolling {
+        for s in steps.iter().flatten() {
+            let unit = s.patrol.unit;
+            if s.needs_pad {
+                self.needs_pad.push(unit);
+            }
+            if let Some((t, ..)) = s.patrol.attack {
+                self.ordered.insert(unit, OrderedTarget { target: WeaponTarget::Entity(t), silo: None, overcharge: None, in_range: s.in_range });
+            }
+            self.patrols.push(s.patrol);
+        }
+        self.patrol_steps = steps;
+    }
+
+    /// The steps of `units`, a run of `patrolling`, into `out` (as long, all
+    /// `None`). Both it and `patrols` are in id order with a unit in each
+    /// once, so a run finds where its own patrols start and walks on from
+    /// there.
+    #[allow(clippy::too_many_arguments)]
+    fn patrol_steps(&self, units: &[(EntityId, u32)], out: &mut [Option<PatrolStep>], world: &EntityWorld, armies: Option<&Armies>, intel: Option<&IntelGrids>, terrain: Option<&Terrain>, scratch: &mut PatrolScratch) {
+        let Some(&(first, _)) = units.first() else { return };
+        let mut old = self.patrols[self.patrols.partition_point(|p| p.unit < first)..].iter().copied().peekable();
+        for (&(unit, command), out) in units.iter().zip(out) {
             while old.next_if(|p| p.unit < unit).is_some() {}
             let Some((me, data)) = world.get(unit).and_then(|e| Some((e, e.unit.as_deref()?))) else { continue };
             // (The first step is the tick the order starts, one before it's
@@ -1414,30 +1478,59 @@ impl Weapons {
                 let away = me.position() - from;
                 world.get(t).is_some_and(|e| !e.destroyed && !e.cold.killed) && sq(away.x).saturating_add(sq(away.y)).saturating_add(sq(away.z)) <= sq(back)
             });
+            let mut needs_pad = false;
             if p.attack.is_none() && self.tick >= p.next {
                 p.next = if p.next == started { started } else { self.tick } + crate::engine::sim::movement::PATROL_STEP_TICKS;
                 p.steps = p.steps.saturating_add(1);
-                if me.needs_air_staging() {
-                    self.needs_pad.push(unit);
-                }
-                if let Some(w) = self.of(unit).iter().find(|w| !w.manual_fire && w.max_radius > Fx::ZERO && !w.targets_projectiles) {
-                    // The weapon's own search, reaching as far as the scan.
-                    let mut w = WeaponState { target: None, target_from_order: false, primary_target: None, check_countdown: 0, order_seen: None, tracking_radius: scan / w.max_radius, ..w.clone() };
-                    advance_target(&mut w, world, armies, intel, &nothing, &[], &no_projectiles, self.tick, self.water, &self.filters, terrain, &cells, &mut buf);
-                    if let Some(WeaponTarget::Entity(t)) = w.target
-                        && world.get(t).is_some_and(|e| dist2_xz(e.position(), me.position()) < sq(scan)) {
-                        p.attack = Some((t, me.position(), p.next));
-                    }
+                needs_pad = me.needs_air_staging();
+                if let Some(w) = self.of(unit).iter().find(|w| !w.manual_fire && w.max_radius > Fx::ZERO && !w.targets_projectiles)
+                    && let Some(t) = self.patrol_search(w, scan, world, armies, intel, terrain, scratch)
+                    && world.get(t).is_some_and(|e| dist2_xz(e.position(), me.position()) < sq(scan)) {
+                    p.attack = Some((t, me.position(), p.next));
                 }
             }
-            if let Some((t, _, from)) = p.attack {
-                let target = WeaponTarget::Entity(t);
-                let in_range = self.tick >= from && self.in_attack_range(world, terrain, unit, target);
-                self.ordered.insert(unit, OrderedTarget { target, silo: None, overcharge: None, in_range });
-            }
-            patrols.push(p);
+            let in_range = p.attack.is_some_and(|(t, _, from)| self.tick >= from && self.in_attack_range(world, terrain, unit, WeaponTarget::Entity(t)));
+            *out = Some(PatrolStep { patrol: p, needs_pad, in_range });
         }
-        (self.patrols, self.patrolling, self.cells) = (patrols, patrolling, cells);
+    }
+
+    /// What `w`'s own search finds for its aircraft on patrol, reaching as
+    /// far as the `scan`. It runs on a copy of the weapon, without the names
+    /// a search doesn't read and with the category sets kept in `scratch`.
+    #[allow(clippy::too_many_arguments)]
+    fn patrol_search(&self, w: &WeaponState, scan: Fx, world: &EntityWorld, armies: Option<&Armies>, intel: Option<&IntelGrids>, terrain: Option<&Terrain>, scratch: &mut PatrolScratch) -> Option<EntityId> {
+        // (Sets shared with the last search's compare by pointer.)
+        if scratch.priorities != w.priorities {
+            scratch.priorities.clone_from(&w.priorities);
+        }
+        if scratch.only_allow != w.only_allow {
+            scratch.only_allow.clone_from(&w.only_allow);
+        }
+        if scratch.disallow != w.disallow {
+            scratch.disallow.clone_from(&w.disallow);
+        }
+        let mut w = WeaponState {
+            priorities: std::mem::take(&mut scratch.priorities),
+            only_allow: scratch.only_allow.take(),
+            disallow: scratch.disallow.take(),
+            fire_control: None,
+            first_aim: None,
+            projectile_id: String::new(),
+            retarget: w.retarget.clone(),
+            target: None,
+            target_from_order: false,
+            primary_target: None,
+            check_countdown: 0,
+            order_seen: None,
+            tracking_radius: scan / w.max_radius,
+            ..*w
+        };
+        advance_target(&mut w, world, armies, intel, &std::collections::BTreeMap::new(), &[], &ProjectileGrid::default(), self.tick, self.water, &self.filters, terrain, &self.cells, &mut scratch.buf);
+        (scratch.priorities, scratch.only_allow, scratch.disallow) = (w.priorities, w.only_allow, w.disallow);
+        match w.target {
+            Some(WeaponTarget::Entity(t)) => Some(t),
+            _ => None,
+        }
     }
 
     /// Aircraft whose patrol or aggressive move may end at its point on
@@ -1479,13 +1572,14 @@ pub fn step(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Armies>,
     step_with(weapons, world, armies, intel, None, out, PARALLEL_MIN);
 }
 
-/// [`step`] going parallel at `parallel_min` weapons or more.
+/// [`step`] going parallel at `parallel_min` weapons (for the patrol
+/// searches, aircraft on patrol) or more.
 /// `terrain`: target searches skip candidates it blocks
 /// ([`Terrain::blocks_fire`]); none, no test.
 pub fn step_with(weapons: &mut Weapons, world: &EntityWorld, armies: Option<&Armies>, intel: Option<&IntelGrids>, terrain: Option<&Terrain>, out: &mut Vec<WeaponEvent>, parallel_min: usize) {
     use rayon::prelude::*;
     weapons.cells.build(world, armies);
-    weapons.patrol_attacks(world, armies, intel, terrain);
+    weapons.patrol_attacks(world, armies, intel, terrain, parallel_min);
     let Weapons { list, scratch, ordered, projectiles, tick, water, filters, cells, projectile_grid, .. } = weapons;
     let mut held = claims(list, projectiles, world);
     projectile_grid.build(projectiles, list.iter().any(|w| w.targets_projectiles));
@@ -4250,6 +4344,92 @@ mod tests {
         assert!(serial.1.iter().any(|a| a.1 == 2 && a.3.is_some()), "followers saw their primary's target");
         assert!(serial.0.iter().any(|e| e.index == 2 && e.kind == WeaponEventKind::Fire), "followers fired");
         assert_eq!(run(0), serial);
+    }
+
+    /// The patrol pass gives the same in parallel as serially, every tick:
+    /// events, weapon targets, `ordered`, the patrols and who needs a pad.
+    /// Aircraft of two kinds of weapon (and some with none), some short of
+    /// fuel, that join and leave the patrol, get new orders and die.
+    #[test]
+    fn parallel_patrols_match_serial() {
+        use crate::engine::sim::movement::MotionKind;
+        use crate::engine::sim::rng::SimRng;
+        const N: u32 = 900;
+        let run = |min: usize| {
+            let mut rng = SimRng::new(9);
+            let mut w = EntityWorld::default();
+            w.set_bounds(1024, 1024);
+            let mut ws = Weapons::default();
+            let mut ids = Vec::new();
+            for i in 0..N {
+                let (x, z) = ((rng.next_u64() % 900) as f64 + 60.0, (rng.next_u64() % 900) as f64 + 60.0);
+                let id = unit(&mut w, 1 + i % 2, x, z);
+                let u = w.get_mut(id).unwrap().unit.as_mut().unwrap();
+                (u.layer, u.motion_params.kind) = (Layer::Air, MotionKind::Air);
+                u.motion_params.air.engage_distance = Fx::from_num(20);
+                (u.guard_scan_radius, u.guard_return_radius) = (Fx::from_num(40), Fx::from_num(50));
+                u.command_caps = 0x400000;
+                u.fuel_ratio = if i % 7 == 0 { Fx::from_num(0.1) } else { Fx::ONE };
+                if i % 11 != 0 {
+                    gun(&mut ws, id);
+                    let s = ws.get_mut(id, 1);
+                    s.fire_target_layers = LayerMask::AIR;
+                    // Runs of one kind, then the other: a worker's kept
+                    // category sets must change with the weapon.
+                    if (i / 5) % 2 == 1 {
+                        s.only_allow = Some(CategorySet::from_indices(3, [1]));
+                        s.priorities = vec![CategorySet::from_indices(3, [0]), CategorySet::from_indices(3, [1])];
+                    }
+                    if i % 13 == 0 {
+                        s.disallow = Some(CategorySet::from_indices(3, [0]));
+                    }
+                }
+                w.get_mut(id).unwrap().category_index = Some(i % 3 % 2);
+                ids.push(id);
+            }
+            // Each search is the weapon's own on a whole copy of it, one
+            // worker's scratch going from weapon to weapon.
+            ws.cells.build(&w, None);
+            let (mut scratch, scan, mut found) = (PatrolScratch::default(), Fx::from_num(40), 0);
+            for s in ws.iter() {
+                let mut c = WeaponState { tracking_radius: scan / s.max_radius, ..s.clone() };
+                advance_target(&mut c, &w, None, None, &std::collections::BTreeMap::new(), &[], &ProjectileGrid::default(), ws.tick, ws.water, &ws.filters, None, &ws.cells, &mut Vec::new());
+                assert_eq!(ws.patrol_search(s, scan, &w, None, None, None, &mut scratch).map(WeaponTarget::Entity), c.target, "unit {}", s.unit);
+                found += c.target.is_some() as u32;
+            }
+            assert!(found > N / 4, "{found} searches found something");
+            let mut ticks = Vec::new();
+            for t in 0..30u64 {
+                ws.tick = 10 + t;
+                ws.ordered.clear();
+                // Every ninth flies off patrol for a while; every fifth has
+                // a new order from tick 15.
+                ws.patrolling = ids.iter().filter(|&&id| id % 9 != 0 || !(8..20).contains(&t)).map(|&id| (id, if id % 5 == 0 && t >= 15 { 8 } else { 7 })).collect();
+                if t == 12 {
+                    for &id in ids.iter().step_by(6) {
+                        w.destroy(id);
+                    }
+                }
+                for &id in ids.iter().step_by(4) {
+                    if let Some(p) = w.get(id).map(|e| e.position()) {
+                        w.set_position(id, p + FxVec3::from_f64(2.5, 0.0, 0.0));
+                    }
+                }
+                let mut out = Vec::new();
+                step_with(&mut ws, &w, None, None, None, &mut out, min);
+                let targets: Vec<_> = ws.iter().map(|s| (s.unit, s.target, s.aim_heading, s.fire_clock)).collect();
+                ticks.push((out, targets, ws.ordered.clone(), ws.patrols.clone(), ws.needs_pad.clone()));
+            }
+            ticks
+        };
+        let serial = run(usize::MAX);
+        assert!(serial.iter().any(|t| t.0.iter().any(|e| e.kind == WeaponEventKind::Fire)), "some fired");
+        assert!(serial.iter().any(|t| t.2.values().any(|o| o.in_range)) && serial.iter().any(|t| t.2.values().any(|o| !o.in_range)), "targets in range and not yet");
+        assert!(serial.iter().any(|t| t.3.iter().any(|p| p.attack.is_none())), "some found nothing");
+        assert!(serial.iter().any(|t| !t.4.is_empty()), "some need a pad");
+        for (t, (parallel, serial)) in run(0).iter().zip(&serial).enumerate() {
+            assert!(parallel == serial, "tick {t} differs");
+        }
     }
 
     /// The led point is where the target is after the shot's flight time to
