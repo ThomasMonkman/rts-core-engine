@@ -612,6 +612,50 @@ fn weapons(c: &mut Criterion) {
             })
         });
     }
+    // Aircraft on patrol looking for enemies out to their scan radius
+    // (`Weapons::patrol_attacks`), serial vs parallel: each step a whole
+    // patrol step interval after the last, so every one without a target
+    // searches, and with a return radius of 0 (and all of them moving)
+    // none keeps what it found.
+    for n in [250usize, 1000, 2500, 10_000] {
+        for (mode, min) in [("patrol_serial", usize::MAX), ("patrol_parallel", 0)] {
+            use rts_core_engine::engine::sim::layer::{Layer, LayerMask};
+            use rts_core_engine::engine::sim::math::FxVec3;
+            use rts_core_engine::engine::sim::movement::{MotionKind, PATROL_STEP_TICKS};
+            let (mut world, mut ws) = battle(n / 2);
+            let ids: Vec<_> = world.iter().map(|e| e.id).collect();
+            for &id in &ids {
+                let u = world.get_mut(id).unwrap().unit.as_mut().unwrap();
+                (u.layer, u.motion_params.kind) = (Layer::Air, MotionKind::Air);
+                (u.guard_scan_radius, u.guard_return_radius) = (Fx::from_num(60), Fx::ZERO);
+                let w = ws.get_mut(id, 1);
+                w.fire_target_layers = LayerMask::AIR;
+                // (The weapons' own searches never come due.)
+                w.check_countdown = u32::MAX;
+            }
+            ws.patrolling = ids.iter().map(|&id| (id, 1)).collect();
+            let (mut out, mut side) = (Vec::new(), 1.0);
+            g.bench_function(BenchmarkId::new(mode, n), |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        side = -side;
+                        for &id in &ids {
+                            let p = world.get(id).unwrap().position();
+                            world.set_position(id, p + FxVec3::from_f64(side, 0.0, 0.0));
+                        }
+                        ws.tick += PATROL_STEP_TICKS;
+                        ws.ordered.clear();
+                        out.clear();
+                        let start = std::time::Instant::now();
+                        weapon::step_with(&mut ws, &world, None, None, None, &mut out, min);
+                        total += start.elapsed();
+                    }
+                    total
+                })
+            });
+        }
+    }
     // `range_for` (moho's `GetTargetWeapon`), per targeting unit per tick
     // in the movement stage: 2000 units of four weapons each, only the last
     // able to hit a land target, so each scans all four.
