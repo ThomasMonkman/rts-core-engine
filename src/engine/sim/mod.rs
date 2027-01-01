@@ -11,6 +11,7 @@ pub mod math;
 pub mod terrain;
 pub mod deposit;
 pub mod entity;
+pub mod id_map;
 pub mod presentation;
 pub mod platoon;
 pub mod layer;
