@@ -240,13 +240,84 @@ impl Alliance {
 /// in one `u64`, bit = army index (1-based, bit 0 unused).
 pub const MAX_ARMIES: u32 = 63;
 
+/// Indices below this are answered from [`Alliances`]' masks (every army a
+/// session can have); a pair with a higher index is searched in the map.
+const MASKED: usize = MAX_ARMIES as usize + 1;
+const _: () = assert!(MASKED <= u64::BITS as usize);
+
+/// The explicit one-way alliances, with a compact form of the pairs below
+/// [`MASKED`] for [`Armies::alliance`], which is asked per unit every tick.
+/// The map is the truth and all that's saved; [`Alliances::set`] is the only
+/// way in, for loading too, so the masks can't go stale.
+#[derive(Debug)]
+struct Alliances {
+    map: BTreeMap<(u32, u32), Alliance>,
+    /// By `from`: bit `to` set in the first mask for Ally, in the second for
+    /// Neutral, in neither for Enemy.
+    masks: [(u64, u64); MASKED],
+}
+
+impl Default for Alliances {
+    fn default() -> Self {
+        Self { map: BTreeMap::new(), masks: [(0, 0); MASKED] }
+    }
+}
+
+impl Alliances {
+    fn get(&self, from: u32, to: u32) -> Alliance {
+        if (from as usize) < MASKED && (to as usize) < MASKED {
+            let (ally, neutral) = self.masks[from as usize];
+            if ally & (1 << to) != 0 {
+                Alliance::Ally
+            } else if neutral & (1 << to) != 0 {
+                Alliance::Neutral
+            } else {
+                Alliance::Enemy
+            }
+        } else {
+            self.map.get(&(from, to)).copied().unwrap_or(Alliance::Enemy)
+        }
+    }
+
+    fn set(&mut self, from: u32, to: u32, a: Alliance) {
+        self.map.insert((from, to), a);
+        if (from as usize) < MASKED && (to as usize) < MASKED {
+            let (ally, neutral) = &mut self.masks[from as usize];
+            let bit = 1u64 << to;
+            *ally &= !bit;
+            *neutral &= !bit;
+            match a {
+                Alliance::Ally => *ally |= bit,
+                Alliance::Neutral => *neutral |= bit,
+                Alliance::Enemy => {}
+            }
+        }
+    }
+}
+
+impl serde::Serialize for Alliances {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.map.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Alliances {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut out = Self::default();
+        for ((from, to), a) in BTreeMap::<(u32, u32), Alliance>::deserialize(deserializer)? {
+            out.set(from, to, a);
+        }
+        Ok(out)
+    }
+}
+
 /// All armies in index order (Vec position = index - 1).
 #[derive(Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Armies {
     pub list: Vec<Army>,
     /// Explicit one-way alliances `(from, to)`; unset pairs default to Enemy
     /// (and an army is always allied with itself).
-    alliances: BTreeMap<(u32, u32), Alliance>,
+    alliances: Alliances,
     /// Bumped on every alliance change (the renderer's copy is refreshed
     /// when it moves).
     alliance_version: u32,
@@ -273,11 +344,11 @@ impl Armies {
         if from == to {
             return Alliance::Ally;
         }
-        self.alliances.get(&(from, to)).copied().unwrap_or(Alliance::Enemy)
+        self.alliances.get(from, to)
     }
 
     pub fn set_alliance_one_way(&mut self, from: u32, to: u32, a: Alliance) {
-        self.alliances.insert((from, to), a);
+        self.alliances.set(from, to, a);
         self.alliance_version = self.alliance_version.wrapping_add(1);
     }
 
@@ -287,7 +358,7 @@ impl Armies {
 
     /// The explicit one-way alliances, in `(from, to)` order.
     pub fn alliances(&self) -> impl Iterator<Item = (u32, u32, Alliance)> + '_ {
-        self.alliances.iter().map(|(&(f, t), &a)| (f, t, a))
+        self.alliances.map.iter().map(|(&(f, t), &a)| (f, t, a))
     }
 
     /// Sets an army's colour and player colour (ARGB).
@@ -350,6 +421,44 @@ mod tests {
         assert_eq!(armies.ramp_band(0xFF13_1CD3), Some(2));
         assert_eq!(armies.ramp_band(0xFFE8_0A0A), Some(0));
         assert_eq!(armies.ramp_band(0xFF13_1CD4), None);
+    }
+
+    /// `alliance` answers as the rule over the explicit pairs says (own army
+    /// Ally, unset Enemy, one-way), through changes and a save and load,
+    /// which keeps the saved form of a plain map.
+    #[test]
+    fn alliance_matches_the_explicit_pairs() {
+        let indices: Vec<u32> = (0..=MAX_ARMIES + 3).chain([127, 128, u32::MAX]).collect();
+        let check = |armies: &Armies, model: &BTreeMap<(u32, u32), Alliance>| {
+            for &from in &indices {
+                for &to in &indices {
+                    let want = if from == to { Alliance::Ally } else { model.get(&(from, to)).copied().unwrap_or(Alliance::Enemy) };
+                    assert_eq!(armies.alliance(from, to), want, "{from} to {to}");
+                }
+            }
+            assert!(armies.alliances().eq(model.iter().map(|(&(f, t), &a)| (f, t, a))));
+        };
+        let reload = |armies: &Armies| -> Armies { postcard::from_bytes(&postcard::to_allocvec(armies).unwrap()).unwrap() };
+        let (mut armies, mut model) = (Armies::default(), BTreeMap::new());
+        check(&armies, &model);
+        // Every round sets a third of the pairs, each to another value than
+        // the last time.
+        let kinds = [Alliance::Ally, Alliance::Neutral, Alliance::Enemy];
+        for round in 0..6 {
+            for (i, &from) in indices.iter().enumerate() {
+                for (j, &to) in indices.iter().enumerate() {
+                    if (i + 2 * j + round) % 3 == 0 {
+                        let a = kinds[(i + round / 3) % 3];
+                        armies.set_alliance_one_way(from, to, a);
+                        model.insert((from, to), a);
+                    }
+                }
+            }
+            check(&armies, &model);
+            armies = reload(&armies);
+            check(&armies, &model);
+        }
+        assert_eq!(postcard::to_allocvec(&armies.alliances).unwrap(), postcard::to_allocvec(&model).unwrap());
     }
 
     #[test]
