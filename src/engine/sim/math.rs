@@ -98,6 +98,24 @@ pub fn sqrt(v: Fx) -> Fx {
     Fx::from_bits(r as i64)
 }
 
+/// `(a / b).cmp(&to)` for `b` above zero, without the (128-bit, software)
+/// division: `a / b` rounds toward zero, so for `to` above zero it's at
+/// least `to` exactly when `a >= to * b`, and for `to` at or below zero
+/// exactly when `a > (to - 1 bit) * b`. The products are exact. (Where
+/// `a / b` would overflow, this is the true quotient's order.)
+pub fn cmp_quotient(a: Fx, b: Fx, to: Fx) -> std::cmp::Ordering {
+    debug_assert!(b > Fx::ZERO);
+    let (a, b, to) = ((a.to_bits() as i128) << 32, b.to_bits() as i128, to.to_bits() as i128);
+    let at_least = |t: i128| if t > 0 { a >= t * b } else { a > (t - 1) * b };
+    if !at_least(to) {
+        std::cmp::Ordering::Less
+    } else if at_least(to + 1) {
+        std::cmp::Ordering::Greater
+    } else {
+        std::cmp::Ordering::Equal
+    }
+}
+
 /// Deterministic `atan2(y, x)` in integer arithmetic (error under 5e-8
 /// rad): reduced to one octant, `t = min / max`, then Abramowitz & Stegun
 /// 4.4.49's odd polynomial for atan on [0, 1] (Horner, I32F32 bits in
@@ -410,6 +428,31 @@ mod tests {
         }
         assert_eq!(sqrt(Fx::ZERO), Fx::ZERO);
         assert_eq!(sqrt(-Fx::ONE), Fx::ZERO);
+    }
+
+    #[test]
+    fn cmp_quotient_matches_division_exactly() {
+        let mut rng = crate::engine::sim::rng::SimRng::new(11);
+        let edge = [0, 1, 2, 3, 1 << 16, (1 << 32) - 1, 1 << 32, (1 << 32) + 1, i64::MAX - 1, i64::MAX];
+        let mut pairs: Vec<(i64, i64)> = edge.iter().flat_map(|&a| edge.iter().flat_map(move |&b| [(a, b), (-a, b)])).collect();
+        pairs.extend(edge.map(|b| (i64::MIN, b)));
+        for i in 0..200_000u32 {
+            let (a, b) = (rng.next_u64() as i64 >> (i % 63), (rng.next_u64() >> 1 >> (i / 63 % 62)) as i64);
+            pairs.push((a, b));
+            // Exact quotients (and their neighbours), where rounding turns.
+            let (q, b) = (a >> 34, b >> 34);
+            pairs.extend([-1, 0, 1].map(|d| (((q as i128 * b as i128) as i64).saturating_add(d), b << 32)));
+        }
+        let mut checked = 0;
+        for (a, b) in pairs.into_iter().filter(|p| p.1 > 0) {
+            let (a, b) = (Fx::from_bits(a), Fx::from_bits(b));
+            let Some(q) = a.checked_div(b) else { continue };
+            checked += 1;
+            for to in [q, q.saturating_sub(Fx::DELTA), q.saturating_add(Fx::DELTA), Fx::ZERO, Fx::DELTA, -Fx::DELTA, Fx::MIN, Fx::MAX, a] {
+                assert_eq!(cmp_quotient(a, b, to), q.cmp(&to), "{a:?} / {b:?} against {to:?}");
+            }
+        }
+        assert!(checked > 400_000, "{checked}");
     }
 
     #[test]

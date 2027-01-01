@@ -44,10 +44,10 @@
 //!
 //! Inferred, not verified: that unfinished units have no intel.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::engine::sim::entity::{Entity, EntityId, EntityWorld};
+use crate::engine::sim::id_map::IdMap;
 use crate::engine::sim::intel::IntelType;
 use crate::engine::sim::layer::Layer;
 use crate::engine::sim::math::{Fx, FxVec3};
@@ -470,7 +470,7 @@ pub struct IntelGrids {
     /// Units some enemy has had eyes on (seen or omni, not just radar):
     /// the armies that have, as a mask; and those that have seen it
     /// optically (`IsSeenEver`). Lookups only.
-    seen_ever: BTreeMap<EntityId, (u64, u64)>,
+    seen_ever: IdMap<(u64, u64)>,
     /// Units with their own cloak / stealth on, sorted (refreshed per
     /// update, so detection needn't read cold entity data).
     own_flags: Vec<(EntityId, u8)>,
@@ -1234,7 +1234,7 @@ impl IntelGrids {
             }
             let eyes = after[0] | after[3];
             if eyes != 0 {
-                let (ever, optical) = self.seen_ever.entry(id).or_insert((0, 0));
+                let (ever, optical) = self.seen_ever.or_default(id);
                 *optical |= after[0];
                 let mut new = eyes & !*ever;
                 *ever |= eyes;
@@ -1253,8 +1253,8 @@ impl IntelGrids {
     /// (`FlushIntelInRect`): their remembered blips go; current intel
     /// re-detects whatever is still covered.
     pub fn flush_in_rect(&mut self, world: &EntityWorld, min_x: Fx, min_z: Fx, max_x: Fx, max_z: Fx) {
-        self.seen_ever.retain(|id, _| {
-            world.get(*id).is_none_or(|e| {
+        self.seen_ever.retain(|id| {
+            world.get(id).is_none_or(|e| {
                 let p = e.position();
                 p.x < min_x || p.x > max_x || p.z < min_z || p.z > max_z
             })
@@ -1263,7 +1263,7 @@ impl IntelGrids {
 
     /// Forgets destroyed units (call after compaction removed them).
     pub fn forget(&mut self, gone: impl Fn(EntityId) -> bool) {
-        self.seen_ever.retain(|&id, _| !gone(id));
+        self.seen_ever.retain(|id| !gone(id));
     }
 }
 

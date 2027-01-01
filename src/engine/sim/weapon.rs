@@ -18,6 +18,7 @@ use crate::engine::sim::category::CategorySet;
 use crate::engine::sim::terrain::{FireArc, Terrain};
 use crate::engine::sim::vision::IntelGrids;
 use crate::engine::sim::entity::{EntityId, EntityKind, EntityWorld};
+use crate::engine::sim::id_map::IdMap;
 use crate::engine::sim::layer::LayerMask;
 use crate::engine::sim::math::{atan2, sqrt, Fx, FxQuat, FxVec3};
 
@@ -770,8 +771,8 @@ pub struct Weapons {
     /// Sorted by (unit, index).
     list: Vec<WeaponState>,
     /// Targets units' current orders point their weapons at, set by the
-    /// caller before each step.
-    pub ordered: std::collections::BTreeMap<EntityId, OrderedTarget>,
+    /// caller before each step (a later one for the same unit wins).
+    pub ordered: IdMap<OrderedTarget>,
     /// Aircraft on patrol or aggressive move and their command, id order,
     /// set by the caller before each step ([`Weapons::patrol_attacks`]).
     #[serde(skip)]
@@ -1525,7 +1526,7 @@ impl Weapons {
             tracking_radius: scan / w.max_radius,
             ..*w
         };
-        advance_target(&mut w, world, armies, intel, &std::collections::BTreeMap::new(), &[], &ProjectileGrid::default(), self.tick, self.water, &self.filters, terrain, &self.cells, &mut scratch.buf);
+        advance_target(&mut w, world, armies, intel, &IdMap::default(), &[], &ProjectileGrid::default(), self.tick, self.water, &self.filters, terrain, &self.cells, &mut scratch.buf);
         (scratch.priorities, scratch.only_allow, scratch.disallow) = (w.priorities, w.only_allow, w.disallow);
         match w.target {
             Some(WeaponTarget::Entity(t)) => Some(t),
@@ -1827,6 +1828,33 @@ fn seabed_target_ok((above, below): (bool, bool), e: &crate::engine::sim::entity
 /// the current target, score, id (the least wins).
 type SearchKey = (usize, Reach, bool, Fx, EntityId);
 
+/// A candidate's score before any penalty: a `Ratio` (over a length above
+/// zero) is divided only once the candidate may win, as the 128-bit
+/// division costs more than the rest of its test.
+#[derive(Clone, Copy, Debug)]
+enum Score {
+    Is(Fx),
+    Ratio(Fx, Fx),
+}
+
+impl Score {
+    fn value(self) -> Fx {
+        match self {
+            Score::Is(s) => s,
+            Score::Ratio(a, b) => a / b,
+        }
+    }
+
+    /// `(self.value(), id).cmp(&beat)`, undivided.
+    fn cmp_key(self, id: EntityId, beat: (Fx, EntityId)) -> std::cmp::Ordering {
+        match self {
+            Score::Is(s) => s.cmp(&beat.0),
+            Score::Ratio(a, b) => crate::engine::sim::math::cmp_quotient(a, b, beat.0),
+        }
+        .then(id.cmp(&beat.1))
+    }
+}
+
 /// What a candidate beyond the weapon's range scores worse by (added to an
 /// angle score, times a distance one; MohoEngine.dll 0x1071c1f0).
 const SEARCH_PENALTY: Fx = Fx::const_from_int(4);
@@ -1923,7 +1951,7 @@ fn advance(
     world: &EntityWorld,
     armies: Option<&Armies>,
     intel: Option<&IntelGrids>,
-    ordered: &std::collections::BTreeMap<EntityId, OrderedTarget>,
+    ordered: &IdMap<OrderedTarget>,
     projectiles: &[ProjectileView],
     pgrid: &ProjectileGrid,
     tick: u64,
@@ -1978,7 +2006,7 @@ fn advance_target(
     world: &EntityWorld,
     armies: Option<&Armies>,
     intel: Option<&IntelGrids>,
-    ordered: &std::collections::BTreeMap<EntityId, OrderedTarget>,
+    ordered: &IdMap<OrderedTarget>,
     projectiles: &[ProjectileView],
     pgrid: &ProjectileGrid,
     tick: u64,
@@ -2461,12 +2489,12 @@ fn advance_target(
                     Some(b) => {
                         let to = shooter - p;
                         let length = to.length();
-                        if length > Fx::ZERO { (to.x * b.x + to.y * b.y + to.z * b.z) / length } else { Fx::ZERO }
+                        if length > Fx::ZERO { Score::Ratio(to.x * b.x + to.y * b.y + to.z * b.z, length) } else { Score::Is(Fx::ZERO) }
                     }
-                    None => d,
+                    None => Score::Is(d),
                 };
-                let bound = (class, Reach::InRange, current != Some(id), score, id);
-                if beat.is_some_and(|b| bound >= b) {
+                // (Most candidates end here, undivided.)
+                if beat.is_some_and(|(c, r, other, s, i)| (class, Reach::InRange, current != Some(id)).cmp(&(c, r, other)).then_with(|| score.cmp_key(id, (s, i))).is_ge()) {
                     return None;
                 }
                 let range = range_at(p, d);
@@ -2474,6 +2502,7 @@ fn advance_target(
                     return None;
                 }
                 let class = if identified() { class } else { w.priorities.len() };
+                let score = score.value();
                 let score = match (range != Reach::InRange && penalised, barrel) {
                     (false, _) => score,
                     (true, Some(_)) => score + SEARCH_PENALTY,
@@ -4393,7 +4422,7 @@ mod tests {
             let (mut scratch, scan, mut found) = (PatrolScratch::default(), Fx::from_num(40), 0);
             for s in ws.iter() {
                 let mut c = WeaponState { tracking_radius: scan / s.max_radius, ..s.clone() };
-                advance_target(&mut c, &w, None, None, &std::collections::BTreeMap::new(), &[], &ProjectileGrid::default(), ws.tick, ws.water, &ws.filters, None, &ws.cells, &mut Vec::new());
+                advance_target(&mut c, &w, None, None, &IdMap::default(), &[], &ProjectileGrid::default(), ws.tick, ws.water, &ws.filters, None, &ws.cells, &mut Vec::new());
                 assert_eq!(ws.patrol_search(s, scan, &w, None, None, None, &mut scratch).map(WeaponTarget::Entity), c.target, "unit {}", s.unit);
                 found += c.target.is_some() as u32;
             }
@@ -4418,18 +4447,84 @@ mod tests {
                 let mut out = Vec::new();
                 step_with(&mut ws, &w, None, None, None, &mut out, min);
                 let targets: Vec<_> = ws.iter().map(|s| (s.unit, s.target, s.aim_heading, s.fire_clock)).collect();
-                ticks.push((out, targets, ws.ordered.clone(), ws.patrols.clone(), ws.needs_pad.clone()));
+                ticks.push((out, targets, ws.ordered.sorted().into_iter().map(|(u, &o)| (u, o)).collect::<Vec<_>>(), ws.patrols.clone(), ws.needs_pad.clone()));
             }
             ticks
         };
         let serial = run(usize::MAX);
         assert!(serial.iter().any(|t| t.0.iter().any(|e| e.kind == WeaponEventKind::Fire)), "some fired");
-        assert!(serial.iter().any(|t| t.2.values().any(|o| o.in_range)) && serial.iter().any(|t| t.2.values().any(|o| !o.in_range)), "targets in range and not yet");
+        assert!(serial.iter().any(|t| t.2.iter().any(|(_, o)| o.in_range)) && serial.iter().any(|t| t.2.iter().any(|(_, o)| !o.in_range)), "targets in range and not yet");
         assert!(serial.iter().any(|t| t.3.iter().any(|p| p.attack.is_none())), "some found nothing");
         assert!(serial.iter().any(|t| !t.4.is_empty()), "some need a pad");
         for (t, (parallel, serial)) in run(0).iter().zip(&serial).enumerate() {
             assert!(parallel == serial, "tick {t} differs");
         }
+    }
+
+    /// An undivided score ranks as the divided one does, ties to the id.
+    #[test]
+    fn undivided_scores_rank_as_divided() {
+        let mut rng = crate::engine::sim::rng::SimRng::new(3);
+        for _ in 0..50_000 {
+            let mut v = |span: i64| Fx::from_bits((rng.next_u64() % (2 * span as u64)) as i64 - span);
+            let (to, b) = (FxVec3 { x: v(300 << 32), y: v(40 << 32), z: v(300 << 32) }, FxVec3 { x: v(1 << 32), y: v(1 << 32), z: v(1 << 32) });
+            let (Some(b), length) = (b.normalized(), to.length()) else { continue };
+            if length == Fx::ZERO {
+                continue;
+            }
+            let score = Score::Ratio(to.x * b.x + to.y * b.y + to.z * b.z, length);
+            let s = score.value();
+            for beat in [s - Fx::DELTA, s, s + Fx::DELTA, s + SEARCH_PENALTY, v(1 << 32)] {
+                for id in [4, 5, 6] {
+                    assert_eq!(score.cmp_key(id, (beat, 5)), (s, id).cmp(&(beat, 5)), "{score:?} {beat:?} {id}");
+                    assert_eq!(Score::Is(s).cmp_key(id, (beat, 5)), (s, id).cmp(&(beat, 5)));
+                }
+            }
+        }
+    }
+
+    /// Who wins a unit's entry in `ordered`, filled as the weapon tick does
+    /// (attack orders, overcharges, then the patrol pass): the last written,
+    /// as in the map it once was, with last tick's gone.
+    #[test]
+    fn ordered_targets_last_write_wins() {
+        let at = |t: u32, overcharge: Option<u32>| OrderedTarget { target: WeaponTarget::Entity(t), silo: None, overcharge, in_range: overcharge.is_some() };
+        let mut w = EntityWorld::default();
+        w.set_bounds(256, 256);
+        let ids: Vec<EntityId> = (0..6).map(|i| unit(&mut w, 1, 10.0 + i as f64, 10.0)).collect();
+        let foe = unit(&mut w, 2, 20.0, 10.0);
+        let mut ws = Weapons::default();
+        ws.ordered.insert(ids[5], at(99, None));
+        ws.ordered.clear();
+        let mut want = std::collections::BTreeMap::new();
+        // Attack orders on 0..4, one twice; overcharges on 1, 3 and 4.
+        for (i, t) in [(0, 50), (1, 51), (2, 52), (2, 53), (3, 54)] {
+            ws.ordered.insert(ids[i], at(t, None));
+            want.insert(ids[i], at(t, None));
+        }
+        let over = [1, 3, 4].map(|i| (ids[i], at(60 + i as u32, Some(2))));
+        ws.ordered.extend(over);
+        want.extend(over);
+        // 2 (attack), 3 (overcharge) and 5 (nothing) are on patrol with a
+        // target; 0 is with none, so its order stands.
+        for i in [0, 2, 3, 5] {
+            let u = w.get_mut(ids[i]).unwrap().unit.as_mut().unwrap();
+            u.guard_return_radius = Fx::from_num(50);
+            ws.patrolling.push((ids[i], 7));
+            if i != 0 {
+                ws.patrols.push(AirPatrol { unit: ids[i], command: 7, next: 100, steps: 1, attack: Some((foe, w.get(ids[i]).unwrap().position(), 100)) });
+                want.insert(ids[i], at(foe, None));
+            }
+        }
+        ws.tick = 10;
+        ws.patrol_attacks(&w, None, None, None, usize::MAX);
+        assert_eq!(ws.ordered.sorted(), want.iter().map(|(&u, o)| (u, o)).collect::<Vec<_>>());
+        for id in ids.iter().chain([&foe]) {
+            assert_eq!(ws.ordered.get(id), want.get(id));
+        }
+        // Saved as the map was.
+        let bytes = postcard::to_allocvec(&ws.ordered).unwrap();
+        assert_eq!(bytes, postcard::to_allocvec(&want).unwrap());
     }
 
     /// The led point is where the target is after the shot's flight time to
