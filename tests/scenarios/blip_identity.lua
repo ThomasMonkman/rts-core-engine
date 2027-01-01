@@ -26,6 +26,7 @@ ForkThread(function()
     local wanderer = CreateUnitHPR('uel0201', 'ARMY_1', 404, GetTerrainHeight(404, 604), 604, 0, 0, 0)
     CreateUnitHPR('uel0201', 'ARMY_2', 406, GetTerrainHeight(406, 600), 600, 0, 0, 0)
     local pd = CreateUnitHPR('ueb2101', 'ARMY_1', 360, GetTerrainHeight(360, 600), 600, 0, 0, 0)
+    local pd2 = CreateUnitHPR('ueb2101', 'ARMY_1', 360, GetTerrainHeight(360, 604), 604, 0, 0, 0)
     local watcher = CreateUnitHPR('uel0201', 'ARMY_2', 352, GetTerrainHeight(352, 600), 600, 0, 0, 0)
     -- Nobody shoots (army 2 has to keep seeing its targets).
     for _, brain in ArmyBrains do
@@ -80,16 +81,30 @@ ForkThread(function()
     -- A structure dying out of sight is maybe dead until the spot is seen.
     local orphan, orphanHooked = pd:GetBlip(2), false
     orphan:AddDestroyHook(function() orphanHooked = true end)
+    local unwritten = pd2:GetBlip(2) -- no field stored on it: cached, not kept
     Warp(watcher, { 300, GetTerrainHeight(300, 520), 520 })
     WaitTicks(3)
     check(orphan:IsSeenEver(2), "a remembered structure's blip stays seen ever")
     pd:Destroy()
+    pd2:Destroy()
     WaitTicks(3)
+    check(unwritten:IsMaybeDead(2), "so is a structure's blip no script wrote to")
     check(orphan:IsMaybeDead(2), 'a structure dying out of sight leaves a maybe-dead blip')
     check(not orphanHooked, 'which stays until the army sees the spot')
     Warp(watcher, { 352, GetTerrainHeight(352, 600), 600 })
     WaitTicks(3)
     check(orphanHooked, 'seeing the spot destroys it')
+
+    -- Only Unit has GetBlip, but called unbound it takes a projectile too,
+    -- whose blip then goes like a unit's.
+    local function shell() return noted:CreateProjectile('/projectiles/TDFGauss01/TDFGauss01_proj.bp', 0, 5, 0, 0, 1, 0) end
+    local proj, projHooked = shell(), false
+    moho.unit_methods.GetBlip(proj, 1).OnDestroy = function() projHooked = true end
+    proj:Destroy()
+    WaitTicks(2)
+    check(projHooked, "a projectile's kept blip is destroyed with it")
+    -- Left for the test to destroy, with the blip tables in hand.
+    rawset(_G, 'BliplessProjectile', shell())
     brain.OnIntelChange = original
     ScenarioResult.done = true
 end)

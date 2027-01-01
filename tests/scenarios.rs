@@ -201,7 +201,21 @@ fn navigator_goal() {
 
 #[test]
 fn blip_identity() {
-    scenario("blip_identity", 200);
+    let Some(data) = game_data() else { return };
+    let engine = scenario_on(&data, "blip_identity", 200);
+    // Destroying a projectile no army has a blip of leaves the blip tables
+    // (`engine/api/blip.rs`) as they were.
+    let lua = engine.sim_lua();
+    let tables = || -> Vec<Vec<(LuaValue, LuaValue)>> {
+        ["engine.blips", "engine.blips_kept", "engine.blips_dying", "engine.blips_orphans"]
+            .iter()
+            .map(|key| lua.named_registry_value::<Option<LuaTable>>(key).unwrap().map(|t| t.pairs().collect::<LuaResult<_>>().unwrap()).unwrap_or_default())
+            .collect()
+    };
+    let before = tables();
+    assert!(!before[0].is_empty() && !before[1].is_empty(), "the scenario left blips cached and kept");
+    lua.load("assert(not BliplessProjectile:BeenDestroyed()) BliplessProjectile:Destroy() assert(BliplessProjectile:BeenDestroyed())").exec().expect("destroy");
+    assert!(tables() == before, "the blip tables changed");
 }
 
 #[test]

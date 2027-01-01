@@ -198,14 +198,20 @@ pub fn unit_destroyed(lua: &Lua, unit: EntityId) -> LuaResult<()> {
         kept.raw_set(unit, LuaNil)?;
     }
     let structure = is_structure(lua, unit);
+    // Below, only a kept blip is destroyed and only a structure's is marked
+    // "maybe dead": with neither, nothing changes, so don't ask each army
+    // (most destroyed entities are projectiles).
+    if held.is_none() && !structure {
+        return Ok(());
+    }
     let (army_list, at) = {
         let w = world(lua);
         let Some(e) = w.get(unit) else { return Ok(()) };
         let Some(armies) = lua.app_data_ref::<Armies>() else { return Ok(()) };
         (armies.list.iter().map(|a| a.index).collect::<Vec<u32>>(), e.position())
     };
-    // An army's fate is worked out only when it has a blip (most destroyed
-    // entities, projectiles above all, have none: no detection test each).
+    // An army's fate is worked out only when it has a blip (no detection test
+    // for the others).
     let fate = |army: u32| {
         let w = world(lua);
         let (Some(e), Some(armies), grids) = (w.get(unit), lua.app_data_ref::<Armies>(), lua.app_data_ref::<IntelGrids>()) else { return AtDeath::Stays };
