@@ -2201,3 +2201,10 @@ LUA_API void lua_snapshot_freezegcids(lua_State* L, int on)
 {
     L->global->rts_gcidfrozen = on != 0;
 }
+
+// Moves the gcid counter on as making `n` objects would.
+LUA_API void lua_snapshot_skipgcids(lua_State* L, unsigned n)
+{
+    if (!L->global->rts_gcidfrozen)
+        L->global->gcidnext += n;
+}

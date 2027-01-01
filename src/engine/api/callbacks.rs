@@ -224,8 +224,8 @@ callbacks! {
         /// An overcharge order ended without firing this weapon.
         OnDisableWeapon();
         /// The aim bone's label (`FireControl` or the first aim bone).
-        OnStartTracking(label: String);
-        OnStopTracking(label: String);
+        OnStartTracking(label: LuaString);
+        OnStopTracking(label: LuaString);
     }
 
     /// Callbacks on platoon script objects.

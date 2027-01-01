@@ -66,17 +66,31 @@ unsafe extern "C" {
     fn lua_snapshot_collect(state: *mut mlua::ffi::lua_State);
     fn lua_snapshot_setinternaldtor(state: *mut mlua::ffi::lua_State);
     fn lua_snapshot_freezegcids(state: *mut mlua::ffi::lua_State, on: c_int);
+    fn lua_snapshot_skipgcids(state: *mut mlua::ffi::lua_State, n: c_uint);
     fn lua_gcid(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_uint;
 }
 
 /// Runs Rust with the raw state from inside a native made at the base:
 /// mlua's `exec_raw` pushes a fresh closure each call, which would move the
 /// gcid counter of a game being saved. Results are what `f` leaves on the
-/// stack.
-struct RawCall(LuaFunction);
+/// stack. Called with a table and a key instead, it indexes the table
+/// ([`get`]).
+struct RawCall(std::rc::Rc<LuaFunction>);
+
+/// What mlua's `LuaTable::get` makes to read a table with a metatable: the
+/// closures of its protected call (the error handler and the body).
+const PROTECTED_GET_OBJECTS: c_uint = 2;
 
 unsafe extern "C-unwind" fn raw_call_trampoline(state: *mut mlua::ffi::lua_State) -> c_int {
     unsafe {
+        if mlua::ffi::lua_type(state, 1) == mlua::ffi::LUA_TTABLE {
+            if mlua::ffi::lua_getmetatable(state, 1) != 0 {
+                mlua::ffi::lua_pop(state, 1);
+                lua_snapshot_skipgcids(state, PROTECTED_GET_OBJECTS);
+            }
+            mlua::ffi::lua_gettable(state, 1);
+            return 1;
+        }
         let f = mlua::ffi::lua_touserdata(state, 1) as *mut &mut dyn FnMut(*mut mlua::ffi::lua_State);
         mlua::ffi::lua_remove(state, 1);
         (*f)(state);
@@ -102,7 +116,7 @@ fn raw_call_with<R: FromLuaMulti>(lua: &Lua, args: impl IntoLuaMulti, mut f: imp
 /// the VM's own last gcid ([`Base::internal`]).
 pub fn prepare(lua: &Lua) -> LuaResult<u32> {
     let call = unsafe { lua.create_c_function(raw_call_trampoline)? };
-    lua.set_app_data(RawCall(call));
+    lua.set_app_data(RawCall(call.into()));
     note_mlua_failures(lua)?;
     gcid_next(lua)
 }
@@ -289,6 +303,18 @@ pub fn with_raw_state(lua: &Lua, f: impl FnMut(*mut mlua::ffi::lua_State)) -> Lu
 /// [`with_raw_state`] with `args` on the stack (from index 1) for `f`.
 pub fn with_raw_state_args(lua: &Lua, args: impl IntoLuaMulti, f: impl FnMut(*mut mlua::ffi::lua_State)) -> LuaResult<()> {
     raw_call_with(lua, args, f)
+}
+
+/// `table[key]`, metatables and all: the same value, error and gcids as
+/// `table.get(key)`, without the two closures mlua makes for it when `table`
+/// has a metatable (the script callbacks' method lookup, tens of thousands a
+/// tick in a big battle). The gcid counter still moves past them, so later
+/// objects, and the order of tables keyed by them, don't depend on which of
+/// the two read it. A VM not [`prepare`]d (the interface's) uses `get`.
+pub fn get<V: FromLua>(lua: &Lua, table: &LuaTable, key: &str) -> LuaResult<V> {
+    // (A borrow can't be held: `__index` may be a function that sets app data.)
+    let Some(call) = lua.app_data_ref::<RawCall>().map(|c| c.0.clone()) else { return table.get(key) };
+    call.call((table, key))
 }
 
 /// While alive, objects `lua` makes take no gcid: wrap work only some runs
@@ -596,6 +622,35 @@ mod tests {
         let before = gcid_next(&lua).unwrap();
         run.call::<()>(50).unwrap();
         assert_eq!(gcid_next(&lua).unwrap(), before, "mlua's error objects take no gcid");
+    }
+
+    #[test]
+    fn get_reads_and_numbers_as_mlua_does() {
+        let (lua, _) = vm();
+        let cases: LuaTable = lua
+            .load(
+                "local cls = { inherited = function() end, number = 1 }
+                 cls.__index = cls
+                 local raising = setmetatable({}, { __index = function(_, k) error('no ' .. k) end })
+                 local making = setmetatable({}, { __index = function(_, k) local t = {} return function() return t end end })
+                 return { { own = function() end }, setmetatable({ own = function() end }, cls), raising, making }",
+            )
+            .eval()
+            .unwrap();
+        for i in 1..=4 {
+            let t: LuaTable = cases.raw_get(i).unwrap();
+            for key in ["own", "inherited", "number", "missing"] {
+                let read = |f: &dyn Fn() -> LuaResult<Option<LuaFunction>>| {
+                    let before = gcid_next(&lua).unwrap();
+                    let got = f();
+                    let made = gcid_next(&lua).unwrap() - before;
+                    // A function made by the read has no identity to compare.
+                    let got = got.map(|f| f.map(|f| (i != 4).then(|| f.to_pointer()))).map_err(|e| e.to_string());
+                    (got, made)
+                };
+                assert_eq!(read(&|| get(&lua, &t, key)), read(&|| t.get(key)), "case {i}, {key}");
+            }
+        }
     }
 
     #[test]

@@ -11,13 +11,12 @@ pub const C_OBJECT: &str = "_c_object";
 /// <what>") instead of propagated, so a failing callback never aborts the
 /// engine operation that fired it (e.g. `CreateProp` still returns the prop).
 pub fn run_script(lua: &Lua, obj: &LuaTable, name: &str, what: &str, args: impl IntoLuaMulti) -> LuaResult<()> {
-    let Some(f) = obj.get::<Option<LuaFunction>>(name)? else { return Ok(()) };
+    let Some(f) = crate::engine::lua::heap_snapshot::get::<Option<LuaFunction>>(lua, obj, name)? else { return Ok(()) };
     // Tracy level 2: the Lua the sim runs serially, by callback method.
     #[cfg(feature = "tracy")]
     let _zone = crate::engine::tracy::callback_zone(name);
-    let mut args = args.into_lua_multi(lua)?;
-    args.push_front(LuaValue::Table(obj.clone()));
-    if let Err(e) = f.call::<()>(args) {
+    // (As a tuple, each argument goes straight onto the Lua stack.)
+    if let Err(e) = f.call::<()>((obj, args)) {
         tracing::warn!(target: "lua", "Error running {name} script in {what}: {}", crate::lua_api::errors::Explained(lua, &e));
     }
     Ok(())
@@ -51,9 +50,17 @@ pub fn handle<T: LuaUserData + Clone + 'static>(obj: &LuaTable) -> LuaResult<T> 
     }
 }
 
-/// Registry tables already fetched, by key (each VM its own).
+/// Registry tables already fetched, by key (each VM its own). Keys are
+/// found by address, not text: a handful of constants, asked for on every
+/// callback. One the compiler placed twice just has two entries.
 #[derive(Default)]
-struct RegistryTables(std::collections::BTreeMap<&'static str, LuaTable>);
+struct RegistryTables(Vec<(&'static str, LuaTable)>);
+
+impl RegistryTables {
+    fn get(&self, key: &'static str) -> Option<&LuaTable> {
+        self.0.iter().find(|(k, _)| std::ptr::eq(*k, key)).map(|(_, t)| t)
+    }
+}
 
 /// Forgets the cached registry tables (a keyframe load may have replaced
 /// them).
@@ -66,7 +73,7 @@ pub fn clear_registry_cache(lua: &Lua) {
 /// platoon, effect objects). They're looked up on every callback into
 /// Lua, and a named registry lookup hashes the key each time.
 pub fn registry_table(lua: &Lua, key: &'static str) -> LuaResult<LuaTable> {
-    if let Some(t) = lua.app_data_ref::<RegistryTables>().and_then(|c| c.0.get(key).cloned()) {
+    if let Some(t) = lua.app_data_ref::<RegistryTables>().and_then(|c| c.get(key).cloned()) {
         return Ok(t);
     }
     let t = match lua.named_registry_value::<Option<LuaTable>>(key)? {
@@ -81,7 +88,7 @@ pub fn registry_table(lua: &Lua, key: &'static str) -> LuaResult<LuaTable> {
         lua.set_app_data(RegistryTables::default());
     }
     if let Some(mut c) = lua.app_data_mut::<RegistryTables>() {
-        c.0.insert(key, t.clone());
+        c.0.push((key, t.clone()));
     }
     Ok(t)
 }

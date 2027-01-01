@@ -381,25 +381,25 @@ pub fn intel_callbacks(lua: &Lua) -> LuaResult<()> {
     // Each army's brain and its OnIntelChange, looked up once per tick (a
     // big battle makes thousands of changes a tick; the brain fetch and the
     // method's metatable lookup were half this pass).
+    use std::collections::btree_map::Entry;
     let mut handlers: std::collections::BTreeMap<u32, Option<(LuaTable, LuaFunction)>> = std::collections::BTreeMap::new();
     crate::prof_plot!("intel changes", changes.len());
     crate::prof_plot!("intel first seen", first_seen.len());
     let on_change = crate::prof_span!("lua OnIntelChange");
     for c in &changes {
-        let handler = match handlers.get(&c.army) {
-            Some(h) => h.clone(),
-            None => {
+        let handler = match handlers.entry(c.army) {
+            Entry::Occupied(h) => h.into_mut(),
+            Entry::Vacant(slot) => {
                 let h = match crate::engine::api::army::brain(lua, c.army)? {
                     LuaValue::Table(brain) => brain.get::<Option<LuaFunction>>(crate::engine::api::callbacks::AIBrainCallbacks::ON_INTEL_CHANGE)?.map(|f| (brain, f)),
                     _ => None,
                 };
-                handlers.insert(c.army, h.clone());
-                h
+                slot.insert(h)
             }
         };
         let Some((brain, f)) = handler else { continue };
         let blip = blip_object(lua, &cache, &class, c.army, c.unit)?;
-        if let Err(e) = crate::engine::api::callbacks::AIBrainCallbacks::call_on_intel_change(&f, &brain, crate::lua_api::Obj::new(blip), c.recon.name(), c.on) {
+        if let Err(e) = crate::engine::api::callbacks::AIBrainCallbacks::call_on_intel_change(f, brain, crate::lua_api::Obj::new(blip), c.recon.name(), c.on) {
             tracing::warn!(target: "lua", "Error running OnIntelChange script in brain: {e}");
         }
     }
