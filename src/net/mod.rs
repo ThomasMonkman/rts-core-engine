@@ -14,6 +14,8 @@
 //! - [`wire`]: the messages.
 //! - [`map_download`], [`mod_download`]: a host's map, or game sim mod,
 //!   the player doesn't have, from FAF's vault ([`vault`]).
+//! - [`coop_missions`]: FAF's co-op missions from the same vault, by name,
+//!   for the campaign screen.
 //! - [`gpgnet`]: the FAF client's control connection (`/gpgnet`), and
 //!   [`replay_stream`] its live replay (`/savereplay`).
 //!
@@ -23,6 +25,7 @@
 pub mod core;
 pub mod bot;
 pub mod conditioner;
+pub mod coop_missions;
 pub mod discovery;
 pub mod gpgnet;
 pub mod harness;

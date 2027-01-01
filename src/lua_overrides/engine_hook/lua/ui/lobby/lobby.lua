@@ -172,3 +172,24 @@ do
         return UpdateClientModStatusWithAnyMods(installed)
     end
 end
+
+-- Engine hook: a co-op lobby opens on the last mission played, else on the
+-- co-op mod's `defaultScenario`, `x1ca_coop_001`. Missions from FAF's vault
+-- have a version in their folder's name, so that one is never there: the
+-- lobby takes the first mission there is, and without any the campaign screen
+-- is where to get them. Under the FAF client the map is the client's choice.
+do
+    local HostGameWithoutCoopCheck = HostGame
+    HostGame = function(desiredGameName, scenarioFileName, inSinglePlayer)
+        local Coop = import('/lua/ui/campaign/coopcampaigns.lua')
+        if Coop.IsCoop() and not GpgNetActive() then
+            scenarioFileName = Coop.LobbyScenario(scenarioFileName)
+            if not scenarioFileName then
+                ReturnToMenu(false)
+                UIUtil.ShowInfoDialog(GetFrame(0), "There are no co-op missions on this computer yet. Campaign, in the main menu, lists them all and downloads them.", "<LOC _Ok>")
+                return
+            end
+        end
+        return HostGameWithoutCoopCheck(desiredGameName, scenarioFileName, inSinglePlayer)
+    end
+end

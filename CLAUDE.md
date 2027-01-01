@@ -34,6 +34,7 @@ A from-scratch reimplementation of the Supreme Commander: Forged Alliance engine
 | `docs/guides/benchmarks.md` | Running the criterion benches, comparing against a saved `develop` baseline, whole-game timing runs |
 | `docs/guides/packaging.md` | Shipping builds to players: how the FAF / game folders are found (`src/install.rs`), what's built into the binary, the Windows / macOS package scripts |
 | `docs/guides/mod-shaders.md` | Mods' own mesh shaders (`shaders/mesh/<Technique>.wesl`, `render/mod_shaders.rs`): what a mod provides, what it can import, limits, the example mod |
+| `docs/guides/coop-campaigns.md` | FAF's co-op campaigns: the campaign screen, the mission list (data, ours or the co-op mod's), downloads, what it relies on in `fa-coop`, `dev/coop/run_missions.py`. FAF's co-op team's page is `coop-mission-list.md` |
 | `docs/architecture/game-start-sequence.md` | Game start-up sequence |
 | `docs/architecture/lua-bridge.md` | Lua/mlua integration, SupCom Lua → Luau translation, the single script-loading path (never `lua.load` game source directly), import, coroutines, callbacks |
 | `docs/architecture/sim.md` | The tick stages, sim patterns (id order, parallel compute / serial apply), entity storage, orders, a table of systems to files. Exact rules are in each module's `//!` comments |

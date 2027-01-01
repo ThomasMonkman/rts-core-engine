@@ -46,7 +46,8 @@ pub fn base_url(default: &str, env: &str) -> String {
 }
 
 /// One kind of download's runs this process, by key (a map's folder, a
-/// mod's uid), and the vault folder they go in. A failed one isn't retried.
+/// mod's uid), and the vault folder they go in. A failed one isn't retried
+/// unless it is forgotten first ([`Self::forget_failed`]).
 pub struct Downloads {
     dir: Mutex<Option<PathBuf>>,
     runs: Mutex<BTreeMap<String, Status>>,
@@ -73,6 +74,14 @@ impl Downloads {
 
     pub fn set(&self, key: &str, status: Status) {
         self.runs.lock().unwrap().insert(key.to_owned(), status);
+    }
+
+    /// Forgets `key`'s download if it failed, so [`Self::start`] tries again.
+    pub fn forget_failed(&self, key: &str) {
+        let mut runs = self.runs.lock().unwrap();
+        if matches!(runs.get(key), Some(Status::Failed(_))) {
+            runs.remove(key);
+        }
     }
 
     /// Runs `job` on a thread named `thread` as `key`'s download, unless
@@ -166,6 +175,23 @@ pub fn fetch(url: &str, vault: &str, mut progress: impl FnMut(u64, Option<u64>))
             progress(bytes.len() as u64, total);
         }
         Ok(bytes)
+    })
+}
+
+/// Whether `url` is there, without fetching it (a `HEAD` request). `vault`
+/// names the server in errors, as for [`fetch`].
+pub fn exists(url: &str, vault: &str) -> Result<bool, String> {
+    // As in `fetch`.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let response = http_client()?.head(url).send().await.map_err(|e| format!("couldn't reach {vault}: {}", error_chain(&e)))?;
+        match response.status() {
+            s if s.is_success() => Ok(true),
+            reqwest::StatusCode::NOT_FOUND => Ok(false),
+            s => Err(format!("{vault} answered {s}")),
+        }
     })
 }
 
@@ -351,6 +377,26 @@ pub(crate) mod tests {
         }), Ok(zip.clone()));
         assert_eq!(seen, zip.len() as u64);
         assert_eq!(fetch(&format!("{url}/maps/none.zip"), "FAF's map vault", |_, _| {}), Err(FetchError::NotFound));
+    }
+
+    #[test]
+    fn asks_whether_a_file_is_there() {
+        let url = serve(vec![("/maps/m.zip".into(), b"zip".to_vec())], 2);
+        assert_eq!(exists(&format!("{url}/maps/m.zip"), "FAF's map vault"), Ok(true));
+        assert_eq!(exists(&format!("{url}/maps/none.zip"), "FAF's map vault"), Ok(false));
+        assert!(exists("http://127.0.0.1:1/m.zip", "FAF's map vault").unwrap_err().starts_with("couldn't reach FAF's map vault"));
+    }
+
+    /// Only a failed download is forgotten.
+    #[test]
+    fn a_failed_download_can_be_tried_again() {
+        static RUNS: Downloads = Downloads::new();
+        RUNS.set("done", Status::Done);
+        RUNS.set("failed", Status::Failed("no".into()));
+        RUNS.forget_failed("done");
+        RUNS.forget_failed("failed");
+        RUNS.forget_failed("never");
+        assert_eq!((RUNS.status("done"), RUNS.status("failed")), (Some(Status::Done), None));
     }
 
     #[test]

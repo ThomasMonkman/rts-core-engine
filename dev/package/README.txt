@@ -74,9 +74,10 @@ beside it start it on one of four:
     Play FAF          FAF's game code (the same as starting the program)
     Play Base Game    Forged Alliance's own game code. The campaign only
                       works on this one: FAF turns it off.
-    Play FAF Co-op    FAF's co-op: the campaign missions, alone or with
-                      friends, from the skirmish lobby (needs the FAF
-                      client to have started a Co-op game once)
+    Play FAF Co-op    FAF's co-op campaigns, alone or with friends:
+                      Campaign, in the main menu, lists and downloads
+                      the missions (needs the FAF client to have
+                      started a Co-op game once)
     Play LOUD         LOUD, installed into the Forged Alliance folder as
                       LOUD's installer puts it (Forged Alliance/LOUD)
 

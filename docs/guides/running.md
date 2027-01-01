@@ -702,9 +702,11 @@ Faction = 'uef' })`).
 
 ### Co-op (FAF's)
 
-FAF plays the operations as co-op instead: its co-op mod's maps (`type = 'campaign_coop'`), picked
-in the skirmish lobby. `--game-type faf-coop-campaigns` runs the FAF client's `bin/init_coop.lua`
-([packaging.md](packaging.md)). A `--map` of a co-op map is set up as the co-op lobby launches
+FAF plays the operations as co-op instead: its co-op mod's maps (`type = 'campaign_coop'`).
+`--game-type faf-coop-campaigns` runs the FAF client's `bin/init_coop.lua` ([packaging.md](packaging.md)). The
+main menu's Campaign button then lists all of FAF's co-op campaigns, downloads the missions you haven't got
+and opens the co-op lobby with one ([coop-campaigns.md](coop-campaigns.md)); the skirmish and multiplayer lobbies'
+map lists have the installed ones. A `--map` of a co-op map is set up as the co-op lobby launches
 one (fa-coop's `LobbyComm.LaunchGame` hook): you at `Player1` (`--faction`), every army that
 isn't a `Player` one scripted by the operation, the other `Player` armies left out.
 
@@ -712,14 +714,13 @@ isn't a `Player` one scripted by the operation, the other `Player` armies left o
 cargo run -- --game-type faf-coop-campaigns --map /maps/x1ca_coop_001/x1ca_coop_001_scenario.lua
 ```
 
-Without a FAF client, the same files from source: clone `FAForever/fa-coop` and
-`FAForever/faf-coop-maps`, and make a stand-in client folder with `fa_path.lua` (`fa_path`, and
+Without a FAF client, `dev/coop/run_missions.py` runs missions headless from checkouts of
+`FAForever/fa-coop` and `FAForever/faf-coop-maps`. For a window on the same files, make the stand-in
+client folder it makes (`stand_in_client` in the script): `fa_path.lua` (`fa_path`, and
 `custom_vault_path` = a folder whose `maps` is the maps checkout), `bin/init_faf.lua` (any), and
 `bin/init_coop.lua` = fa-coop's, with `locationOfRepositoryCoop` set to the fa-coop checkout and
 `locationOfRepository` to a FAF checkout written in parentheses (`= ('<path>')`: a plain quoted
-path is rewritten to the init file's own checkout). Then `RTS_FA=<that folder>`. The original
-game's operations (`SCCA_Coop_*`, 16 of them) are scmap version 53, which the decoder doesn't
-read yet.
+path is rewritten to the init file's own checkout). Then `RTS_FA=<that folder>`.
 
 ## Model viewer
 
