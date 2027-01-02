@@ -2286,8 +2286,8 @@ fn objects_table(c: &mut Criterion) {
 /// conversion:
 /// - registering each VM's whole engine API (startup; the registry's cost);
 /// - native unit methods called from Luau on 1000 units (`self` decoding);
-/// - script callbacks dispatched to 1000 objects (`run_script`), found and
-///   missing;
+/// - script callbacks dispatched to 1000 objects (`run_script`), found,
+///   typed (`callbacks!`) and missing;
 /// - the interface's per-beat unit data (`UserVm::update_units`), and a big
 ///   selection's;
 /// - a category filter over 2000 UserUnits (FAF's selection panels);
@@ -2385,11 +2385,14 @@ fn lua_api(c: &mut Criterion) {
     g.bench_function("GetPosition x2000 (1000 units)", |b| b.iter(|| get_position.call::<()>(()).unwrap()));
 
     // Callbacks: FAF-shaped objects (instance -> script class -> base class).
+    // (The sim's VM is readied for keyframes, which its callbacks' method
+    // lookup relies on.)
+    rts_core_engine::engine::lua::heap_snapshot::prepare(&lua).unwrap();
     let objs: Vec<LuaTable> = lua
         .load(
             "local base = { OnStopBeingBuilt = function(self, builder, layer) self.n = (self.n or 0) + 1 end }
              base.__index = base
-             local cls = setmetatable({ OnCreate = function(self) end }, base)
+             local cls = setmetatable({ OnCreate = function(self) end, OnMotionVertEventChange = function(self, new, old) end }, base)
              cls.__index = cls
              local out = {}
              for i = 1, 1000 do out[i] = setmetatable({}, cls) end
@@ -2401,6 +2404,14 @@ fn lua_api(c: &mut Criterion) {
         b.iter(|| {
             for o in &objs {
                 api::script_object::run_script(&lua, o, "OnStopBeingBuilt", "bench", (LuaNil, "Land")).unwrap();
+            }
+        })
+    });
+    // A typed callback with two strings, as aircraft make by the thousand.
+    g.bench_function("unit callback x1000 (OnMotionVertEventChange)", |b| {
+        b.iter(|| {
+            for o in &objs {
+                api::callbacks::UnitCallbacks::on_motion_vert_event_change(&lua, o, "bench", "Top", "Up").unwrap();
             }
         })
     });

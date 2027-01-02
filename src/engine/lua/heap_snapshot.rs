@@ -72,11 +72,16 @@ unsafe extern "C" {
 /// Runs Rust with the raw state from inside a native made at the base:
 /// mlua's `exec_raw` pushes a fresh closure each call, which would move the
 /// gcid counter of a game being saved. Results are what `f` leaves on the
-/// stack.
-struct RawCall(LuaFunction);
+/// stack. Called with a table and a key instead, it indexes the table
+/// ([`get`]).
+struct RawCall(std::rc::Rc<LuaFunction>);
 
 unsafe extern "C-unwind" fn raw_call_trampoline(state: *mut mlua::ffi::lua_State) -> c_int {
     unsafe {
+        if mlua::ffi::lua_type(state, 1) == mlua::ffi::LUA_TTABLE {
+            mlua::ffi::lua_gettable(state, 1);
+            return 1;
+        }
         let f = mlua::ffi::lua_touserdata(state, 1) as *mut &mut dyn FnMut(*mut mlua::ffi::lua_State);
         mlua::ffi::lua_remove(state, 1);
         (*f)(state);
@@ -102,7 +107,7 @@ fn raw_call_with<R: FromLuaMulti>(lua: &Lua, args: impl IntoLuaMulti, mut f: imp
 /// the VM's own last gcid ([`Base::internal`]).
 pub fn prepare(lua: &Lua) -> LuaResult<u32> {
     let call = unsafe { lua.create_c_function(raw_call_trampoline)? };
-    lua.set_app_data(RawCall(call));
+    lua.set_app_data(RawCall(call.into()));
     note_mlua_failures(lua)?;
     gcid_next(lua)
 }
@@ -289,6 +294,18 @@ pub fn with_raw_state(lua: &Lua, f: impl FnMut(*mut mlua::ffi::lua_State)) -> Lu
 /// [`with_raw_state`] with `args` on the stack (from index 1) for `f`.
 pub fn with_raw_state_args(lua: &Lua, args: impl IntoLuaMulti, f: impl FnMut(*mut mlua::ffi::lua_State)) -> LuaResult<()> {
     raw_call_with(lua, args, f)
+}
+
+/// `table[key]`, metatables and all: the same value and error as
+/// `table.get(key)`, without the closures mlua makes for it when `table` has
+/// a metatable (the script callbacks' method lookup, tens of thousands a
+/// tick in a big battle). Those take gcids and this takes none, so which of
+/// the two reads a table is part of the sim's behaviour. A VM not
+/// [`prepare`]d (the interface's) uses `get`.
+pub fn get<V: FromLua>(lua: &Lua, table: &LuaTable, key: &str) -> LuaResult<V> {
+    // (A borrow can't be held: `__index` may be a function that sets app data.)
+    let Some(call) = lua.app_data_ref::<RawCall>().map(|c| c.0.clone()) else { return table.get(key) };
+    call.call((table, key))
 }
 
 /// While alive, objects `lua` makes take no gcid: wrap work only some runs
@@ -596,6 +613,36 @@ mod tests {
         let before = gcid_next(&lua).unwrap();
         run.call::<()>(50).unwrap();
         assert_eq!(gcid_next(&lua).unwrap(), before, "mlua's error objects take no gcid");
+    }
+
+    #[test]
+    fn get_reads_as_mlua_does() {
+        let (lua, _) = vm();
+        let cases: LuaTable = lua
+            .load(
+                "local cls = { inherited = function() end, number = 1 }
+                 cls.__index = cls
+                 local raising = setmetatable({}, { __index = function(_, k) error('no ' .. k) end })
+                 local making = setmetatable({}, { __index = function(_, k) local t = {} return function() return t end end })
+                 return { { own = function() end }, setmetatable({ own = function() end }, cls), raising, making }",
+            )
+            .eval()
+            .unwrap();
+        for i in 1..=4 {
+            let t: LuaTable = cases.raw_get(i).unwrap();
+            for key in ["own", "inherited", "number", "missing"] {
+                // (A function made by the read has no identity to compare.)
+                let seen = |got: LuaResult<Option<LuaFunction>>| got.map(|f| f.map(|f| (i != 4).then(|| f.to_pointer()))).map_err(|e| e.to_string());
+                let before = gcid_next(&lua).unwrap();
+                let got = seen(get(&lua, &t, key));
+                let made = gcid_next(&lua).unwrap() - before;
+                assert_eq!(got, seen(t.get(key)), "case {i}, {key}");
+                // Only case 4's `__index` makes objects: a table and a function.
+                if i != 3 {
+                    assert_eq!(made, if i == 4 { 2 } else { 0 }, "case {i}, {key}: objects made");
+                }
+            }
+        }
     }
 
     #[test]

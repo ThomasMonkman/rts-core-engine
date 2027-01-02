@@ -369,7 +369,9 @@ pub fn tick(lua: &Lua) -> LuaResult<()> {
         // launchers) aren't told. (Read by the event's unit and index: the
         // weapon list, not the script object's handle.)
         let label = if matches!(ev.kind, WeaponEventKind::StartTracking | WeaponEventKind::StopTracking) {
-            lua.app_data_ref::<Weapons>().and_then(|w| w.get(ev.unit, ev.index).and_then(|w| w.fire_control.clone().or_else(|| w.first_aim.clone())))
+            lua.app_data_ref::<Weapons>()
+                .and_then(|w| w.get(ev.unit, ev.index).and_then(|w| w.fire_control.as_deref().or(w.first_aim.as_deref()).map(|l| lua.create_string(l))))
+                .transpose()?
         } else {
             None
         };
