@@ -66,7 +66,7 @@ svg text { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: t
 .axis { stroke: var(--axis); stroke-width: 1; }
 .cross { stroke: var(--text-secondary); stroke-width: 1; pointer-events: none; }
 .tip {
-  position: absolute; pointer-events: none; background: var(--surface-1); color: var(--text-primary);
+  position: fixed; pointer-events: none; background: var(--surface-1); color: var(--text-primary);
   border: 1px solid var(--axis); border-radius: 6px; padding: 6px 9px; font-size: 12px; white-space: nowrap;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15); display: none; z-index: 1;
 }
@@ -466,7 +466,7 @@ function renderCase(r) {
     d.append(el("b", {}, value), el("span", { class: "n" }, name)); return d;
   };
   const hide = () => { tip.style.display = "none"; for (const l of [...lines, ...dots]) l.setAttribute("visibility", "hidden"); };
-  const show = (clientX, plot) => {
+  const show = (clientX, clientY, plot) => {
     const rect = plot.querySelector("svg").getBoundingClientRect();
     const vx = (clientX - rect.left) * W / rect.width;
     const tick = 1 + (vx - PAD.l) / (W - PAD.l - PAD.r) * (n - 1);
@@ -514,14 +514,13 @@ function renderCase(r) {
       tip.append(row(`${fmt(f.made, 1)} ms`, "to make", true, "var(--s3)"));
     });
     tip.style.display = "block";
-    const pr = p1.getBoundingClientRect(), left = cx * rect.width / W;
-    tip.style.left = `${left + 14 + tip.offsetWidth > pr.width ? left - 14 - tip.offsetWidth : left + 14}px`;
-    tip.style.top = "8px";
+    // Beside the hairline, level with the pointer, and inside the window.
+    const view = document.documentElement, at = rect.left + cx * rect.width / W;
+    const left = at + 14 + tip.offsetWidth > view.clientWidth ? at - 14 - tip.offsetWidth : at + 14;
+    tip.style.left = `${Math.max(0, left)}px`;
+    tip.style.top = `${Math.max(0, Math.min(clientY + 14, view.clientHeight - tip.offsetHeight - 4))}px`;
   };
-  for (const p of plots) {
-    p.addEventListener("pointermove", e => show(e.clientX, p));
-    p.addEventListener("pointerleave", hide);
-  }
+  for (const p of plots) p.hover = { show: (x, y) => show(x, y, p), hide };
 
   // The table view: the summary and each stage's share.
   const det = el("details"); det.append(el("summary", {}, "Stages (mean ms per measured tick)"));
@@ -536,6 +535,23 @@ function renderCase(r) {
   det.append(table); sec.append(det);
   return sec;
 }
+
+// The hover follows the pointer, and what scrolls under it while it's still.
+let pointer = null, hovered = null;
+const hover = () => {
+  const plot = pointer && document.elementFromPoint(pointer.x, pointer.y)?.closest(".plot");
+  const next = plot ? plot.hover : null;
+  if (hovered && hovered !== next) hovered.hide();
+  hovered = next;
+  if (next) next.show(pointer.x, pointer.y);
+};
+addEventListener("pointermove", e => { pointer = { x: e.clientX, y: e.clientY }; hover(); });
+addEventListener("scroll", hover, { capture: true, passive: true });
+addEventListener("resize", hover);
+// Gone from the window, or a finger lifted or taken over to scroll.
+const gone = () => { pointer = null; hover(); };
+document.documentElement.addEventListener("pointerleave", gone);
+addEventListener("pointercancel", gone);
 
 const root = document.getElementById("cases");
 for (const r of reports) root.append(renderCase(r));
